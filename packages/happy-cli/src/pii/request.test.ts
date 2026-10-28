@@ -36,11 +36,20 @@ describe('R5/R7 request boundary', () => {
     it('warns when a later discovery changes a previously transmitted prefix', () => {
         const masker = new PiiRequestMasker();
         const first = { messages: [{ role: 'user', content: 'M12345678' }] };
-        expect(masker.mask(first).previouslyExposed).toBe(false);
+        const sent = masker.mask(first);
+        expect(sent.previouslyExposed).toBe(false);
+        sent.commitExposure();
         const second = { messages: [...first.messages, { role: 'user', content: 'Passport M12345678' }] };
         const result = masker.mask(second);
         expect(result.previouslyExposed).toBe(true);
         expect(result.body.messages[0].content).toBe('⟦PASSPORT_1⟧');
+        result.commitExposure();
         expect(masker.mask(second).previouslyExposed).toBe(false);
     });
+    it('does not claim unsent requests exposed an original value', () => {
+        const masker = new PiiRequestMasker();
+        masker.mask({ messages: [{ role: 'user', content: 'M12345678' }] });
+        expect(masker.mask({ messages: [{ role: 'user', content: 'Passport M12345678' }] }).previouslyExposed).toBe(false);
+    });
+
 });

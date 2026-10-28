@@ -12,7 +12,8 @@ not imply that existing sessions are protected. There are no new runtime depende
 - `request` transforms only system/message text, tool results and prior tool inputs.
   Signed thinking and model/control fields remain unchanged. Its history is local
   session memory used to flag values that become protected after earlier transmission.
-  The gateway must only commit exposure history for requests actually forwarded (Phase 2).
+  `mask()` returns an explicit `commitExposure()` operation. The gateway calls it
+  only when attempting an upstream send; rejected local requests do not count as exposed.
 - `restore` owns bounded per-content-block streaming restoration. The gateway must
   feed decoded SSE strings in event order, use JSON mode for `partial_json`, flush at
   content-block end, and never send thinking through this transformer.
@@ -50,3 +51,31 @@ code/log negatives with EAN-13, epoch and long order-number cases. Its threshold
 only describe this corpus; they do not certify real-world recall or authorize release.
 Linux timings do not accept the M4-specific p95 requirement. Reassess on independent
 corpus additions, rule changes and the Phase 5 release gate.
+
+## Loopback gateway preparation (Phase 2)
+
+`src/piiGateway/gateway` validates the token-prefixed POST `/v1/messages` endpoint,
+blocks unknown content formats before forwarding, removes image/document sources,
+and uses fixed failure codes with aggregate-only event callbacks. Credentials are
+forwarded in request memory and never persisted or logged. `upstreamResponse`
+transforms SSE frames and preserves signed thinking; the HTTP layer handles UTF-8
+and backpressure. Errors after an upstream send attempt do not claim the request
+was never sent.
+
+`egress` reuses the sandbox destination resolver, permits only the existing
+`claude.ai` / `platform.claude.com` authentication hosts, and rejects model/telemetry
+hosts before DNS. It supports an original HTTP(S) proxy chain and sets uppercase
+and lowercase proxy variables with loopback `NO_PROXY`. Native Claude refresh-host
+acceptance is still T20b; the allowlist is not evidence that refresh was tested.
+
+These components are not wired into daemon spawn or Desktop session events yet.
+Protected cache persistence, OS key custody, settings pinning and real-CLI egress
+acceptance remain required before any project is advertised as protected. The OS
+keyring dependency proposal is awaiting approval in the Desktop plan; no dependency
+or key store was added in this change.
+
+Run the related component tests with:
+
+```sh
+npx vitest run --project unit src/pii src/piiGateway
+```

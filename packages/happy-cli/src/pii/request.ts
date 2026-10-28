@@ -46,7 +46,7 @@ export class PiiRequestMasker {
     private readonly history = new Map<string, string>();
     constructor(readonly table = new PiiTable()) {}
 
-    mask<T>(body: T): { body: T; newValues: number; previouslyExposed: boolean } {
+    mask<T>(body: T): { body: T; newValues: number; previouslyExposed: boolean; commitExposure: () => void } {
         const before = this.table.size;
         const revision = this.table.revision;
         const current = new Map<string, string>();
@@ -62,11 +62,16 @@ export class PiiRequestMasker {
         if (this.table.revision !== revision) {
             for (const [original, previous] of this.history) {
                 const next = this.table.mask(original);
-                if (next !== previous) { previouslyExposed = true; this.history.set(original, next); }
+                if (next !== previous) { previouslyExposed = true; current.set(original, next); }
             }
             masked = transformRequest(body, render);
         }
-        for (const [original, result] of current) this.history.set(original, result);
-        return { body: masked, newValues: this.table.size - before, previouslyExposed };
+        let committed = false;
+        const commitExposure = () => {
+            if (committed) return;
+            committed = true;
+            for (const [original, result] of current) this.history.set(original, result);
+        };
+        return { body: masked, newValues: this.table.size - before, previouslyExposed, commitExposure };
     }
 }

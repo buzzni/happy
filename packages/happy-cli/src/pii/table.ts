@@ -28,6 +28,7 @@ export class PiiTable {
 
     get size(): number { return this.entries.size; }
     get revision(): number { return this.originals.size - 2; }
+    get counts(): Partial<Record<PiiKind, number>> { return Object.fromEntries(this.counters); }
 
     private assign(kind: PiiKind, value: string): string {
         const key = kind + ':' + canonical(kind, value);
