@@ -71,4 +71,11 @@ describe('R5 detection', () => {
         expect(matches(value)).toEqual([['PHONE', value]]);
     });
 
+    it('accepts 14-digit Diners only with the brand prefix and Luhn', () => {
+        expect(matches('36123456789013')).toEqual([['CARD', '36123456789013']]);
+        expect(matches('36123456789014')).toEqual([]);
+        expect(matches('41111111111114')).toEqual([]);
+        expect(matches('9361234567890139')).toEqual([]);
+    });
+
 });

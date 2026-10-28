@@ -43,7 +43,7 @@ export function detectPii(original: string, today = new Date().toISOString().sli
             const boundary = kind === 'EMAIL' ? /[A-Za-z0-9._%+\-]/ : /[0-9]/;
             pattern.lastIndex = start + 1;
             if (boundary.test(text[start - 1] ?? '')) continue;
-            if (kind === 'CARD' && text[start - 1] === '-' && /\d/.test(text[start - 2] ?? '')) continue;
+            if ((kind === 'CARD' || kind === 'ACCOUNT') && text[start - 1] === '-' && /\d/.test(text[start - 2] ?? '')) continue;
             // A maximal card candidate can consume the next space-separated field.
             // Try complete numeric boundaries, then resume after the accepted span.
             const variableDigits = kind === 'CARD' || kind === 'ACCOUNT';
@@ -52,9 +52,9 @@ export function detectPii(original: string, today = new Date().toISOString().sli
                 : [match[0].length];
             for (const length of lengths) {
                 const value = match[0].slice(0, length);
-                if (variableDigits && (!/\d$/.test(value) || value.replace(/\D/g, '').length < (kind === 'CARD' ? 15 : 10))) continue;
+                if (variableDigits && (!/\d$/.test(value) || value.replace(/\D/g, '').length < (kind === 'CARD' ? 14 : 10))) continue;
                 const end = start + length;
-                if (kind === 'CARD' && text[end] === '-' && /\d/.test(text[end + 1] ?? '')) continue;
+                if ((kind === 'CARD' || kind === 'ACCOUNT') && text[end] === '-' && /\d/.test(text[end + 1] ?? '')) continue;
                 const sentenceDot = kind === 'EMAIL' && text[end] === '.' && !/[A-Za-z0-9-]/.test(text[end + 1] ?? '');
                 if ((!sentenceDot && boundary.test(text[end] ?? '')) || occupied.subarray(start, end).some(Boolean) || !accept(value, start)) continue;
                 hits.push({ kind, ...block.originalSpan(start, end) });
@@ -65,8 +65,9 @@ export function detectPii(original: string, today = new Date().toISOString().sli
         }
     }
     if (text.includes('@')) scan('EMAIL', /[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+/g);
-    scan('CARD', /\d(?:[ -]?\d){14,18}/g, value => {
+    scan('CARD', /\d(?:[ -]?\d){13,18}/g, value => {
         const digits = value.replace(/\D/g, '');
+        if (digits.length === 14) return /^(?:30[0-5]|3[689])/.test(digits) && luhn(digits);
         return /^(?:3[47]|35(?:2[89]|[3-8])|4|5[1-5]|2[2-7]|6011|62|64[4-9]|65|9)/.test(digits) && luhn(digits);
     });
     scan('RRN', /\d{6}[ -]?[1-8]\d{6}/g, (value, index) => {

@@ -1,3 +1,4 @@
+import { normalizeTextBlock } from './textBlock';
 import { detectPii, type PiiKind, type PiiContext, type PiiMatch } from './detect';
 
 const MAX_NUMBER = 999_999_999;
@@ -79,12 +80,41 @@ export class PiiTable {
         return hits;
     }
 
+    private knownVariants(original: string, occupied: Uint8Array): PiiMatch[] {
+        if (!this.counters.has('ACCOUNT') && !this.counters.has('PASSPORT')) return [];
+        const block = normalizeTextBlock(original);
+        const hits: PiiMatch[] = [];
+        const scan = (kind: 'ACCOUNT' | 'PASSPORT', pattern: RegExp) => {
+            let match: RegExpExecArray | null;
+            while ((match = pattern.exec(block.text))) {
+                const start = match.index;
+                pattern.lastIndex = start + 1;
+                const boundary = kind === 'PASSPORT' ? /[A-Za-z\p{Nd}]/u : /\p{Nd}/u;
+                if (boundary.test(block.text[start - 1] ?? '')) continue;
+                for (let length = match[0].length; length >= (kind === 'ACCOUNT' ? 10 : 9); length--) {
+                    const value = match[0].slice(0, length), end = start + length;
+                    if (!/\d$/.test(value) || boundary.test(block.text[end] ?? '')) continue;
+                    if (!this.entries.has(kind + ':' + canonical(kind, value))) continue;
+                    const span = block.originalSpan(start, end);
+                    if (occupied.subarray(span.start, span.end).some(Boolean)) continue;
+                    hits.push({ kind, ...span }); occupied.fill(1, span.start, span.end);
+                    pattern.lastIndex = end;
+                    break;
+                }
+            }
+        };
+        scan('PASSPORT', /[A-Za-z](?:\d{8}|\d{3}[A-Za-z]\d{4})/g);
+        scan('ACCOUNT', /\d(?:[ -]?\d){9,13}/g);
+        return hits;
+    }
+
     mask(text: string, today?: string, contextText?: string | PiiContext): string {
         const known = this.known(text);
         const occupied = new Uint8Array(text.length);
         for (const hit of known) occupied.fill(1, hit.start, hit.end);
+        const variants = this.knownVariants(text, occupied);
         const detected = detectPii(text, today, contextText).filter(hit => !occupied.subarray(hit.start, hit.end).some(Boolean));
-        const hits: Array<PiiMatch & { alias?: string }> = [...known, ...detected].sort((a, b) => a.start - b.start);
+        const hits: Array<PiiMatch & { alias?: string }> = [...known, ...variants, ...detected].sort((a, b) => a.start - b.start);
         let output = '';
         let offset = 0;
         for (const hit of hits) {
@@ -93,6 +123,23 @@ export class PiiTable {
             offset = hit.end;
         }
         return output + escape(text.slice(offset));
+    }
+
+    snapshot(): Array<{ kind: PiiKind; value: string; alias: string }> {
+        return [...this.entries.values()].flatMap(entry => [...entry.forms].map(([value, alias]) => ({ kind: entry.kind, value, alias })));
+    }
+
+    static restore(value: unknown): PiiTable {
+        if (!Array.isArray(value) || value.length > 100_000) throw new Error('pii-invalid-snapshot');
+        const table = new PiiTable();
+        const aliases = new Set<string>();
+        for (const row of value) {
+            if (!row || !['EMAIL', 'CARD', 'RRN', 'LICENSE', 'PHONE', 'PASSPORT', 'ACCOUNT'].includes(row.kind)
+                || typeof row.value !== 'string' || !row.value || row.value.length > 4096 || typeof row.alias !== 'string'
+                || aliases.has(row.alias) || table.assign(row.kind, row.value) !== row.alias) throw new Error('pii-invalid-snapshot');
+            aliases.add(row.alias);
+        }
+        return table;
     }
 
     resolve(alias: string): string | undefined { return this.originals.get(alias); }

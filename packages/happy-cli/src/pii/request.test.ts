@@ -89,4 +89,32 @@ describe('R5/R7 request boundary', () => {
         expect(result.body.tools[0].input_schema.required).toEqual(['phone']);
     });
 
+    it('preserves aliases, spellings and exposure history after a snapshot round trip', () => {
+        const masker = new PiiRequestMasker();
+        masker.mask({ messages: [{ content: 'M87654321' }] }).commitExposure();
+        masker.mask({ messages: [{ content: 'account 777-555-123456' }] }).commitExposure();
+        const restored = PiiRequestMasker.restore(JSON.parse(JSON.stringify(masker.snapshot())));
+        expect(restored.mask({ messages: [{ content: 'Passport M87654321 777555123456' }] })).toMatchObject({
+            body: { messages: [{ content: 'Passport ⟦PASSPORT_1⟧ ⟦ACCOUNT_1.2⟧' }] }, previouslyExposed: true,
+        });
+        expect(() => PiiRequestMasker.restore({ version: 99 })).toThrow('pii-invalid-snapshot');
+    });
+    it('uses verified Read context for later file chunks without affecting other messages', () => {
+        const masker = new PiiRequestMasker(undefined, (_id, path) => ({ path, identity: path, version: '1' }));
+        const read = (id: string, text: string) => [
+            { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: '/customers.csv' } }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text }] },
+        ];
+        masker.mask({ messages: read('a', '계좌번호,여권') });
+        expect(JSON.stringify(masker.mask({ messages: read('b', '777555123456,M87654321') }).body)).toContain('⟦ACCOUNT_1⟧,⟦PASSPORT_1⟧');
+        expect(masker.mask({ messages: [{ content: 'M12345678' }] }).body.messages[0].content).toBe('M12345678');
+    });
+
+    it('can resume, commit contextual history, and resume again without duplicate history', () => {
+        const body = { messages: [{ content: [{ type: 'tool_result', content: 'account 777555123456' }] }] };
+        const first = new PiiRequestMasker(); first.mask(body).commitExposure();
+        const second = PiiRequestMasker.restore(JSON.parse(JSON.stringify(first.snapshot()))); second.mask(body).commitExposure();
+        expect(() => PiiRequestMasker.restore(JSON.parse(JSON.stringify(second.snapshot())))).not.toThrow();
+    });
+
 });

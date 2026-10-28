@@ -54,4 +54,18 @@ describe('R6-R8 session mapping', () => {
         expect(table.mask('Contact person@example.com.')).toBe('Contact ⟦EMAIL_1⟧.');
     });
 
+    it('learns new spellings of known accounts and passports without spreading context', () => {
+        const table = new PiiTable();
+        table.mask('계좌 3333-01-1234567 여권 M123A4567');
+        const source = '3333011234567 ３３３３－０１－１２３４５６７ m123a4567';
+        expect(table.mask(source)).toBe('⟦ACCOUNT_1.2⟧ ⟦ACCOUNT_1.3⟧ ⟦PASSPORT_1.2⟧');
+        expect(table.restore(table.mask(source))).toBe(source);
+        expect(table.mask('733330112345679 M876B5432')).toBe('733330112345679 M876B5432');
+    });
+    it('does not swallow an adjacent known account or match inside Unicode digits', () => {
+        const table = new PiiTable(); table.mask('account 777-555-1234 777-555-123456');
+        expect(table.mask('7775551234 777555123456')).toBe('⟦ACCOUNT_1.2⟧ ⟦ACCOUNT_2.2⟧');
+        expect(table.mask('𝟡7775551234𝟡')).toBe('𝟡7775551234𝟡');
+    });
+
 });

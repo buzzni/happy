@@ -2,7 +2,7 @@
 
 `src/pii/` implements the first, pure-transformation phase of the approved Desktop
 `specs/pii-masking-gateway` plan. It is not wired into a running agent yet and does
-not imply that existing sessions are protected. There are no new runtime dependencies.
+not imply that existing sessions are protected. `@napi-rs/keyring` is pinned to 2.1.2 and loaded only for macOS/Linux key custody.
 
 - `textBlock` maps NFKC detection offsets to original UTF-16 spans. Partial source
   expansions include the whole original character for lossless restoration; normalization
@@ -28,7 +28,7 @@ Unseparated licenses use a 11–28 prefix and twelve digits; formatted licenses 
 one letter, three digits, one letter and four digits (case insensitive). Account
 context admits ten to fourteen digits with optional single spaces/hyphens. Email
 local parts are bounded to 64 ASCII characters. Domestic-only card prefixes include
-`9`, JCB, UnionPay and Discover in addition to the legacy Desktop allowlist; Luhn and 15–19 digits still apply.
+`9`, JCB, UnionPay and Discover in addition to the legacy Desktop allowlist; Luhn and 15–19 digits still apply, with 14 digits for Diners 300–305/36/38/39.
 The domestic prefix evidence is [Toss Payments BIN documentation](https://docs.tosspayments.com/resources/glossary/bin).
 
 Alias number and spelling index each stop at 999,999,999. The longest alias is 30
@@ -71,9 +71,8 @@ acceptance is still T20b; the allowlist is not evidence that refresh was tested.
 
 These components are not wired into daemon spawn or Desktop session events yet.
 Protected cache persistence, OS key custody, settings pinning and real-CLI egress
-acceptance remain required before any project is advertised as protected. The OS
-keyring dependency proposal is awaiting approval in the Desktop plan; no dependency
-or key store was added in this change.
+acceptance remain required before any project is advertised as protected. The approved OS keyring dependency and local key-store components are described below;
+actual runtime wiring and platform acceptance remain pending.
 
 Run the related component tests with:
 
@@ -103,11 +102,48 @@ M4 measurement are still required. The auth-only CLI egress component must not b
 wired indiscriminately into child tools: normal npm/git/MCP networking needs a
 verified separate path without weakening model/telemetry interception.
 
-The revised keyring proposal covers macOS/Linux only; Windows keeps the approved
-DPAPI contract. No keyring dependency is installed. Broader canonical matching,
-file-scoped context propagation and 14-digit Diners support await spec approval.
+The approved keyring scope covers macOS/Linux only; Windows keeps the approved
+DPAPI contract. The exact keyring dependency is installed; actual OS acceptance remains pending. Known account/passport canonical matching, evidence-gated file context and 14-digit
+Diners support were approved on 2026-10-29 and are implemented as local components.
 
 Review validation (2026-10-29): the official unit project passed 117 tests in eight
 files, including its CLI builds/typechecking. A local trusted test certificate and
 HTTPS upstream behind an HTTP CONNECT proxy verified encrypted credentials, masked
 request content and restored response text. This is not real-CLI/OS release acceptance.
+
+## Local persistence components (approved 2026-10-29)
+
+`readContext` accepts proof only from a trusted local Read execution resolver, bound
+by tool-use id, path, identity and file version. No resolver means no inheritance.
+The CLI evidence producer is not wired yet; do not treat arbitrary current filesystem
+stat data as proof of the file version that an earlier Read actually consumed.
+
+`PiiRequestMasker.snapshot/restore` preserve aliases, spelling variants, exposure
+history/context and Read context. These contain originals and must never cross RPC,
+telemetry, troubleshooting bundles or Saycode backups. `PiiProtectionStore` owns a
+private directory of protected markers and AES-256-GCM records. Provider id, format
+and backend are authenticated; each save has a fresh nonce. Keep its record/key
+roots under private daemon-local storage, outside logs and collected directories.
+Production configuration and collector exclusion acceptance are still pending.
+
+`create` is distinct from `load`: missing keys or partial creation never generate a
+replacement key. `save` accepts only a masker created/loaded by that store at the
+current generation. Attach the continuation's session reference before releasing
+the old session. Forks receive independent keys; only final reference release may
+delete state. Mutations use the existing owned file lock and atomic file writes.
+Interrupted deletion stays unavailable rather than recreating a key; an explicit
+orphan-recovery workflow is not implemented yet.
+
+Key custody pins Linux Secret Service without keyutils fallback. A new headless
+Linux file backend is chosen only when bus/display configuration and the runtime
+bus path are absent. Errors or uncertain availability do not count as absence.
+Windows does not import keyring: DPAPI wraps both machine and current-user scope,
+with a current-user directory ACL, using fixed PowerShell scripts and stdin/stdout.
+Keys and raw exceptions never appear in process arguments or diagnostic output.
+
+Validation: 134 related tests and official CLI builds/typechecking passed. Frozen
+lockfile validation and Linux native import passed. Actual Secret Service access
+was denied by the current execution environment; it did not fall back to a file.
+macOS Keychain, Windows DPAPI/ACL and cross-platform packaged native smoke remain
+unverified. Linux packages carry `LICENSE.third-party.md`; verify its inclusion in
+release artifacts. No release or protected runtime entry point is enabled.

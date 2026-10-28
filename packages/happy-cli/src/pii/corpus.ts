@@ -4,8 +4,8 @@ export interface CorpusLabel { kind: PiiKind; start: number; end: number; allowe
 export interface CorpusSample { text: string; labels: CorpusLabel[]; category: 'csv' | 'contract' | 'support' | 'code' | 'log' }
 
 // Synthetic evaluation data only; never sourced from customer files or payment accounts.
-function card(prefix: string, serial: number): string {
-    const body = (prefix + serial.toString().padStart(15 - prefix.length, '0')).slice(0, 15);
+function card(prefix: string, serial: number, length = 16): string {
+    const body = (prefix + serial.toString().padStart(length - 1 - prefix.length, '0')).slice(0, length - 1);
     let sum = 0;
     [...body].reverse().forEach((char, i) => { const n = Number(char) * (i % 2 === 0 ? 2 : 1); sum += n > 9 ? n - 9 : n; });
     return body + (10 - sum % 10) % 10;
@@ -26,7 +26,7 @@ export function createCorpus(): CorpusSample[] {
         // R17 requires domestic-only BIN coverage; 9-prefix cards are deliberately
         // included even if the legacy Desktop prefix allowlist misses them.
         // Prefix source: https://docs.tosspayments.com/resources/glossary/bin
-        samples.push(sample('CARD', card(['9410', '4111', '3528', '6212', '6440', '5555'][i % 6], i), '계약 카드: ', '\n확인', 'contract'));
+        samples.push(sample('CARD', card(['9410', '4111', '3528', '6212', '6440', '5555', '36'][i % 7], i, i % 7 === 6 ? 14 : 16), '계약 카드: ', '\n확인', 'contract'));
         samples.push(sample('RRN', `${String(80 + i % 20)}${String(1 + i % 12).padStart(2, '0')}${String(1 + i % 28).padStart(2, '0')}${[1, 2, 5, 6][i % 4]}00${tail}`, '등록번호\n', '\n', 'csv'));
         samples.push(sample('LICENSE', `11-23-00${tail}-01`, '운전면허: ', '\n확인', 'contract'));
         const phone = [`010-55${tail.slice(0, 2)}-${tail}`, `+82-10-5500-${tail}`, `02-550-${tail}`, `0507-5500-${tail}`][i % 4];

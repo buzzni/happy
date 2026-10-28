@@ -1,9 +1,11 @@
+import { PiiReadContexts, type ReadProofResolver } from './readContext';
 import { PiiTable } from './table';
 import { normalizeTextBlock } from './textBlock';
 import type { PiiContext } from './detect';
 
 type RecordValue = Record<string, unknown>;
 const record = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
+const historyKey = (text: string, context?: PiiContext) => JSON.stringify([text, context?.passport, context?.account, context?.barcode]);
 type Transform = (text: string, context?: string) => string;
 
 function input(value: unknown, transform: Transform, context = JSON.stringify(value)): unknown {
@@ -19,14 +21,14 @@ function resultContext(content: unknown): string {
     return content.filter(record).filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n');
 }
 
-function content(value: unknown, transform: Transform, context?: string): unknown {
+function content(value: unknown, transform: Transform, context?: string, reads = new Map<string, string>()): unknown {
     if (typeof value === 'string') return transform(value, context);
     if (!Array.isArray(value)) return value;
     return value.map(block => {
         if (!record(block)) return block;
         if (block.type === 'text' && typeof block.text === 'string') return { ...block, text: transform(block.text, context) };
         if (block.type === 'tool_use') return { ...block, input: input(block.input, transform) };
-        if (block.type === 'tool_result') return { ...block, content: content(block.content, transform, resultContext(block.content)) };
+        if (block.type === 'tool_result') return { ...block, content: content(block.content, transform, typeof block.tool_use_id === 'string' ? reads.get(block.tool_use_id) ?? resultContext(block.content) : resultContext(block.content), reads) };
         // Signed thinking and opaque blocks must retain their original bytes/values.
         return block;
     });
@@ -41,7 +43,7 @@ function schemaProse(value: unknown, transform: Transform): unknown {
             ? transform(child) : schemaProse(child, transform)]));
 }
 
-function transformRequest<T>(body: T, transform: Transform): T {
+function transformRequest<T>(body: T, transform: Transform, reads = new Map<string, string>()): T {
     if (!record(body)) throw new Error('pii-invalid-request');
     const result: RecordValue = { ...body };
     if (Array.isArray(body.tools)) result.tools = body.tools.map(tool => {
@@ -52,7 +54,7 @@ function transformRequest<T>(body: T, transform: Transform): T {
     if ('system' in body) result.system = content(body.system, transform);
     if (Array.isArray(body.messages)) result.messages = body.messages.map(message => {
         if (!record(message)) return message;
-        return { ...message, content: content(message.content, transform) };
+        return { ...message, content: content(message.content, transform, undefined, reads) };
     });
     return result as T;
 }
@@ -61,9 +63,36 @@ function transformRequest<T>(body: T, transform: Transform): T {
 export class PiiRequestMasker {
     private readonly history = new Map<string, { original: string; result: string; context?: PiiContext }>();
     private exposureRevision = -1;
-    constructor(readonly table = new PiiTable()) {}
+    private readContexts = new PiiReadContexts();
+    constructor(readonly table = new PiiTable(), private readonly readProof?: ReadProofResolver) {}
+
+    snapshot() {
+        return { version: 1, table: this.table.snapshot(), history: [...this.history.values()].map(value => ({ ...value, context: value.context && { ...value.context } })),
+            exposureRevision: this.exposureRevision, readContexts: this.readContexts.snapshot() };
+    }
+
+    static restore(value: unknown, readProof?: ReadProofResolver): PiiRequestMasker {
+        if (!record(value) || value.version !== 1 || !Array.isArray(value.history) || value.history.length > 100_000) throw new Error('pii-invalid-snapshot');
+        const masker = new PiiRequestMasker(PiiTable.restore(value.table), readProof);
+        if (!Number.isInteger(value.exposureRevision) || Number(value.exposureRevision) < -1 || Number(value.exposureRevision) > masker.table.revision) throw new Error('pii-invalid-snapshot');
+        masker.exposureRevision = Number(value.exposureRevision);
+        masker.readContexts = PiiReadContexts.restore(value.readContexts);
+        for (const row of value.history) {
+            if (!record(row) || typeof row.original !== 'string' || typeof row.result !== 'string') throw new Error('pii-invalid-snapshot');
+            let context: PiiContext | undefined;
+            if (row.context !== undefined) {
+                if (!record(row.context) || ['account', 'passport', 'barcode'].some(key => typeof (row.context as RecordValue)[key] !== 'boolean')) throw new Error('pii-invalid-snapshot');
+                context = { account: row.context.account as boolean, passport: row.context.passport as boolean, barcode: row.context.barcode as boolean };
+            }
+            const key = historyKey(row.original, context);
+            if (masker.history.has(key)) throw new Error('pii-invalid-snapshot');
+            masker.history.set(key, { original: row.original, result: row.result, context });
+        }
+        return masker;
+    }
 
     mask<T>(body: T): { body: T; newValues: number; previouslyExposed: boolean; commitExposure: () => void } {
+        const reads = this.readContexts.collect(body, this.readProof);
         const before = this.table.size;
         const revision = this.table.revision;
         const current = new Map<string, { original: string; result: string; context?: PiiContext }>();
@@ -75,12 +104,12 @@ export class PiiRequestMasker {
                 contexts.set(context, blockContext);
             }
             const result = this.table.mask(text, undefined, blockContext);
-            current.set(JSON.stringify([text, blockContext]), { original: text, result, context: blockContext });
+            current.set(historyKey(text, blockContext), { original: text, result, context: blockContext });
             return result;
         };
         // Discover across all blocks first, then revisit earlier blocks only if
         // that discovery changed the table (including a new spelling).
-        let masked = transformRequest(body, render);
+        let masked = transformRequest(body, render, reads);
         let previouslyExposed = false;
         if (this.table.revision !== this.exposureRevision) {
             for (const [key, previous] of this.history) {
@@ -88,7 +117,7 @@ export class PiiRequestMasker {
                 if (next !== previous.result) { previouslyExposed = true; current.set(key, { ...previous, result: next }); }
             }
         }
-        if (this.table.revision !== revision) masked = transformRequest(body, render);
+        if (this.table.revision !== revision) masked = transformRequest(body, render, reads);
         const committedRevision = this.table.revision;
         let committed = false;
         const commitExposure = () => {
