@@ -15,9 +15,9 @@ describe('PII text block normalization', () => {
         expect(block.text).toBe(original.normalize('NFKC'));
         expect(block.originalSpan(0, block.text.length)).toEqual({ start: 0, end: original.length });
     });
-    it('does not permit replacing only part of an expanded source character', () => {
+    it('expands partial matches to complete source characters', () => {
         const block = normalizeTextBlock('xﬃy');
-        expect(() => block.originalSpan(1, 2)).toThrow();
+        expect(block.originalSpan(1, 2)).toEqual({ start: 1, end: 2 });
         expect(block.originalSpan(1, 4)).toEqual({ start: 1, end: 2 });
     });
     it('applies context anywhere in one block, across CSV lines, without leaking to another block', () => {

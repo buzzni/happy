@@ -12,7 +12,7 @@ describe('R17 item-level evaluation', () => {
         expect(metrics.kinds.PHONE).toMatchObject({ truePositive: 1, falsePositive: 0, falseNegative: 0, recall: 1, precision: 1 });
         expect(metrics.kinds.RRN).toMatchObject({ allowedFalsePositive: 1, precisionIncludingAllowed: 0 });
         expect(metrics.kinds.PASSPORT.falseNegative).toBe(1);
-        expect(metrics.releaseEligible).toBe(false);
+        expect(metrics.corpusThresholdsMet).toBe(false);
     });
     it('has at least 200 positives per kind and one MiB of code/log negatives', () => {
         const corpus = createCorpus();
@@ -22,4 +22,15 @@ describe('R17 item-level evaluation', () => {
         // R17 domestic-only cards remain a required holdout alongside legacy card cases.
         expect(metrics.kinds.CARD.recall).toBeGreaterThanOrEqual(0.99);
     });
+    it('exercises timestamp and barcode exclusions rather than inherently invalid resident shapes', () => {
+        const corpus = createCorpus();
+        const negative = corpus.find(sample => sample.category === 'code')!;
+        expect(evaluateCorpus([{ ...negative, text: negative.text.replace(/barcode/g, 'item').replace(/timestamp/g, 'value') }]).negativeFalsePositives).toBeGreaterThan(0);
+        const metrics = evaluateCorpus(corpus);
+        expect(metrics.kinds.LICENSE.falsePositive).toBeGreaterThan(0);
+        expect(metrics.kinds.PASSPORT.falseNegative).toBeGreaterThan(0);
+        // Aggregate synthetic thresholds cannot certify the independent holdout.
+        expect(evaluateCorpus(corpus.filter(sample => sample.category === 'log')).corpusThresholdsMet).toBe(false);
+    });
+
 });

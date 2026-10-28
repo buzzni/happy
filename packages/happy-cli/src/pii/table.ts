@@ -1,4 +1,4 @@
-import { detectPii, type PiiKind, type PiiMatch } from './detect';
+import { detectPii, type PiiKind, type PiiContext, type PiiMatch } from './detect';
 
 const MAX_NUMBER = 999_999_999;
 export const MAX_ALIAS_LENGTH = 30;
@@ -79,7 +79,7 @@ export class PiiTable {
         return hits;
     }
 
-    mask(text: string, today?: string, contextText?: string): string {
+    mask(text: string, today?: string, contextText?: string | PiiContext): string {
         const known = this.known(text);
         const occupied = new Uint8Array(text.length);
         for (const hit of known) occupied.fill(1, hit.start, hit.end);

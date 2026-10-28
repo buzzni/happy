@@ -43,4 +43,15 @@ describe('R6-R8 session mapping', () => {
         expect(table.mask(source)).toBe('⟦EMAIL_1⟧ ⟦EMAIL_1.2⟧');
         expect(table.restore(table.mask(source))).toBe(source);
     });
+    it('round trips a phone ending in an expanded compatibility character', () => {
+        const table = new PiiTable();
+        const source = '연락 010-1234-567⒏ 다음';
+        expect(table.mask(source)).toBe('연락 ⟦PHONE_1⟧ 다음');
+        expect(table.restore(table.mask(source))).toBe(source);
+    });
+    it('masks previously learned emails before a sentence-final period', () => {
+        const table = new PiiTable(); table.mask('person@example.com');
+        expect(table.mask('Contact person@example.com.')).toBe('Contact ⟦EMAIL_1⟧.');
+    });
+
 });

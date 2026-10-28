@@ -52,4 +52,41 @@ describe('R5/R7 request boundary', () => {
         expect(masker.mask({ messages: [{ role: 'user', content: 'Passport M12345678' }] }).previouslyExposed).toBe(false);
     });
 
+    it('retains exposure warnings after an unsent request has learned the value', () => {
+        const masker = new PiiRequestMasker();
+        masker.mask({ messages: [{ role: 'user', content: 'M12345678' }] }).commitExposure();
+        const contextual = { messages: [{ role: 'user', content: 'Passport M12345678' }] };
+        masker.mask(contextual);
+        const next = masker.mask(contextual);
+        expect(next.previouslyExposed).toBe(true);
+        next.commitExposure();
+        expect(masker.mask(contextual).previouslyExposed).toBe(false);
+    });
+    it('uses the complete tool input as context, including field names', () => {
+        const masker = new PiiRequestMasker();
+        const result = masker.mask({ messages: [{ role: 'assistant', content: [{ type: 'tool_use', name: 'Write', id: 'x', input: { 계좌번호: '777555123456', 여권: 'M12345678' } }] }] });
+        expect(result.body.messages[0].content[0].input).toEqual({ 계좌번호: '⟦ACCOUNT_1⟧', 여권: '⟦PASSPORT_1⟧' });
+    });
+
+    it('keeps barcode context during exposure-history checks', () => {
+        const masker = new PiiRequestMasker();
+        const first = { messages: [{ role: 'user', content: [{ type: 'tool_result', content: [
+            { type: 'text', text: 'barcode list' }, { type: 'text', text: '8801011234567' },
+        ] }] }] };
+        const sent = masker.mask(first); sent.commitExposure();
+        const next = masker.mask({ messages: [...first.messages, { role: 'user', content: '01012345678' }] });
+        expect(next.previouslyExposed).toBe(false);
+        expect(next.body.messages[0]).toEqual(sent.body.messages[0]);
+        expect(masker.table.counts).toEqual({ PHONE: 1 });
+    });
+    it('masks tool descriptions and schema prose without changing schema identifiers', () => {
+        const masker = new PiiRequestMasker();
+        const result = masker.mask({ tools: [{ name: 'lookup', description: 'Call 010-1234-5678', input_schema: {
+            type: 'object', properties: { phone: { type: 'string', description: '010-1234-5678' } }, required: ['phone'],
+        } }], messages: [] });
+        expect(result.body.tools[0].description).toBe('Call ⟦PHONE_1⟧');
+        expect(result.body.tools[0].input_schema.properties.phone.description).toBe('⟦PHONE_1⟧');
+        expect(result.body.tools[0].input_schema.required).toEqual(['phone']);
+    });
+
 });

@@ -1,8 +1,11 @@
+import axios from 'axios';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
+import { performance } from 'node:perf_hooks';
 import { PiiRequestMasker } from '../pii/request';
 import { restoreResponse } from '../pii/restore';
+import { upstreamTransport } from './upstreamTransport';
 import { PiiSseTransformer } from './upstreamResponse';
 
 type ObjectValue = Record<string, unknown>;
@@ -31,8 +34,8 @@ function blocks(value: unknown, media: () => void): unknown {
             tool_result: ['type', 'tool_use_id', 'content', 'is_error', 'cache_control'],
             thinking: ['type', 'thinking', 'signature'], redacted_thinking: ['type', 'data'],
         };
-        if (typeof item.type === 'string' && keys[item.type]) {
-            onlyKeys(item, keys[item.type]);
+        if (typeof item.type === 'string' && Object.hasOwn(keys, item.type)) {
+            onlyKeys(item, keys[item.type as string]);
             cacheControl(item.cache_control);
         }
         if (item.citations !== undefined && item.citations !== null) requireValue(Array.isArray(item.citations) && item.citations.length === 0);
@@ -109,9 +112,12 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
     const notify = (event: Parameters<NonNullable<PiiGatewayOptions['onEvent']>>[0]) => { try { options.onEvent?.(event); } catch { /* Never log callback exceptions or request data. */ } };
     const server = createServer(async (request, response) => {
         let forwarded = false;
+        let transport: Awaited<ReturnType<typeof upstreamTransport>> | undefined;
+        const deadline = performance.now() + (options.timeoutMs ?? 120_000);
         const controller = new AbortController();
         pending.add(controller);
         let failureNotified = false;
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
         const fail = () => {
             if (!failureNotified) { notify({ code: forwarded ? 'upstream-failed' : 'blocked' }); failureNotified = true; }
             if (!response.writableEnded) blocked(response, forwarded);
@@ -128,7 +134,7 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
             const before = masker.table.counts;
             const masked = masker.mask(body.body);
             const counts = Object.fromEntries(Object.entries(masker.table.counts).map(([kind, count]) => [kind, count - (before[kind as keyof typeof before] ?? 0)]).filter(([, count]) => Number(count) > 0));
-            requireValue(!controller.signal.aborted);
+            requireValue(!controller.signal.aborted && performance.now() < deadline);
             const headers = new Headers({ 'content-type': 'application/json', 'accept-encoding': 'identity' });
             for (const [key, value] of Object.entries(request.headers)) {
                 if (typeof value === 'string' && (/^(?:authorization|x-api-key|anthropic-version|anthropic-beta|user-agent|accept)$/.test(key) || key.startsWith('x-stainless-'))) headers.set(key, value);
@@ -136,33 +142,53 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
             const target = new URL(upstream.toString());
             target.pathname = target.pathname.replace(/\/$/, '') + '/v1/messages';
             target.search = url.search;
+            transport = await upstreamTransport(target, controller.signal);
+            requireValue(!controller.signal.aborted && performance.now() < deadline);
             masked.commitExposure();
             forwarded = true;
-            const result = await fetch(target, { method: 'POST', headers, body: JSON.stringify(masked.body), signal: controller.signal, redirect: 'error' });
+            const result = await axios.post(target.toString(), JSON.stringify(masked.body), {
+                ...transport.config, headers: Object.fromEntries(headers.entries()), signal: controller.signal, maxRedirects: 0,
+                responseType: 'stream', validateStatus: () => true,
+            });
+            clearTimeout(timer);
+            const resetIdle = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => { controller.abort(); fail(); }, options.timeoutMs ?? 120_000); };
+            resetIdle();
             notify({ code: 'masked', newValues: masked.newValues, previouslyExposed: masked.previouslyExposed, blockedMedia: body.blockedMedia, counts });
-            const type = result.headers.get('content-type') ?? '';
-            if (type.includes('text/event-stream') && result.body) {
-                response.writeHead(result.status, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+            const type = String(result.headers['content-type'] ?? '');
+            const responseHeaders: Record<string, string> = { 'content-type': type || 'application/octet-stream', 'cache-control': 'no-store' };
+            for (const [key, value] of Object.entries(result.headers)) {
+                if (typeof value === 'string' && /^(?:retry-after|request-id|anthropic-ratelimit-[a-z0-9-]+)$/.test(key)) responseHeaders[key] = value;
+            }
+            if (type.includes('text/event-stream')) {
+                response.writeHead(result.status, responseHeaders);
                 const decoder = new TextDecoder('utf-8', { fatal: true });
                 const transform = new PiiSseTransformer(masker.table);
-                const reader = result.body.getReader();
-                try {
-                    for (;;) {
-                        const chunk = await reader.read();
-                        if (chunk.done) break;
-                        if (!response.write(transform.push(decoder.decode(chunk.value, { stream: true })))) await once(response, 'drain', { signal: controller.signal });
-                    }
-                    response.end(transform.push(decoder.decode()) + transform.finish());
-                } finally { reader.releaseLock(); }
+                for await (const chunk of result.data) {
+                    resetIdle();
+                    if (!response.write(transform.push(decoder.decode(chunk, { stream: true })))) await once(response, 'drain', { signal: controller.signal });
+                }
+                response.end(transform.push(decoder.decode()) + transform.finish());
             } else {
-                const json = await result.json();
-                const restored = object(json) && Array.isArray(json.content) ? restoreResponse({ ...json, content: json.content }, masker.table) : json;
-                response.writeHead(result.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-                response.end(JSON.stringify(restored));
+                const chunks: Buffer[] = [];
+                let bytes = 0;
+                for await (const chunk of result.data) {
+                    resetIdle();
+                    bytes += chunk.length;
+                    requireValue(bytes <= (options.maxBodyBytes ?? 32 * 1024 * 1024));
+                    chunks.push(chunk);
+                }
+                const raw = Buffer.concat(chunks);
+                let output: string | Buffer = raw;
+                if (type.includes('application/json')) {
+                    const json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+                    output = JSON.stringify(object(json) && Array.isArray(json.content) ? restoreResponse({ ...json, content: json.content }, masker.table) : json);
+                }
+                response.writeHead(result.status, responseHeaders);
+                response.end(output);
             }
         } catch {
             fail();
-        } finally { clearTimeout(timer); pending.delete(controller); }
+        } finally { clearTimeout(timer); clearTimeout(idleTimer); transport?.close(); pending.delete(controller); }
     });
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); }); });
     const address = server.address();

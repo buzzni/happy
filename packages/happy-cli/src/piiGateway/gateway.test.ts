@@ -1,11 +1,12 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, request as httpRequest } from 'node:http';
 import { startPiiGateway } from './gateway';
 import { PiiTable } from '../pii/table';
+import { PiiRequestMasker } from '../pii/request';
 import { PiiSseTransformer } from './upstreamResponse';
 
 const cleanup: Array<() => Promise<void>> = [];
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+afterEach(async () => { vi.unstubAllEnvs(); for (const close of cleanup.splice(0).reverse()) await close(); });
 async function upstream(stream = false) {
     const requests: Array<{ body: any; headers: Record<string, unknown> }> = [];
     const server = createServer(async (req, res) => {
@@ -123,6 +124,123 @@ describe('session loopback PII gateway', () => {
             const input = received.filter(event => event.delta?.type === 'input_json_delta').map(event => event.delta.partial_json).join('');
             expect(JSON.parse(input)).toEqual({ old_string: '010-1234-5678' });
         }
+    });
+
+    it('checks the elapsed deadline after synchronous masking before sending', async () => {
+        const target = await upstream();
+        class SlowMasker extends PiiRequestMasker {
+            override mask<T>(body: T) {
+                const result = super.mask(body);
+                const until = performance.now() + 80;
+                while (performance.now() < until) { /* Simulate CPU-bound transformation. */ }
+                return result;
+            }
+        }
+        const events: unknown[] = [];
+        const gateway = await startPiiGateway({ upstream: target.url, masker: new SlowMasker(), timeoutMs: 40, onEvent: event => events.push(event) }); cleanup.push(gateway.close);
+        const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(body) });
+        expect(response.status).toBe(400);
+        expect(events).toEqual([{ code: 'blocked' }]);
+        expect(target.requests).toHaveLength(0);
+    });
+
+    it('allows a continuously active stream to outlive the header timeout', async () => {
+        const server = createServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            let count = 0;
+            const timer = setInterval(() => {
+                res.write(': ping\n\n');
+                if (++count === 8) { clearInterval(timer); res.end(); }
+            }, 30);
+            res.on('close', () => clearInterval(timer));
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        cleanup.push(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+        const gateway = await startPiiGateway({ upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}`, timeoutMs: 150 }); cleanup.push(gateway.close);
+        const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(body) });
+        expect((await response.text()).match(/ping/g)).toHaveLength(8);
+    });
+    it('passes server-tool input and citations without restoring server-side values', () => {
+        const table = new PiiTable(); table.mask('01012345678');
+        const events = [
+            { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', input: {} } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '⟦PHONE_1⟧' } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+            { type: 'content_block_delta', index: 1, delta: { type: 'citations_delta', citation: { cited_text: '⟦PHONE_1⟧' } } },
+            { type: 'content_block_stop', index: 1 },
+        ];
+        const transformer = new PiiSseTransformer(table);
+        const output = transformer.push(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('')) + transformer.finish();
+        expect(output).toContain('citations_delta');
+        expect(output).toContain('⟦PHONE_1⟧');
+    });
+    it('preserves retryable non-JSON errors and retry headers', async () => {
+        const server = createServer((_req, res) => { res.writeHead(502, { 'content-type': 'text/html', 'retry-after': '3' }); res.end('temporary upstream failure'); });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        cleanup.push(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+        const gateway = await startPiiGateway({ upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}` }); cleanup.push(gateway.close);
+        const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(body) });
+        expect(response.status).toBe(502);
+        expect(response.headers.get('retry-after')).toBe('3');
+        expect(await response.text()).toBe('temporary upstream failure');
+    });
+
+    it('uses the daemon proxy for upstream traffic while sending only masked text', async () => {
+        const received: Array<{ path?: string; text: string }> = [];
+        const proxy = createServer(async (req, res) => {
+            let text = ''; for await (const chunk of req) text += chunk;
+            received.push({ path: req.url, text });
+            res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"content":[]}');
+        });
+        await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+        cleanup.push(() => new Promise<void>(resolve => { proxy.close(() => resolve()); proxy.closeAllConnections(); }));
+        vi.stubEnv('http_proxy', `http://127.0.0.1:${(proxy.address() as { port: number }).port}`);
+        vi.stubEnv('no_proxy', ''); vi.stubEnv('NO_PROXY', '');
+        const gateway = await startPiiGateway({ upstream: 'http://synthetic-upstream.invalid' }); cleanup.push(gateway.close);
+        const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(body) });
+        expect(response.status).toBe(200);
+        expect(received).toHaveLength(1);
+        expect(received[0].path).toBe('http://synthetic-upstream.invalid/v1/messages');
+        expect(received[0].text).toContain('⟦PHONE_1⟧');
+        expect(received[0].text).not.toContain('010-1234-5678');
+    });
+    it('terminates an idle upstream stream without allowing direct fallback', async () => {
+        const server = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write(': ping\n\n'); });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        cleanup.push(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+        const events: unknown[] = [];
+        const gateway = await startPiiGateway({ upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}`, timeoutMs: 100, onEvent: event => events.push(event) }); cleanup.push(gateway.close);
+        const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(body) });
+        await expect(response.text()).rejects.toThrow();
+        expect(events.filter(event => (event as { code: string }).code === 'upstream-failed')).toHaveLength(1);
+    });
+
+    it('accepts text, prior tool use and tool result arrays at the network boundary', async () => {
+        const target = await upstream();
+        const gateway = await startPiiGateway({ upstream: target.url }); cleanup.push(gateway.close);
+        const request = { ...body, messages: [
+            { role: 'assistant', content: [{ type: 'tool_use', id: 'test', name: 'Read', input: { path: '01012345678' } }] },
+            { role: 'user', content: [{ type: 'text', text: '01012345678' }, { type: 'tool_result', tool_use_id: 'test', content: [{ type: 'text', text: '01012345678' }] }] },
+        ] };
+        const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(request) });
+        expect(response.status).toBe(200);
+        expect(JSON.stringify(target.requests)).not.toContain('01012345678');
+        expect(target.requests[0].body.messages[1].content[1].content[0].text).toBe('⟦PHONE_1⟧');
+    });
+    it('uses CONNECT for HTTPS and never exposes upstream credentials to an HTTP proxy', async () => {
+        const seen: Array<{ method?: string; path?: string; headers: unknown }> = [];
+        const proxy = createServer((req, res) => { seen.push({ method: req.method, path: req.url, headers: req.headers }); res.writeHead(502); res.end(); });
+        proxy.on('connect', (req, socket) => { seen.push({ method: req.method, path: req.url, headers: req.headers }); socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n'); });
+        await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+        cleanup.push(() => new Promise<void>(resolve => { proxy.close(() => resolve()); proxy.closeAllConnections(); }));
+        vi.stubEnv('https_proxy', `http://127.0.0.1:${(proxy.address() as { port: number }).port}`);
+        vi.stubEnv('no_proxy', ''); vi.stubEnv('NO_PROXY', '');
+        const gateway = await startPiiGateway({ upstream: 'https://synthetic-upstream.invalid' }); cleanup.push(gateway.close);
+        const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', headers: { authorization: 'Bearer synthetic-secret' }, body: JSON.stringify(body) });
+        expect(response.status).toBe(400);
+        expect(seen).toEqual([{ method: 'CONNECT', path: 'synthetic-upstream.invalid:443', headers: expect.not.objectContaining({ authorization: expect.anything() }) }]);
+        expect(JSON.stringify(seen)).not.toContain('synthetic-secret');
     });
 
 });

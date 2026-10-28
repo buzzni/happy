@@ -5,13 +5,14 @@
 not imply that existing sessions are protected. There are no new runtime dependencies.
 
 - `textBlock` maps NFKC detection offsets to original UTF-16 spans. Partial source
-  expansions and normalization mismatches fail closed; original spelling is never rewritten.
+  expansions include the whole original character for lossless restoration; normalization
+  mismatches fail closed. Original spelling is never rewritten.
 - `detect` owns ordered identifier rules and block-scoped context. `table` owns one
   synchronous session mapping, exact-source lookup, canonical values, variant numbers,
   literal-bracket escaping and restoration. Do not create a table per HTTP request.
-- `request` transforms only system/message text, tool results and prior tool inputs.
+- `request` transforms system/message text, tool results, prior tool inputs, and tool/schema prose.
   Signed thinking and model/control fields remain unchanged. Its history is local
-  session memory used to flag values that become protected after earlier transmission.
+  session memory, including block context, used to flag values that become protected after earlier transmission.
   `mask()` returns an explicit `commitExposure()` operation. The gateway calls it
   only when attempting an upstream send; rejected local requests do not count as exposed.
 - `restore` owns bounded per-content-block streaming restoration. The gateway must
@@ -27,7 +28,7 @@ Unseparated licenses use a 11–28 prefix and twelve digits; formatted licenses 
 one letter, three digits, one letter and four digits (case insensitive). Account
 context admits ten to fourteen digits with optional single spaces/hyphens. Email
 local parts are bounded to 64 ASCII characters. Domestic-only card prefixes include
-`9` in addition to the legacy Desktop allowlist; Luhn and 15–19 digits still apply.
+`9`, JCB, UnionPay and Discover in addition to the legacy Desktop allowlist; Luhn and 15–19 digits still apply.
 The domestic prefix evidence is [Toss Payments BIN documentation](https://docs.tosspayments.com/resources/glossary/bin).
 
 Alias number and spelling index each stop at 999,999,999. The longest alias is 30
@@ -79,3 +80,34 @@ Run the related component tests with:
 ```sh
 npx vitest run --project unit src/pii src/piiGateway
 ```
+
+## Implementation review follow-up
+
+The Claude Opus 5.5/high review found missed punctuation/phone/card forms, greedy
+adjacent accounts, timestamp-key false exclusions, lost history/tool-input context,
+and a streaming lifetime deadline. Regression tests cover these and exposure
+warnings after an unsent discovery. A response now has a header deadline followed
+by an inactivity deadline. Server-side tool input and citations pass unchanged;
+only client tool input is restored. Retry status/headers are retained.
+
+`upstreamTransport` owns a single HTTPS CONNECT tunnel through the daemon's proxy,
+with certificate/hostname verification enabled. Provider credentials remain inside
+TLS; CONNECT rejection never falls back to a direct request. HTTP targets retain
+HTTP proxy semantics. The gateway's Axios dependency already existed. Request data,
+proxy credentials and mapping values must never be logged in transport failures.
+
+Synthetic corpus thresholds (`corpusThresholdsMet`) are not release authorization.
+Independent challenge samples expose contextless account/passport misses and numeric
+file/cloud-ID/epoch false positives. A separate holdout, actual CLI acceptance and
+M4 measurement are still required. The auth-only CLI egress component must not be
+wired indiscriminately into child tools: normal npm/git/MCP networking needs a
+verified separate path without weakening model/telemetry interception.
+
+The revised keyring proposal covers macOS/Linux only; Windows keeps the approved
+DPAPI contract. No keyring dependency is installed. Broader canonical matching,
+file-scoped context propagation and 14-digit Diners support await spec approval.
+
+Review validation (2026-10-29): the official unit project passed 117 tests in eight
+files, including its CLI builds/typechecking. A local trusted test certificate and
+HTTPS upstream behind an HTTP CONNECT proxy verified encrypted credentials, masked
+request content and restored response text. This is not real-CLI/OS release acceptance.

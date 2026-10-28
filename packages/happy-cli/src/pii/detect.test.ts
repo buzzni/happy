@@ -48,4 +48,27 @@ describe('R5 detection', () => {
     it('keeps barcode-shaped residents protected without barcode context', () => {
         expect(matches('8801011234567')).toEqual([['RRN', '8801011234567']]);
     });
+    it('detects every adjacent account field', () => {
+        expect(matches('account\n1234567890 777555123456')).toEqual([
+            ['ACCOUNT', '1234567890'], ['ACCOUNT', '777555123456'],
+        ]);
+    });
+    it('does not mistake ordinary words ending in ts for timestamp keys', () => {
+        expect(matches('attachments: 900101-1234567')).toEqual([['RRN', '900101-1234567']]);
+        expect(matches('contents: 9001011234567')).toEqual([['RRN', '9001011234567']]);
+    });
+    it('detects email before sentence punctuation', () => {
+        expect(matches('Contact person@example.com.')).toEqual([['EMAIL', 'person@example.com']]);
+    });
+
+    it('does not apply timestamp exceptions to separated residents', () => {
+        expect(matches('createdAt: 900101-1234567')).toEqual([['RRN', '900101-1234567']]);
+    });
+    it.each(['3528000000000007', '6212345678901232', '6440123456789010'])('covers additional card brand %s', value => {
+        expect(matches(value)).toEqual([['CARD', value]]);
+    });
+    it.each(['010.1234.5678', '(02) 123-4567', '02)123-4567', '82-10-1234-5678'])('covers domestic phone spelling %s', value => {
+        expect(matches(value)).toEqual([['PHONE', value]]);
+    });
+
 });

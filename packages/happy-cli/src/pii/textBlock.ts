@@ -49,11 +49,11 @@ export function normalizeTextBlock(original: string): NormalizedTextBlock {
                 throw new Error('pii-invalid-span');
             }
             if (!boundaries) return { start, end };
-            const sourceStart = boundaries.get(start);
-            const sourceEnd = boundaries.get(end);
-            // A partial ligature/combining cluster cannot be replaced losslessly.
-            if (sourceStart === undefined || sourceEnd === undefined) throw new Error('pii-partial-source-span');
-            return { start: sourceStart, end: sourceEnd };
+            // Keep whole original characters in the alias, including any punctuation
+            // expanded from the same character, so restoration is byte-for-byte.
+            while (!boundaries.has(start)) start--;
+            while (!boundaries.has(end)) end++;
+            return { start: boundaries.get(start)!, end: boundaries.get(end)! };
         },
     };
 }

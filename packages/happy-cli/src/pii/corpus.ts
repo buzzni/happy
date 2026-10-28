@@ -26,8 +26,8 @@ export function createCorpus(): CorpusSample[] {
         // R17 requires domestic-only BIN coverage; 9-prefix cards are deliberately
         // included even if the legacy Desktop prefix allowlist misses them.
         // Prefix source: https://docs.tosspayments.com/resources/glossary/bin
-        samples.push(sample('CARD', card(i % 2 ? '9410' : '4111', i), '계약 카드: ', '\n확인', 'contract'));
-        samples.push(sample('RRN', `900101${i % 2 ? '5' : '1'}00${tail}`, '등록번호\n', '\n', 'csv'));
+        samples.push(sample('CARD', card(['9410', '4111', '3528', '6212', '6440', '5555'][i % 6], i), '계약 카드: ', '\n확인', 'contract'));
+        samples.push(sample('RRN', `${String(80 + i % 20)}${String(1 + i % 12).padStart(2, '0')}${String(1 + i % 28).padStart(2, '0')}${[1, 2, 5, 6][i % 4]}00${tail}`, '등록번호\n', '\n', 'csv'));
         samples.push(sample('LICENSE', `11-23-00${tail}-01`, '운전면허: ', '\n확인', 'contract'));
         const phone = [`010-55${tail.slice(0, 2)}-${tail}`, `+82-10-5500-${tail}`, `02-550-${tail}`, `0507-5500-${tail}`][i % 4];
         samples.push(sample('PHONE', phone, '전화 상담 ', '\n연락 요청', 'support'));
@@ -46,10 +46,17 @@ export function createCorpus(): CorpusSample[] {
     let negative = '';
     // All negative rows below are ASCII, so UTF-16 length equals byte length.
     for (let i = 0; negative.length < 1024 * 1024; i++) {
-        negative += `const order_${i} = "8${String(i).padStart(19, '0')}"; // barcode ${ean('880101' + String(i % 1000000).padStart(6, '0'))}\n`;
-        negative += `{"timestamp":1793031279342,"elapsed_ms":1234,"port":5599,"sha":"916d644f2a1b","message":"ready"}\n`;
+        negative += `const order_${i} = "8${String(i).padStart(19, '0')}"; // barcode ${ean('8801011' + String(i % 100000).padStart(5, '0'))}\n`;
+        negative += `{"timestamp":1710123456789,"elapsed_ms":1234,"port":5599,"sha":"916d644f2a1b","message":"ready"}\n`;
     }
     samples.push({ text: negative, labels: [], category: 'code' });
+    // Independent adversarial cases: keep known ambiguities visible in the metrics.
+    for (const text of ['backup_202410291530.sql', 'AWS account ID: 123456789012',
+        'milliseconds: 1610123456789', 'event value 1710123456789']) {
+        samples.push({ text, labels: [], category: 'log' });
+    }
+    samples.push(sample('PASSPORT', 'M87654321', '2001→test,', '', 'csv'));
+    samples.push(sample('ACCOUNT', '777555123456', '2002→test,', '', 'csv'));
     // Allowed false positives are measured separately, not silently removed.
     const corporation = sample('RRN', '900101-1234567', '법인등록번호: ', '', 'contract');
     corporation.labels[0].allowedFalsePositive = true;

@@ -35,7 +35,7 @@ export function evaluateCorpus(samples: CorpusSample[]) {
     })) as Record<PiiKind, Counts & { recall: number; precision: number; precisionIncludingAllowed: number }>;
     return { kinds, negativeBytes, negativeFalsePositives,
         falsePositivesPerMiB: negativeBytes ? negativeFalsePositives / negativeBytes * 1024 * 1024 : 0,
-        releaseEligible: negativeBytes >= 1024 * 1024 && Object.values(kinds).every(c => c.truePositive + c.falseNegative >= 200 && c.recall >= 0.99 && c.precision >= 0.99) };
+        corpusThresholdsMet: negativeBytes >= 1024 * 1024 && Object.values(kinds).every(c => c.truePositive + c.falseNegative >= 200 && c.recall >= 0.99 && c.precision >= 0.99) };
 }
 
 /** Linux measurements are informational; only the specified M4 machine can accept R16. */
