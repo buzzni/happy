@@ -1,0 +1,58 @@
+import type { PiiKind } from './detect';
+
+export interface CorpusLabel { kind: PiiKind; start: number; end: number; allowedFalsePositive?: boolean }
+export interface CorpusSample { text: string; labels: CorpusLabel[]; category: 'csv' | 'contract' | 'support' | 'code' | 'log' }
+
+// Synthetic evaluation data only; never sourced from customer files or payment accounts.
+function card(prefix: string, serial: number): string {
+    const body = (prefix + serial.toString().padStart(15 - prefix.length, '0')).slice(0, 15);
+    let sum = 0;
+    [...body].reverse().forEach((char, i) => { const n = Number(char) * (i % 2 === 0 ? 2 : 1); sum += n > 9 ? n - 9 : n; });
+    return body + (10 - sum % 10) % 10;
+}
+function ean(body: string): string {
+    const sum = [...body].reduce((total, digit, i) => total + Number(digit) * (i % 2 ? 3 : 1), 0);
+    return body + (10 - sum % 10) % 10;
+}
+function sample(kind: PiiKind, value: string, prefix: string, suffix: string, category: CorpusSample['category']): CorpusSample {
+    return { text: prefix + value + suffix, labels: [{ kind, start: prefix.length, end: prefix.length + value.length }], category };
+}
+
+export function createCorpus(): CorpusSample[] {
+    const samples: CorpusSample[] = [];
+    for (let i = 0; i < 240; i++) {
+        const tail = String(i).padStart(4, '0');
+        samples.push(sample('EMAIL', `person${i}+test@example.invalid`, '상담 이메일: ', '\n문의 종료', 'support'));
+        // R17 requires domestic-only BIN coverage; 9-prefix cards are deliberately
+        // included even if the legacy Desktop prefix allowlist misses them.
+        // Prefix source: https://docs.tosspayments.com/resources/glossary/bin
+        samples.push(sample('CARD', card(i % 2 ? '9410' : '4111', i), '계약 카드: ', '\n확인', 'contract'));
+        samples.push(sample('RRN', `900101${i % 2 ? '5' : '1'}00${tail}`, '등록번호\n', '\n', 'csv'));
+        samples.push(sample('LICENSE', `11-23-00${tail}-01`, '운전면허: ', '\n확인', 'contract'));
+        const phone = [`010-55${tail.slice(0, 2)}-${tail}`, `+82-10-5500-${tail}`, `02-550-${tail}`, `0507-5500-${tail}`][i % 4];
+        samples.push(sample('PHONE', phone, '전화 상담 ', '\n연락 요청', 'support'));
+        samples.push(sample('PASSPORT', i % 2 ? `M123A${tail}` : `M1234${tail}`, 'Passport\n', '\n', 'csv'));
+        samples.push(sample('ACCOUNT', `777-55-${tail}01`, '입금 계좌번호\n', '\n', 'csv'));
+    }
+    // A single CSV block exercises column context over thousands of rows.
+    let csv = '주민등록번호\n';
+    const labels: CorpusLabel[] = [];
+    for (let i = 0; i < 2000; i++) {
+        const value = `9001011${String(i).padStart(6, '0')}`;
+        labels.push({ kind: 'RRN', start: csv.length, end: csv.length + value.length });
+        csv += value + '\n';
+    }
+    samples.push({ text: csv, labels, category: 'csv' });
+    let negative = '';
+    // All negative rows below are ASCII, so UTF-16 length equals byte length.
+    for (let i = 0; negative.length < 1024 * 1024; i++) {
+        negative += `const order_${i} = "8${String(i).padStart(19, '0')}"; // barcode ${ean('880101' + String(i % 1000000).padStart(6, '0'))}\n`;
+        negative += `{"timestamp":1793031279342,"elapsed_ms":1234,"port":5599,"sha":"916d644f2a1b","message":"ready"}\n`;
+    }
+    samples.push({ text: negative, labels: [], category: 'code' });
+    // Allowed false positives are measured separately, not silently removed.
+    const corporation = sample('RRN', '900101-1234567', '법인등록번호: ', '', 'contract');
+    corporation.labels[0].allowedFalsePositive = true;
+    samples.push(corporation);
+    return samples;
+}
