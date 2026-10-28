@@ -23,7 +23,7 @@ export async function protectWindowsDirectory(path: string): Promise<void> {
         $acl=New-Object System.Security.AccessControl.DirectorySecurity;
         $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true,$false);
         $rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow');
-        $acl.AddAccessRule($rule); Set-Acl -LiteralPath $item.path -AclObject $acl`, { path });
+        $acl.AddAccessRule($rule); [System.IO.Directory]::SetAccessControl($item.path,$acl)`, { path });
 }
 
 /** Private, local-only files; the caller owns the enclosing daemon-home directory. */

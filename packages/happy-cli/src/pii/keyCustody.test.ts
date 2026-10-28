@@ -39,4 +39,14 @@ describe('PII key custody', () => {
         expect(await readFile(join(root, (await readdir(root))[0]), 'utf8')).toContain('wrapped:');
         expect(dpapi.mock.calls.map(call => call[0])).toEqual(['protect', 'unprotect']);
     });
+    it.skipIf(process.platform !== 'win32')('reapplies private ACLs without privileged Set-Acl during DPAPI reads and deletion', async () => {
+        const root = await directory(); const keys = new PiiKeyCustody(root);
+        const created = await keys.create('synthetic-windows-repeat');
+        expect(created.backend).toBe('dpapi');
+        expect(await keys.read('synthetic-windows-repeat', 'dpapi')).toEqual(created.key);
+        expect(await keys.read('synthetic-windows-repeat', 'dpapi')).toEqual(created.key);
+        await keys.remove('synthetic-windows-repeat', 'dpapi');
+        expect(await readdir(root)).toEqual([]);
+    });
+
 });

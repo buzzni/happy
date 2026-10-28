@@ -147,3 +147,25 @@ was denied by the current execution environment; it did not fall back to a file.
 macOS Keychain, Windows DPAPI/ACL and cross-platform packaged native smoke remain
 unverified. Linux packages carry `LICENSE.third-party.md`; verify its inclusion in
 release artifacts. No release or protected runtime entry point is enabled.
+
+## Remote OS validation (2026-10-29)
+
+On Windows 10 with Node 22.23.1, repeated PowerShell `Set-Acl` required an
+unnecessary security privilege. The implementation now uses
+`Directory.SetAccessControl` with the same current-user-only ACL. Real DPAPI
+create/read, a fresh-process resume, corrupt-blob rejection, protected ACL checks,
+deletion and missing-key rejection passed. Initial failed-probe test keys were
+removed through the corrected custody API and all temporary test files cleaned up.
+A Windows-only regression test covers repeated ACL application and custody access.
+
+On macOS arm64 with verified official Node 22.23.1 and keyring 2.1.2, native load
+and absent-entry lookup passed, but Keychain writes were denied in the SSH session
+because user interaction was unavailable. No unlock or access-policy change was
+performed. The diagnostic service was absent afterward; the isolated test runtime
+and dependencies were removed. This does not accept macOS custody or OS reboot,
+cross-user/cross-machine, launchd and runtime-upgrade behavior.
+
+Related local tests: 116 passed, one Windows-only test skipped on Linux; typecheck
+passed. Provider authentication headers remain distinct from request-body PII.
+General API-token/JWT/private-key/password body masking is not implemented; a
+separate SECRET requirement proposal awaits approval in the Desktop plan.
