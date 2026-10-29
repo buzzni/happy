@@ -187,3 +187,29 @@ strict snapshot-version hardening passed 138 pure/persistence tests plus 19
 gateway/egress tests, with the same one skip; final typechecking passed. SECRET corpus precision/recall were
 240/240 with zero observed false positives. This synthetic result does not accept
 overall R17, platform custody or release readiness.
+
+## Durable forwarding boundary (2026-10-29)
+
+`piiGateway/session` connects explicit create/resume/fork to the local protection
+store before opening a gateway. Each request serializes discovery, conservative
+exposure commit and encrypted snapshot save before opening the upstream transport.
+A failed save permanently blocks that gateway; a fresh lifecycle must explicitly
+load valid state. A deadline expiring during save never permits later forwarding.
+Exposure may conservatively include a request cancelled immediately after saving.
+Closing the gateway does not delete conversation references. Only the existing
+explicit release operation owns final-reference deletion. Stale concurrent owners
+fail the generation check before transmission.
+
+This is an internal lifecycle boundary, not daemon/Claude spawn activation. The
+current CLI's process-wide auth-only proxy also catches HTTP MCP traffic; restoring
+Bash child proxy variables alone does not solve that path. SDK 0.3.308 exposes no
+per-HTTP-MCP proxy field. The separate mandatory sandbox also replaces proxy env.
+A local network-tool broker would change tool execution/permission responsibilities;
+that additional design is pending approval in the Desktop plan. Keep protection
+entry points closed; do not weaken auth-only routing to a provider-host denylist.
+
+Validation: official related run passed 31 tests with CLI builds. Final focused
+run after create/load alignment and stale-owner coverage passed 25 gateway/egress/
+session tests; the seven protection-store tests also passed. These tests use local
+HTTP and synthetic data, not a live provider or actual Claude execution. Final
+typechecking passed.

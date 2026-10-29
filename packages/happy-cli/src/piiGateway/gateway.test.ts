@@ -31,6 +31,59 @@ async function upstream(stream = false) {
 const body = { model: 'test', max_tokens: 128, messages: [{ role: 'user', content: '010-1234-5678' }] };
 
 describe('session loopback PII gateway', () => {
+    it('waits for durable state before forwarding and latches a failed save', async () => {
+        const target = await upstream();
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        const persist = vi.fn(async () => { await wait; });
+        const gateway = await startPiiGateway({ upstream: target.url, persistBeforeForward: persist }); cleanup.push(gateway.close);
+        const send = () => fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(body) });
+        const response = send();
+        await vi.waitFor(() => expect(persist).toHaveBeenCalledTimes(1));
+        expect(target.requests).toHaveLength(0);
+        release(); expect((await response).status).toBe(200);
+        persist.mockRejectedValueOnce(new Error('synthetic-private-error'));
+        expect((await send()).status).toBe(400);
+        expect((await send()).status).toBe(400);
+        expect(persist).toHaveBeenCalledTimes(2);
+        expect(target.requests).toHaveLength(1);
+    });
+    it('never forwards after the request deadline expires during persistence', async () => {
+        const target = await upstream();
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        const persist = vi.fn(() => wait);
+        const gateway = await startPiiGateway({ upstream: target.url, timeoutMs: 50, persistBeforeForward: persist }); cleanup.push(gateway.close);
+        const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(body) });
+        expect(response.status).toBe(400);
+        expect(persist).toHaveBeenCalledTimes(1);
+        release();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        expect(target.requests).toHaveLength(0);
+    });
+    it('serializes discovery and exposure snapshots across concurrent requests', async () => {
+        const target = await upstream();
+        const masker = new PiiRequestMasker();
+        const saved: unknown[] = [];
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        const gateway = await startPiiGateway({ upstream: target.url, masker, persistBeforeForward: async () => {
+            if (!saved.length) { saved.push(masker.snapshot()); await wait; }
+            else saved.push(masker.snapshot());
+        } }); cleanup.push(gateway.close);
+        const send = (content: string) => fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify({ ...body, messages: [{ role: 'user', content }] }) });
+        const first = send('password=firstSynthetic');
+        await vi.waitFor(() => expect(saved).toHaveLength(1));
+        const second = send('password=secondSynthetic');
+        await new Promise(resolve => setTimeout(resolve, 30));
+        expect(masker.table.counts.SECRET).toBe(1);
+        expect(target.requests).toHaveLength(0);
+        release();
+        expect((await Promise.all([first, second])).map(response => response.status)).toEqual([200, 200]);
+        expect(saved).toHaveLength(2);
+        const resumed = PiiRequestMasker.restore(saved[1]);
+        expect(resumed.table.restore('⟦SECRET_1⟧ ⟦SECRET_2⟧')).toBe('firstSynthetic secondSynthetic');
+    });
     it('masks body secrets without changing transport authentication and rejects incomplete secrets', async () => {
         const target = await upstream();
         const events: unknown[] = [];

@@ -98,6 +98,8 @@ async function readBody(request: IncomingMessage, limit: number): Promise<unknow
 export interface PiiGatewayOptions {
     upstream: string;
     masker?: PiiRequestMasker;
+    /** Local durable owner; called after conservative exposure commit, before any upstream connection. */
+    persistBeforeForward?: () => Promise<void>;
     maxBodyBytes?: number;
     timeoutMs?: number;
     onEvent?: (event: { code: 'masked' | 'blocked' | 'upstream-failed'; newValues?: number; previouslyExposed?: boolean; blockedMedia?: number; counts?: Record<string, number> }) => void;
@@ -109,6 +111,13 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
     const token = randomBytes(32).toString('hex');
     const masker = options.masker ?? new PiiRequestMasker();
     const pending = new Set<AbortController>();
+    let stateUnavailable = false;
+    let stateTail: Promise<unknown> = Promise.resolve();
+    const serializeState = <T>(work: () => Promise<T>): Promise<T> => {
+        const next = stateTail.then(work);
+        stateTail = next.catch(() => {});
+        return next;
+    };
     const notify = (event: Parameters<NonNullable<PiiGatewayOptions['onEvent']>>[0]) => { try { options.onEvent?.(event); } catch { /* Never log callback exceptions or request data. */ } };
     const server = createServer(async (request, response) => {
         let forwarded = false;
@@ -131,10 +140,19 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
             requireValue(supplied.length === token.length && timingSafeEqual(Buffer.from(supplied), Buffer.from(token)));
             requireValue(url.pathname === `/${token}/v1/messages` && (url.search === '' || url.search === '?beta=true'));
             const body = requestBody(await readBody(request, options.maxBodyBytes ?? 32 * 1024 * 1024));
-            const before = masker.table.counts;
-            const masked = masker.mask(body.body);
-            const counts = Object.fromEntries(Object.entries(masker.table.counts).map(([kind, count]) => [kind, count - (before[kind as keyof typeof before] ?? 0)]).filter(([, count]) => Number(count) > 0));
-            requireValue(!controller.signal.aborted && performance.now() < deadline);
+            const { masked, counts } = await serializeState(async () => {
+                requireValue(!stateUnavailable && !controller.signal.aborted && performance.now() < deadline);
+                const before = masker.table.counts;
+                const masked = masker.mask(body.body);
+                const counts = Object.fromEntries(Object.entries(masker.table.counts).map(([kind, count]) => [kind, count - (before[kind as keyof typeof before] ?? 0)]).filter(([, count]) => Number(count) > 0));
+                // Persist exposure before sending. A crash/cancellation can over-report exposure,
+                // but can never lose mappings for bytes already sent to the provider.
+                masked.commitExposure();
+                try { await options.persistBeforeForward?.(); }
+                catch { stateUnavailable = true; throw new Error('pii-protection-unavailable'); }
+                return { masked, counts };
+            });
+            requireValue(!stateUnavailable && !controller.signal.aborted && performance.now() < deadline);
             const headers = new Headers({ 'content-type': 'application/json', 'accept-encoding': 'identity' });
             for (const [key, value] of Object.entries(request.headers)) {
                 if (typeof value === 'string' && (/^(?:authorization|x-api-key|anthropic-version|anthropic-beta|user-agent|accept)$/.test(key) || key.startsWith('x-stainless-'))) headers.set(key, value);
@@ -144,7 +162,7 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
             target.search = url.search;
             transport = await upstreamTransport(target, controller.signal);
             requireValue(!controller.signal.aborted && performance.now() < deadline);
-            masked.commitExposure();
+            requireValue(!stateUnavailable);
             forwarded = true;
             const result = await axios.post(target.toString(), JSON.stringify(masked.body), {
                 ...transport.config, headers: Object.fromEntries(headers.entries()), signal: controller.signal, maxRedirects: 0,
@@ -194,6 +212,7 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('pii-listen-failed');
     return { baseUrl: `http://127.0.0.1:${address.port}/${token}`, close: () => new Promise<void>(resolve => {
+        stateUnavailable = true;
         for (const controller of pending) controller.abort();
         server.close(() => resolve()); server.closeAllConnections();
     }) };
