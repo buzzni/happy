@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, lstat, readFile } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { PiiPrivateFiles } from '../pii/privateFiles';
 import { launchWindowsSession, type WindowsSessionLaunch, WindowsSessionLaunchError } from '../daemon/windowsSessionLauncher';
 import { sanitizeChildEnv } from '../utils/childEnv';
@@ -16,12 +16,17 @@ interface Options {
     environment: NodeJS.ProcessEnv;
     /** Caller must preserve the existing sandbox decision; unsupported wrappers fail closed. */
     sandbox: 'disabled' | 'required';
+    /** Isolated synthetic probes only; a process group is not containment of escaped descendants. */
+    allowUncontainedPosixForProbe?: boolean;
+    /** Host-selected immutable bubblewrap artifact; the model never selects this executable. */
+    linuxLauncher?: { executable: string; sha256: string };
     windowsLauncher?: { helperPath: string; helperSha256: string };
 }
 const resultError = () => ({ isError: true, content: [{ type: 'text' as const, text: 'pii-shell-unavailable' }] });
 
 /** Foreground shell adapter. Activation stays closed until background and sandbox parity is accepted. */
-export function createPiiShellTool(options: Options): PiiHostTool {
+export function createPiiShellTool(input: Options): PiiHostTool {
+    const options = { ...input, linuxLauncher: input.linuxLauncher && { ...input.linuxLauncher }, windowsLauncher: input.windowsLauncher && { ...input.windowsLauncher } };
     let cwd = options.cwd, busy = false, unavailable = false;
     const environment = sanitizeChildEnv(options.environment);
     for (const key of Object.keys(environment)) {
@@ -32,7 +37,7 @@ export function createPiiShellTool(options: Options): PiiHostTool {
         inputSchema: { type: 'object', properties: { command: { type: 'string' }, timeout: { type: 'number' } }, required: ['command'], additionalProperties: false } },
         policyName: name,
         start(args, signal) {
-            if (busy || unavailable || options.sandbox !== 'disabled' || typeof args.command !== 'string' || !args.command || args.command.length > 1024 * 1024
+            if (busy || unavailable || (process.platform !== 'win32' && !(process.platform === 'linux' && options.linuxLauncher) && options.allowUncontainedPosixForProbe !== true) || options.sandbox !== 'disabled' || typeof args.command !== 'string' || !args.command || args.command.length > 1024 * 1024
                 || Object.keys(args).some(key => !['command', 'timeout'].includes(key))
                 || (args.timeout !== undefined && (!Number.isSafeInteger(args.timeout) || Number(args.timeout) <= 0))
                 || (process.platform === 'win32' && !options.windowsLauncher)) return { result: Promise.resolve(resultError()), stop: async () => true };
@@ -93,7 +98,20 @@ export function createPiiShellTool(options: Options): PiiHostTool {
                     await native.resume(); resumed = true;
                     exited = native.exit.then(receipt => { if (receipt.rootExit !== 0 || !receipt.jobEmpty || receipt.forced || receipt.ownerTerminated) throw new Error('pii-shell-incomplete'); });
                 } else {
-                    child = spawn(process.execPath, [files.path('worker.cjs'), files.path('input.json')], { cwd, env: environment, detached: true, stdio: 'ignore' });
+                    let executable = process.execPath;
+                    let args = [files.path('worker.cjs'), files.path('input.json')];
+                    if (process.platform === 'linux' && options.linuxLauncher) {
+                        const launcher = options.linuxLauncher;
+                        if (!isAbsolute(launcher.executable) || !/^[a-f0-9]{64}$/i.test(launcher.sha256)) throw new Error('pii-shell-launcher');
+                        const stat = await lstat(launcher.executable);
+                        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 32 * 1024 * 1024 || (stat.mode & 0o022)
+                            || createHash('sha256').update(await readFile(launcher.executable)).digest('hex') !== launcher.sha256.toLowerCase()) throw new Error('pii-shell-launcher');
+                        executable = launcher.executable;
+                        args = ['--unshare-user', '--unshare-pid', '--die-with-parent', '--new-session', '--bind', '/', '/',
+                            '--proc', '/proc', '--dev-bind', '/dev', '/dev', '--cap-drop', 'ALL', '--', process.execPath, ...args];
+                    }
+                    if (cancelled) return;
+                    child = spawn(executable, args, { cwd, env: environment, detached: true, stdio: 'ignore' });
                     exited = new Promise<void>((resolve, reject) => { child!.once('error', reject); child!.once('exit', code => { if (code === 0) resolve(); else reject(new Error('pii-shell-failed')); }); });
                 }
                 void exited.catch(() => {});

@@ -591,6 +591,7 @@ export function startDaemonControlServer({
       schema: {
         body: z.object({
           directory: z.string(),
+          piiProtection: z.unknown().optional(),
           sessionId: z.string().optional(),
           agent: z.enum(['claude', 'codex', 'gemini', 'grok', 'openclaw', 'opencode']).optional(),
           environmentVariables: z.record(z.string(), z.string()).optional(),
@@ -626,6 +627,7 @@ export function startDaemonControlServer({
     }, async (request, reply) => {
       const {
         directory,
+        piiProtection,
         sessionId,
         agent,
         environmentVariables,
@@ -648,6 +650,7 @@ export function startDaemonControlServer({
       }
       const result = await spawnSession({
         directory,
+        piiProtection,
         sessionId,
         agent,
         environmentVariables,

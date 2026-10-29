@@ -1267,6 +1267,7 @@ export class ApiMachineClient {
             }
             const {
                 directory,
+                piiProtection,
                 sessionId,
                 machineId,
                 approvedNewDirectoryCreation,
@@ -1374,6 +1375,7 @@ export class ApiMachineClient {
 
             const result = await spawnSession({
                 directory,
+                piiProtection,
                 sessionId,
                 machineId,
                 approvedNewDirectoryCreation,

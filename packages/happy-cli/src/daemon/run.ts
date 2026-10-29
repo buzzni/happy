@@ -1,3 +1,4 @@
+import { PiiLaunchFence } from './piiLaunchFence';
 import { createOwnedSpawnRuntime, createOwnedStartGuard } from './ownedSpawnRuntime';
 import { drainWorktreeOperations } from './worktreeOps';
 import { createMachineSetupTokenProtocol, MachineRotationError } from './machineSetupTokenProtocol';
@@ -1891,6 +1892,7 @@ export async function startDaemon(): Promise<void> {
       return value.id;
     };
 
+    const piiLaunchFence = new PiiLaunchFence(join(configuration.happyHomeDir, 'pii-launch-fence'));
     const spawnSessionUnchecked = async (
       options: SpawnSessionOptions,
       trustedMcpContext?: AutomationMcpSpawnContext,
@@ -3251,7 +3253,14 @@ export async function startDaemon(): Promise<void> {
       try {
         const removalRefusal = await spawnRefusalForRemoval(options.directory);
         if (removalRefusal) return { type: 'error', errorMessage: removalRefusal };
-        return await spawnSessionUnchecked(options, trustedMcpContext);
+        try {
+          return await piiLaunchFence.run(options, () => spawnSessionUnchecked(options, trustedMcpContext));
+        } catch (error) {
+          if (error instanceof Error && ['pii-protection-not-ready', 'pii-protection-sync-required', 'pii-protection-unavailable'].includes(error.message)) {
+            return { type: 'error', errorMessage: error.message };
+          }
+          throw error;
+        }
       } finally {
         endLaunch();
       }
