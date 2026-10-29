@@ -17,12 +17,22 @@ export interface PiiHostTool {
         stop(): Promise<boolean>;
     };
 }
+export interface PiiToolCall {
+    id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+    annotations?: Tool['annotations'];
+}
+export type PiiToolDecision = boolean | { allowed: boolean; arguments: Record<string, unknown>; recheck(): boolean };
+export type PiiToolAuthorize = (call: PiiToolCall, signal: AbortSignal) => Promise<PiiToolDecision>;
 interface Options {
     tools: PiiHostTool[];
     /** Must apply both machine policy and the ordinary session permission decision. */
-    authorize(call: { name: string; arguments: Record<string, unknown>; annotations?: Tool['annotations'] }, signal: AbortSignal): Promise<boolean>;
+    authorize: PiiToolAuthorize;
     ttlMs?: number;
     timeoutMs?: number;
+    approvalTimeoutMs?: number;
+    maxActiveCalls?: number;
     terminationWaitMs?: number;
 }
 const errorResult = (code: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text: code }] });
@@ -46,7 +56,8 @@ export interface PiiToolBroker {
 }
 export async function startPiiToolBroker(options: Options): Promise<PiiToolBroker> {
     const ttl = options.ttlMs ?? 3_600_000, timeout = options.timeoutMs ?? 120_000, stopWait = options.terminationWaitMs ?? 5_000;
-    if (![ttl, timeout, stopWait].every(value => Number.isSafeInteger(value) && value > 0)) throw new Error('pii-tool-config');
+    const approvalTimeout = options.approvalTimeoutMs ?? 30 * 60_000, maxActive = options.maxActiveCalls ?? 64;
+    if (![ttl, timeout, stopWait, approvalTimeout, maxActive].every(value => Number.isSafeInteger(value) && value > 0)) throw new Error('pii-tool-config');
     const tools = new Map(options.tools.map(tool => [tool.definition.name, { ...tool, definition: structuredClone(tool.definition) }]));
     if (tools.size !== options.tools.length || [...tools].some(([name, tool]) => !/^[A-Za-z0-9_-]{1,64}$/.test(name) || !tool.policyName)) throw new Error('pii-tool-config');
     let grant: BrokerGrant | null = mintBrokerGrant({ scope: tools.keys(), expiresMonotonic: performance.now() + ttl });
@@ -62,20 +73,27 @@ export async function startPiiToolBroker(options: Options): Promise<PiiToolBroke
     lifetime.unref();
     const execute = async (name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> => {
         const tool = tools.get(name), admitted = grant;
-        if (!tool || !admitted || performance.now() >= admitted.expiresMonotonic) return errorResult('pii-tool-denied');
+        if (!tool || !admitted || controllers.size >= maxActive || performance.now() >= admitted.expiresMonotonic) return errorResult('pii-tool-denied');
         const controller = new AbortController(); controllers.add(controller);
         const cancel = () => controller.abort(); signal.addEventListener('abort', cancel, { once: true });
         if (signal.aborted) controller.abort();
-        const timer = setTimeout(cancel, Math.min(timeout, admitted.expiresMonotonic - performance.now()));
+        let timer = setTimeout(cancel, Math.min(approvalTimeout, admitted.expiresMonotonic - performance.now()));
+        let startEntered = false;
         let execution: ReturnType<PiiHostTool['start']> | undefined;
         try {
             const original = structuredClone(args);
-            const approved = await bounded(Promise.resolve().then(() => options.authorize({ name: tool.policyName,
+            const approved = await bounded(Promise.resolve().then(() => options.authorize({ id: randomUUID(), name: tool.policyName,
                 arguments: structuredClone(original), annotations: structuredClone(tool.definition.annotations) }, controller.signal)), controller.signal);
-            if (approved !== true || controller.signal.aborted || grant !== admitted || performance.now() >= admitted.expiresMonotonic) return errorResult('pii-tool-denied');
-            execution = tool.start(original, controller.signal);
+            const accepted = approved === true || (typeof approved === 'object' && approved.allowed && approved.recheck());
+            if (!accepted || controller.signal.aborted || grant !== admitted || performance.now() >= admitted.expiresMonotonic) return errorResult('pii-tool-denied');
+            const input = typeof approved === 'object' ? structuredClone(approved.arguments) : original;
+            clearTimeout(timer);
+            timer = setTimeout(cancel, Math.min(timeout, admitted.expiresMonotonic - performance.now()));
+            startEntered = true;
+            execution = tool.start(input, controller.signal);
             return await bounded(execution.result, controller.signal);
         } catch {
+            if (startEntered && !execution) { proven = false; fence(); }
             if (execution) {
                 let stopTimer: ReturnType<typeof setTimeout> | undefined;
                 const stopped = await Promise.race([Promise.resolve().then(() => execution!.stop()).catch(() => false),

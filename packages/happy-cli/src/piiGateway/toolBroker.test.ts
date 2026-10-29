@@ -100,6 +100,25 @@ describe('PC-local protected tool broker', () => {
         await client.callTool({ name: 'fixture', arguments: { value: 'original' } });
         expect(observed).toEqual({ value: 'original' });
     });
+    it('executes only the approved edited input and checks authority again immediately before start', async () => {
+        const start = vi.fn((_args: unknown) => ({ result: Promise.resolve(result), stop: async () => true }));
+        let current = true;
+        const { client } = await connect({ tools: [{ definition, policyName: 'Bash', start }], authorize: async () => ({
+            allowed: true, arguments: { value: 'edited' }, recheck: () => current,
+        }) });
+        await client.callTool({ name: 'fixture', arguments: { value: 'original' } });
+        expect(start.mock.calls[0][0]).toEqual({ value: 'edited' });
+        current = false;
+        expect((await client.callTool({ name: 'fixture', arguments: {} })).isError).toBe(true);
+        expect(start).toHaveBeenCalledTimes(1);
+    });
+    it('fences a synchronous executor-start failure whose cleanup cannot be proven', async () => {
+        const { broker, client } = await connect({ tools: [{ definition, policyName: 'Bash', start: () => { throw new Error('synthetic-private-error'); } }], authorize: async () => true });
+        const response = await client.callTool({ name: 'fixture', arguments: {} });
+        expect(response.isError).toBe(true);
+        expect(JSON.stringify(response)).not.toContain('synthetic-private-error');
+        expect(broker.terminationProven()).toBe(false);
+    });
     it('cancels timed-out execution and fences a session whose stop cannot be proven', async () => {
         const stop = vi.fn(async () => false);
         const tool: PiiHostTool = { definition, policyName: 'Bash', start: () => ({ result: new Promise(() => {}), stop }) };

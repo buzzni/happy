@@ -252,3 +252,13 @@ input changes), Bash/PowerShell state and process-tree/sandbox semantics, web to
 compatibility, daemon spawn enforcement, managed-settings conflicts, dynamic MCP,
 subagent/compaction/authentication and macOS/Windows acceptance. No protected
 project entry point, deployment or public capability declaration is enabled.
+
+### Permission and foreground shell adapters (2026-10-29)
+
+`piiGateway/authorization` uses the existing `ToolPolicyGate` and `PermissionHandler` RPC/card flow with original tool identities. Edited input is checked against policy again; a changed authority generation or permission mode invalidates the decision before execution. The broker separates approval wait from execution timeout and fences an executor that throws before returning a termination handle. Permission reply logs no longer serialize command/answer payloads. PowerShell is classified as dangerous in plan mode, like Bash.
+
+`piiGateway/shellTools` runs a private worker with commands in private files/stdin, bounded UTF-8 output, persistent cwd, original host proxy, and case-insensitive provider credential removal. Windows uses the existing hash-verified native Job launcher and its durable job-empty receipt, including failed workers. PowerShell uses stdin script evaluation; it does not change the machine execution policy. POSIX cleanup covers the owned process group; it does **not** prove containment of descendants that escape via setsid/double-fork. Background execution, persistent shell variables, and sandbox wrappers remain unsupported and production activation stays closed.
+
+Reproduce the isolated platform check with `node scripts/probe-pii-shell.cjs <bundled-shellTools.cjs> [native-Windows-helper.exe]`. Bundle `src/piiGateway/shellTools.ts` for Node/CJS using the repository's installed esbuild; Windows helper source is `native/windowsSessionLauncher.cs`. The probe checks Unicode, proxy/credential separation, cwd, cancellation/reuse, failed shell launch and private-file cleanup using synthetic values only. It is not daemon, Keychain, reboot, malicious descendant containment, or product UI acceptance.
+
+No compatible host implementation of native WebFetch/WebSearch was found in `src`; authenticated web MCP tools can use `piiMcpTools`, but that is not proof of native web tool parity. Actual daemon activation still requires authoritative protection state (T25), final SDK/spawn enforcement after managed settings, live settings/MCP invalidation, and the remaining platform/tool contracts. The existing SDK wrapper builds env from process.env, managed options can replace tools/MCP, and the Linux sandbox wrapper changes proxy routing; passing the composition object earlier in the stack is insufficient.
