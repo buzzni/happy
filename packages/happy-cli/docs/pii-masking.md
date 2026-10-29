@@ -167,5 +167,23 @@ cross-user/cross-machine, launchd and runtime-upgrade behavior.
 
 Related local tests: 116 passed, one Windows-only test skipped on Linux; typecheck
 passed. Provider authentication headers remain distinct from request-body PII.
-General API-token/JWT/private-key/password body masking is not implemented; a
-separate SECRET requirement proposal awaits approval in the Desktop plan.
+Body SECRET expansion was explicitly approved on 2026-10-29 and is implemented
+in the pure/request/gateway components. `secrets` owns raw span detection for
+known provider prefixes, JWT/Bearer, PEM private keys and explicit secret fields.
+SECRET spans take precedence over PII; equality is case-sensitive and retains
+Unicode and escaping. Structured tool-input secret strings retain field context
+in snapshot v2 (v1 remains readable). Nontext structured secret values, incomplete
+quoted values/private-key blocks and values above 65,536 UTF-16 units fail closed.
+Actual transport authentication headers are unchanged. Unlabelled arbitrary
+credentials are not guaranteed to be detected. No runtime entry point is enabled.
+
+Synthetic tests cover 240 SECRET corpus positives across eight shapes, independent
+negative examples, prior exposure, case/Unicode distinctions, chunked JSON restore,
+encrypted persistence/resume and upstream body/authentication/error boundaries.
+
+Validation of SECRET expansion: official related unit run (including CLI builds)
+passed 156 tests with one Windows-only skip. Final focused runs after parser and
+strict snapshot-version hardening passed 138 pure/persistence tests plus 19
+gateway/egress tests, with the same one skip; final typechecking passed. SECRET corpus precision/recall were
+240/240 with zero observed false positives. This synthetic result does not accept
+overall R17, platform custody or release readiness.

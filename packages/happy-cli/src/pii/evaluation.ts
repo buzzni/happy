@@ -3,7 +3,7 @@ import { detectPii, type PiiKind } from './detect';
 import type { CorpusSample } from './corpus';
 import { PiiRequestMasker } from './request';
 
-const KINDS: PiiKind[] = ['EMAIL', 'CARD', 'RRN', 'LICENSE', 'PHONE', 'PASSPORT', 'ACCOUNT'];
+const KINDS: PiiKind[] = ['EMAIL', 'CARD', 'RRN', 'LICENSE', 'PHONE', 'PASSPORT', 'ACCOUNT', 'SECRET'];
 interface Counts { truePositive: number; falsePositive: number; falseNegative: number; allowedFalsePositive: number }
 
 export function evaluateCorpus(samples: CorpusSample[]) {

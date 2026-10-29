@@ -1,7 +1,8 @@
+import { detectSecrets } from './secrets';
 import { normalizeTextBlock, type NormalizedTextBlock, type TextSpan } from './textBlock';
 
 export type PiiContext = NormalizedTextBlock['context'];
-export type PiiKind = 'EMAIL' | 'CARD' | 'RRN' | 'LICENSE' | 'PHONE' | 'PASSPORT' | 'ACCOUNT';
+export type PiiKind = 'EMAIL' | 'CARD' | 'RRN' | 'LICENSE' | 'PHONE' | 'PASSPORT' | 'ACCOUNT' | 'SECRET';
 export interface PiiMatch extends TextSpan { kind: PiiKind }
 
 function luhn(value: string): boolean {
@@ -31,11 +32,14 @@ function residentDate(value: string, today: string): boolean {
 
 /** Ordered rules operate on NFKC text, but every returned span addresses the original. */
 export function detectPii(original: string, today = new Date().toISOString().slice(0, 10), contextText?: string | PiiContext): PiiMatch[] {
-    const block = normalizeTextBlock(original);
+    const secrets = detectSecrets(original);
+    let safe = '', offset = 0;
+    for (const span of secrets) { safe += original.slice(offset, span.start) + ' '.repeat(span.end - span.start); offset = span.end; }
+    const block = normalizeTextBlock(safe + original.slice(offset));
     const text = block.text;
     const context = contextText === undefined ? block.context : typeof contextText === 'string' ? normalizeTextBlock(contextText).context : contextText;
     const occupied = new Uint8Array(text.length);
-    const hits: PiiMatch[] = [];
+    const hits: PiiMatch[] = secrets.map(span => ({ ...span, kind: 'SECRET' }));
     function scan(kind: PiiKind, pattern: RegExp, accept: (value: string, index: number) => boolean = () => true) {
         let match: RegExpExecArray | null;
         while ((match = pattern.exec(text))) {

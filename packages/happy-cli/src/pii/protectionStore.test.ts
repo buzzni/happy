@@ -20,6 +20,18 @@ const populated = () => {
     return masker;
 };
 describe('local encrypted protection lifetime', () => {
+    it('resumes SECRET mappings and field context from encrypted storage', async () => {
+        const { root, store } = await setup();
+        const masker = new PiiRequestMasker();
+        const request = { messages: [{ content: [{ type: 'tool_use', input: { password: 'syntheticSecretOnly' } }] }] };
+        const masked = masker.mask(request); masked.commitExposure();
+        await store.create('secret-provider', 'session', masker);
+        const disk = await Promise.all((await readdir(join(root, 'records'))).map(name => readFile(join(root, 'records', name), 'utf8')));
+        expect(disk.join('')).not.toContain('syntheticSecretOnly');
+        const resumed = await store.load('secret-provider');
+        expect(resumed.mask(request)).toMatchObject({ body: masked.body, previouslyExposed: false });
+        expect(resumed.table.restore('⟦SECRET_1⟧')).toBe('syntheticSecretOnly');
+    });
     it('encrypts the full snapshot and resumes exposure warnings and spelling numbers', async () => {
         const { root, store } = await setup();
         await store.create('provider-a', 'session-a', populated());

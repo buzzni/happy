@@ -1,3 +1,4 @@
+import { MAX_SECRET_LENGTH, secretBoundary } from './secrets';
 import { normalizeTextBlock } from './textBlock';
 import { detectPii, type PiiKind, type PiiContext, type PiiMatch } from './detect';
 
@@ -10,6 +11,7 @@ const trie = (): Trie => ({ children: new Map() });
 const escape = (text: string) => text.replace(/[⟦⟧]/g, char => char === '⟦' ? '⟦ESC_L⟧' : '⟦ESC_R⟧');
 
 function canonical(kind: PiiKind, original: string): string {
+    if (kind === 'SECRET') return original;
     const value = original.normalize('NFKC');
     if (kind === 'EMAIL') return value.toLowerCase();
     if (kind === 'PASSPORT') return value.toUpperCase();
@@ -26,6 +28,7 @@ export class PiiTable {
     private readonly counters = new Map<PiiKind, number>();
     private readonly originals = new Map<string, string>([['⟦ESC_L⟧', '⟦'], ['⟦ESC_R⟧', '⟧']]);
     private readonly root = trie();
+    private readonly secretRoot = trie();
 
     get size(): number { return this.entries.size; }
     get revision(): number { return this.originals.size - 2; }
@@ -48,7 +51,7 @@ export class PiiTable {
         const alias = `⟦${kind}_${entry.number}${variant === 1 ? '' : '.' + variant}⟧`;
         entry.forms.set(value, alias);
         this.originals.set(alias, value);
-        let node = this.root;
+        let node = kind === 'SECRET' ? this.secretRoot : this.root;
         // UTF-16 traversal matches all source offsets, including fullwidth forms.
         for (let i = 0; i < value.length; i++) {
             const char = value[i];
@@ -60,16 +63,18 @@ export class PiiTable {
         return alias;
     }
 
-    private known(text: string): Array<PiiMatch & { alias: string }> {
+    private known(text: string, occupied: Uint8Array, secrets = false): Array<PiiMatch & { alias: string }> {
         const hits: Array<PiiMatch & { alias: string }> = [];
         for (let start = 0; start < text.length; start++) {
-            let node: Trie | undefined = this.root;
+            if (occupied[start] || (secrets && secretBoundary.test(text[start - 1] ?? ''))) continue;
+            let node: Trie | undefined = secrets ? this.secretRoot : this.root;
             let best: (PiiMatch & { alias: string }) | undefined;
             for (let end = start; end < text.length; end++) {
+                if (occupied[end]) break;
                 node = node.children.get(text[end]);
                 if (!node) break;
                 if (!node.match) continue;
-                const boundary = node.match.kind === 'EMAIL' ? /[A-Za-z0-9._%+\-]/ : /\p{Nd}/u;
+                const boundary = secrets ? secretBoundary : node.match.kind === 'EMAIL' ? /[A-Za-z0-9._%+\-]/ : /\p{Nd}/u;
                 const before = ([...text.slice(Math.max(0, start - 2), start)].pop() ?? '').normalize('NFKC');
                 const next = text.codePointAt(end + 1);
                 const after = (next === undefined ? '' : String.fromCodePoint(next)).normalize('NFKC');
@@ -108,13 +113,19 @@ export class PiiTable {
         return hits;
     }
 
-    mask(text: string, today?: string, contextText?: string | PiiContext): string {
-        const known = this.known(text);
+    mask(text: string, today?: string, contextText?: string | PiiContext, forceSecret = false): string {
+        if (forceSecret && text.length > MAX_SECRET_LENGTH) throw new Error('pii-secret-capacity');
+        const all = forceSecret ? (text ? [{ kind: 'SECRET' as const, start: 0, end: text.length }] : []) : detectPii(text, today, contextText);
+        const secretHits = all.filter(hit => hit.kind === 'SECRET');
         const occupied = new Uint8Array(text.length);
+        for (const hit of secretHits) occupied.fill(1, hit.start, hit.end);
+        const knownSecrets = this.known(text, occupied, true);
+        for (const hit of knownSecrets) occupied.fill(1, hit.start, hit.end);
+        const known = this.known(text, occupied);
         for (const hit of known) occupied.fill(1, hit.start, hit.end);
         const variants = this.knownVariants(text, occupied);
-        const detected = detectPii(text, today, contextText).filter(hit => !occupied.subarray(hit.start, hit.end).some(Boolean));
-        const hits: Array<PiiMatch & { alias?: string }> = [...known, ...variants, ...detected].sort((a, b) => a.start - b.start);
+        const detected = all.filter(hit => !occupied.subarray(hit.start, hit.end).some(Boolean));
+        const hits: Array<PiiMatch & { alias?: string }> = [...secretHits, ...knownSecrets, ...known, ...variants, ...detected].sort((a, b) => a.start - b.start);
         let output = '';
         let offset = 0;
         for (const hit of hits) {
@@ -134,8 +145,8 @@ export class PiiTable {
         const table = new PiiTable();
         const aliases = new Set<string>();
         for (const row of value) {
-            if (!row || !['EMAIL', 'CARD', 'RRN', 'LICENSE', 'PHONE', 'PASSPORT', 'ACCOUNT'].includes(row.kind)
-                || typeof row.value !== 'string' || !row.value || row.value.length > 4096 || typeof row.alias !== 'string'
+            if (!row || !['EMAIL', 'CARD', 'RRN', 'LICENSE', 'PHONE', 'PASSPORT', 'ACCOUNT', 'SECRET'].includes(row.kind)
+                || typeof row.value !== 'string' || !row.value || row.value.length > (row.kind === 'SECRET' ? MAX_SECRET_LENGTH : 4096) || typeof row.alias !== 'string'
                 || aliases.has(row.alias) || table.assign(row.kind, row.value) !== row.alias) throw new Error('pii-invalid-snapshot');
             aliases.add(row.alias);
         }

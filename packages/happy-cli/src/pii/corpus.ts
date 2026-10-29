@@ -22,6 +22,17 @@ export function createCorpus(): CorpusSample[] {
     const samples: CorpusSample[] = [];
     for (let i = 0; i < 240; i++) {
         const tail = String(i).padStart(4, '0');
+        const credentials = [
+            [`synthetic${tail}Only`, 'password="', '"'],
+            [`sk-ant-syntheticOnly_${tail}AbCdEf0123456789`, '', ''],
+            ['ghp_' + 'A'.repeat(32) + tail, '', ''],
+            ['glpat-' + 'B'.repeat(24) + tail, '', ''],
+            ['xoxb-' + '1'.repeat(12) + '-' + 'c'.repeat(24) + tail, '', ''],
+            ['eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGlj' + tail, '', ''],
+            ['-----BEGIN PRIVATE KEY-----\nQUJD' + tail + '\n-----END PRIVATE KEY-----', '', ''],
+            [`synthetic${tail}/Only+=`, 'Bearer ', ''],
+        ][i % 8];
+        samples.push(sample('SECRET', credentials[0], credentials[1], credentials[2], 'support'));
         samples.push(sample('EMAIL', `person${i}+test@example.invalid`, '상담 이메일: ', '\n문의 종료', 'support'));
         // R17 requires domestic-only BIN coverage; 9-prefix cards are deliberately
         // included even if the legacy Desktop prefix allowlist misses them.
@@ -51,7 +62,7 @@ export function createCorpus(): CorpusSample[] {
     }
     samples.push({ text: negative, labels: [], category: 'code' });
     // Independent adversarial cases: keep known ambiguities visible in the metrics.
-    for (const text of ['backup_202410291530.sql', 'AWS account ID: 123456789012',
+    for (const text of ['max_tokens=128 token_count=10 public_key=example password_policy=strict cache_key=abcdef', 'Z'.repeat(200), 'backup_202410291530.sql', 'AWS account ID: 123456789012',
         'milliseconds: 1610123456789', 'event value 1710123456789']) {
         samples.push({ text, labels: [], category: 'log' });
     }

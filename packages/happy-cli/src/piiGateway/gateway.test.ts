@@ -31,6 +31,25 @@ async function upstream(stream = false) {
 const body = { model: 'test', max_tokens: 128, messages: [{ role: 'user', content: '010-1234-5678' }] };
 
 describe('session loopback PII gateway', () => {
+    it('masks body secrets without changing transport authentication and rejects incomplete secrets', async () => {
+        const target = await upstream();
+        const events: unknown[] = [];
+        const gateway = await startPiiGateway({ upstream: target.url, onEvent: event => events.push(event) }); cleanup.push(gateway.close);
+        const secret = 'sk-ant-syntheticOnly_AbCdEf0123456789';
+        const send = (content: string) => fetch(gateway.baseUrl + '/v1/messages', { method: 'POST',
+            headers: { authorization: 'Bearer synthetic-auth-only' }, body: JSON.stringify({ ...body, messages: [{ role: 'user', content }] }) });
+        expect((await send(secret + ' password="short synthetic"')).status).toBe(200);
+        expect(target.requests[0].body.messages[0].content).toBe('⟦SECRET_1⟧ password="⟦SECRET_2⟧"');
+        expect(target.requests[0].headers.authorization).toBe('Bearer synthetic-auth-only');
+        for (const value of ['-----BEGIN PRIVATE KEY-----\nsynthetic', 'password="unfinished', 'password=' + 'A'.repeat(65537)]) {
+            const response = await send(value);
+            expect(response.status).toBe(400);
+            expect(await response.text()).not.toContain(value);
+        }
+        expect(target.requests).toHaveLength(1);
+        expect(JSON.stringify(events)).not.toContain(secret);
+        expect(JSON.stringify(events)).not.toContain('short synthetic');
+    });
     it('masks before network transmission and restores the JSON response', async () => {
         const target = await upstream();
         const gateway = await startPiiGateway({ upstream: target.url }); cleanup.push(gateway.close);
