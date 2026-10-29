@@ -6,7 +6,7 @@ const id = z.string().min(1).max(256);
 const recordSchema = z.object({ projectId: id, changeId: id, directory: z.string().min(1).max(8192), sessionIds: z.array(id).max(4096) }).strict();
 const stateSchema = z.object({ version: z.literal(1), records: z.array(recordSchema).min(1).max(4096) }).strict();
 type Record = z.infer<typeof recordSchema>;
-interface Launch { directory?: string; sessionId?: string; parentSessionId?: string; piiProtection?: unknown }
+interface Launch { projectId?: string; directory?: string; sessionId?: string; parentSessionId?: string; piiProtection?: unknown }
 async function canonical(path: string): Promise<string> {
     if (!isAbsolute(path)) throw new Error('pii-protection-unavailable');
     let parent = path; const suffix: string[] = [];
@@ -26,6 +26,8 @@ export class PiiLaunchFence {
     private readonly files: PiiPrivateFiles;
     private tail: Promise<unknown> = Promise.resolve();
     private admissions = new Set<Promise<void>>();
+    private synchronize?: () => Promise<void>;
+    setSynchronizer(synchronize: () => Promise<void>): void { this.synchronize = synchronize; }
     constructor(root: string) { this.files = new PiiPrivateFiles(root); }
     private serial<T>(work: () => Promise<T>): Promise<T> {
         const readers = [...this.admissions];
@@ -41,14 +43,18 @@ export class PiiLaunchFence {
             return state;
         } catch { throw new Error('pii-protection-unavailable'); }
     }
-    record(input: Record): Promise<void> {
+    record(input: Record): Promise<void> { return this.recordBatch([input]); }
+    recordBatch(inputs: Record[]): Promise<void> {
         return this.serial(async () => {
             try {
-                const checked = recordSchema.parse(structuredClone(input));
-                checked.directory = await canonical(checked.directory);
+                const checked = z.array(recordSchema).max(4096).parse(structuredClone(inputs));
+                for (const record of checked) record.directory = await canonical(record.directory);
                 const previous = await this.read();
                 const records = previous?.records ?? [];
-                if (!records.some(record => JSON.stringify(record) === JSON.stringify(checked))) records.push(checked);
+                for (const record of checked) {
+                    if (!records.some(old => JSON.stringify(old) === JSON.stringify(record))) records.push(record);
+                }
+                if (!records.length) return;
                 const state = stateSchema.parse({ version: 1, records });
                 const bytes = Buffer.from(JSON.stringify(state)); if (bytes.length > 2 * 1024 * 1024) throw new Error();
                 await this.files.ensure(); await this.files.write('launch-fence.json', bytes);
@@ -56,6 +62,9 @@ export class PiiLaunchFence {
         });
     }
     run<T>(input: Launch, launch: () => Promise<T>): Promise<T> {
+        return this.synchronize ? this.synchronize().then(() => this.admit(input, launch)) : this.admit(input, launch);
+    }
+    private admit<T>(input: Launch, launch: () => Promise<T>): Promise<T> {
         const priorWrites = this.tail;
         let release!: () => void;
         const admission = new Promise<void>(resolve => { release = resolve; });
@@ -65,7 +74,7 @@ export class PiiLaunchFence {
             if (input.piiProtection !== undefined) throw new Error('pii-protection-not-ready');
             const state = await this.read();
             if (!state) return launch(); // Rollout is closed and this daemon has never recorded protection.
-            if (state.records.some(record => record.sessionIds.includes(input.sessionId ?? '') || record.sessionIds.includes(input.parentSessionId ?? ''))) throw new Error('pii-protection-not-ready');
+            if (state.records.some(record => record.projectId === input.projectId || record.sessionIds.includes(input.sessionId ?? '') || record.sessionIds.includes(input.parentSessionId ?? ''))) throw new Error('pii-protection-not-ready');
             if (input.directory === undefined) throw new Error('pii-protection-sync-required');
             let directory: string;
             try { directory = await canonical(input.directory); } catch { throw new Error('pii-protection-unavailable'); }

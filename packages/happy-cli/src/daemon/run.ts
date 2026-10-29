@@ -1,3 +1,4 @@
+import { synchronizePiiProtection } from './piiProtectionSync';
 import { PiiLaunchFence } from './piiLaunchFence';
 import { createOwnedSpawnRuntime, createOwnedStartGuard } from './ownedSpawnRuntime';
 import { drainWorktreeOperations } from './worktreeOps';
@@ -1893,6 +1894,12 @@ export async function startDaemon(): Promise<void> {
     };
 
     const piiLaunchFence = new PiiLaunchFence(join(configuration.happyHomeDir, 'pii-launch-fence'));
+    // Studio-connected launches always refresh authority before admission, including reconnects.
+    // Standalone Happy has no Studio project registry; its local positive evidence still fences.
+    const piiStudioConfigUrl = process.env.HAPPY_APLUS_MCP_CONFIG_URL;
+    if (piiStudioConfigUrl) piiLaunchFence.setSynchronizer(() => synchronizePiiProtection({
+      configUrl: piiStudioConfigUrl, token: credentials.token, machineId, fence: piiLaunchFence,
+    }));
     const spawnSessionUnchecked = async (
       options: SpawnSessionOptions,
       trustedMcpContext?: AutomationMcpSpawnContext,
@@ -4396,11 +4403,11 @@ export async function startDaemon(): Promise<void> {
          * created along with that session's own initial prompt, so nothing
          * here creates a session or delivers a prompt.
          */
-        spawn: async (_request, context) => {
+        spawn: async (request, context) => {
           logger.debug(
             `[managed] launching run=${context.runId} attempt=${context.attemptId} epoch=${context.epoch}`,
           );
-          return launchManagedSpawn({
+          return piiLaunchFence.run({ projectId: context.projectId, directory: request.directory, piiProtection: request.piiProtection }, () => launchManagedSpawn({
             backend: managedFencingBackend,
             context,
             /*
@@ -4479,7 +4486,7 @@ export async function startDaemon(): Promise<void> {
               // own text, but the managed caller gets codes only.
               return { ready: false, detail: 'session-webhook-unconfirmed' };
             },
-          });
+          }));
         },
         // The daemon asks; the supervisor decides and proves. Absent when the
         // boot path bound none, and every path that needs a proof then refuses.

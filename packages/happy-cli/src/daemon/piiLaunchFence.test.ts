@@ -118,3 +118,17 @@ it('preserves protection through both resume and recovery machine RPCs', async (
     expect(resume).toHaveBeenCalledWith('s', expect.objectContaining({ piiProtection: claim }));
     expect(recover).toHaveBeenCalledWith('s', expect.objectContaining({ piiProtection: claim }));
 });
+
+it('refuses a known protected project even when its requested directory is outside the cached root', async () => {
+    const { fence, directory, root } = await setup();
+    await fence.record({ projectId: 'protected', changeId: 'c', directory, sessionIds: [] });
+    const start = vi.fn();
+    await expect(fence.run({ projectId: 'protected', directory: root }, start)).rejects.toThrow('pii-protection-not-ready');
+    expect(start).not.toHaveBeenCalled();
+});
+it('keeps the authoritative producer and managed provider boundary wired', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const source = await readFile(new URL('./run.ts', import.meta.url), 'utf8');
+    expect(source).toContain('piiLaunchFence.setSynchronizer(() => synchronizePiiProtection(');
+    expect(source).toContain('piiLaunchFence.run({ projectId: context.projectId, directory: request.directory, piiProtection: request.piiProtection }, () => launchManagedSpawn(');
+});

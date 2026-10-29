@@ -274,3 +274,52 @@ The shell adapter now refuses uncontained POSIX launches by default. `allowUncon
 The rollout fence also guards `spawnResumedSession` before live-child reuse or a new provider starts. Explicit protection claims cannot join an ordinary in-flight resume; resume and recover RPCs preserve the claim. Recovery checks local evidence before lookup/state mutation and carries the claim to both same-session and new-session branches. Session-only lookup refuses known protected IDs and holds unknown IDs when local evidence requires authoritative sync. These are refusal paths, not authoritative synchronization or protected provider activation.
 
 Web contract decision: no existing web MCP backend was designated, so retain native compatibility and do not add a new service. The prepared MCP adapter remains inactive; no API key/server name is currently required from the user.
+
+## Native web helper and authoritative evidence (2026-10-29)
+
+The local CLI's `mcp serve` exposes its native WebFetch and WebSearch implementations.
+`nativeWebTools` verifies the host-selected executable hash and regular-file permissions,
+starts it with a temporary private HOME/config, no setting sources, and strict empty MCP
+configuration, and exposes only those two tools. Their original schemas/results and native
+permission identities remain intact. Arbitrary external MCP servers cannot borrow these
+identities through `webTools`; that alternative adapter remains inactive.
+
+`execution.nativeWeb` binds helper model calls to the same session gateway and encrypted
+snapshot barrier. The helper retains the host proxy for page fetching and the native
+`api.anthropic.com/api/web/domain_info` check. The provider's own auth-only egress remains
+separate. Closing waits for the actual stdio process close event before removing temporary
+settings. This is not a proof about escaped descendants or live OAuth/settings updates;
+uncertain MCP cancellation still fences the broker. Production activation remains closed.
+
+`nativeWebTools.test.ts` uses the actual opt-in CLI, local model server and a locally trusted
+TLS fixture to test search query masking, restoration, native domain filters, WebFetch page
+masking and the existing broker authorization/durable store composition. Set
+`HAPPY_PII_CLAUDE_BINARY` to the reviewed native executable when running it. No real provider
+account is used. `scripts/probe-pii-native-web.cjs` runs the same synthetic web contracts from
+a CommonJS bundle exporting `startPiiGateway` and `startPiiNativeWebTools`:
+
+```
+node scripts/probe-pii-native-web.cjs <bundle.cjs> <native-cli> <fixture.crt> <fixture.key>
+```
+
+The fixture certificate needs SANs `example.com` and `api.anthropic.com`; all requests to
+those hosts terminate on the probe's local proxy. Linux, macOS arm64 and Windows x64 passed
+with CLI 2.1.299 (Node20.18.3/22.23.1). The fixed-version official OS tarball integrity was
+checked, and remote fixtures were removed without changing installed apps. Windows executable
+delete was refused immediately after completion and succeeded on a later cleanup; no
+containment claim is derived from that cleanup. Keychain/OAuth, background tasks, mandatory
+sandbox policy, and final product daemon binding remain separate acceptance requirements.
+
+Studio's new machine-authenticated `/api/pii-protection/daemon/snapshot` supplies immutable
+positive root evidence. Studio-connected daemon admissions fetch it over HTTPS/loopback,
+reject redirects and oversized/malformed data, and batch-persist canonical evidence before
+launch. Empty responses never delete old evidence. Protected project IDs also fence starts,
+and the managed provider callback uses the same fence. Fetch/storage failure refuses the
+launch, including an ordinary launch. Standalone Happy has no Studio registry and retains
+its local-evidence fence. This is rollout refusal, not a protected-provider runtime.
+
+Deploy the Studio migration/API **before** this CLI; an old server returning 404 blocks
+Studio-connected launches. No release or migration has been performed. Folder-change ACKs,
+adopted paths, immutable session history, final SDK binding, and all protected server-side
+execution/content paths must be complete before opening project creation or advertising
+protection support.

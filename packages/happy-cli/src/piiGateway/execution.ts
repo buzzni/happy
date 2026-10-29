@@ -1,3 +1,4 @@
+import { startPiiNativeWebTools } from './nativeWebTools';
 import { startPiiSession } from './session';
 import { startPiiEgress } from './egress';
 import { startPiiToolBroker } from './toolBroker';
@@ -7,6 +8,7 @@ type Broker = Parameters<typeof startPiiToolBroker>[0];
 interface Options extends Session, Broker {
     /** The host's already selected credential/environment, before provider-only overrides. */
     environment: NodeJS.ProcessEnv;
+    nativeWeb?: Pick<Parameters<typeof startPiiNativeWebTools>[0], 'executable' | 'sha256' | 'privateRoot'>;
 }
 
 /** Local composition only. Daemon activation still requires complete tool/platform acceptance. */
@@ -15,13 +17,14 @@ export async function startPiiExecution(options: Options) {
     let session: Awaited<ReturnType<typeof startPiiSession>> | undefined;
     let egress: Awaited<ReturnType<typeof startPiiEgress>> | undefined;
     let broker: Awaited<ReturnType<typeof startPiiToolBroker>> | undefined;
+    let nativeWeb: Awaited<ReturnType<typeof startPiiNativeWebTools>> | undefined;
     let closed = false;
     let closing: Promise<boolean> | undefined;
     const close = (): Promise<boolean> => {
         if (closing) return closing;
         closed = true;
         closing = Promise.resolve().then(async () => {
-            const results = await Promise.allSettled([session?.close(), egress?.close(), broker?.close()]);
+            const results = await Promise.allSettled([session?.close(), egress?.close(), broker?.close(), nativeWeb?.close()]);
             return results.every(result => result.status === 'fulfilled' && result.value !== false);
         });
         return closing;
@@ -30,7 +33,9 @@ export async function startPiiExecution(options: Options) {
         // Host routes stay separate; no global env mutation is allowed.
         egress = await startPiiEgress({ originalProxy: original.https_proxy || original.HTTPS_PROXY || original.all_proxy || original.ALL_PROXY });
         session = await startPiiSession({ ...options, gateway: { ...options.gateway, transportEnvironment: original } });
-        broker = await startPiiToolBroker(options);
+        if (options.nativeWeb) nativeWeb = await startPiiNativeWebTools({ ...options.nativeWeb, environment: original, gatewayUrl: session.baseUrl });
+        const tools = [...options.tools, ...(nativeWeb?.tools ?? [])];
+        broker = await startPiiToolBroker({ ...options, tools });
         broker.signal.addEventListener('abort', () => { void close(); }, { once: true });
         if (broker.signal.aborted) { await close(); throw new Error('pii-execution-unavailable'); }
         const providerEnvironment: NodeJS.ProcessEnv = Object.freeze({ ...original, ...egress.environment,
@@ -41,7 +46,7 @@ export async function startPiiExecution(options: Options) {
             mcpServers: { 'saycode-protected': { type: 'http' as const, url: broker.url, headers: { authorization: 'Bearer ' + broker.token } } },
             permissionMode: 'default' as const,
             // All permission decisions occur at the host broker, with original tool identities.
-            allowedTools: options.tools.map(tool => `mcp__saycode-protected__${tool.definition.name}`),
+            allowedTools: tools.map(tool => `mcp__saycode-protected__${tool.definition.name}`),
         };
         return { providerEnvironment, providerOptions, close, isClosed: () => closed };
     } catch { await close(); throw new Error('pii-execution-unavailable'); }
