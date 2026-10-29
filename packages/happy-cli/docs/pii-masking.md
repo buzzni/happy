@@ -205,7 +205,7 @@ current CLI's process-wide auth-only proxy also catches HTTP MCP traffic; restor
 Bash child proxy variables alone does not solve that path. SDK 0.3.308 exposes no
 per-HTTP-MCP proxy field. The separate mandatory sandbox also replaces proxy env.
 A local network-tool broker would change tool execution/permission responsibilities;
-that additional design is pending approval in the Desktop plan. Keep protection
+that additional design was explicitly approved on 2026-10-29 in the Desktop plan. Keep protection
 entry points closed; do not weaken auth-only routing to a provider-host denylist.
 
 Validation: official related run passed 31 tests with CLI builds. Final focused
@@ -213,3 +213,42 @@ run after create/load alignment and stale-owner coverage passed 25 gateway/egres
 session tests; the seven protection-store tests also passed. These tests use local
 HTTP and synthetic data, not a live provider or actual Claude execution. Final
 typechecking passed.
+
+
+## Approved PC-local network-tool boundary (2026-10-29)
+
+`toolBroker` reuses the existing launcher grant primitives but does not reuse the
+Linux-only cloud executor. It authenticates MCP sessions, pins the host catalogue,
+authorizes original policy identities on every call, bounds execution and cancels
+on revocation. Unproven termination fences the session and is returned as failure,
+not reported as stopped. An authorizer receives a copy of arguments so mutation
+cannot silently alter what is executed. The host must supply the full machine and
+ordinary session permission decision; that product adapter is still pending.
+
+`mcpTools` wraps host-owned authenticated Clients for HTTP, SSE and stdio. Upstream
+transport, credentials and OAuth stay with their existing owner. Stable provider
+tool names are hashes; policy checks still use the original server/tool identity.
+Catalogue pagination is bounded and rejects duplicates/cursor cycles. A cancelled
+MCP request does not prove a remote side effect stopped, so it cannot be retried
+optimistically. Dynamic configuration/authentication generations require rebuilding
+this boundary in the future daemon integration.
+
+`execution` composes durable state, model gateway, auth-only egress and tool broker.
+Provider env is a separate object; the host process env is untouched and upstream
+proxy configuration is captured before provider overrides. Revocation closes all
+three routes. Candidate provider options expose no built-in tools and only the
+local broker. They are not yet enforced by the production daemon/spawn boundary.
+
+Validation: 41 related tests passed with official CLI builds/typechecking. The
+opt-in real-CLI test uses Claude 2.1.299, SDK 0.3.308, isolated HOME/config,
+synthetic authentication and a local fake model. It verifies request masking,
+restored host-tool arguments, remasked tool results and restored final responses.
+It runs only when HAPPY_PII_CLAUDE_BINARY names a local executable; it does not call
+a real model provider. HTTP/SSE/stdio, denied/unknown tools, pending-approval
+revocation, timeouts, unproven termination and original proxy retention are tested.
+
+Remaining: actual PermissionHandler/ToolPolicyGate integration (including approved
+input changes), Bash/PowerShell state and process-tree/sandbox semantics, web tool
+compatibility, daemon spawn enforcement, managed-settings conflicts, dynamic MCP,
+subagent/compaction/authentication and macOS/Windows acceptance. No protected
+project entry point, deployment or public capability declaration is enabled.

@@ -97,6 +97,8 @@ async function readBody(request: IncomingMessage, limit: number): Promise<unknow
 
 export interface PiiGatewayOptions {
     upstream: string;
+    /** Capture the host route before provider-only proxy overrides. Never mutate process.env. */
+    transportEnvironment?: NodeJS.ProcessEnv;
     masker?: PiiRequestMasker;
     /** Local durable owner; called after conservative exposure commit, before any upstream connection. */
     persistBeforeForward?: () => Promise<void>;
@@ -107,6 +109,7 @@ export interface PiiGatewayOptions {
 
 export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ baseUrl: string; close: () => Promise<void> }> {
     const upstream = new URL(options.upstream);
+    const transportEnvironment = { ...(options.transportEnvironment ?? process.env) };
     requireValue(['http:', 'https:'].includes(upstream.protocol) && !upstream.username && !upstream.password && !upstream.search && !upstream.hash);
     const token = randomBytes(32).toString('hex');
     const masker = options.masker ?? new PiiRequestMasker();
@@ -160,7 +163,7 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
             const target = new URL(upstream.toString());
             target.pathname = target.pathname.replace(/\/$/, '') + '/v1/messages';
             target.search = url.search;
-            transport = await upstreamTransport(target, controller.signal);
+            transport = await upstreamTransport(target, controller.signal, transportEnvironment);
             requireValue(!controller.signal.aborted && performance.now() < deadline);
             requireValue(!stateUnavailable);
             forwarded = true;

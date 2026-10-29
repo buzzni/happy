@@ -270,6 +270,8 @@ describe('session loopback PII gateway', () => {
         vi.stubEnv('http_proxy', `http://127.0.0.1:${(proxy.address() as { port: number }).port}`);
         vi.stubEnv('no_proxy', ''); vi.stubEnv('NO_PROXY', '');
         const gateway = await startPiiGateway({ upstream: 'http://synthetic-upstream.invalid' }); cleanup.push(gateway.close);
+        vi.stubEnv('http_proxy', 'http://127.0.0.1:1');
+        vi.stubEnv('HTTP_PROXY', 'http://127.0.0.1:1');
         const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(body) });
         expect(response.status).toBe(200);
         expect(received).toHaveLength(1);

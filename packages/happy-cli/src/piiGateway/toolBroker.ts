@@ -1,0 +1,144 @@
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js';
+import { authorizeBrokerCall, mintBrokerGrant, type BrokerGrant } from '../launcher/toolBroker';
+
+export interface PiiHostTool {
+    definition: Tool;
+    /** Original policy name, selected by the host, never by model arguments. */
+    policyName: string;
+    /** Host executor owns its original proxy/sandbox. Never inherit provider env here. */
+    start(args: Record<string, unknown>, signal: AbortSignal): {
+        result: Promise<CallToolResult>;
+        /** True means the executor proved the call stopped, not just sent an abort. */
+        stop(): Promise<boolean>;
+    };
+}
+interface Options {
+    tools: PiiHostTool[];
+    /** Must apply both machine policy and the ordinary session permission decision. */
+    authorize(call: { name: string; arguments: Record<string, unknown>; annotations?: Tool['annotations'] }, signal: AbortSignal): Promise<boolean>;
+    ttlMs?: number;
+    timeoutMs?: number;
+    terminationWaitMs?: number;
+}
+const errorResult = (code: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text: code }] });
+function bounded<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) { void work.catch(() => {}); return Promise.reject(new Error('pii-tool-cancelled')); }
+    return new Promise((resolve, reject) => {
+        const abort = () => reject(new Error('pii-tool-cancelled'));
+        signal.addEventListener('abort', abort, { once: true });
+        work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    });
+}
+
+/** Host-process MCP boundary. It shares authentication primitives, not the cloud UID executor. */
+export interface PiiToolBroker {
+    url: string;
+    token: string;
+    signal: AbortSignal;
+    terminationProven(): boolean;
+    revoke(): Promise<boolean>;
+    close(): Promise<boolean>;
+}
+export async function startPiiToolBroker(options: Options): Promise<PiiToolBroker> {
+    const ttl = options.ttlMs ?? 3_600_000, timeout = options.timeoutMs ?? 120_000, stopWait = options.terminationWaitMs ?? 5_000;
+    if (![ttl, timeout, stopWait].every(value => Number.isSafeInteger(value) && value > 0)) throw new Error('pii-tool-config');
+    const tools = new Map(options.tools.map(tool => [tool.definition.name, { ...tool, definition: structuredClone(tool.definition) }]));
+    if (tools.size !== options.tools.length || [...tools].some(([name, tool]) => !/^[A-Za-z0-9_-]{1,64}$/.test(name) || !tool.policyName)) throw new Error('pii-tool-config');
+    let grant: BrokerGrant | null = mintBrokerGrant({ scope: tools.keys(), expiresMonotonic: performance.now() + ttl });
+    const token = grant.token;
+    const controllers = new Set<AbortController>();
+    const pending = new Set<Promise<unknown>>();
+    const transports = new Map<string, StreamableHTTPServerTransport>();
+    const servers = new Set<Server>();
+    let proven = true, opening = 0;
+    const revoked = new AbortController();
+    const fence = () => { grant = null; revoked.abort(); for (const controller of controllers) controller.abort(); };
+    const lifetime = setTimeout(fence, Math.min(ttl, 2_147_483_647));
+    lifetime.unref();
+    const execute = async (name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> => {
+        const tool = tools.get(name), admitted = grant;
+        if (!tool || !admitted || performance.now() >= admitted.expiresMonotonic) return errorResult('pii-tool-denied');
+        const controller = new AbortController(); controllers.add(controller);
+        const cancel = () => controller.abort(); signal.addEventListener('abort', cancel, { once: true });
+        if (signal.aborted) controller.abort();
+        const timer = setTimeout(cancel, Math.min(timeout, admitted.expiresMonotonic - performance.now()));
+        let execution: ReturnType<PiiHostTool['start']> | undefined;
+        try {
+            const original = structuredClone(args);
+            const approved = await bounded(Promise.resolve().then(() => options.authorize({ name: tool.policyName,
+                arguments: structuredClone(original), annotations: structuredClone(tool.definition.annotations) }, controller.signal)), controller.signal);
+            if (approved !== true || controller.signal.aborted || grant !== admitted || performance.now() >= admitted.expiresMonotonic) return errorResult('pii-tool-denied');
+            execution = tool.start(original, controller.signal);
+            return await bounded(execution.result, controller.signal);
+        } catch {
+            if (execution) {
+                let stopTimer: ReturnType<typeof setTimeout> | undefined;
+                const stopped = await Promise.race([Promise.resolve().then(() => execution!.stop()).catch(() => false),
+                    new Promise<boolean>(resolve => { stopTimer = setTimeout(() => resolve(false), stopWait); })]);
+                clearTimeout(stopTimer);
+                if (!stopped) { proven = false; fence(); }
+            }
+            return errorResult(controller.signal.aborted ? 'pii-tool-cancelled' : 'pii-tool-failed');
+        } finally { clearTimeout(timer); signal.removeEventListener('abort', cancel); controllers.delete(controller); }
+    };
+    const server = createServer(async (req, res) => {
+        const authorized = authorizeBrokerCall({ header: req.headers.authorization, toolName: null,
+            deps: { grant: () => grant, monotonicNow: () => performance.now() } });
+        if (!authorized.ok || req.url !== '/mcp' || req.headers.host !== `127.0.0.1:${port}`) { res.writeHead(403).end(); return; }
+        try {
+            const id = req.headers['mcp-session-id'];
+            let transport = typeof id === 'string' ? transports.get(id) : undefined;
+            if (id && !transport) { res.writeHead(404).end(); return; }
+            let body: unknown;
+            if (req.method === 'POST') {
+                const chunks: Buffer[] = []; let bytes = 0;
+                for await (const chunk of req) {
+                    bytes += chunk.length;
+                    if (bytes > 1024 * 1024) { res.writeHead(413).end(); return; }
+                    chunks.push(chunk);
+                }
+                body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+            }
+            if (!transport) {
+                if (req.method !== 'POST' || !body || typeof body !== 'object' || (body as { method?: unknown }).method !== 'initialize') { res.writeHead(400).end(); return; }
+                if (servers.size + opening >= 32) { res.writeHead(429).end(); return; }
+                opening++;
+                try {
+                    const mcp = new Server({ name: 'saycode-protected-tools', version: '1' }, { capabilities: { tools: {} } });
+                    servers.add(mcp);
+                    transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID,
+                        onsessioninitialized: sessionId => { transports.set(sessionId, transport!); } });
+                    const owned = transport;
+                    mcp.onclose = () => { servers.delete(mcp); if (owned.sessionId) transports.delete(owned.sessionId); };
+                    mcp.setRequestHandler(ListToolsRequestSchema, async () => {
+                        if (!grant) throw new Error('pii-tool-denied');
+                        return { tools: [...tools.values()].map(tool => structuredClone(tool.definition)) };
+                    });
+                    mcp.setRequestHandler(CallToolRequestSchema, (request, extra) => {
+                        const work = execute(request.params.name, request.params.arguments ?? {}, extra.signal);
+                        pending.add(work); void work.finally(() => pending.delete(work)); return work;
+                    });
+                    await mcp.connect(owned);
+                } finally { opening--; }
+            }
+            await transport.handleRequest(req, res, body);
+        } catch { if (!res.headersSent) res.writeHead(400).end(); else res.destroy(); }
+    });
+    let port = 0;
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); }); });
+    port = (server.address() as { port: number }).port;
+    return { url: `http://127.0.0.1:${port}/mcp`, token, signal: revoked.signal, terminationProven: () => proven,
+        revoke: async () => { fence(); await Promise.allSettled([...pending]); return proven; },
+        close: async () => {
+            clearTimeout(lifetime); fence();
+            await Promise.allSettled([...pending]);
+            await Promise.allSettled([...servers].map(mcp => mcp.close()));
+            await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+            return proven;
+        } };
+}
