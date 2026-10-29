@@ -47,6 +47,13 @@ it('keeps both RPC ingresses and the real daemon launch boundary connected to th
     const { readFile } = await import('node:fs/promises');
     const daemon = await readFile(new URL('./run.ts', import.meta.url), 'utf8');
     expect(daemon).toContain('piiLaunchFence.run(options, () => spawnSessionUnchecked(options, trustedMcpContext))');
+    const resume = daemon.slice(daemon.indexOf('const spawnResumedSession = async ('), daemon.indexOf('// Concurrent resume RPCs'));
+    expect(resume).toContain('piiLaunchFence.run(');
+    expect(resume).toContain('spawnResumedSessionUnchecked(happySessionId, options)');
+    const joining = daemon.slice(daemon.indexOf('const resumeSession = ('), daemon.indexOf('const queueCheckpointRestart'));
+    expect(joining).toMatch(/options\?\.piiProtection !== undefined\s*\? spawnResumedSession/);
+    const recovery = daemon.slice(daemon.indexOf('const spawnRecoveredSession = async ('));
+    expect(recovery.indexOf('piiLaunchFence.run(')).toBeLessThan(recovery.indexOf('resolveReconnectableSession(previousSessionId)'));
     const machine = await readFile(new URL('../api/apiMachine.ts', import.meta.url), 'utf8');
     const spawn = machine.slice(machine.indexOf("registerHandler('spawn-happy-session'"));
     expect(spawn.slice(0, spawn.indexOf('const result = await spawnSession({'))).toContain('piiProtection,');
@@ -90,4 +97,24 @@ it('admits ordinary launches concurrently while records retain their writer barr
     const first = fence.run({ directory }, start); const second = fence.run({ directory }, start);
     try { await vi.waitFor(() => expect(started).toBe(2)); }
     finally { release(); await Promise.all([first, second]); }
+});
+it('refuses cached session-only resumes without requiring a caller-supplied directory', async () => {
+    const { fence, directory } = await setup(); const start = vi.fn();
+    await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: ['protected-session'] });
+    await expect(fence.run({ sessionId: 'protected-session' }, start)).rejects.toThrow('pii-protection-not-ready');
+    await expect(fence.run({ sessionId: 'unknown-session' }, start)).rejects.toThrow('pii-protection-sync-required');
+    expect(start).not.toHaveBeenCalled();
+});
+it('preserves protection through both resume and recovery machine RPCs', async () => {
+    const resume = vi.fn(async () => ({ type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'fixture' }));
+    const recover = vi.fn(async () => ({ type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'fixture' }));
+    const client = new ApiMachineClient('synthetic-token', { id: 'machine-1', encryptionKey: new Uint8Array(32), encryptionVariant: 'legacy' } as any);
+    client.setRPCHandlers({ spawnSession: vi.fn(), resumeSession: resume, recoverSession: recover,
+        stopSession: vi.fn(), requestShutdown: vi.fn(), portRegistry: { allocate() {}, get() {}, release() {}, list: () => [], sweep() {} } } as any);
+    const claim = { version: 1, projectId: 'synthetic' };
+    const handlers = (client as any).rpcHandlerManager.handlers;
+    await handlers.get('machine-1:resume-happy-session')({ sessionId: 's', piiProtection: claim });
+    await handlers.get('machine-1:recover-happy-session')({ sessionId: 's', initialPrompt: 'synthetic', piiProtection: claim });
+    expect(resume).toHaveBeenCalledWith('s', expect.objectContaining({ piiProtection: claim }));
+    expect(recover).toHaveBeenCalledWith('s', expect.objectContaining({ piiProtection: claim }));
 });

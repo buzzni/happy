@@ -15,7 +15,7 @@ async function runSource(): Promise<string> {
 describe('request environment wiring', () => {
   it('uses the fresh server head and processed baseline to admit an unused Codex restart', async () => {
     const source = await runSource()
-    const resume = source.slice(source.indexOf('const spawnResumedSession = async'))
+    const resume = source.slice(source.indexOf('const spawnResumedSessionUnchecked = async'))
     const launch = resume.slice(resume.indexOf('const launch = buildResumeLaunch('), resume.indexOf('// The managed worktree'))
     expect(launch).toContain('emptyCodexSession: { serverSeq: serverSnapshot.seq, processedSeq: baselineSeq },')
   })

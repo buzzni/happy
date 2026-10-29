@@ -571,6 +571,7 @@ type MachineRpcHandlers = {
     daemonSessionState?: (request: unknown) => Promise<DaemonSessionStateResponse>;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     resumeSession?: (sessionId: string, options?: {
+        piiProtection?: unknown;
         model?: string;
         permissionMode?: string;
         environmentVariables?: Record<string, string>;
@@ -878,6 +879,7 @@ export class ApiMachineClient {
     // the browser; a CDP port cannot recreate or replace the pipe later.
     private browserCdpPipes = new Map<number, BrowserCdpPipe>();
     private resumeSessionHandler: ((sessionId: string, options?: {
+        piiProtection?: unknown;
         model?: string;
         permissionMode?: string;
         environmentVariables?: Record<string, string>;
@@ -3417,6 +3419,7 @@ export class ApiMachineClient {
                 this.rpcHandlerManager.registerHandler(method, async (params: any) => {
                     const {
                         sessionId,
+                        piiProtection,
                         model,
                         permissionMode,
                         environmentVariables,
@@ -3460,6 +3463,7 @@ export class ApiMachineClient {
                     }
 
                     const result = await handler(sessionId, {
+                        piiProtection,
                         model,
                         permissionMode,
                         environmentVariables,
@@ -3495,6 +3499,7 @@ export class ApiMachineClient {
                 this.rpcHandlerManager.registerHandler(method, async (params: any) => {
                     const {
                         sessionId,
+                        piiProtection,
                         initialPrompt,
                         initialPromptLocalId,
                         appendSystemPrompt,
@@ -3574,6 +3579,7 @@ export class ApiMachineClient {
                         throw new Error('Recover session handler not available');
                     }
                     return handler(sessionId, {
+                        piiProtection,
                         initialPrompt,
                         initialPromptLocalId,
                         appendSystemPrompt,

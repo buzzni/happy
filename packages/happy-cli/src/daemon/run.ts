@@ -2803,6 +2803,7 @@ export async function startDaemon(): Promise<void> {
     };
 
     type ResumeSessionOptions = {
+      piiProtection?: unknown;
       model?: string;
       /** Saycode specs/claude-org-personal-coexistence I: resume only on the recorded organization binding. */
       aiAuthRequirement?: ResumeAuthRequirement;
@@ -2848,7 +2849,7 @@ export async function startDaemon(): Promise<void> {
 
     /** Sessions being resumed: an account switch at resume finds their record here, as it finds a live child's. */
     const resumingSetupTokenSessions = new Map<string, TrackedSession>();
-    const spawnResumedSession = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> => {
+    const spawnResumedSessionUnchecked = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> => {
       if (writeScopeRuntime?.isApplying(happySessionId) && !options?.writeScopeEnvironment) return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'Session folder permissions are being replaced' };
 
       if (!launchReadiness.isReady()) return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'Daemon is initializing; retry the resume shortly' };
@@ -3236,6 +3237,15 @@ export async function startDaemon(): Promise<void> {
       }
     };
 
+    const spawnResumedSession = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> => {
+      try {
+        return await piiLaunchFence.run({ sessionId: happySessionId, piiProtection: options?.piiProtection,
+          directory: findTrackedSessionById(happySessionId)?.directory }, () => spawnResumedSessionUnchecked(happySessionId, options));
+      } catch {
+        return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'pii-protection-unavailable' };
+      }
+    };
+
     // Concurrent resume RPCs for the same session share one spawn (2026-08-05:
     // two RPCs 6.7s apart double-spawned a session; both children were later
     // empty-reaped together).
@@ -3267,7 +3277,9 @@ export async function startDaemon(): Promise<void> {
     };
 
     const resumeSession = (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> =>
-      shareResumeInFlight(resumeInFlight, happySessionId, options?.aiAuthRequirement, () => spawnResumedSession(happySessionId, options));
+      options?.piiProtection !== undefined
+        ? spawnResumedSession(happySessionId, options)
+        : shareResumeInFlight(resumeInFlight, happySessionId, options?.aiAuthRequirement, () => spawnResumedSession(happySessionId, options));
 
     const queueCheckpointRestart = createCheckpointRestartQueue();
     const restartCheckpointSession = (authority: CheckpointRpcSessionAuthority, preserveProtection = false): Promise<void> =>
@@ -3343,6 +3355,8 @@ export async function startDaemon(): Promise<void> {
       previousSessionId: string,
       options: RecoverSessionOptions,
     ): Promise<RecoverSessionResult> => {
+      try { await piiLaunchFence.run({ sessionId: previousSessionId, piiProtection: options.piiProtection }, async () => {}); }
+      catch { return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'pii-protection-unavailable' }; }
       let serverSession: ReconnectableHappySession;
       try {
         serverSession = await resolveReconnectableSession(previousSessionId);
@@ -3405,6 +3419,7 @@ export async function startDaemon(): Promise<void> {
         });
 
         const result = await spawnResumedSession(serverSession.id, {
+          piiProtection: options.piiProtection,
           model: options.model,
           permissionMode: options.permissionMode,
           // The new-session branch below passes it too; dropping it here started the child without it.
@@ -3432,6 +3447,7 @@ export async function startDaemon(): Promise<void> {
       }
 
       const spawned = await spawnSession({
+        piiProtection: options.piiProtection,
         directory: decision.directory,
         agent: decision.agent,
         environmentVariables: {

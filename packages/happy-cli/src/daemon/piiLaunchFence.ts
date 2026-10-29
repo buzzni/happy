@@ -6,7 +6,7 @@ const id = z.string().min(1).max(256);
 const recordSchema = z.object({ projectId: id, changeId: id, directory: z.string().min(1).max(8192), sessionIds: z.array(id).max(4096) }).strict();
 const stateSchema = z.object({ version: z.literal(1), records: z.array(recordSchema).min(1).max(4096) }).strict();
 type Record = z.infer<typeof recordSchema>;
-interface Launch { directory: string; sessionId?: string; parentSessionId?: string; piiProtection?: unknown }
+interface Launch { directory?: string; sessionId?: string; parentSessionId?: string; piiProtection?: unknown }
 async function canonical(path: string): Promise<string> {
     if (!isAbsolute(path)) throw new Error('pii-protection-unavailable');
     let parent = path; const suffix: string[] = [];
@@ -65,13 +65,15 @@ export class PiiLaunchFence {
             if (input.piiProtection !== undefined) throw new Error('pii-protection-not-ready');
             const state = await this.read();
             if (!state) return launch(); // Rollout is closed and this daemon has never recorded protection.
+            if (state.records.some(record => record.sessionIds.includes(input.sessionId ?? '') || record.sessionIds.includes(input.parentSessionId ?? ''))) throw new Error('pii-protection-not-ready');
+            if (input.directory === undefined) throw new Error('pii-protection-sync-required');
             let directory: string;
             try { directory = await canonical(input.directory); } catch { throw new Error('pii-protection-unavailable'); }
             const protectedPath = state.records.some(record => {
                 const suffix = relative(record.directory, directory);
                 return suffix === '' || (!isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith('../') && !suffix.startsWith('..\\'));
             });
-            if (protectedPath || state.records.some(record => record.sessionIds.includes(input.sessionId ?? '') || record.sessionIds.includes(input.parentSessionId ?? ''))) {
+            if (protectedPath) {
                 throw new Error('pii-protection-not-ready');
             }
             throw new Error('pii-protection-sync-required');

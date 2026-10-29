@@ -489,6 +489,7 @@ export type ResumeSessionResult =
     };
 
 export type RecoverSessionOptions = {
+    piiProtection?: unknown;
     initialPrompt: string;
     initialPromptLocalId?: string;
     appendSystemPrompt?: string;
