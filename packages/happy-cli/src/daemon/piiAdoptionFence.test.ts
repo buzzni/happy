@@ -18,7 +18,7 @@ it('persists adopted protection across restarts and rejects stale installation s
     const input = { installationId: 'desktop-a', revision: '1', folders: [{ projectId: 'p', directory: join(root, 'adopted') }] };
     await fence.recordAdoptions(input);
     const restarted = new PiiLaunchFence(fenceRoot);
-    await expect(restarted.recordAdoptions(input)).resolves.toBeUndefined();
+    await expect(restarted.recordAdoptions(input)).resolves.toMatchObject({ installationId: 'desktop-a', revision: '1', protectedProjectIds: ['p'] });
     await expect(restarted.recordAdoptions({ ...input, folders: [] })).rejects.toThrow('pii-adoption-stale');
     await restarted.recordAdoptions({ installationId: 'desktop-b', revision: '1', folders: [] });
     const launch = vi.fn();
@@ -29,7 +29,7 @@ it('does not erase protected adopted evidence when a later snapshot omits it', a
     const { root, directory, fence } = await setup();
     await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
     await fence.recordAdoptions({ installationId: 'a', revision: '1', folders: [{ projectId: 'p', directory: join(root, 'adopted') }] });
-    await fence.recordAdoptions({ installationId: 'a', revision: '2', folders: [] });
+    expect((await fence.recordAdoptions({ installationId: 'a', revision: '2', folders: [] })).protectedProjectIds).toEqual(['p']);
     await expect(fence.recordAdoptions({ installationId: 'a', revision: '1', folders: [] })).rejects.toThrow('pii-adoption-stale');
     await expect(fence.run({ directory: join(root, 'adopted') }, vi.fn())).rejects.toThrow('pii-protection-not-ready');
 });
@@ -54,7 +54,7 @@ it('retains an adoption learned before its authoritative protection flag arrives
     const adopted = join(root, 'early-adoption');
     await fence.recordAdoptions({ installationId: 'a', revision: '1', folders: [{ projectId: 'p', directory: adopted }] });
     await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
-    await fence.recordAdoptions({ installationId: 'a', revision: '2', folders: [] });
+    expect((await fence.recordAdoptions({ installationId: 'a', revision: '2', folders: [] })).protectedProjectIds).toEqual(['p']);
     await expect(new PiiLaunchFence(fenceRoot).run({ directory: adopted }, vi.fn())).rejects.toThrow('pii-protection-not-ready');
 });
 

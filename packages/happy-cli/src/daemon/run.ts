@@ -1,5 +1,5 @@
 import { signPiiReceipt, type PiiReceiptSigner } from './piiReceiptProof';
-import { synchronizePiiProtection } from './piiProtectionSync';
+import { synchronizePiiProtection, recordAndAcknowledgePiiAdoptions } from './piiProtectionSync';
 import { PiiLaunchFence } from './piiLaunchFence';
 import { createOwnedSpawnRuntime, createOwnedStartGuard } from './ownedSpawnRuntime';
 import { drainWorktreeOperations } from './worktreeOps';
@@ -5361,10 +5361,8 @@ export async function startDaemon(): Promise<void> {
     apiMachine.setRPCHandlers({
       recordPiiAdoptions: async request => {
         if (!piiStudioConfigUrl || !piiReceiptSigner) throw new Error('pii-protection-sync-required');
-        await synchronizePiiProtection({ configUrl: piiStudioConfigUrl, token: credentials.token,
-          machineId, fence: piiLaunchFence, signReceipt: piiReceiptSigner });
-        await piiLaunchFence.recordAdoptions(request);
-        return { recorded: true, finalized: false };
+        return recordAndAcknowledgePiiAdoptions({ configUrl: piiStudioConfigUrl, token: credentials.token,
+          machineId, fence: piiLaunchFence, signReceipt: piiReceiptSigner }, request);
       },
       ownedSpawn,
       daemonSessionState: createDaemonSessionStateHandler(getCurrentChildren),

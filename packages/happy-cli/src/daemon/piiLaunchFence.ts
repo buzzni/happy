@@ -10,7 +10,7 @@ const adoptionSchema = z.object({
     folders: z.array(z.object({ projectId: id, directory: z.string().min(1).max(8192) }).strict()).max(4096),
 }).strict();
 const stateSchema = z.object({ version: z.literal(1), records: z.array(recordSchema).max(4096),
-    installations: z.array(adoptionSchema).max(256).optional(),
+    installations: z.array(adoptionSchema.extend({ protectedProjectIds: z.array(id).max(4096).optional() })).max(256).optional(),
 }).strict();
 type Record = z.infer<typeof recordSchema>;
 interface Launch { projectId?: string; directory?: string; sessionId?: string; parentSessionId?: string; piiProtection?: unknown }
@@ -59,8 +59,8 @@ export class PiiLaunchFence {
     private readonly presence: PiiPrivateFiles;
     private tail: Promise<unknown> = Promise.resolve();
     private admissions = new Set<Promise<void>>();
-    private synchronize?: () => Promise<void>;
-    setSynchronizer(synchronize: () => Promise<void>): void { this.synchronize = synchronize; }
+    private synchronize?: () => Promise<unknown>;
+    setSynchronizer(synchronize: () => Promise<unknown>): void { this.synchronize = synchronize; }
     constructor(root: string) { this.files = new PiiPrivateFiles(root); this.presence = new PiiPrivateFiles(root + "-presence"); }
     private serial<T>(work: (readers: Promise<void>[]) => Promise<T>): Promise<T> {
         const readers = [...this.admissions];
@@ -103,6 +103,13 @@ export class PiiLaunchFence {
                         records.push({ ...folder, changeId: authority.changeId, sessionIds: [] }); changed = true;
                     }
                 }
+                for (const installation of previous?.installations ?? []) {
+                    const known = [...new Set([...(installation.protectedProjectIds ?? []),
+                        ...installation.folders.filter(folder => records.some(record => record.projectId === folder.projectId)).map(folder => folder.projectId)])].sort();
+                    if (known.length && JSON.stringify(known) !== JSON.stringify(installation.protectedProjectIds)) {
+                        installation.protectedProjectIds = known; changed = true;
+                    }
+                }
                 if (!changed && !records.length) return checked;
                 // Unchanged snapshots do not serialize ordinary launches. New evidence still
                 // waits for previously admitted launches; later admissions wait on this writer.
@@ -123,7 +130,7 @@ export class PiiLaunchFence {
      * Protection comes from daemon evidence, never a Desktop-supplied boolean. Omission cannot
      * remove protected evidence: retirement requires a separate server-bound tombstone protocol.
      */
-    recordAdoptions(input: unknown): Promise<void> {
+    recordAdoptions(input: unknown): Promise<{ installationId: string; revision: string; protectedProjectIds: string[] }> {
         return this.serial(async readers => {
             try {
                 const checked = adoptionSchema.parse(structuredClone(input));
@@ -133,8 +140,9 @@ export class PiiLaunchFence {
                 const previous = await this.read();
                 const installations = previous?.installations ?? [];
                 const old = installations.find(item => item.installationId === checked.installationId);
+                const sameInventory = old?.revision === checked.revision && JSON.stringify(old.folders) === JSON.stringify(checked.folders);
                 if (old && (BigInt(checked.revision) < BigInt(old.revision)
-                    || (checked.revision === old.revision && JSON.stringify(checked) !== JSON.stringify(old)))) throw new Error('pii-adoption-stale');
+                    || (checked.revision === old.revision && !sameInventory))) throw new Error('pii-adoption-stale');
                 const records = previous?.records ?? [];
                 const protectedProjects = new Set(records.map(record => record.projectId));
                 const others = [...records, ...installations.filter(item => item.installationId !== checked.installationId).flatMap(item => item.folders)];
@@ -144,7 +152,10 @@ export class PiiLaunchFence {
                         && (protectedProjects.has(other.projectId) || protectedProjects.has(candidate.projectId))
                         && overlaps(other.directory, candidate.directory))) throw new Error('pii-adoption-overlap');
                 }
-                if (old && JSON.stringify(old) === JSON.stringify(checked)) return;
+                const evidence = { installationId: checked.installationId, revision: checked.revision,
+                    protectedProjectIds: [...new Set([...(old?.protectedProjectIds ?? []),
+                        ...[...(old?.folders ?? []), ...checked.folders].filter(folder => protectedProjects.has(folder.projectId)).map(folder => folder.projectId)])].sort() };
+                if (sameInventory && JSON.stringify(old?.protectedProjectIds) === JSON.stringify(evidence.protectedProjectIds)) return evidence;
                 // Keep positive adopted evidence even if this or another installation omits it later.
                 for (const folder of checked.folders) {
                     const authority = records.find(record => record.projectId === folder.projectId);
@@ -153,12 +164,13 @@ export class PiiLaunchFence {
                     }
                 }
                 const state = stateSchema.parse({ version: 1, records,
-                    installations: [...installations.filter(item => item.installationId !== checked.installationId), checked] });
+                    installations: [...installations.filter(item => item.installationId !== checked.installationId), { ...checked, protectedProjectIds: evidence.protectedProjectIds }] });
                 const bytes = Buffer.from(JSON.stringify(state));
                 if (bytes.length > 2 * 1024 * 1024) throw new Error();
                 await Promise.allSettled(readers);
                 await this.presence.ensure(); await this.presence.write('recorded', Buffer.from('1'));
                 await this.files.ensure(); await this.files.write('launch-fence.json', bytes);
+                return evidence;
             } catch (error) {
                 if (error instanceof Error && ['pii-adoption-stale', 'pii-adoption-overlap'].includes(error.message)) throw error;
                 throw new Error('pii-protection-unavailable');

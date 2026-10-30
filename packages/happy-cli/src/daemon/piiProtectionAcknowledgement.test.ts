@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PiiLaunchFence } from './piiLaunchFence';
-import { synchronizePiiProtection } from './piiProtectionSync';
+import { synchronizePiiProtection, recordAndAcknowledgePiiAdoptions } from './piiProtectionSync';
 const key = nacl.sign.keyPair.fromSeed(new Uint8Array(32).fill(7));
 const signReceipt = (receipt: Parameters<typeof signPiiReceipt>[0], audience: string) => signPiiReceipt(receipt, audience, key.secretKey, 1793370000000);
 const roots: string[] = [];
@@ -70,4 +70,28 @@ it('never posts an unsigned ACK when the device key is unavailable', async () =>
     await expect(synchronizePiiProtection({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, fetcher })).rejects.toThrow('pii-protection-sync-required');
     expect(fetcher).toHaveBeenCalledTimes(1);
     await expect(new PiiLaunchFence(s.state).run({ directory: s.real }, async () => 'bad')).rejects.toThrow('pii-protection-not-ready');
+});
+
+it('ACKs installation metadata only after local persistence and retries a lost response', async () => {
+    const s = await setup(); const adopted = join(s.root, 'private-adopted');
+    let loseResponse = true; const adoptionBodies: any[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, options?: RequestInit) => {
+        if (String(input).includes('/snapshot')) return new Response(JSON.stringify({ version: 2, projects: [s.project] }));
+        const body = JSON.parse(options!.body as string);
+        if (!body.adoption) return new Response('{"recorded":true,"executionReady":false}');
+        const disk = JSON.parse(await readFile(join(s.state, 'launch-fence.json'), 'utf8'));
+        expect(disk.installations[0].folders).toEqual([{ projectId: 'p', directory: adopted }]);
+        expect(options!.body as string).not.toContain(adopted);
+        adoptionBodies.push(body);
+        if (loseResponse) { loseResponse = false; throw new Error('lost'); }
+        return new Response('{"recorded":true,"executionReady":false,"adoptionRecorded":true}');
+    });
+    const options = { configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher };
+    const inventory = { installationId: 'desktop-a', revision: '9', folders: [{ projectId: 'p', directory: adopted }] };
+    await expect(recordAndAcknowledgePiiAdoptions(options, inventory)).rejects.toThrow('pii-protection-sync-required');
+    expect(await recordAndAcknowledgePiiAdoptions({ ...options, fence: new PiiLaunchFence(s.state) }, inventory))
+        .toEqual({ recorded: true, adoptionRecorded: true, finalized: false });
+    expect(adoptionBodies).toHaveLength(2);
+    expect(adoptionBodies[0]).toEqual(adoptionBodies[1]);
+    expect(adoptionBodies[0].adoption).toEqual({ installationId: 'desktop-a', revision: '9' });
 });

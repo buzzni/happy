@@ -1,4 +1,4 @@
-import type { PiiReceiptSigner } from './piiReceiptProof';
+import type { PiiReceiptSigner, PiiFolderReceipt } from './piiReceiptProof';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { PiiLaunchFence } from './piiLaunchFence';
@@ -25,10 +25,12 @@ async function readBounded(response: Response, limit: number): Promise<unknown> 
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 /** Called before admission, never from an already-held fence callback. No redirects or deletion by absence. */
-export async function synchronizePiiProtection(input: {
+type SynchronizationInput = {
     configUrl: string; token: string; machineId: string; fence: PiiLaunchFence; signReceipt?: PiiReceiptSigner; fetcher?: typeof fetch;
-}): Promise<void> {
+};
+export async function synchronizePiiProtection(input: SynchronizationInput): Promise<PiiFolderReceipt[]> {
     try {
+        const receipts: PiiFolderReceipt[] = [];
         const origin = new URL(input.configUrl);
         if (origin.username || origin.password || (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)))) throw new Error();
         const url = new URL('/api/pii-protection/daemon/snapshot', origin);
@@ -59,7 +61,33 @@ export async function synchronizePiiProtection(input: {
                     body: JSON.stringify({ ...receipt, proof }),
                 });
                 z.object({ recorded: z.literal(true), executionReady: z.literal(false) }).strict().parse(await readBounded(response, 1024));
+                receipts.push(receipt);
             }
         }
+        return receipts;
+    } catch { throw new Error('pii-protection-sync-required'); }
+}
+
+/** Acknowledges only daemon-derived protected IDs after the installation inventory is durable.
+ * No adoption path is sent to Studio. Registration is not folder finalization or execution permission.
+ */
+export async function recordAndAcknowledgePiiAdoptions(input: SynchronizationInput, request: unknown) {
+    try {
+        if (!input.signReceipt) throw new Error();
+        const receipts = await synchronizePiiProtection(input);
+        const evidence = await input.fence.recordAdoptions(request);
+        const origin = new URL(input.configUrl);
+        for (const projectId of evidence.protectedProjectIds) {
+            const folder = receipts.find(item => item.projectId === projectId);
+            if (!folder) throw new Error();
+            const receipt = { ...folder, adoption: { installationId: evidence.installationId, revision: evidence.revision } };
+            const proof = input.signReceipt(receipt, origin.origin);
+            const response = await (input.fetcher ?? fetch)(new URL('/api/pii-protection/daemon/ack', origin).toString(), {
+                method: 'POST', headers: { Authorization: `Bearer ${input.token}`, 'Content-Type': 'application/json' },
+                redirect: 'error', signal: AbortSignal.timeout(10000), body: JSON.stringify({ ...receipt, proof }),
+            });
+            z.object({ recorded: z.literal(true), executionReady: z.literal(false), adoptionRecorded: z.literal(true) }).strict().parse(await readBounded(response, 1024));
+        }
+        return { recorded: true as const, adoptionRecorded: true as const, finalized: false as const };
     } catch { throw new Error('pii-protection-sync-required'); }
 }
