@@ -95,3 +95,21 @@ it('ACKs installation metadata only after local persistence and retries a lost r
     expect(adoptionBodies[0]).toEqual(adoptionBodies[1]);
     expect(adoptionBodies[0].adoption).toEqual({ installationId: 'desktop-a', revision: '9' });
 });
+
+it('negotiates protocol 2 when an older server interprets the new version as legacy', async () => {
+    const s = await setup();
+    const requested: string[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/snapshot')) {
+            requested.push(url.searchParams.get('protocol')!);
+            return new Response(JSON.stringify(url.searchParams.get('protocol') === '3'
+                ? { version: 1, projects: [{ projectId: 'p', directory: s.directory }] }
+                : { version: 2, projects: [s.project] }));
+        }
+        return new Response('{"recorded":true,"executionReady":false}');
+    });
+    await synchronizePiiProtection({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher });
+    expect(requested).toEqual(['3', '2']);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+});

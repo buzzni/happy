@@ -9,7 +9,8 @@ const adoptionSchema = z.object({
     revision: z.string().regex(/^[1-9][0-9]{0,18}$/).refine(value => BigInt(value) <= 9223372036854775807n),
     folders: z.array(z.object({ projectId: id, directory: z.string().min(1).max(8192) }).strict()).max(4096),
 }).strict();
-const stateSchema = z.object({ version: z.literal(1), records: z.array(recordSchema).max(4096),
+const foldersSchema = z.array(z.object({ projectId: id, directory: z.string().min(1).max(8192) }).strict()).max(4096);
+const stateSchema = z.object({ folders: foldersSchema.optional(), version: z.union([z.literal(1), z.literal(2)]), records: z.array(recordSchema).max(4096),
     installations: z.array(adoptionSchema.extend({ protectedProjectIds: z.array(id).max(4096).optional() })).max(256).optional(),
 }).strict();
 type Record = z.infer<typeof recordSchema>;
@@ -78,20 +79,27 @@ export class PiiLaunchFence {
         try {
             await this.files.ensure();
             const state = stateSchema.parse(JSON.parse((await this.files.read('launch-fence.json', 2 * 1024 * 1024)).toString()));
-            if ([...state.records, ...(state.installations ?? []).flatMap(item => item.folders)].some(record => !isAbsolute(record.directory))) throw new Error();
+            if ([...state.records, ...(state.folders ?? []), ...(state.installations ?? []).flatMap(item => item.folders)].some(record => !isAbsolute(record.directory))) throw new Error();
             if (new Set(state.installations?.map(item => item.installationId)).size !== (state.installations?.length ?? 0)) throw new Error();
             return state;
         } catch { throw new Error('pii-protection-unavailable'); }
     }
     async record(input: Record): Promise<void> { await this.recordBatch([input]); }
-    recordBatch(inputs: Record[]): Promise<Record[]> {
+    recordBatch(inputs: Record[], folders: Array<{ projectId: string; directory: string }> = []): Promise<Record[]> {
         return this.serial(async readers => {
             try {
                 const checked = z.array(recordSchema).max(4096).parse(structuredClone(inputs));
                 for (const record of checked) record.directory = await canonical(record.directory);
+                const roots = foldersSchema.parse(structuredClone(folders));
                 const previous = await this.read();
+                // Ordinary-only snapshots are not protection evidence and must not make
+                // unrelated inaccessible or removed workspaces a launch prerequisite.
+                if (!checked.length && !previous?.records.length) return checked;
+                for (const folder of roots) folder.directory = await canonical(folder.directory);
+                const allFolders = [...(previous?.folders ?? [])];
+                for (const folder of roots) if (!allFolders.some(old => old.projectId === folder.projectId && old.directory === folder.directory)) allFolders.push(folder);
                 const records = previous?.records ?? [];
-                let changed = false;
+                let changed = allFolders.length !== (previous?.folders?.length ?? 0);
                 for (const record of checked) {
                     if (!records.some(old => JSON.stringify(old) === JSON.stringify(record))) { records.push(record); changed = true; }
                 }
@@ -110,7 +118,7 @@ export class PiiLaunchFence {
                         installation.protectedProjectIds = known; changed = true;
                     }
                 }
-                if (!changed && !records.length) return checked;
+                if (!records.length) return checked;
                 // Unchanged snapshots do not serialize ordinary launches. New evidence still
                 // waits for previously admitted launches; later admissions wait on this writer.
                 if (changed) await Promise.allSettled(readers);
@@ -119,7 +127,7 @@ export class PiiLaunchFence {
                 // Atomic replacement also repairs an interrupted legacy exclusive write.
                 await this.presence.write('recorded', Buffer.from('1'));
                 if (!changed) return checked;
-                const state = stateSchema.parse({ ...previous, version: 1, records });
+                const state = stateSchema.parse({ ...previous, version: 2, records, folders: allFolders });
                 const bytes = Buffer.from(JSON.stringify(state)); if (bytes.length > 2 * 1024 * 1024) throw new Error();
                 await this.files.ensure(); await this.files.write('launch-fence.json', bytes);
                 return checked;
@@ -145,7 +153,8 @@ export class PiiLaunchFence {
                     || (checked.revision === old.revision && !sameInventory))) throw new Error('pii-adoption-stale');
                 const records = previous?.records ?? [];
                 const protectedProjects = new Set(records.map(record => record.projectId));
-                const others = [...records, ...installations.filter(item => item.installationId !== checked.installationId).flatMap(item => item.folders)];
+                const others = [...records, ...(previous?.folders ?? []), ...installations.filter(item => item.installationId !== checked.installationId).flatMap(item => item.folders)].map(folder => ({ ...folder }));
+                for (const folder of others) folder.directory = await canonical(folder.directory);
                 const all = [...others, ...checked.folders];
                 for (const candidate of checked.folders) {
                     if (all.some(other => other.projectId !== candidate.projectId
@@ -163,7 +172,7 @@ export class PiiLaunchFence {
                         records.push({ ...folder, changeId: authority.changeId, sessionIds: [] });
                     }
                 }
-                const state = stateSchema.parse({ version: 1, records,
+                const state = stateSchema.parse({ ...previous, version: 2, records,
                     installations: [...installations.filter(item => item.installationId !== checked.installationId), { ...checked, protectedProjectIds: evidence.protectedProjectIds }] });
                 const bytes = Buffer.from(JSON.stringify(state));
                 if (bytes.length > 2 * 1024 * 1024) throw new Error();
@@ -174,6 +183,31 @@ export class PiiLaunchFence {
             } catch (error) {
                 if (error instanceof Error && ['pii-adoption-stale', 'pii-adoption-overlap'].includes(error.message)) throw error;
                 throw new Error('pii-protection-unavailable');
+            }
+        });
+    }
+    /** Validate after durable storage, so a conflict can never discard learned protection. */
+    assertNoFolderOverlap(): Promise<void> {
+        return this.serial(async () => {
+            const state = await this.read();
+            if (!state) return;
+            const protectedProjects = new Set(state.records.map(record => record.projectId));
+            const unique = new Map<string, { projectId: string; directory: string }>();
+            for (const folder of [...state.records, ...(state.folders ?? []), ...(state.installations ?? []).flatMap(item => item.folders)]) {
+                unique.set(JSON.stringify([folder.projectId, folder.directory]), folder);
+            }
+            const resolved = new Map<string, string>();
+            const folders: Array<{ projectId: string; directory: string }> = [];
+            for (const folder of unique.values()) {
+                let directory = resolved.get(folder.directory);
+                if (directory === undefined) { directory = await canonical(folder.directory); resolved.set(folder.directory, directory); }
+                folders.push({ projectId: folder.projectId, directory });
+            }
+            // Ordinary/ordinary pairs are irrelevant. Avoid copying a suffix array for
+            // every path, and resolve shared roots only once per validation.
+            for (const candidate of folders.filter(folder => protectedProjects.has(folder.projectId))) {
+                if (folders.some(other => other.projectId !== candidate.projectId
+                    && overlaps(other.directory, candidate.directory))) throw new Error('pii-adoption-overlap');
             }
         });
     }
@@ -195,7 +229,7 @@ export class PiiLaunchFence {
             let directory: string;
             try { directory = await canonical(input.directory); } catch { throw new Error('pii-protection-unavailable'); }
             const protectedProjects = new Set(state.records.map(record => record.projectId));
-            const paths = [...state.records, ...(state.installations ?? []).flatMap(item => item.folders).filter(item => protectedProjects.has(item.projectId))];
+            const paths = [...state.records, ...(state.folders ?? []).filter(item => protectedProjects.has(item.projectId)), ...(state.installations ?? []).flatMap(item => item.folders).filter(item => protectedProjects.has(item.projectId))];
             const protectedPath = paths.some(record => overlaps(record.directory, directory));
             if (protectedPath) {
                 throw new Error('pii-protection-not-ready');

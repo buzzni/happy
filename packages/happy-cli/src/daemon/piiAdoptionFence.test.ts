@@ -1,6 +1,6 @@
 import { ApiMachineClient } from '../api/apiMachine';
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, symlink, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PiiLaunchFence } from './piiLaunchFence';
@@ -70,4 +70,40 @@ it('routes the account machine RPC through durable adoption validation without c
     expect(await handler({ installationId: 'a', revision: '1', folders: [{ projectId: 'p', directory }] })).toEqual({ recorded: true, finalized: false });
     await expect(handler({ installationId: 'a', revision: '1', folders: [] })).rejects.toThrow('pii-adoption-stale');
     await expect(handler({ installationId: 'b', revision: '1', folders: [], piiProtection: false })).rejects.toThrow('pii-protection-unavailable');
+});
+
+it('retains server-known ordinary roots for protected adoption checks across restart', async () => {
+    const { root, directory, fence, fenceRoot } = await setup();
+    const ordinary = join(root, 'ordinary');
+    await fence.recordBatch([{ projectId: 'p', changeId: '1', directory, sessionIds: [] }], [{ projectId: 'ordinary', directory: ordinary }]);
+    await expect(new PiiLaunchFence(fenceRoot).recordAdoptions({ installationId: 'a', revision: '1',
+        folders: [{ projectId: 'p', directory: join(ordinary, 'child') }] })).rejects.toThrow('pii-adoption-overlap');
+    await expect(fence.run({ directory: ordinary }, vi.fn())).rejects.toThrow('pii-protection-sync-required');
+});
+
+
+it('rechecks previously saved ordinary paths after filesystem aliases change', async () => {
+    const { root, directory, fence } = await setup();
+    const ordinary = join(root, 'ordinary'); const adopted = join(root, 'adopted');
+    await mkdir(ordinary); await mkdir(adopted);
+    await fence.recordBatch([{ projectId: 'p', changeId: '1', directory, sessionIds: [] }], [{ projectId: 'ordinary', directory: ordinary }]);
+    await rm(ordinary, { recursive: true });
+    await symlink(adopted, ordinary, process.platform === 'win32' ? 'junction' : 'dir');
+    await expect(fence.recordAdoptions({ installationId: 'a', revision: '1',
+        folders: [{ projectId: 'p', directory: adopted }] })).rejects.toThrow('pii-adoption-overlap');
+});
+
+
+it('reads legacy evidence and explicitly versions the extended durable inventory', async () => {
+    const { directory, fence, fenceRoot } = await setup();
+    await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
+    const path = join(fenceRoot, 'launch-fence.json');
+    const current = JSON.parse(await readFile(path, 'utf8'));
+    expect(current.version).toBe(2);
+    delete current.folders; current.version = 1;
+    await writeFile(path, JSON.stringify(current));
+    const legacy = new PiiLaunchFence(fenceRoot);
+    await expect(legacy.run({ directory }, vi.fn())).rejects.toThrow('pii-protection-not-ready');
+    await legacy.recordAdoptions({ installationId: 'a', revision: '1', folders: [{ projectId: 'p', directory }] });
+    expect(JSON.parse(await readFile(path, 'utf8')).version).toBe(2);
 });

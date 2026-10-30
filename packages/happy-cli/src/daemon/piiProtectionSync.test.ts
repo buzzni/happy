@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PiiLaunchFence } from './piiLaunchFence';
@@ -15,7 +15,7 @@ it('persists server evidence before launch and never removes it from an empty la
     fence.setSynchronizer(refresh);
     const start = vi.fn(async () => 'ordinary');
     await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-not-ready');
-    expect(fetcher).toHaveBeenCalledWith('https://studio.test/api/pii-protection/daemon/snapshot?machineId=pc&protocol=2', expect.objectContaining({ redirect: 'error', headers: { Authorization: 'Bearer synthetic' } }));
+    expect(fetcher).toHaveBeenCalledWith('https://studio.test/api/pii-protection/daemon/snapshot?machineId=pc&protocol=3', expect.objectContaining({ redirect: 'error', headers: { Authorization: 'Bearer synthetic' } }));
     fetcher.mockImplementation(async () => new Response('{"version":1,"projects":[]}'));
     await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-not-ready');
     const restarted = new PiiLaunchFence(join(root, 'state'));
@@ -52,4 +52,45 @@ it('keeps ordinary launches concurrent when synchronization returns unchanged em
     const second = fence.run({ directory: root }, secondStart);
     try { await vi.waitFor(() => expect(secondStart).toHaveBeenCalledOnce(), { timeout: 300 }); }
     finally { release(); await Promise.all([first, second]); }
+});
+
+it('persists all authoritative roots and refuses overlapping protection before any ACK', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pii-sync-all-')); roots.push(root);
+    const directory = join(root, 'work'); await mkdir(directory);
+    const fenceRoot = join(root, 'state');
+    const fence = new PiiLaunchFence(fenceRoot);
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ version: 3,
+        projects: [{ projectId: 'protected', directory, changeId: '1', state: 'pending' }],
+        folders: [{ projectId: 'protected', directory }, { projectId: 'ordinary', directory: join(directory, 'child') }],
+    })));
+    const signReceipt = vi.fn();
+    await expect(synchronizePiiProtection({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence,
+        signReceipt, fetcher })).rejects.toThrow('pii-protection-sync-required');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(signReceipt).not.toHaveBeenCalled();
+    const restarted = new PiiLaunchFence(fenceRoot);
+    await expect(restarted.run({ directory }, vi.fn())).rejects.toThrow('pii-protection-not-ready');
+    await expect(restarted.recordAdoptions({ installationId: 'a', revision: '1', folders: [{ projectId: 'protected', directory: join(directory, 'child') }] })).rejects.toThrow('pii-adoption-overlap');
+});
+
+it('does not turn an ordinary-only protocol 3 snapshot into a machine-wide hold', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pii-sync-ordinary-')); roots.push(root);
+    const fence = new PiiLaunchFence(join(root, 'state'));
+    const stale = join(root, 'stale-workspace'); await writeFile(stale, 'synthetic');
+    fence.setSynchronizer(() => synchronizePiiProtection({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence,
+        fetcher: async () => new Response(JSON.stringify({ version: 3, projects: [], folders: [{ projectId: 'ordinary', directory: stale }] })) }));
+    await expect(fence.run({ directory: root }, async () => 'started')).resolves.toBe('started');
+});
+
+it('rejects incomplete protocol 3 inventories instead of acknowledging their protected roots', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pii-sync-incomplete-')); roots.push(root);
+    const fence = new PiiLaunchFence(join(root, 'state'));
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ version: 3,
+        projects: [{ projectId: 'p', directory: root, changeId: '1', state: 'pending' }], folders: [],
+    })));
+    const signReceipt = vi.fn();
+    await expect(synchronizePiiProtection({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence,
+        signReceipt, fetcher })).rejects.toThrow('pii-protection-sync-required');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(signReceipt).not.toHaveBeenCalled();
 });

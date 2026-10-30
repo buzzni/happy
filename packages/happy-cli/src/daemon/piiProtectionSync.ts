@@ -6,13 +6,16 @@ const legacySnapshot = z.object({
     version: z.literal(1),
     projects: z.array(z.object({ projectId: z.string().min(1).max(256), directory: z.string().min(1).max(8192) }).strict()).max(4096),
 }).strict();
-const snapshot = z.union([legacySnapshot, z.object({
-    version: z.literal(2),
+const receiptProjects = z.object({
+    version: z.union([z.literal(2), z.literal(3)]),
     projects: z.array(z.object({ projectId: z.string().min(1).max(256), directory: z.string().min(1).max(8192),
         changeId: z.string().regex(/^[1-9][0-9]{0,18}$/).refine(value => BigInt(value) <= 9223372036854775807n),
         state: z.enum(['pending', 'recorded', 'expired', 'deleted']),
     }).strict()).max(4096),
-}).strict()]);
+}).strict();
+const snapshot = z.union([legacySnapshot, receiptProjects.extend({ version: z.literal(2) }), receiptProjects.extend({ version: z.literal(3),
+    folders: z.array(z.object({ projectId: z.string().min(1).max(256), directory: z.string().min(1).max(8192) }).strict()).max(4096),
+})]);
 async function readBounded(response: Response, limit: number): Promise<unknown> {
     if (!response.ok || !response.body) { await response.body?.cancel(); throw new Error(); }
     const reader = response.body.getReader(); const chunks: Uint8Array[] = []; let length = 0;
@@ -35,18 +38,28 @@ export async function synchronizePiiProtection(input: SynchronizationInput): Pro
         if (origin.username || origin.password || (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)))) throw new Error();
         const url = new URL('/api/pii-protection/daemon/snapshot', origin);
         url.searchParams.set('machineId', input.machineId);
-        url.searchParams.set('protocol', '2');
-        const response = await (input.fetcher ?? fetch)(url.toString(), {
-            headers: { Authorization: `Bearer ${input.token}` }, redirect: 'error', signal: AbortSignal.timeout(10000),
-        });
-        const value = snapshot.parse(await readBounded(response, 1024 * 1024));
+        const readSnapshot = async (protocol: string) => {
+            url.searchParams.set('protocol', protocol);
+            const response = await (input.fetcher ?? fetch)(url.toString(), {
+                headers: { Authorization: `Bearer ${input.token}` }, redirect: 'error', signal: AbortSignal.timeout(10000),
+            });
+            return snapshot.parse(await readBounded(response, 1024 * 1024));
+        };
+        const saveLegacy = async (value: z.infer<typeof legacySnapshot>) => input.fence.recordBatch(value.projects.map(project => ({ ...project,
+            changeId: `snapshot-${createHash('sha256').update(JSON.stringify(project)).digest('hex')}`, sessionIds: [],
+        })));
+        let value = await readSnapshot('3');
+        // Previous servers interpret unknown protocols as v1 even when they support v2.
+        // Preserve that positive evidence before negotiation can fail.
+        if (value.version === 1) { await saveLegacy(value); value = await readSnapshot('2'); }
         if (new Set(value.projects.map(p => p.projectId)).size !== value.projects.length) throw new Error();
+        if (value.version === 3 && (new Set(value.folders.map(folder => folder.projectId)).size !== value.folders.length
+            || value.projects.some(project => !value.folders.some(folder => folder.projectId === project.projectId && folder.directory === project.directory)))) throw new Error();
         if (value.version === 1) {
-            await input.fence.recordBatch(value.projects.map(project => ({ ...project,
-                changeId: `snapshot-${createHash('sha256').update(JSON.stringify(project)).digest('hex')}`, sessionIds: [],
-            })));
+            await saveLegacy(value);
         } else {
-            const saved = await input.fence.recordBatch(value.projects.map(({ projectId, changeId, directory }) => ({ projectId, changeId, directory, sessionIds: [] })));
+            const saved = await input.fence.recordBatch(value.projects.map(({ projectId, changeId, directory }) => ({ projectId, changeId, directory, sessionIds: [] })), value.version === 3 ? value.folders : []);
+            await input.fence.assertNoFolderOverlap();
             for (const project of value.projects) {
                 if (project.state !== 'pending' && project.state !== 'recorded') continue;
                 const record = saved.find(record => record.projectId === project.projectId && record.changeId === project.changeId);
