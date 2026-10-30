@@ -1,3 +1,4 @@
+import { signPiiReceipt, type PiiReceiptSigner } from './piiReceiptProof';
 import { synchronizePiiProtection } from './piiProtectionSync';
 import { PiiLaunchFence } from './piiLaunchFence';
 import { createOwnedSpawnRuntime, createOwnedStartGuard } from './ownedSpawnRuntime';
@@ -1897,8 +1898,9 @@ export async function startDaemon(): Promise<void> {
     // Studio-connected launches always refresh authority before admission, including reconnects.
     // Standalone Happy has no Studio project registry; its local positive evidence still fences.
     const piiStudioConfigUrl = process.env.HAPPY_APLUS_MCP_CONFIG_URL;
+    let piiReceiptSigner: PiiReceiptSigner | undefined;
     if (piiStudioConfigUrl) piiLaunchFence.setSynchronizer(() => synchronizePiiProtection({
-      configUrl: piiStudioConfigUrl, token: credentials.token, machineId, fence: piiLaunchFence,
+      configUrl: piiStudioConfigUrl, token: credentials.token, machineId, fence: piiLaunchFence, signReceipt: piiReceiptSigner,
     }));
     const spawnSessionUnchecked = async (
       options: SpawnSessionOptions,
@@ -4257,6 +4259,7 @@ export async function startDaemon(): Promise<void> {
       .then((renamed) => { if (renamed.length > 0) logger.debug('[DAEMON RUN] Legacy device state names', renamed); })
       .catch((error) => logger.debug('[DAEMON RUN] Legacy device state rename failed', error));
     const deviceKeys = managedRuntimeActive ? undefined : await loadOrCreateDeviceKeys(configuration.happyHomeDir, machine.id);
+    if (deviceKeys) piiReceiptSigner = (receipt, audience) => signPiiReceipt(receipt, audience, deviceKeys.signing.secretKey);
     // aplus specs/shared-machine-server-signing S6a — the type the registration claim reported, copied once and never rewritten.
     const machineTypeMarker = createMachineTypeMarker({ home: configuration.happyHomeDir, machineId: machine.id });
     const claimedMachineType = deviceKeys ? (await readSettings()).machineType : undefined;

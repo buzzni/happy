@@ -1,3 +1,4 @@
+import type { PiiReceiptSigner } from './piiReceiptProof';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { PiiLaunchFence } from './piiLaunchFence';
@@ -25,7 +26,7 @@ async function readBounded(response: Response, limit: number): Promise<unknown> 
 }
 /** Called before admission, never from an already-held fence callback. No redirects or deletion by absence. */
 export async function synchronizePiiProtection(input: {
-    configUrl: string; token: string; machineId: string; fence: PiiLaunchFence; fetcher?: typeof fetch;
+    configUrl: string; token: string; machineId: string; fence: PiiLaunchFence; signReceipt?: PiiReceiptSigner; fetcher?: typeof fetch;
 }): Promise<void> {
     try {
         const origin = new URL(input.configUrl);
@@ -45,14 +46,17 @@ export async function synchronizePiiProtection(input: {
         } else {
             const saved = await input.fence.recordBatch(value.projects.map(({ projectId, changeId, directory }) => ({ projectId, changeId, directory, sessionIds: [] })));
             for (const project of value.projects) {
-                if (project.state !== 'pending') continue;
+                if (project.state !== 'pending' && project.state !== 'recorded') continue;
                 const record = saved.find(record => record.projectId === project.projectId && record.changeId === project.changeId);
                 if (!record) throw new Error();
+                if (!input.signReceipt) throw new Error();
+                const receipt = { projectId: project.projectId, changeId: project.changeId, machineId: input.machineId,
+                    directory: project.directory, canonicalDirectory: record.directory, platform: process.platform };
+                const proof = input.signReceipt(receipt, origin.origin);
                 const response = await (input.fetcher ?? fetch)(new URL('/api/pii-protection/daemon/ack', origin).toString(), {
                     method: 'POST', headers: { Authorization: `Bearer ${input.token}`, 'Content-Type': 'application/json' },
                     redirect: 'error', signal: AbortSignal.timeout(10000),
-                    body: JSON.stringify({ projectId: project.projectId, changeId: project.changeId, machineId: input.machineId,
-                        directory: project.directory, canonicalDirectory: record.directory, platform: process.platform }),
+                    body: JSON.stringify({ ...receipt, proof }),
                 });
                 z.object({ recorded: z.literal(true), executionReady: z.literal(false) }).strict().parse(await readBounded(response, 1024));
             }
