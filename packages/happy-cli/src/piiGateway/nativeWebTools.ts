@@ -5,6 +5,7 @@ import { createReadStream } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { mkdtemp, rm, lstat } from 'node:fs/promises';
 import { PiiPrivateFiles } from '../pii/privateFiles';
+import { ensureLocalProxyBypass } from '../claude/utils/proxyBypass';
 import { piiMcpTools } from './mcpTools';
 import type { PiiHostTool } from './toolBroker';
 
@@ -14,7 +15,7 @@ import type { PiiHostTool } from './toolBroker';
  * OS containment and live OAuth/config acceptance still gate production activation.
  */
 export async function startPiiNativeWebTools(options: {
-    executable: string; sha256: string; privateRoot: string; gatewayUrl: string; environment: NodeJS.ProcessEnv;
+    executable: string; sha256: string; privateRoot: string; gatewayUrl: string; environment: NodeJS.ProcessEnv; timeoutMs?: number;
 }): Promise<{ tools: PiiHostTool[]; close: () => Promise<void> }> {
     options = { ...options, environment: { ...options.environment } };
     let client: Client | undefined; let transport: StdioClientTransport | undefined;
@@ -52,8 +53,11 @@ export async function startPiiNativeWebTools(options: {
             'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN']) {
             if (options.environment[key] !== undefined) environment[key] = options.environment[key]!;
         }
+        // The helper sends plaintext model input to the loopback gateway. Never let the
+        // host proxy observe it before masking; normalize both spellings used by HTTP stacks.
+        ensureLocalProxyBypass(environment);
         Object.assign(environment, { HOME: workRoot, USERPROFILE: workRoot, APPDATA: workRoot, LOCALAPPDATA: workRoot, CLAUDE_CONFIG_DIR: workRoot,
-            ANTHROPIC_BASE_URL: options.gatewayUrl, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+            ANTHROPIC_BASE_URL: options.gatewayUrl, CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
             DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1' });
         transport = new StdioClientTransport({ command: options.executable,
             args: ['--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config', '--setting-sources', '', 'mcp', 'serve'],
@@ -61,7 +65,7 @@ export async function startPiiNativeWebTools(options: {
         childClosed = new Promise<void>(resolve => { transport!.onclose = resolve; });
         client = new Client({ name: 'saycode-native-web', version: '1' });
         await client.connect(transport, { timeout: 15000 });
-        const catalogue = await piiMcpTools(client, 'saycode-native-web');
+        const catalogue = await piiMcpTools(client, 'saycode-native-web', options.timeoutMs);
         const tools = ['WebFetch', 'WebSearch'].map(name => {
             const tool = catalogue.find(tool => tool.policyName === `mcp__saycode-native-web__${name}`);
             if (!tool) throw new Error();

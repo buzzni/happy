@@ -33,7 +33,7 @@ export async function startPiiExecution(options: Options) {
         // Host routes stay separate; no global env mutation is allowed.
         egress = await startPiiEgress({ originalProxy: original.https_proxy || original.HTTPS_PROXY || original.all_proxy || original.ALL_PROXY });
         session = await startPiiSession({ ...options, gateway: { ...options.gateway, transportEnvironment: original } });
-        if (options.nativeWeb) nativeWeb = await startPiiNativeWebTools({ ...options.nativeWeb, environment: original, gatewayUrl: session.baseUrl });
+        if (options.nativeWeb) nativeWeb = await startPiiNativeWebTools({ ...options.nativeWeb, environment: original, gatewayUrl: session.baseUrl, timeoutMs: options.timeoutMs });
         const tools = [...options.tools, ...(nativeWeb?.tools ?? [])];
         broker = await startPiiToolBroker({ ...options, tools });
         broker.signal.addEventListener('abort', () => { void close(); }, { once: true });

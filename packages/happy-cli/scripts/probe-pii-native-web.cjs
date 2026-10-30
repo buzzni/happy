@@ -15,6 +15,7 @@ const close = server => new Promise(resolve => { server.closeAllConnections(); s
   const root = await mkdtemp(join(tmpdir(), 'pii-native-web-probe-'));
   const requests = [], pages = [], sockets = new Set();
   let gateway, native, upstream, proxy, tls;
+  let plaintextProxyRequests = 0;
   try {
     upstream = createServer(async (req, res) => {
       let raw = ''; for await (const chunk of req) raw += chunk;
@@ -36,7 +37,7 @@ const close = server => new Promise(resolve => { server.closeAllConnections(); s
       }
       res.writeHead(403); res.end();
     });
-    proxy = createServer((_req, res) => { res.writeHead(403); res.end(); });
+    proxy = createServer((_req, res) => { plaintextProxyRequests++; res.writeHead(403); res.end(); });
     proxy.on('connect', (req, socket, head) => {
       if (!['example.com:443', 'api.anthropic.com:443'].includes(req.url)) { socket.destroy(); return; }
       sockets.add(socket); socket.once('close', () => sockets.delete(socket));
@@ -49,7 +50,7 @@ const close = server => new Promise(resolve => { server.closeAllConnections(); s
       sha256: createHash('sha256').update(await readFile(executable)).digest('hex'), privateRoot: join(root, 'native'), gatewayUrl: gateway.baseUrl,
       environment: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR,
         ANTHROPIC_API_KEY: 'synthetic-not-real', NODE_EXTRA_CA_CERTS: certificate,
-        HTTPS_PROXY: base(proxy), HTTP_PROXY: base(proxy), NO_PROXY: '127.0.0.1,localhost' } });
+        HTTPS_PROXY: base(proxy), HTTP_PROXY: base(proxy), NO_PROXY: 'internal.example', no_proxy: 'different.example' } });
     assert.deepEqual(native.tools.map(tool => tool.policyName).sort(), ['WebFetch', 'WebSearch']);
     const search = await native.tools.find(tool => tool.policyName === 'WebSearch').start(
       { query: 'synthetic@example.com', allowed_domains: ['example.com'] }, new AbortController().signal).result;
@@ -62,7 +63,8 @@ const close = server => new Promise(resolve => { server.closeAllConnections(); s
     assert(pages.includes('/fixture')); assert(pages.includes('/api/web/domain_info?domain=example.com'));
     const raw = JSON.stringify(requests); assert(!raw.includes('synthetic@example.com')); assert(!raw.includes('fixtureSecret'));
     assert(raw.includes('⟦EMAIL_1⟧')); assert(raw.includes('⟦SECRET_1⟧'));
-    console.log(JSON.stringify({ platform: process.platform, node: process.version, nativeSearch: true, domainFilter: true,
+    assert.equal(plaintextProxyRequests, 0);
+    console.log(JSON.stringify({ plaintextProxyRequests, platform: process.platform, node: process.version, nativeSearch: true, domainFilter: true,
       nativeFetch: true, pageMasking: true, modelRequests: requests.length, realProviderCalls: false }));
   } finally {
     await native?.close(); await gateway?.close();

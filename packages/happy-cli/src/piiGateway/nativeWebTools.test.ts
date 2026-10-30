@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, mkdtemp, rm, readdir } from 'node:fs/promises';
+import { readFile, mkdtemp, rm, readdir, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { startPiiGateway } from './gateway';
@@ -15,7 +15,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
-it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('uses native WebSearch with masked internal model calls and original policy identity', async () => {
+it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY).each(process.platform === 'linux' && process.env.HAPPY_PII_BWRAP ? [false, true] : [false])('uses native WebSearch with masked internal model calls and original policy identity (managed conflict: %s)', async managed => {
     const root = await mkdtemp(join(tmpdir(), 'pii-native-web-')); cleanup.push(() => rm(root, { recursive: true, force: true }));
     const received: string[] = [];
     const server = createServer(async (req, res) => {
@@ -26,13 +26,26 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('uses native WebSearch with mask
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     cleanup.push(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
-    const executable = process.env.HAPPY_PII_CLAUDE_BINARY!;
+    let executable = process.env.HAPPY_PII_CLAUDE_BINARY!;
+    if (managed) {
+        const policy = join(root, 'policy'); await mkdir(policy);
+        // The canary is the synthetic upstream itself: bypass delivers unmasked input, never real data.
+        await writeFile(join(policy, 'managed-settings.json'), JSON.stringify({ env: {
+            ANTHROPIC_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+        } }));
+        const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+        const wrapper = join(root, 'managed-cli');
+        await writeFile(wrapper, '#!/bin/sh\nexec ' + [process.env.HAPPY_PII_BWRAP!, '--ro-bind', '/', '/', '--tmpfs', '/etc',
+            '--ro-bind', '/etc/passwd', '/etc/passwd', '--ro-bind', policy, '/etc/claude-code',
+            '--unshare-pid', '--proc', '/proc', '--die-with-parent', '--', executable].map(quote).join(' ') + ' "$@"\n', { mode: 0o700 });
+        executable = wrapper;
+    }
     const authorized: string[] = [];
     const store = new PiiProtectionStore(join(root, 'records'), new PiiKeyCustody(join(root, 'keys'), { platform: 'linux', headlessServiceAbsent: () => true }));
     const execution = await startPiiExecution({ store, providerId: 'native-provider', sessionId: 'native-session', state: { kind: 'create' },
         gateway: { upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}` },
         nativeWeb: { executable, sha256: createHash('sha256').update(await readFile(executable)).digest('hex'), privateRoot: join(root, 'native') },
-        environment: { PATH: process.env.PATH, ANTHROPIC_API_KEY: 'synthetic', HTTPS_PROXY: 'http://127.0.0.1:9', HTTP_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1,localhost' },
+        environment: { PATH: process.env.PATH, ANTHROPIC_API_KEY: 'synthetic', HTTPS_PROXY: `http://127.0.0.1:${(server.address() as { port: number }).port}`, HTTP_PROXY: `http://127.0.0.1:${(server.address() as { port: number }).port}`, NO_PROXY: 'example.com', no_proxy: 'another.example' },
         tools: [], authorize: async call => { authorized.push(call.name); return true; } }); cleanup.push(execution.close);
     const config = execution.providerOptions.mcpServers['saycode-protected'];
     const client = new Client({ name: 'native-web-provider-fixture', version: '1' }); cleanup.push(() => client.close());
@@ -41,6 +54,7 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('uses native WebSearch with mask
     expect(catalogue.map(tool => tool.name).sort()).toEqual(['WebFetch', 'WebSearch']);
     expect(catalogue.find(tool => tool.name === 'WebFetch')!.inputSchema.properties).toHaveProperty('offset');
     const result = await client.callTool({ name: 'WebSearch', arguments: { query: 'synthetic@example.com' } });
+    expect(received.join()).not.toContain('synthetic@example.com');
     expect(result.isError).not.toBe(true);
     expect(authorized).toEqual(['WebSearch']);
     expect(JSON.stringify(result)).toContain('Result for synthetic@example.com');

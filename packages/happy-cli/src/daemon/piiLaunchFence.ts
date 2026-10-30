@@ -29,9 +29,9 @@ export class PiiLaunchFence {
     private synchronize?: () => Promise<void>;
     setSynchronizer(synchronize: () => Promise<void>): void { this.synchronize = synchronize; }
     constructor(root: string) { this.files = new PiiPrivateFiles(root); }
-    private serial<T>(work: () => Promise<T>): Promise<T> {
+    private serial<T>(work: (readers: Promise<void>[]) => Promise<T>): Promise<T> {
         const readers = [...this.admissions];
-        const next = this.tail.catch(() => {}).then(() => Promise.allSettled(readers)).then(work); this.tail = next; return next;
+        const next = this.tail.catch(() => {}).then(() => work(readers)); this.tail = next; return next;
     }
     private async read(): Promise<z.infer<typeof stateSchema> | null> {
         try { await lstat(this.files.root); }
@@ -45,16 +45,20 @@ export class PiiLaunchFence {
     }
     record(input: Record): Promise<void> { return this.recordBatch([input]); }
     recordBatch(inputs: Record[]): Promise<void> {
-        return this.serial(async () => {
+        return this.serial(async readers => {
             try {
                 const checked = z.array(recordSchema).max(4096).parse(structuredClone(inputs));
                 for (const record of checked) record.directory = await canonical(record.directory);
                 const previous = await this.read();
                 const records = previous?.records ?? [];
+                let changed = false;
                 for (const record of checked) {
-                    if (!records.some(old => JSON.stringify(old) === JSON.stringify(record))) records.push(record);
+                    if (!records.some(old => JSON.stringify(old) === JSON.stringify(record))) { records.push(record); changed = true; }
                 }
-                if (!records.length) return;
+                if (!changed) return;
+                // Unchanged snapshots do not serialize ordinary launches. New evidence still
+                // waits for previously admitted launches; later admissions wait on this writer.
+                await Promise.allSettled(readers);
                 const state = stateSchema.parse({ version: 1, records });
                 const bytes = Buffer.from(JSON.stringify(state)); if (bytes.length > 2 * 1024 * 1024) throw new Error();
                 await this.files.ensure(); await this.files.write('launch-fence.json', bytes);

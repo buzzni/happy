@@ -323,3 +323,21 @@ Studio-connected launches. No release or migration has been performed. Folder-ch
 adopted paths, immutable session history, final SDK binding, and all protected server-side
 execution/content paths must be complete before opening project creation or advertising
 protection support.
+
+### Review corrections (2026-10-30)
+
+Native web helpers normalize both NO_PROXY spellings with the existing local proxy bypass
+utility before launch. Without this, plaintext model input could reach the host HTTP proxy
+before masking. The helper also sets the host-managed provider flag so managed settings
+cannot replace its model endpoint. Actual CLI regressions cover a proxy canary and a private
+Linux managed-policy canary; no host policy file is modified. The OS probe checks zero
+plaintext proxy requests with conflicting bypass settings. This is not full live policy/OAuth
+or OS sandbox acceptance.
+
+MCP calls default to a bounded 120-second timeout, and execution passes its broker timeout
+to the native helper. Generic MCP callers choosing a different broker deadline must pass the
+matching third argument to piiMcpTools. Unproven cancellation still fences the session.
+Unchanged snapshot sync no longer waits for active launch callbacks or rewrites state; new
+evidence still retains the writer barrier. Recovery requests with a protection claim cannot
+share an in-flight ordinary recovery. Unknown paths remain refused until ACK/adoption/history
+coverage is complete, even after a positive snapshot sync.

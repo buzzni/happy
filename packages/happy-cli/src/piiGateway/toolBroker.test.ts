@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -128,4 +129,22 @@ describe('PC-local protected tool broker', () => {
         expect(broker.terminationProven()).toBe(false);
         await expect(client.listTools()).rejects.toThrow();
     });
+});
+
+it('lets a host MCP tool finish after the SDK default minute while respecting the broker window', async () => {
+    const remote = new Client({ name: 'slow-client', version: '1' });
+    const server = new McpServer({ name: 'slow-server', version: '1' }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [definition] }));
+    server.setRequestHandler(CallToolRequestSchema, async () => {
+        await new Promise(resolve => setTimeout(resolve, 61000)); return result;
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(b); await remote.connect(a);
+    const tools = await piiMcpTools(remote, 'slow');
+    vi.useFakeTimers();
+    try {
+        const outcome = tools[0].start({}, new AbortController().signal).result.then(value => ({ value }), error => ({ error }));
+        await vi.advanceTimersByTimeAsync(61001);
+        expect(await outcome).toEqual({ value: result });
+    } finally { await remote.close(); await server.close(); vi.useRealTimers(); }
 });

@@ -37,3 +37,19 @@ it('holds ordinary launches on fetch failure, invalid authority, oversized or ma
     await expect(synchronizePiiProtection({ ...args, configUrl: 'http://remote.test/config' })).rejects.toThrow('pii-protection-sync-required');
     expect(start).toHaveBeenCalledTimes(1);
 });
+
+it('keeps ordinary launches concurrent when synchronization returns unchanged empty evidence', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pii-sync-')); roots.push(root);
+    const fence = new PiiLaunchFence(join(root, 'state'));
+    fence.setSynchronizer(() => synchronizePiiProtection({ configUrl: 'https://studio.test/config',
+        token: 'synthetic', machineId: 'pc', fence, fetcher: async () => new Response('{"version":1,"projects":[]}') }));
+    let release!: () => void; let ready!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { ready = resolve; });
+    const first = fence.run({ directory: root }, async () => { ready(); await hold; });
+    await started;
+    const secondStart = vi.fn(async () => 'second');
+    const second = fence.run({ directory: root }, secondStart);
+    try { await vi.waitFor(() => expect(secondStart).toHaveBeenCalledOnce(), { timeout: 300 }); }
+    finally { release(); await Promise.all([first, second]); }
+});

@@ -7,7 +7,8 @@ import type { PiiHostTool } from './toolBroker';
  * Neither upstream credentials nor transport configuration cross into the provider.
  * Works with the existing HTTP, SSE and stdio Client transports without reimplementing OAuth.
  */
-export async function piiMcpTools(client: Client, serverName: string): Promise<PiiHostTool[]> {
+export async function piiMcpTools(client: Client, serverName: string, timeoutMs = 120_000): Promise<PiiHostTool[]> {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) throw new Error('pii-mcp-config');
     if (!serverName || serverName.length > 256) throw new Error('pii-mcp-config');
     const found = new Map<string, Tool>();
     const cursors = new Set<string>();
@@ -34,7 +35,7 @@ export async function piiMcpTools(client: Client, serverName: string): Promise<P
                 signal.addEventListener('abort', abort, { once: true });
                 if (signal.aborted) controller.abort();
                 let completed = false;
-                const result = client.callTool({ name: tool.name, arguments: args }, CallToolResultSchema, { signal: controller.signal })
+                const result = client.callTool({ name: tool.name, arguments: args }, CallToolResultSchema, { signal: controller.signal, timeout: timeoutMs, maxTotalTimeout: timeoutMs })
                     .then(value => { const parsed = CallToolResultSchema.parse(value); completed = true; return parsed; })
                     .finally(() => signal.removeEventListener('abort', abort));
                 return { result, stop: async () => {

@@ -52,6 +52,8 @@ it('keeps both RPC ingresses and the real daemon launch boundary connected to th
     expect(resume).toContain('spawnResumedSessionUnchecked(happySessionId, options)');
     const joining = daemon.slice(daemon.indexOf('const resumeSession = ('), daemon.indexOf('const queueCheckpointRestart'));
     expect(joining).toMatch(/options\?\.piiProtection !== undefined\s*\? spawnResumedSession/);
+    const recoverJoining = daemon.slice(daemon.indexOf('const recoverSession = ('), daemon.indexOf('const resumeAutomationSession:'));
+    expect(recoverJoining).toMatch(/options\.piiProtection !== undefined\s*\? spawnRecoveredSession/);
     const recovery = daemon.slice(daemon.indexOf('const spawnRecoveredSession = async ('));
     expect(recovery.indexOf('piiLaunchFence.run(')).toBeLessThan(recovery.indexOf('resolveReconnectableSession(previousSessionId)'));
     const machine = await readFile(new URL('../api/apiMachine.ts', import.meta.url), 'utf8');

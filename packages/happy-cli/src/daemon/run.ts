@@ -3520,7 +3520,9 @@ export async function startDaemon(): Promise<void> {
     const recoverSession = (
       happySessionId: string,
       options: RecoverSessionOptions,
-    ): Promise<RecoverSessionResult> => shareInFlight(
+    ): Promise<RecoverSessionResult> => options.piiProtection !== undefined
+      ? spawnRecoveredSession(happySessionId, options)
+      : shareInFlight(
       recoveryInFlight,
       happySessionId,
       () => spawnRecoveredSession(happySessionId, options),

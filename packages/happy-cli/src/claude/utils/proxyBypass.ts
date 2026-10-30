@@ -10,9 +10,7 @@ export function ensureLocalProxyBypass(env: Record<string, string | undefined>):
     const entries = existing.split(',').map(s => s.trim()).filter(Boolean)
 
     const toAdd = ['127.0.0.1', 'localhost', '::1'].filter(h => !entries.includes(h))
-    if (toAdd.length === 0) return
-
-    const updated = existing ? `${existing},${toAdd.join(',')}` : toAdd.join(',')
+    const updated = toAdd.length === 0 ? existing : existing ? `${existing},${toAdd.join(',')}` : toAdd.join(',')
     env.NO_PROXY = updated
     env.no_proxy = updated
 }
