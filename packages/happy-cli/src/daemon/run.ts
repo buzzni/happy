@@ -5359,6 +5359,13 @@ export async function startDaemon(): Promise<void> {
     });
     // Set RPC handlers
     apiMachine.setRPCHandlers({
+      recordPiiAdoptions: async request => {
+        if (!piiStudioConfigUrl || !piiReceiptSigner) throw new Error('pii-protection-sync-required');
+        await synchronizePiiProtection({ configUrl: piiStudioConfigUrl, token: credentials.token,
+          machineId, fence: piiLaunchFence, signReceipt: piiReceiptSigner });
+        await piiLaunchFence.recordAdoptions(request);
+        return { recorded: true, finalized: false };
+      },
       ownedSpawn,
       daemonSessionState: createDaemonSessionStateHandler(getCurrentChildren),
       byosOfflineReceive,

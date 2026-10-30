@@ -366,3 +366,9 @@ The mobile client preserves an observed immutable protection flag and denies pro
 ### Folder canonicalization boundary (2026-10-31)
 
 The launch fence resolves path components against the local filesystem, including parent traversal after symlinks. Existing non-directories and dangling symlinks/junctions are refused; only absent components may form an uncreated suffix. Overlap includes ancestors and descendants, with conservative case folding on macOS/Windows. This does not finalize folder receipts or permit protected provider execution. Synthetic boundary probes passed on Linux x64, macOS arm64 and Windows x64; installed-daemon, GUI and background/sandbox acceptance remain separate.
+
+### Installation adoption inventory (2026-10-31)
+
+The account machine RPC `pii:record-adoptions` accepts `{ installationId, revision, folders: [{ projectId, directory }] }`. Revisions are positive signed-64-bit decimal strings, monotonic per installation. Equal revisions must contain identical canonical inventories. The daemon refreshes Studio protection evidence first and refuses calls without Studio configuration/device signing readiness. Managed and Windows trial runtimes do not register it. Installation IDs partition account-authorized inventories; they are not cryptographic identity claims.
+
+The private launch fence preserves each installation independently and rejects cross-project overlap involving a protected project. Positive protected paths survive omitted snapshots, including when protection authority arrives after an adoption inventory. No path is uploaded to Studio by this RPC. It returns only `{ recorded: true, finalized: false }`: server installation registration, explicit retirement, Desktop producer and final adoption acceptance remain unimplemented. The endpoint does not advertise protection capability or allow provider execution.

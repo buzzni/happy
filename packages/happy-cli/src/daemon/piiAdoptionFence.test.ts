@@ -1,0 +1,73 @@
+import { ApiMachineClient } from '../api/apiMachine';
+import { afterEach, expect, it, vi } from 'vitest';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { PiiLaunchFence } from './piiLaunchFence';
+const roots: string[] = [];
+afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
+async function setup() {
+    const root = await mkdtemp(join(tmpdir(), 'pii-adoption-')); roots.push(root);
+    const directory = join(root, 'project'); await mkdir(directory);
+    const fenceRoot = join(root, 'state');
+    return { root, directory, fenceRoot, fence: new PiiLaunchFence(fenceRoot) };
+}
+it('persists adopted protection across restarts and rejects stale installation snapshots', async () => {
+    const { root, directory, fence, fenceRoot } = await setup();
+    await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
+    const input = { installationId: 'desktop-a', revision: '1', folders: [{ projectId: 'p', directory: join(root, 'adopted') }] };
+    await fence.recordAdoptions(input);
+    const restarted = new PiiLaunchFence(fenceRoot);
+    await expect(restarted.recordAdoptions(input)).resolves.toBeUndefined();
+    await expect(restarted.recordAdoptions({ ...input, folders: [] })).rejects.toThrow('pii-adoption-stale');
+    await restarted.recordAdoptions({ installationId: 'desktop-b', revision: '1', folders: [] });
+    const launch = vi.fn();
+    await expect(restarted.run({ directory: join(root, 'adopted') }, launch)).rejects.toThrow('pii-protection-not-ready');
+    expect(launch).not.toHaveBeenCalled();
+});
+it('does not erase protected adopted evidence when a later snapshot omits it', async () => {
+    const { root, directory, fence } = await setup();
+    await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
+    await fence.recordAdoptions({ installationId: 'a', revision: '1', folders: [{ projectId: 'p', directory: join(root, 'adopted') }] });
+    await fence.recordAdoptions({ installationId: 'a', revision: '2', folders: [] });
+    await expect(fence.recordAdoptions({ installationId: 'a', revision: '1', folders: [] })).rejects.toThrow('pii-adoption-stale');
+    await expect(fence.run({ directory: join(root, 'adopted') }, vi.fn())).rejects.toThrow('pii-protection-not-ready');
+});
+it('rejects cross-project overlap with protected roots and other installations', async () => {
+    const { root, directory, fence } = await setup();
+    await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
+    await expect(fence.recordAdoptions({ installationId: 'a', revision: '1', folders: [{ projectId: 'ordinary', directory }] })).rejects.toThrow('pii-adoption-overlap');
+    await fence.recordAdoptions({ installationId: 'a', revision: '1', folders: [{ projectId: 'ordinary', directory: join(root, 'ordinary') }] });
+    await expect(fence.recordAdoptions({ installationId: 'b', revision: '1', folders: [{ projectId: 'p', directory: join(root, 'ordinary', 'child') }] })).rejects.toThrow('pii-adoption-overlap');
+});
+it('checks newly learned protected roots against previously recorded ordinary adoptions', async () => {
+    const { directory, fence } = await setup();
+    await fence.recordAdoptions({ installationId: 'a', revision: '1', folders: [{ projectId: 'ordinary', directory }] });
+    // Server protection evidence must still be persisted even when an overlap is discovered.
+    await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
+    await expect(fence.recordAdoptions({ installationId: 'a', revision: '2', folders: [{ projectId: 'ordinary', directory }] })).rejects.toThrow('pii-adoption-overlap');
+    await expect(fence.run({ directory }, vi.fn())).rejects.toThrow('pii-protection-not-ready');
+});
+
+it('retains an adoption learned before its authoritative protection flag arrives', async () => {
+    const { root, directory, fence, fenceRoot } = await setup();
+    const adopted = join(root, 'early-adoption');
+    await fence.recordAdoptions({ installationId: 'a', revision: '1', folders: [{ projectId: 'p', directory: adopted }] });
+    await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
+    await fence.recordAdoptions({ installationId: 'a', revision: '2', folders: [] });
+    await expect(new PiiLaunchFence(fenceRoot).run({ directory: adopted }, vi.fn())).rejects.toThrow('pii-protection-not-ready');
+});
+
+it('routes the account machine RPC through durable adoption validation without claiming finalization', async () => {
+    const { directory, fence } = await setup();
+    await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
+    const client = new ApiMachineClient('synthetic-token', { id: 'machine-1', encryptionKey: new Uint8Array(32), encryptionVariant: 'legacy' } as any);
+    client.setRPCHandlers({ spawnSession: vi.fn(), stopSession: vi.fn(), requestShutdown: vi.fn(),
+        portRegistry: { allocate() {}, get() {}, release() {}, list: () => [], sweep() {} },
+        recordPiiAdoptions: async (input: unknown) => { await fence.recordAdoptions(input); return { recorded: true, finalized: false }; },
+    } as any);
+    const handler = (client as any).rpcHandlerManager.handlers.get('machine-1:pii:record-adoptions');
+    expect(await handler({ installationId: 'a', revision: '1', folders: [{ projectId: 'p', directory }] })).toEqual({ recorded: true, finalized: false });
+    await expect(handler({ installationId: 'a', revision: '1', folders: [] })).rejects.toThrow('pii-adoption-stale');
+    await expect(handler({ installationId: 'b', revision: '1', folders: [], piiProtection: false })).rejects.toThrow('pii-protection-unavailable');
+});

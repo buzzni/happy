@@ -4,7 +4,14 @@ import { z } from 'zod';
 import { PiiPrivateFiles } from '../pii/privateFiles';
 const id = z.string().min(1).max(256);
 const recordSchema = z.object({ projectId: id, changeId: id, directory: z.string().min(1).max(8192), sessionIds: z.array(id).max(4096) }).strict();
-const stateSchema = z.object({ version: z.literal(1), records: z.array(recordSchema).min(1).max(4096) }).strict();
+const adoptionSchema = z.object({
+    installationId: id,
+    revision: z.string().regex(/^[1-9][0-9]{0,18}$/).refine(value => BigInt(value) <= 9223372036854775807n),
+    folders: z.array(z.object({ projectId: id, directory: z.string().min(1).max(8192) }).strict()).max(4096),
+}).strict();
+const stateSchema = z.object({ version: z.literal(1), records: z.array(recordSchema).max(4096),
+    installations: z.array(adoptionSchema).max(256).optional(),
+}).strict();
 type Record = z.infer<typeof recordSchema>;
 interface Launch { projectId?: string; directory?: string; sessionId?: string; parentSessionId?: string; piiProtection?: unknown }
 async function canonical(path: string): Promise<string> {
@@ -71,7 +78,8 @@ export class PiiLaunchFence {
         try {
             await this.files.ensure();
             const state = stateSchema.parse(JSON.parse((await this.files.read('launch-fence.json', 2 * 1024 * 1024)).toString()));
-            if (state.records.some(record => !isAbsolute(record.directory))) throw new Error();
+            if ([...state.records, ...(state.installations ?? []).flatMap(item => item.folders)].some(record => !isAbsolute(record.directory))) throw new Error();
+            if (new Set(state.installations?.map(item => item.installationId)).size !== (state.installations?.length ?? 0)) throw new Error();
             return state;
         } catch { throw new Error('pii-protection-unavailable'); }
     }
@@ -87,6 +95,14 @@ export class PiiLaunchFence {
                 for (const record of checked) {
                     if (!records.some(old => JSON.stringify(old) === JSON.stringify(record))) { records.push(record); changed = true; }
                 }
+                // A project may become known as protected after its installation inventory arrived.
+                // Promote those paths before any later snapshot can omit them.
+                for (const folder of (previous?.installations ?? []).flatMap(item => item.folders)) {
+                    const authority = records.find(record => record.projectId === folder.projectId);
+                    if (authority && !records.some(record => record.projectId === folder.projectId && record.directory === folder.directory)) {
+                        records.push({ ...folder, changeId: authority.changeId, sessionIds: [] }); changed = true;
+                    }
+                }
                 if (!changed && !records.length) return checked;
                 // Unchanged snapshots do not serialize ordinary launches. New evidence still
                 // waits for previously admitted launches; later admissions wait on this writer.
@@ -96,11 +112,57 @@ export class PiiLaunchFence {
                 // Atomic replacement also repairs an interrupted legacy exclusive write.
                 await this.presence.write('recorded', Buffer.from('1'));
                 if (!changed) return checked;
-                const state = stateSchema.parse({ version: 1, records });
+                const state = stateSchema.parse({ ...previous, version: 1, records });
                 const bytes = Buffer.from(JSON.stringify(state)); if (bytes.length > 2 * 1024 * 1024) throw new Error();
                 await this.files.ensure(); await this.files.write('launch-fence.json', bytes);
                 return checked;
             } catch { throw new Error('pii-protection-unavailable'); }
+        });
+    }
+    /** Account-authorized host-local inventory. Installation IDs partition inventories, not permissions.
+     * Protection comes from daemon evidence, never a Desktop-supplied boolean. Omission cannot
+     * remove protected evidence: retirement requires a separate server-bound tombstone protocol.
+     */
+    recordAdoptions(input: unknown): Promise<void> {
+        return this.serial(async readers => {
+            try {
+                const checked = adoptionSchema.parse(structuredClone(input));
+                for (const folder of checked.folders) folder.directory = await canonical(folder.directory);
+                checked.folders.sort((a, b) => a.projectId.localeCompare(b.projectId) || a.directory.localeCompare(b.directory));
+                if (new Set(checked.folders.map(item => JSON.stringify(item))).size !== checked.folders.length) throw new Error();
+                const previous = await this.read();
+                const installations = previous?.installations ?? [];
+                const old = installations.find(item => item.installationId === checked.installationId);
+                if (old && (BigInt(checked.revision) < BigInt(old.revision)
+                    || (checked.revision === old.revision && JSON.stringify(checked) !== JSON.stringify(old)))) throw new Error('pii-adoption-stale');
+                const records = previous?.records ?? [];
+                const protectedProjects = new Set(records.map(record => record.projectId));
+                const others = [...records, ...installations.filter(item => item.installationId !== checked.installationId).flatMap(item => item.folders)];
+                const all = [...others, ...checked.folders];
+                for (const candidate of checked.folders) {
+                    if (all.some(other => other.projectId !== candidate.projectId
+                        && (protectedProjects.has(other.projectId) || protectedProjects.has(candidate.projectId))
+                        && overlaps(other.directory, candidate.directory))) throw new Error('pii-adoption-overlap');
+                }
+                if (old && JSON.stringify(old) === JSON.stringify(checked)) return;
+                // Keep positive adopted evidence even if this or another installation omits it later.
+                for (const folder of checked.folders) {
+                    const authority = records.find(record => record.projectId === folder.projectId);
+                    if (authority && !records.some(record => record.projectId === folder.projectId && record.directory === folder.directory)) {
+                        records.push({ ...folder, changeId: authority.changeId, sessionIds: [] });
+                    }
+                }
+                const state = stateSchema.parse({ version: 1, records,
+                    installations: [...installations.filter(item => item.installationId !== checked.installationId), checked] });
+                const bytes = Buffer.from(JSON.stringify(state));
+                if (bytes.length > 2 * 1024 * 1024) throw new Error();
+                await Promise.allSettled(readers);
+                await this.presence.ensure(); await this.presence.write('recorded', Buffer.from('1'));
+                await this.files.ensure(); await this.files.write('launch-fence.json', bytes);
+            } catch (error) {
+                if (error instanceof Error && ['pii-adoption-stale', 'pii-adoption-overlap'].includes(error.message)) throw error;
+                throw new Error('pii-protection-unavailable');
+            }
         });
     }
     run<T>(input: Launch, launch: () => Promise<T>): Promise<T> {
@@ -120,7 +182,9 @@ export class PiiLaunchFence {
             if (input.directory === undefined) throw new Error('pii-protection-sync-required');
             let directory: string;
             try { directory = await canonical(input.directory); } catch { throw new Error('pii-protection-unavailable'); }
-            const protectedPath = state.records.some(record => overlaps(record.directory, directory));
+            const protectedProjects = new Set(state.records.map(record => record.projectId));
+            const paths = [...state.records, ...(state.installations ?? []).flatMap(item => item.folders).filter(item => protectedProjects.has(item.projectId))];
+            const protectedPath = paths.some(record => overlaps(record.directory, directory));
             if (protectedPath) {
                 throw new Error('pii-protection-not-ready');
             }
