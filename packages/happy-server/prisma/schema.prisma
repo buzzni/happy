@@ -118,6 +118,7 @@ model AccountPushToken {
 //
 
 model Session {
+    piiProtection     Boolean          @default(false)
     id                String           @id @default(cuid())
     tag               String
     accountId         String

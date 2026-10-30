@@ -116,7 +116,7 @@ export function pushRoutes(app: Fastify) {
 
         const session = await db.session.findFirst({
             where: { id: sessionId, accountId: userId },
-            select: { id: true }
+            select: { id: true, piiProtection: true }
         });
         if (!session) {
             return reply.code(404).send({ error: 'Session not found' });
@@ -149,6 +149,7 @@ export function pushRoutes(app: Fastify) {
         eventRouter.emitEphemeral({
             userId,
             payload: buildSessionEventEphemeral(sessionId, kind, title, body),
+            sessionProtection: session.piiProtection,
             recipientFilter: { type: 'all-interested-in-session', sessionId }
         });
 

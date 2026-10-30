@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import fastify from 'fastify';
 import { serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Fastify } from '../types';
@@ -35,6 +36,8 @@ import { auth } from '@/app/auth/auth';
 import { createSessionScopedTokenIssuer } from '@/app/auth/sessionScopedToken';
 import { enableAuthentication, enableSessionScopeAuthentication } from '@/app/api/utils/enableAuthentication';
 import { sessionRoutes } from './sessionRoutes';
+import { v3SessionRoutes } from './v3SessionRoutes';
+import { v3SessionEventRoutes } from './v3SessionEventRoutes';
 
 const ACCOUNT = 'account-1';
 const OTHER = 'account-2';
@@ -78,6 +81,8 @@ beforeAll(async () => {
     enableAuthentication(typed);
     enableSessionScopeAuthentication(typed, () => issuer);
     sessionRoutes(typed);
+    v3SessionRoutes(typed);
+    v3SessionEventRoutes(typed);
     await typed.ready();
     app = typed;
 });
@@ -433,5 +438,49 @@ describe('existing session list routes are unchanged', () => {
         const body = response.json() as { sessions: Array<Record<string, unknown>> };
         expect(body.sessions.map((s) => s.id)).toEqual(['s-1', 's-3']);
         expect(Object.keys(body.sessions[0]).sort()).toEqual(v2Keys);
+    });
+});
+
+describe('PII request-scoped visibility', () => {
+    it('filters every list/projection before pagination and hides messages/events from undeclared clients', async () => {
+        await seed('normal', Date.now());
+        await seed('protected', Date.now());
+        await pg.exec(`ALTER TABLE "Session" ADD COLUMN IF NOT EXISTS "piiProtection" BOOLEAN NOT NULL DEFAULT false;
+            UPDATE "Session" SET "piiProtection"=true WHERE id='protected';`);
+        const headers = { authorization: `Bearer ${token}` };
+        for (const path of ['/v1/sessions', '/v2/sessions', '/v2/sessions/active', '/v2/sessions/recent']) {
+            const old = await app.inject({ method: 'GET', url: path, headers });
+            expect(old.statusCode, path).toBe(200);
+            expect(old.json().sessions.map((s: { id: string }) => s.id), path).toEqual(['normal']);
+            const supported = await app.inject({ method: 'GET', url: path, headers: { ...headers, 'x-happy-pii-protection': '1' } });
+            expect(supported.json().sessions.map((s: { id: string }) => s.id).sort()).toEqual(['normal', 'protected']);
+        }
+        for (const projection of [undefined, 'seq', 'version']) {
+            const result = await app.inject({ method: 'POST', url: '/v2/sessions/lookup', headers,
+                payload: { ids: ['normal', 'protected'], ...(projection ? { projection } : {}) } });
+            expect(result.statusCode).toBe(200);
+            expect(result.json().sessions.map((s: { id: string }) => s.id)).toEqual(['normal']);
+        }
+        for (const path of ['/v1/sessions/protected/messages', '/v3/sessions/protected/messages', '/v3/sessions/protected/events']) {
+            expect((await app.inject({ method: 'GET', url: path, headers })).statusCode, path).toBe(404);
+            expect((await app.inject({ method: 'GET', url: path, headers: { ...headers, 'x-happy-pii-protection': 'true' } })).statusCode, path).toBe(404);
+            expect((await app.inject({ method: 'GET', url: path, headers: { ...headers, 'x-happy-pii-protection': '1' } })).statusCode, path).toBe(200);
+        }
+        const reused = await app.inject({ method: 'POST', url: '/v1/sessions', headers,
+            payload: { tag: 'tag-protected', metadata: 'untrusted' } });
+        expect(reused.statusCode).toBe(409);
+        expect(reused.body).not.toContain('enc-protected');
+        const create = await app.inject({ method: 'POST', url: '/v1/sessions', headers,
+            payload: { tag: 'new-protected', metadata: 'untrusted', piiProtection: true } });
+        expect(create.statusCode).toBe(409);
+    });
+    it('enforces protection immutability beneath metadata writers', async () => {
+        await seed('normal', Date.now());
+        // The schema diff provides the column; the migration supplies the trigger.
+        const migration = await readFile('prisma/migrations/20261030110000_session_pii_protection/migration.sql', 'utf8');
+        await pg.exec(migration.replace('ADD COLUMN "piiProtection"', 'ADD COLUMN IF NOT EXISTS "piiProtection"'));
+        await expect(pg.exec(`UPDATE "Session" SET "piiProtection"=true WHERE id='normal'`)).rejects.toThrow('pii-protection-immutable');
+        await client.session.create({ data: { id: 'protected', accountId: ACCOUNT, tag: 'protected', metadata: 'synthetic', piiProtection: true } });
+        await expect(pg.exec(`UPDATE "Session" SET "piiProtection"=false WHERE id='protected'`)).rejects.toThrow('pii-protection-immutable');
     });
 });

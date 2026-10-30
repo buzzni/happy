@@ -1,3 +1,4 @@
+import { piiSocketVisibility } from "@/app/session/piiSessionVisibility";
 import { getMetricsLabelsFromSocket, sessionAliveEventsCounter, websocketEventsCounter } from "@/app/monitoring/metrics2";
 import { activityCache } from "@/app/presence/sessionCache";
 import { buildNewMessageUpdate, buildSessionActivityEphemeral, buildUpdateSessionUpdate, ClientConnection, eventRouter } from "@/app/events/eventRouter";
@@ -37,7 +38,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
 
             // Resolve session
             const session = await db.session.findUnique({
-                where: { id: sid, accountId: userId }
+                where: { ...piiSocketVisibility(socket), id: sid, accountId: userId }
             });
             if (!session) {
                 return;
@@ -72,6 +73,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
             eventRouter.emitUpdate({
                 userId,
                 payload: updatePayload,
+                sessionProtection: session.piiProtection,
                 recipientFilter: { type: 'all-interested-in-session', sessionId: sid }
             });
 
@@ -99,7 +101,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
 
             // Resolve session
             const session = await db.session.findUnique({
-                where: {
+                where: { ...piiSocketVisibility(socket),
                     id: sid,
                     accountId: userId
                 }
@@ -138,6 +140,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
             eventRouter.emitUpdate({
                 userId,
                 payload: updatePayload,
+                sessionProtection: session.piiProtection,
                 recipientFilter: { type: 'all-interested-in-session', sessionId: sid }
             });
 
@@ -244,7 +247,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
 
                 // Resolve session
                 const session = await db.session.findUnique({
-                    where: { id: sid, accountId: userId }
+                    where: { ...piiSocketVisibility(socket), id: sid, accountId: userId }
                 });
                 if (!session) {
                     return;
@@ -290,6 +293,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
                 eventRouter.emitUpdate({
                     userId,
                     payload: updatePayload,
+                sessionProtection: session.piiProtection,
                     recipientFilter: { type: 'all-interested-in-session', sessionId: sid },
                     skipSenderConnection: connection
                 });
@@ -318,7 +322,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
 
             // Resolve session
             const session = await db.session.findUnique({
-                where: { id: sid, accountId: userId }
+                where: { ...piiSocketVisibility(socket), id: sid, accountId: userId }
             });
             if (!session) {
                 return;

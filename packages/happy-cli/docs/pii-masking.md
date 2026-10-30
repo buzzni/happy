@@ -341,3 +341,12 @@ Unchanged snapshot sync no longer waits for active launch callbacks or rewrites 
 evidence still retains the writer barrier. Recovery requests with a protection claim cannot
 share an in-flight ordinary recovery. Unknown paths remain refused until ACK/adoption/history
 coverage is complete, even after a positive snapshot sync.
+
+
+### Durable folder receipts and session compatibility (2026-10-30)
+
+Studio protocol=2 snapshots carry a monotonic decimal changeId and pending/recorded/expired/deleted state. The daemon persists canonical positive evidence before POSTing its own authenticated ACK. A receipt explicitly reports executionReady=false. Expired/deleted roots remain evidence but are not ACKed. Re-preparation, canonical overlap, adoption installation IDs and final folder commit are still closed. A sibling presence marker prevents a missing evidence directory alone from being mistaken for a fresh standalone install; POSIX creation flushes parent directory entries. This is not a guarantee against loss of the entire daemon home or an OS power-loss acceptance result.
+
+Happy Session.piiProtection is an immutable database column. HTTP readers opt in per request with x-happy-pii-protection: 1; socket connections opt in with piiProtectionVersion: 1 or that header. Supported sockets join positive :pii-v1 rooms in addition to ordinary rooms. New protected session creation remains refused while producer, managed ingress, mobile voice/read-only and complete surface acceptance are pending. Push dispatch reads authoritative protection and removes custom title/body/data for protected sessions. Review and API/socket regressions are recorded in the Desktop canonical feature context.
+
+Current storage receipt/restart/missing-evidence probes pass on Linux, macOS arm64 and Windows x64 with synthetic values. Native credentials, provider requests, GUI custody, mandatory sandbox/background and final SDK binding were not exercised by these probes.

@@ -89,8 +89,11 @@ export async function dispatchSessionEventPush(params: {
     const { userId, sessionId, title, body, data } = params;
 
     try {
+        const session = await db.session.findFirst({ where: { id: sessionId, accountId: userId }, select: { piiProtection: true } });
+        if (!session) return;
+        const protectedSession = session.piiProtection !== false;
         try {
-            if (await isUserActive(userId)) {
+            if (await isUserActive(userId, protectedSession)) {
                 log({ module: 'push' }, `Suppressed session-event push for user ${userId} session ${sessionId}: user active`);
                 return;
             }
@@ -101,9 +104,9 @@ export async function dispatchSessionEventPush(params: {
         await fetchTokensAndSend({
             userId,
             sessionId,
-            title,
-            body,
-            data: { sessionId, ...(data ?? {}) },
+            title: protectedSession ? '작업이 끝났어요' : title,
+            body: protectedSession ? '작업이 끝났어요' : body,
+            data: protectedSession ? { sessionId } : { sessionId, ...(data ?? {}) },
             channelId: 'messages'
         });
     } catch (error) {

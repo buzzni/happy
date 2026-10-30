@@ -116,6 +116,7 @@ export async function sessionDelete(ctx: Context, sessionId: string): Promise<bo
             eventRouter.emitUpdate({
                 userId: ctx.uid,
                 payload: updatePayload,
+                sessionProtection: session.piiProtection === true,
                 recipientFilter: { type: 'user-scoped-only' }
             });
 

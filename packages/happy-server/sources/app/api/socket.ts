@@ -249,7 +249,9 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             now: Date.now(),
         });
         if (managedDaemon) {
-            socket.data.userId = managedDaemon.accountId;
+            socket.data.piiProtectionVersion = socket.handshake.auth.piiProtectionVersion === 1
+            || socket.handshake.headers['x-happy-pii-protection'] === '1' ? 1 : undefined;
+        socket.data.userId = managedDaemon.accountId;
             socket.data.managedDaemon = managedDaemon;
             socket.data.clientType = clientType;
             socket.data.sessionId = sessionId;
@@ -279,7 +281,9 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             now: Date.now(),
         });
         if (browserSync) {
-            socket.data.userId = browserSync.accountId;
+            socket.data.piiProtectionVersion = socket.handshake.auth.piiProtectionVersion === 1
+            || socket.handshake.headers['x-happy-pii-protection'] === '1' ? 1 : undefined;
+        socket.data.userId = browserSync.accountId;
             socket.data.clientType = clientType;
             socket.data.sessionId = sessionId;
             socket.data.machineId = machineId;
@@ -313,6 +317,8 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             return;
         }
 
+        socket.data.piiProtectionVersion = socket.handshake.auth.piiProtectionVersion === 1
+            || socket.handshake.headers['x-happy-pii-protection'] === '1' ? 1 : undefined;
         socket.data.userId = verified.userId;
         socket.data.clientType = clientType;
         socket.data.sessionId = sessionId;
