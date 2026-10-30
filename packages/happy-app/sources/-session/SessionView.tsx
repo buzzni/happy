@@ -651,8 +651,7 @@ function SessionViewLoaded({ sessionId, session }: { sessionId: string, session:
         }
         if (realtimeStatus === 'disconnected' || realtimeStatus === 'error') {
             try {
-                const initialPrompt = voiceHooks.onVoiceStarted(sessionId);
-                const conversationId = await startRealtimeSession(sessionId, initialPrompt);
+                const conversationId = await startRealtimeSession(sessionId, () => voiceHooks.onVoiceStarted(sessionId));
                 if (conversationId) {
                     const hasPro = storage.getState().purchases.entitlements['pro'] ?? false;
                     tracking?.capture('voice_session_started', {

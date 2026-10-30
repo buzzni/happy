@@ -1,3 +1,5 @@
+import { assertSessionUsableOnMobile } from './piiProtection';
+import { storage } from './storage';
 /**
  * Server API for image attachment upload/download.
  *
@@ -61,6 +63,7 @@ export async function requestAttachmentUpload(
     filename: string,
     size: number,
 ): Promise<RequestUploadResult> {
+    assertSessionUsableOnMobile(storage.getState().sessions[sessionId]);
     const API_ENDPOINT = getServerUrl();
     const requestUrl = `${API_ENDPOINT}/v1/sessions/${sessionId}/attachments/request-upload`;
 
@@ -143,6 +146,7 @@ export async function uploadEncryptedBlob(
     upload: { uploadUrl: string; method: 'PUT' | 'POST'; formFields?: Record<string, string> },
     encryptedData: Uint8Array,
     credentials: AuthCredentials,
+    sessionId: string,
 ): Promise<void> {
     const serverUrl = getServerUrl();
 
@@ -160,6 +164,7 @@ export async function uploadEncryptedBlob(
         let response: Response;
         try {
             cleanup = await appendFormFile(formData, encryptedData, 'file', 'blob', 'application/octet-stream');
+            assertSessionUsableOnMobile(storage.getState().sessions[sessionId]);
             response = await fetch(upload.uploadUrl, {
                 method: 'POST',
                 body: formData,
@@ -212,6 +217,7 @@ export async function uploadEncryptedBlob(
 
     let response: Response;
     try {
+        assertSessionUsableOnMobile(storage.getState().sessions[sessionId]);
         response = await fetch(upload.uploadUrl, {
             method: 'PUT',
             headers,

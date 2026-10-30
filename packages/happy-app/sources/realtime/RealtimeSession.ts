@@ -1,3 +1,4 @@
+import { canUseSessionOnMobile } from '@/sync/piiProtection';
 import type { VoiceSession } from './types';
 import { fetchVoiceCredentials } from '@/sync/apiVoice';
 import { sync } from '@/sync/sync';
@@ -25,7 +26,8 @@ let currentVoiceSessionStartedAt: number | null = null;
 /**
  * Start a voice session. Returns the ElevenLabs conversation ID if started, null otherwise.
  */
-export async function startRealtimeSession(sessionId: string, initialContext?: string): Promise<string | null> {
+export async function startRealtimeSession(sessionId: string, buildInitialContext?: () => string): Promise<string | null> {
+    if (!canUseSessionOnMobile(storage.getState().sessions[sessionId])) return null;
     currentVoiceConversationId = null;
     currentVoiceSessionStartedAt = null;
 
@@ -47,6 +49,7 @@ export async function startRealtimeSession(sessionId: string, initialContext?: s
     }
 
     try {
+        if (!canUseSessionOnMobile(storage.getState().sessions[sessionId])) { storage.getState().setRealtimeStatus('disconnected'); return null; }
         // Bypass Happy server token — only when user has their own custom agent
         const { voiceBypassToken, voiceCustomAgentId } = storage.getState().settings;
         if (voiceBypassToken && voiceCustomAgentId) {
@@ -54,7 +57,7 @@ export async function startRealtimeSession(sessionId: string, initialContext?: s
             currentSessionId = sessionId;
             const conversationId = await voiceSession.startSession({
                 sessionId,
-                initialContext,
+                initialContext: buildInitialContext?.(),
                 agentId: voiceCustomAgentId,
             });
             currentVoiceConversationId = conversationId;
@@ -70,6 +73,7 @@ export async function startRealtimeSession(sessionId: string, initialContext?: s
             return null;
         }
 
+        if (!canUseSessionOnMobile(storage.getState().sessions[sessionId])) { storage.getState().setRealtimeStatus('disconnected'); return null; }
         const response = await fetchVoiceCredentials(credentials, sessionId);
         console.log('[Voice] fetchVoiceCredentials response:', response);
 
@@ -89,7 +93,7 @@ export async function startRealtimeSession(sessionId: string, initialContext?: s
             const result = await sync.presentPaywall('voice_must_pay');
             console.log('[Voice] Must-pay paywall result:', result);
             if (result.purchased) {
-                return startRealtimeSession(sessionId, initialContext);
+                return startRealtimeSession(sessionId, buildInitialContext);
             }
             return null;
         }
@@ -113,7 +117,9 @@ export async function startRealtimeSession(sessionId: string, initialContext?: s
             // Dismissed or error — continue anyway, they can still use free tier.
         }
 
+        if (!canUseSessionOnMobile(storage.getState().sessions[sessionId])) { storage.getState().setRealtimeStatus('disconnected'); return null; }
         currentSessionId = sessionId;
+        const initialContext = buildInitialContext?.();
         const onboardingPromptLoadCount = getVoiceOnboardingPromptLoadCount();
         const voiceMessageCount = getVoiceMessageCount();
         const systemPrompt = buildVoiceSystemPrompt({

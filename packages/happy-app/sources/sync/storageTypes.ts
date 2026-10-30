@@ -166,6 +166,8 @@ export const TodoItemsSchema = z.array(TodoItemSchema);
 export type TodoItem = z.infer<typeof TodoItemSchema>;
 
 export interface Session {
+    /** Immutable server flag, outside encrypted metadata. */
+    piiProtection?: boolean,
     id: string,
     seq: number,
     createdAt: number,

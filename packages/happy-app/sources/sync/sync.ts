@@ -1,3 +1,4 @@
+import { assertSessionUsableOnMobile, canUseSessionOnMobile } from './piiProtection';
 import Constants from 'expo-constants';
 import { apiSocket, getCurrentAppState, getHappyClientId } from '@/sync/apiSocket';
 import { notifyUnreadMessage } from '@/sync/webTabTitle';
@@ -457,15 +458,17 @@ class Sync {
         }
     }
 
-    private failPendingOutboxMessages(reasonText: string) {
-        for (const controller of this.sendAbortControllers.values()) {
+    private failPendingOutboxMessages(reasonText: string, onlySessionId?: string) {
+        for (const [sessionId, controller] of this.sendAbortControllers) {
+            if (onlySessionId && sessionId !== onlySessionId) continue;
             controller.abort();
+            this.sendAbortControllers.delete(sessionId);
         }
-        this.sendAbortControllers.clear();
 
         const now = Date.now();
         const sessionIds: string[] = [];
         for (const [sessionId, pending] of this.pendingOutbox) {
+            if (onlySessionId && sessionId !== onlySessionId) continue;
             if (pending.length === 0) {
                 continue;
             }
@@ -534,7 +537,7 @@ class Sync {
                     encrypted.length,
                 );
 
-                await uploadEncryptedBlob(upload, encrypted, this.credentials);
+                await uploadEncryptedBlob(upload, encrypted, this.credentials, sessionId);
                 const { ref } = upload;
 
                 uploaded.push({
@@ -594,6 +597,7 @@ class Sync {
             }
         }
 
+        assertSessionUsableOnMobile(session);
         const modeMeta = resolveMessageModeMeta(session, storage.getState().settings);
         const saycodeTurnMeta = buildSaycodeTurnMeta({
             preference: storage.getState().settings.saycodeSystemPromptEnabled,
@@ -1786,6 +1790,15 @@ class Sync {
             return;
         }
 
+        if (!canUseSessionOnMobile(storage.getState().sessions[sessionId])) {
+            this.failPendingOutboxMessages('Open this protected conversation in Saycode desktop to continue.', sessionId);
+            if (!this.hasPendingOutboxMessages()) {
+                this.clearBackgroundSendWatchdog();
+                await this.cancelBackgroundSendTimeoutNotification();
+                this.backgroundSendStartedAt = null;
+            }
+            return;
+        }
         const batch = pending.slice();
         const controller = new AbortController();
         this.sendAbortControllers.set(sessionId, controller);
@@ -1820,6 +1833,15 @@ class Sync {
                 this.sessionLastSeq.set(sessionId, maxSeq);
             }
         } catch (error) {
+            if (!canUseSessionOnMobile(storage.getState().sessions[sessionId])) {
+                this.failPendingOutboxMessages('Open this protected conversation in Saycode desktop to continue.', sessionId);
+                if (!this.hasPendingOutboxMessages()) {
+                    this.clearBackgroundSendWatchdog();
+                    await this.cancelBackgroundSendTimeoutNotification();
+                    this.backgroundSendStartedAt = null;
+                }
+                return;
+            }
             this.maybeStartBackgroundSendWatchdog();
             throw error;
         } finally {

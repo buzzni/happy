@@ -8,6 +8,8 @@ import {
 } from './apiAttachments';
 import { getAttachmentDiagnostic } from './attachmentDiagnostics';
 
+const piiState = vi.hoisted(() => ({ sessions: { 'session-1': { piiProtection: false } } }));
+vi.mock('./storage', () => ({ storage: { getState: () => piiState } }));
 const { appendFormFile, cleanupFormFile } = vi.hoisted(() => ({
     appendFormFile: vi.fn(),
     cleanupFormFile: vi.fn(),
@@ -32,6 +34,7 @@ const apiBlobUrl = 'https://api.cluster-fluster.com/v1/sessions/session-1/attach
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+    piiState.sessions['session-1'].piiProtection = false;
     fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     cleanupFormFile.mockReset();
@@ -154,7 +157,7 @@ describe('uploadEncryptedBlob', () => {
                 policy: 'secret-policy',
                 'X-Amz-Signature': 's3-secret',
             },
-        }, new Uint8Array([1, 2, 3]), credentials));
+        }, new Uint8Array([1, 2, 3]), credentials, 'session-1'));
 
         expect(error.message).toBe('Blob upload (POST) network error: Failed to fetch');
         expect(getAttachmentDiagnostic(error)).toEqual({
@@ -183,7 +186,7 @@ describe('uploadEncryptedBlob', () => {
                 policy: 'secret-policy',
                 'X-Amz-Signature': 's3-secret',
             },
-        }, new Uint8Array([1, 2, 3]), credentials));
+        }, new Uint8Array([1, 2, 3]), credentials, 'session-1'));
 
         expect(error.message).toBe('Blob upload (POST) failed: 403 Forbidden');
         expect(getAttachmentDiagnostic(error)).toEqual({
@@ -204,7 +207,7 @@ describe('uploadEncryptedBlob', () => {
         const error = await rejectedError(uploadEncryptedBlob({
             uploadUrl: apiBlobUrl,
             method: 'PUT',
-        }, new Uint8Array([1, 2, 3]), credentials));
+        }, new Uint8Array([1, 2, 3]), credentials, 'session-1'));
 
         expect(error.message).toBe('Blob upload (PUT) network error: Failed to fetch');
         expect(getAttachmentDiagnostic(error)).toEqual({
@@ -421,3 +424,13 @@ function expectNoAttachmentLeaks(error: Error): void {
     expect(serialized).not.toContain('happy/session-1/ref');
     expect(serialized).not.toContain('/happy/session-1/ref');
 }
+
+it('blocks presign and a blob becoming protected while preparing multipart data', async () => {
+    piiState.sessions['session-1'].piiProtection = true;
+    await expect(requestAttachmentUpload(credentials, 'session-1', 'private-name', 3)).rejects.toThrow('pii-protection-mobile-read-only');
+    expect(fetchMock).not.toHaveBeenCalled();
+    piiState.sessions['session-1'].piiProtection = false;
+    appendFormFile.mockImplementation(async () => { piiState.sessions['session-1'].piiProtection = true; return cleanupFormFile; });
+    await expect(uploadEncryptedBlob({ uploadUrl: storageUrl, method: 'POST' }, new Uint8Array([1]), credentials, 'session-1')).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled(); expect(cleanupFormFile).toHaveBeenCalled();
+});

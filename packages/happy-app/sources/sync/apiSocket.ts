@@ -1,3 +1,4 @@
+import { assertSessionUsableOnMobile } from './piiProtection';
 import { io, Socket } from 'socket.io-client';
 import { AppState, Platform } from 'react-native';
 import Constants from 'expo-constants';
@@ -144,14 +145,17 @@ class ApiSocket {
      * RPC call for sessions - uses session-specific encryption
      */
     async sessionRPC<R, A>(sessionId: string, method: string, params: A): Promise<R> {
+        assertSessionUsableOnMobile(storage.getState().sessions[sessionId]);
         const sessionEncryption = this.encryption!.getSessionEncryption(sessionId);
         if (!sessionEncryption) {
             throw new Error(`Session encryption not found for ${sessionId}`);
         }
         
+        const encrypted = await sessionEncryption.encryptRaw(params);
+        assertSessionUsableOnMobile(storage.getState().sessions[sessionId]);
         const result = await this.socket!.emitWithAck('rpc-call', {
             method: `${sessionId}:${method}`,
-            params: await sessionEncryption.encryptRaw(params)
+            params: encrypted
         });
         
         if (result.ok) {
@@ -169,6 +173,23 @@ class ApiSocket {
         params: A,
         options?: { timeoutMs?: number },
     ): Promise<R> {
+        const checkSession = () => {
+            if (!params || typeof params !== 'object') return;
+            const input = params as Record<string, unknown>;
+            for (const field of ['sessionId', 'parentSessionId']) {
+                if (typeof input[field] === 'string') assertSessionUsableOnMobile(storage.getState().sessions[input[field]]);
+            }
+            // Fork APIs address provider transcripts, not Happy IDs. Resolve the known owner first.
+            for (const field of ['claudeSessionId', 'codexThreadId', 'resumeClaudeSessionId', 'resumeCodexThreadId']) {
+                if (typeof input[field] !== 'string') continue;
+                const metadataField = field.includes('Claude') || field === 'claudeSessionId' ? 'claudeSessionId' : 'codexThreadId';
+                const matches = Object.values(storage.getState().sessions).filter(session =>
+                    session.metadata?.machineId === machineId && session.metadata?.[metadataField] === input[field]);
+                if (matches.length === 0) throw new Error('pii-protection-mobile-read-only');
+                for (const session of matches) assertSessionUsableOnMobile(session);
+            }
+        };
+        checkSession();
         const machineEncryption = this.encryption!.getMachineEncryption(machineId);
         if (!machineEncryption) {
             throw new Error(`Machine encryption not found for ${machineId}`);
@@ -177,9 +198,11 @@ class ApiSocket {
         const socket = options?.timeoutMs === undefined
             ? this.socket!
             : this.socket!.timeout(options.timeoutMs);
+        const encrypted = await machineEncryption.encryptRaw(params);
+        checkSession();
         const result = await socket.emitWithAck('rpc-call', {
             method: `${machineId}:${method}`,
-            params: await machineEncryption.encryptRaw(params)
+            params: encrypted
         });
 
         if (result.ok) {
@@ -229,6 +252,10 @@ class ApiSocket {
             ...options?.headers
         };
 
+        if (!['GET', 'HEAD'].includes((options?.method ?? 'GET').toUpperCase())) {
+            const sessionPath = new URL(path, 'https://pii-boundary.invalid').pathname.match(/^\/v[123]\/sessions\/([^/]+)(?:\/|$)/);
+            if (sessionPath) assertSessionUsableOnMobile(storage.getState().sessions[decodeURIComponent(sessionPath[1])]);
+        }
         return fetch(url, {
             ...options,
             headers
