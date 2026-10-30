@@ -28,7 +28,7 @@ it('persists positive local evidence and refuses resume and unmarked folder star
 it('holds unknown folders before authoritative sync and never replaces corrupt evidence', async () => {
     const { fence, directory, root } = await setup(); const start = vi.fn();
     await fence.record({ projectId: 'p', changeId: 'change-1', directory, sessionIds: [] });
-    await expect(fence.run({ directory: root }, start)).rejects.toThrow('pii-protection-sync-required');
+    await expect(fence.run({ directory: root }, start)).rejects.toThrow('pii-protection-not-ready');
     await writeFile(join(root, 'state', 'launch-fence.json'), 'invalid', { mode: 0o600 });
     await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-unavailable');
     await expect(fence.record({ projectId: 'p', changeId: 'change-2', directory, sessionIds: [] })).rejects.toThrow('pii-protection-unavailable');
@@ -148,4 +148,40 @@ it('repairs an interrupted presence marker atomically without losing the launch 
     await writeFile(join(root, 'state-presence', 'recorded'), '');
     await expect(fence.record(record)).resolves.toBeUndefined();
     await expect(fence.run({ directory }, vi.fn())).rejects.toThrow('pii-protection-not-ready');
+});
+
+it.skipIf(process.platform === 'win32')('does not acknowledge a dangling symlink as an uncreated folder', async () => {
+    const { fence, root } = await setup();
+    const alias = join(root, 'dangling');
+    await symlink(join(root, 'not-created'), alias);
+    await expect(fence.record({ projectId: 'p', changeId: '1', directory: join(alias, 'child'), sessionIds: [] })).rejects.toThrow('pii-protection-unavailable');
+});
+it('refuses a regular file as a protected folder', async () => {
+    const { fence, root } = await setup();
+    const file = join(root, 'file'); await writeFile(file, 'synthetic');
+    await expect(fence.record({ projectId: 'p', changeId: '1', directory: file, sessionIds: [] })).rejects.toThrow('pii-protection-unavailable');
+});
+it('classifies both ancestor and descendant overlap but not a sibling with the same prefix', async () => {
+    const { fence, directory } = await setup();
+    await fence.record({ projectId: 'p', changeId: '1', directory: join(directory, 'child'), sessionIds: [] });
+    const start = vi.fn();
+    await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-not-ready');
+    await expect(fence.run({ directory: join(directory, 'child', 'nested') }, start)).rejects.toThrow('pii-protection-not-ready');
+    await expect(fence.run({ directory: join(directory, 'child-other') }, start)).rejects.toThrow('pii-protection-sync-required');
+    expect(start).not.toHaveBeenCalled();
+});
+
+it.skipIf(process.platform === 'win32')('resolves parent traversal after a symlink against its target', async () => {
+    const { fence, directory, root } = await setup();
+    await mkdir(join(directory, 'target'));
+    const alias = join(root, 'alias-parent'); await symlink(join(directory, 'target'), alias);
+    const records = await fence.recordBatch([{ projectId: 'p', changeId: '1', directory: alias + '/../new', sessionIds: [] }]);
+    expect(records[0].directory).toBe(join(directory, 'new'));
+});
+it('rechecks a previously missing suffix when it appears as a regular file', async () => {
+    const { fence, directory } = await setup();
+    const missing = join(directory, 'later');
+    await fence.record({ projectId: 'p', changeId: '1', directory: missing, sessionIds: [] });
+    await writeFile(missing, 'synthetic');
+    await expect(fence.record({ projectId: 'p', changeId: '1', directory: missing, sessionIds: [] })).rejects.toThrow('pii-protection-unavailable');
 });

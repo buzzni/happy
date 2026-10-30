@@ -1,5 +1,5 @@
-import { lstat, realpath } from 'node:fs/promises';
-import { dirname, basename, isAbsolute, join, relative } from 'node:path';
+import { lstat, realpath, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
 import { z } from 'zod';
 import { PiiPrivateFiles } from '../pii/privateFiles';
 const id = z.string().min(1).max(256);
@@ -8,15 +8,40 @@ const stateSchema = z.object({ version: z.literal(1), records: z.array(recordSch
 type Record = z.infer<typeof recordSchema>;
 interface Launch { projectId?: string; directory?: string; sessionId?: string; parentSessionId?: string; piiProtection?: unknown }
 async function canonical(path: string): Promise<string> {
-    if (!isAbsolute(path)) throw new Error('pii-protection-unavailable');
-    let parent = path; const suffix: string[] = [];
-    for (;;) {
-        try { return join(await realpath(parent), ...suffix.reverse()); }
+    if (!isAbsolute(path) || path.includes('\0')) throw new Error('pii-protection-unavailable');
+    const root = parse(path).root;
+    let resolved = await realpath(root);
+    // Resolve one component at a time: lexical normalization before realpath would
+    // incorrectly collapse a symlink followed by '..'. Only lstat ENOENT permits
+    // an uncreated suffix; a dangling symlink must never produce a signed receipt.
+    const components = path.slice(root.length).split(sep === '\\' ? /[\\/]/ : /\//);
+    for (const component of components) {
+        if (!component || component === '.') continue;
+        if (component === '..') { resolved = dirname(resolved); continue; }
+        const candidate = join(resolved, component);
+        let exists = true;
+        try { await lstat(candidate); }
         catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || dirname(parent) === parent) throw error;
-            suffix.push(basename(parent)); parent = dirname(parent);
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            exists = false;
         }
+        if (exists) {
+            resolved = await realpath(candidate);
+            if (!(await stat(resolved)).isDirectory()) throw new Error('pii-protection-unavailable');
+        } else resolved = candidate;
     }
+    return resolved;
+}
+function overlaps(left: string, right: string): boolean {
+    // The protected-folder contract is conservatively case insensitive on macOS/Windows.
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+        left = left.toLowerCase(); right = right.toLowerCase();
+    }
+    const contains = (parent: string, child: string) => {
+        const suffix = relative(parent, child);
+        return suffix === '' || (!isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith('../') && !suffix.startsWith('..\\'));
+    };
+    return contains(left, right) || contains(right, left);
 }
 /** Safety fence during rollout, NOT protection capability or permission to start a protected provider.
  * Only daemon-owned authoritative synchronization may call record; no RPC exposes it.
@@ -95,10 +120,7 @@ export class PiiLaunchFence {
             if (input.directory === undefined) throw new Error('pii-protection-sync-required');
             let directory: string;
             try { directory = await canonical(input.directory); } catch { throw new Error('pii-protection-unavailable'); }
-            const protectedPath = state.records.some(record => {
-                const suffix = relative(record.directory, directory);
-                return suffix === '' || (!isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith('../') && !suffix.startsWith('..\\'));
-            });
+            const protectedPath = state.records.some(record => overlaps(record.directory, directory));
             if (protectedPath) {
                 throw new Error('pii-protection-not-ready');
             }
