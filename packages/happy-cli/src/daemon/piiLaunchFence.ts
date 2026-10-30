@@ -24,18 +24,25 @@ async function canonical(path: string): Promise<string> {
  */
 export class PiiLaunchFence {
     private readonly files: PiiPrivateFiles;
+    private readonly presence: PiiPrivateFiles;
     private tail: Promise<unknown> = Promise.resolve();
     private admissions = new Set<Promise<void>>();
     private synchronize?: () => Promise<void>;
     setSynchronizer(synchronize: () => Promise<void>): void { this.synchronize = synchronize; }
-    constructor(root: string) { this.files = new PiiPrivateFiles(root); }
+    constructor(root: string) { this.files = new PiiPrivateFiles(root); this.presence = new PiiPrivateFiles(root + "-presence"); }
     private serial<T>(work: (readers: Promise<void>[]) => Promise<T>): Promise<T> {
         const readers = [...this.admissions];
         const next = this.tail.catch(() => {}).then(() => work(readers)); this.tail = next; return next;
     }
     private async read(): Promise<z.infer<typeof stateSchema> | null> {
         try { await lstat(this.files.root); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw new Error('pii-protection-unavailable'); }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+                try { await lstat(this.presence.root); }
+                catch (missing) { if ((missing as NodeJS.ErrnoException).code === 'ENOENT') return null; }
+            }
+            throw new Error('pii-protection-unavailable');
+        }
         try {
             await this.files.ensure();
             const state = stateSchema.parse(JSON.parse((await this.files.read('launch-fence.json', 2 * 1024 * 1024)).toString()));
@@ -43,8 +50,8 @@ export class PiiLaunchFence {
             return state;
         } catch { throw new Error('pii-protection-unavailable'); }
     }
-    record(input: Record): Promise<void> { return this.recordBatch([input]); }
-    recordBatch(inputs: Record[]): Promise<void> {
+    async record(input: Record): Promise<void> { await this.recordBatch([input]); }
+    recordBatch(inputs: Record[]): Promise<Record[]> {
         return this.serial(async readers => {
             try {
                 const checked = z.array(recordSchema).max(4096).parse(structuredClone(inputs));
@@ -55,13 +62,21 @@ export class PiiLaunchFence {
                 for (const record of checked) {
                     if (!records.some(old => JSON.stringify(old) === JSON.stringify(record))) { records.push(record); changed = true; }
                 }
-                if (!changed) return;
+                if (!changed && !records.length) return checked;
                 // Unchanged snapshots do not serialize ordinary launches. New evidence still
                 // waits for previously admitted launches; later admissions wait on this writer.
-                await Promise.allSettled(readers);
+                if (changed) await Promise.allSettled(readers);
+                await this.presence.ensure();
+                try { if ((await this.presence.read('recorded', 1)).toString() !== '1') throw new Error(); }
+                catch (error) {
+                    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+                    await this.presence.write('recorded', Buffer.from('1'), true);
+                }
+                if (!changed) return checked;
                 const state = stateSchema.parse({ version: 1, records });
                 const bytes = Buffer.from(JSON.stringify(state)); if (bytes.length > 2 * 1024 * 1024) throw new Error();
                 await this.files.ensure(); await this.files.write('launch-fence.json', bytes);
+                return checked;
             } catch { throw new Error('pii-protection-unavailable'); }
         });
     }

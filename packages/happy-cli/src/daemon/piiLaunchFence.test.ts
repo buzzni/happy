@@ -134,3 +134,9 @@ it('keeps the authoritative producer and managed provider boundary wired', async
     expect(source).toContain('piiLaunchFence.setSynchronizer(() => synchronizePiiProtection(');
     expect(source).toContain('piiLaunchFence.run({ projectId: context.projectId, directory: request.directory, piiProtection: request.piiProtection }, () => launchManagedSpawn(');
 });
+it('does not interpret a missing recorded evidence directory as a fresh standalone daemon', async () => {
+    const { fence, directory, root } = await setup();
+    await fence.record({ projectId: 'p', changeId: '1', directory, sessionIds: [] });
+    await rm(join(root, 'state'), { recursive: true });
+    await expect(new PiiLaunchFence(join(root, 'state')).run({ directory }, async () => 'unsafe')).rejects.toThrow('pii-protection-unavailable');
+});

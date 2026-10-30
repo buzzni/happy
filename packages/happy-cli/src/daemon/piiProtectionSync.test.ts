@@ -15,7 +15,7 @@ it('persists server evidence before launch and never removes it from an empty la
     fence.setSynchronizer(refresh);
     const start = vi.fn(async () => 'ordinary');
     await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-not-ready');
-    expect(fetcher).toHaveBeenCalledWith('https://studio.test/api/pii-protection/daemon/snapshot?machineId=pc', expect.objectContaining({ redirect: 'error', headers: { Authorization: 'Bearer synthetic' } }));
+    expect(fetcher).toHaveBeenCalledWith('https://studio.test/api/pii-protection/daemon/snapshot?machineId=pc&protocol=2', expect.objectContaining({ redirect: 'error', headers: { Authorization: 'Bearer synthetic' } }));
     fetcher.mockImplementation(async () => new Response('{"version":1,"projects":[]}'));
     await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-not-ready');
     const restarted = new PiiLaunchFence(join(root, 'state'));
@@ -30,7 +30,7 @@ it('holds ordinary launches on fetch failure, invalid authority, oversized or ma
     fence.setSynchronizer(() => synchronizePiiProtection(args));
     const start = vi.fn(async () => 'ordinary');
     expect(await fence.run({ directory: root }, start)).toBe('ordinary');
-    for (const response of [new Response('', { status: 404 }), new Response('{"version":2,"projects":[]}'), new Response('x'.repeat(1024 * 1024 + 1))]) {
+    for (const response of [new Response('', { status: 404 }), new Response('{"version":3,"projects":[]}'), new Response('x'.repeat(1024 * 1024 + 1))]) {
         fetcher.mockImplementationOnce(async () => response);
         await expect(fence.run({ directory: root }, start)).rejects.toThrow('pii-protection-sync-required');
     }

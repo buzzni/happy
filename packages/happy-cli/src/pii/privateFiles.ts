@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
 import { mkdir, lstat, open, rename, unlink } from 'node:fs/promises';
-import { join, basename } from 'node:path';
+import { join, basename, dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 
@@ -31,11 +31,21 @@ export class PiiPrivateFiles {
     constructor(readonly root: string, private readonly platform = process.platform,
         private readonly protectDirectory = protectWindowsDirectory) {}
     async ensure(): Promise<void> {
-        await mkdir(this.root, { recursive: true, mode: 0o700 });
+        const created = await mkdir(this.root, { recursive: true, mode: 0o700 });
         const info = await lstat(this.root);
         if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('pii-private-files');
         if (this.platform === 'win32') await this.protectDirectory(this.root);
         else if (info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) throw new Error('pii-private-files');
+        if (created && this.platform !== 'win32') {
+            // Flush every new directory entry up to the pre-existing ancestor, not just file contents.
+            let child = resolve(this.root);
+            for (;;) {
+                const parent = dirname(child); const directory = await open(parent, 'r');
+                try { await directory.sync(); } finally { await directory.close(); }
+                if (child === resolve(created) || child === parent) break;
+                child = parent;
+            }
+        }
     }
     path(name: string): string {
         if (name !== basename(name) || !/^[a-zA-Z0-9._-]+$/.test(name) || name === '.' || name === '..') throw new Error('pii-private-files');
