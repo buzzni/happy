@@ -36,6 +36,9 @@ import { auth } from '@/app/auth/auth';
 import { createSessionScopedTokenIssuer } from '@/app/auth/sessionScopedToken';
 import { enableAuthentication, enableSessionScopeAuthentication } from '@/app/api/utils/enableAuthentication';
 import { sessionRoutes } from './sessionRoutes';
+import { accountRoutes } from './accountRoutes';
+import { accessKeysRoutes } from './accessKeysRoutes';
+import { pushRoutes } from './pushRoutes';
 import { v3SessionRoutes } from './v3SessionRoutes';
 import { v3SessionEventRoutes } from './v3SessionEventRoutes';
 
@@ -81,6 +84,9 @@ beforeAll(async () => {
     enableAuthentication(typed);
     enableSessionScopeAuthentication(typed, () => issuer);
     sessionRoutes(typed);
+    accountRoutes(typed);
+    accessKeysRoutes(typed);
+    pushRoutes(typed);
     v3SessionRoutes(typed);
     v3SessionEventRoutes(typed);
     await typed.ready();
@@ -473,6 +479,51 @@ describe('PII request-scoped visibility', () => {
         const create = await app.inject({ method: 'POST', url: '/v1/sessions', headers,
             payload: { tag: 'new-protected', metadata: 'untrusted', piiProtection: true } });
         expect(create.statusCode).toBe(409);
+    });
+    it('filters protected usage in SQL before aggregate projection', async () => {
+        await seed('normal', Date.now());
+        await seed('protected', Date.now());
+        await pg.exec(`UPDATE "Session" SET "piiProtection"=true WHERE id='protected'`);
+        for (const [id, sessionId, tokens] of [
+            ['normal-report', 'normal', 2], ['protected-report', 'protected', 100],
+            ['account-report', null, 3],
+        ] as const) {
+            await client.usageReport.create({ data: {
+                id, key: id, accountId: ACCOUNT, sessionId,
+                data: { tokens: { input: tokens, output: 0, total: tokens }, cost: { total: 0 } },
+            } });
+        }
+        const request = (declared: boolean) => app.inject({
+            method: 'POST', url: '/v1/usage/query', payload: {},
+            headers: { authorization: `Bearer ${token}`,
+                ...(declared ? { 'x-happy-pii-protection': '1' } : {}) },
+        });
+        const old = await request(false);
+        expect(old.statusCode).toBe(200);
+        expect(old.json()).toMatchObject({ totalReports: 2, usage: [{ tokens: { input: 5 } }] });
+        const supported = await request(true);
+        expect(supported.statusCode).toBe(200);
+        expect(supported.json()).toMatchObject({ totalReports: 3, usage: [{ tokens: { input: 105 } }] });
+    });
+    it('hides protected access-key conflicts and rejects undeclared write/destroy requests', async () => {
+        await client.session.create({ data: { id: 'protected', accountId: ACCOUNT, tag: 'protected', metadata: 'synthetic', piiProtection: true } });
+        await client.machine.create({ data: { id: 'pc', accountId: ACCOUNT, metadata: '' } });
+        await client.accessKey.create({ data: { accountId: ACCOUNT, sessionId: 'protected', machineId: 'pc', data: 'private-key-envelope' } });
+        const headers = { authorization: `Bearer ${token}` };
+        const key = await app.inject({ method: 'PUT', url: '/v1/access-keys/protected/pc', headers,
+            payload: { data: 'replacement', expectedVersion: 99 } });
+        expect(key.statusCode).toBe(404);
+        expect(key.body).not.toContain('private-key-envelope');
+        expect((await app.inject({ method: 'POST', url: '/v1/sessions/protected/archive', headers })).statusCode).toBe(404);
+        expect((await app.inject({ method: 'POST', url: '/v1/sessions/protected/push-event', headers,
+            payload: { kind: 'done', title: 'injection', body: 'injection' } })).statusCode).toBe(404);
+        expect((await app.inject({ method: 'DELETE', url: '/v1/sessions/protected', headers })).statusCode).toBe(404);
+        expect(await client.session.count({ where: { id: 'protected', active: true } })).toBe(1);
+        const supported = await app.inject({ method: 'PUT', url: '/v1/access-keys/protected/pc',
+            headers: { ...headers, 'x-happy-pii-protection': '1' },
+            payload: { data: 'replacement', expectedVersion: 99 } });
+        expect(supported.statusCode).toBe(200);
+        expect(supported.json()).toMatchObject({ currentData: 'private-key-envelope' });
     });
     it('enforces protection immutability beneath metadata writers', async () => {
         await seed('normal', Date.now());

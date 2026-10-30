@@ -676,7 +676,7 @@ export function sessionRoutes(app: Fastify) {
         const userId = request.userId;
         const { sessionId } = request.params;
 
-        const deleted = await sessionDelete({ uid: userId }, sessionId);
+        const deleted = await sessionDelete({ uid: userId }, sessionId, piiSessionVisibility(request));
 
         if (!deleted) {
             return reply.code(404).send({ error: 'Session not found or not owned by user' });
@@ -697,7 +697,7 @@ export function sessionRoutes(app: Fastify) {
         const userId = request.userId;
         const { sessionId } = request.params;
 
-        const archived = await sessionArchive({ uid: userId }, sessionId);
+        const archived = await sessionArchive({ uid: userId }, sessionId, piiSessionVisibility(request));
 
         if (!archived) {
             return reply.code(404).send({ error: 'Session not found or not owned by user' });

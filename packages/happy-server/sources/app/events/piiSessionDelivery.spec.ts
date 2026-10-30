@@ -57,3 +57,16 @@ it('excludes unsupported sockets from protected update and ephemeral fan-out, pr
     expect(received[0]).toEqual([normal, sentinel, final]);
     expect(received[1]).toEqual([normal, protectedUpdate, ephemeral, sentinel, final]);
 });
+
+it('rejects recovered scope collisions and managed protection declarations before joining rooms', () => {
+    for (const entry of [
+        { connectionType: 'session-scoped', sessionId: 'protected:pii-v1', data: {} },
+        { connectionType: 'machine-scoped', machineId: 'pc:pii-v1', data: {} },
+        { connectionType: 'machine-scoped', machineId: 'pc', data: { managedDaemon: {}, piiProtectionVersion: 1 } },
+    ]) {
+        const socket = { data: entry.data, join: vi.fn(), disconnect: vi.fn() };
+        eventRouter.addConnection('owner', { ...entry, socket, userId: 'owner' } as never);
+        expect(socket.disconnect).toHaveBeenCalledWith(true);
+        expect(socket.join).not.toHaveBeenCalled();
+    }
+});

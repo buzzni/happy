@@ -179,7 +179,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
             const { sid, thinking } = data;
 
             // Check session validity using cache
-            const isValid = await activityCache.isSessionValid(sid, userId);
+            const isValid = await activityCache.isSessionValid(sid, userId, socket.data?.piiProtectionVersion === 1);
             if (!isValid) {
                 return;
             }
@@ -222,7 +222,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
             if (!sessionStreamRateLimiter.admit(userId, data.sid)) {
                 return;
             }
-            const isValid = await activityCache.isSessionValid(data.sid, userId);
+            const isValid = await activityCache.isSessionValid(data.sid, userId, socket.data?.piiProtectionVersion === 1);
             if (!isValid) {
                 return;
             }

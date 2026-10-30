@@ -214,6 +214,11 @@ export function accessKeysRoutes(app: Fastify) {
         const { data, expectedVersion } = request.body;
 
         try {
+            const session = await db.session.findFirst({
+                where: { ...piiSessionVisibility(request), id: sessionId, accountId: userId },
+                select: { id: true },
+            });
+            if (!session) return reply.code(404).send({ error: 'Access key not found' });
             // Get current access key for version check
             const currentAccessKey = await db.accessKey.findUnique({
                 where: {

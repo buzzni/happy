@@ -298,6 +298,16 @@ class EventRouter {
     // === CONNECTION MANAGEMENT (via Socket.IO rooms) ===
 
     addConnection(userId: string, connection: ClientConnection): void {
+        const scope = connection.connectionType === 'session-scoped' ? connection.sessionId
+            : connection.connectionType === 'machine-scoped' ? connection.machineId : undefined;
+        // Recovery can bypass auth middleware and restore old socket data/rooms.
+        // Disconnect invalid restored memberships before registering any receiver.
+        if ((scope !== undefined && (typeof scope !== 'string' || scope.includes(':')))
+            || (connection.socket.data?.managedDaemon && connection.socket.data?.piiProtectionVersion === 1)) {
+            connection.socket.disconnect(true);
+            return;
+        }
+
         if (!this.userConnections.has(userId)) {
             this.userConnections.set(userId, new Set());
         }

@@ -67,3 +67,9 @@ it('reports an inactive resumed target separately and delivers after its heartbe
   expect(await deliver()).toMatchObject({ ok: true, value: { message: { seq: 1 } } });
   expect(await client.sessionMessage.count()).toBe(1);
 });
+
+it('refuses protected targets before returning replay data or writing a conversation message', async () => {
+  await db.exec(`UPDATE "Session" SET "piiProtection"=true WHERE id='s1'`);
+  expect(await deliver()).toEqual({ ok: false, error: 'target-mismatch' });
+  expect(await client.sessionMessage.count({ where: { sessionId: 's1' } })).toBe(0);
+});
