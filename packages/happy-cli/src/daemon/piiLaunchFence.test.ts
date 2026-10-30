@@ -140,3 +140,12 @@ it('does not interpret a missing recorded evidence directory as a fresh standalo
     await rm(join(root, 'state'), { recursive: true });
     await expect(new PiiLaunchFence(join(root, 'state')).run({ directory }, async () => 'unsafe')).rejects.toThrow('pii-protection-unavailable');
 });
+
+it('repairs an interrupted presence marker atomically without losing the launch fence', async () => {
+    const { fence, directory, root } = await setup();
+    const record = { projectId: 'p', changeId: '1', directory, sessionIds: [] };
+    await fence.record(record);
+    await writeFile(join(root, 'state-presence', 'recorded'), '');
+    await expect(fence.record(record)).resolves.toBeUndefined();
+    await expect(fence.run({ directory }, vi.fn())).rejects.toThrow('pii-protection-not-ready');
+});

@@ -67,11 +67,9 @@ export class PiiLaunchFence {
                 // waits for previously admitted launches; later admissions wait on this writer.
                 if (changed) await Promise.allSettled(readers);
                 await this.presence.ensure();
-                try { if ((await this.presence.read('recorded', 1)).toString() !== '1') throw new Error(); }
-                catch (error) {
-                    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-                    await this.presence.write('recorded', Buffer.from('1'), true);
-                }
+                // Presence is evidence of prior protection, never an execution grant.
+                // Atomic replacement also repairs an interrupted legacy exclusive write.
+                await this.presence.write('recorded', Buffer.from('1'));
                 if (!changed) return checked;
                 const state = stateSchema.parse({ version: 1, records });
                 const bytes = Buffer.from(JSON.stringify(state)); if (bytes.length > 2 * 1024 * 1024) throw new Error();
