@@ -32,9 +32,20 @@ async function readBounded(response: Response, limit: number): Promise<unknown> 
 }
 /** Called before admission, never from an already-held fence callback. No redirects or deletion by absence. */
 type SynchronizationInput = {
+    onFinalized?: (receipt: PiiFolderReceipt, revision: string) => void;
     configUrl: string; token: string; machineId: string; fence: PiiLaunchFence; signReceipt?: PiiReceiptSigner; fetcher?: typeof fetch;
 };
+const synchronizationQueues = new WeakMap<PiiLaunchFence, { tail: Promise<void>; count: number }>();
 export async function synchronizePiiProtection(input: SynchronizationInput): Promise<PiiFolderReceipt[]> {
+    let queue = synchronizationQueues.get(input.fence);
+    if (!queue) { queue = { tail: Promise.resolve(), count: 0 }; synchronizationQueues.set(input.fence, queue); }
+    if (queue.count >= 8) throw new Error('pii-protection-sync-required');
+    queue.count++;
+    const run = queue.tail.then(() => synchronizeOnce(input));
+    queue.tail = run.then(() => {}, () => {});
+    try { return await run; } finally { queue.count--; }
+}
+async function synchronizeOnce(input: SynchronizationInput): Promise<PiiFolderReceipt[]> {
     try {
         const receipts: PiiFolderReceipt[] = [];
         const origin = new URL(input.configUrl);
@@ -95,6 +106,7 @@ export async function synchronizePiiProtection(input: SynchronizationInput): Pro
                         });
                         z.object({ recorded: z.literal(true), executionReady: z.literal(false), folderFinalized: z.literal(true), revision: z.literal(value.revision) })
                             .strict().parse(await readBounded(response, 1024));
+                        input.onFinalized?.(receipt, value.revision);
                     }
                 }
                 receipts.push(receipt);
@@ -125,5 +137,19 @@ export async function recordAndAcknowledgePiiAdoptions(input: SynchronizationInp
             z.object({ recorded: z.literal(true), executionReady: z.literal(false), adoptionRecorded: z.literal(true) }).strict().parse(await readBounded(response, 1024));
         }
         return { recorded: true as const, adoptionRecorded: true as const, finalized: false as const };
+    } catch { throw new Error('pii-protection-sync-required'); }
+}
+
+/** Owner-machine RPC refreshes signed evidence only, never launches a provider. */
+export async function refreshPiiProject(input: SynchronizationInput, request: unknown) {
+    try {
+        const { projectId } = z.object({ projectId: z.string().min(1).max(256) }).strict().parse(request);
+        if (!input.signReceipt) throw new Error();
+        let confirmed: { directory: string; changeId: string; revision: string } | undefined;
+        await synchronizePiiProtection({ ...input, onFinalized: (receipt, revision) => {
+            if (receipt.projectId === projectId) confirmed = { directory: receipt.directory, changeId: receipt.changeId, revision };
+        } });
+        if (!confirmed) throw new Error();
+        return { synchronized: true as const, projectId, machineId: input.machineId, ...confirmed, executionReady: false as const };
     } catch { throw new Error('pii-protection-sync-required'); }
 }

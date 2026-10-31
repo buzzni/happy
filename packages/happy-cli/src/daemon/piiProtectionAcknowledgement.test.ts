@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PiiLaunchFence } from './piiLaunchFence';
-import { synchronizePiiProtection, recordAndAcknowledgePiiAdoptions } from './piiProtectionSync';
+import { synchronizePiiProtection, recordAndAcknowledgePiiAdoptions, refreshPiiProject } from './piiProtectionSync';
 const key = nacl.sign.keyPair.fromSeed(new Uint8Array(32).fill(7));
 const signReceipt = (receipt: Parameters<typeof signPiiReceipt>[0], audience: string) => signPiiReceipt(receipt, audience, key.secretKey, 1793370000000);
 const roots: string[] = [];
@@ -129,7 +129,7 @@ it('sends a distinct inventory-bound final ACK only after the target exists and 
         }
         return new Response('{"recorded":true,"executionReady":false}');
     });
-    await synchronizePiiProtection({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher });
+    expect(await refreshPiiProject({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher }, { projectId: 'p' })).toEqual({ synchronized: true, projectId: 'p', machineId: 'pc', directory: s.directory, changeId: '12', revision: '7', executionReady: false });
     expect(sent).toHaveLength(2);
     expect(sent[0].finalization).toBeUndefined();
 });
@@ -163,4 +163,39 @@ it('retries a lost final ACK and rejects a response bound to another inventory r
     expect(finalReceipts[1]).toEqual(finalReceipts[0]);
     wrongRevision = true;
     await expect(synchronizePiiProtection(args)).rejects.toThrow('pii-protection-sync-required');
+});
+
+it('rejects malformed refresh scope and absent project without claiming synchronization', async () => {
+    const s = await setup();
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ version: 4, revision: '7', projects: [], folders: [] })));
+    const args = { configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher };
+    await expect(refreshPiiProject(args, { projectId: 'p', machineId: 'other' })).rejects.toThrow('pii-protection-sync-required');
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(refreshPiiProject({ ...args, signReceipt: undefined }, { projectId: 'p' })).rejects.toThrow('pii-protection-sync-required');
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(refreshPiiProject(args, { projectId: 'p' })).rejects.toThrow('pii-protection-sync-required');
+});
+
+it('serializes refreshes with periodic synchronization before fetching the next inventory', async () => {
+    const s = await setup();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const fetcher = vi.fn(async () => { await gate; return new Response(JSON.stringify({ version: 4, revision: '7', projects: [], folders: [] })); });
+    const args = { configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher };
+    const first = synchronizePiiProtection(args);
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    const second = refreshPiiProject(args, { projectId: 'p' }).catch(error => error.message);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    release(); await first;
+    expect(await second).toBe('pii-protection-sync-required');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('does not report fresh confirmation when only legacy evidence was acknowledged', async () => {
+    const s = await setup();
+    const fetcher = vi.fn(async (url: string | URL | Request) => String(url).includes('/snapshot')
+        ? new Response(JSON.stringify({ version: 2, projects: [s.project] }))
+        : new Response('{"recorded":true,"executionReady":false}'));
+    await expect(refreshPiiProject({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher }, { projectId: 'p' })).rejects.toThrow('pii-protection-sync-required');
 });

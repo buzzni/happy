@@ -567,6 +567,7 @@ type IsolatedViewerStartResult = {
 } & ViewerBrowserState;
 
 type MachineRpcHandlers = {
+    refreshPiiProject?: (request: unknown) => Promise<{ synchronized: true; projectId: string; machineId: string; directory: string; changeId: string; revision: string; executionReady: false }>;
     recordPiiAdoptions?: (request: unknown) => Promise<{ recorded: true; finalized: false }>;
     ownedSpawn?: OwnedSpawnRpc;
     daemonSessionState?: (request: unknown) => Promise<DaemonSessionStateResponse>;
@@ -1104,6 +1105,7 @@ export class ApiMachineClient {
 
     setRPCHandlers({
         recordPiiAdoptions,
+        refreshPiiProject,
         daemonSessionState,
         spawnSession,
         resumeSession,
@@ -1125,6 +1127,7 @@ export class ApiMachineClient {
         ownedSpawn,
     }: MachineRpcHandlers) {
         if (!this.windowsStandaloneTrial) registerOwnedSpawnRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), ownedSpawn);
+        if (refreshPiiProject && !this.windowsStandaloneTrial && !this.managedHandlers) this.rpcHandlerManager.registerHandler('pii:refresh-project', refreshPiiProject);
         if (recordPiiAdoptions && !this.windowsStandaloneTrial && !this.managedHandlers) {
             this.rpcHandlerManager.registerHandler('pii:record-adoptions', recordPiiAdoptions);
         }
