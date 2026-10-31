@@ -186,6 +186,26 @@ export class PiiLaunchFence {
             }
         });
     }
+    /** Finalization requires an existing target and the exact canonical roots already saved. */
+    prepareFolderFinalization(input: Array<{ projectId: string; directory: string }>, projectId: string, changeId: string) {
+        return this.serial(async () => {
+            const folders = foldersSchema.parse(structuredClone(input));
+            const state = await this.read();
+            const target = folders.find(folder => folder.projectId === projectId);
+            if (!state || !target) throw new Error('pii-protection-unavailable');
+            try { if (!(await stat(await realpath(target.directory))).isDirectory()) throw new Error('pii-protection-unavailable'); }
+            catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+            const canonicalFolders = [];
+            for (const folder of folders) {
+                const canonicalDirectory = await canonical(folder.directory);
+                if (!state.folders?.some(saved => saved.projectId === folder.projectId && saved.directory === canonicalDirectory)) throw new Error('pii-protection-sync-required');
+                canonicalFolders.push({ ...folder, canonicalDirectory });
+            }
+            const canonicalTarget = canonicalFolders.find(folder => folder.projectId === projectId)!;
+            if (!state.records.some(record => record.projectId === projectId && record.changeId === changeId && record.directory === canonicalTarget.canonicalDirectory)) throw new Error('pii-protection-sync-required');
+            return canonicalFolders;
+        });
+    }
     /** Validate after durable storage, so a conflict can never discard learned protection. */
     assertNoFolderOverlap(): Promise<void> {
         return this.serial(async () => {

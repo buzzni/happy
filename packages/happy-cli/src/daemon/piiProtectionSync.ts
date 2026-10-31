@@ -13,9 +13,12 @@ const receiptProjects = z.object({
         state: z.enum(['pending', 'recorded', 'expired', 'deleted']),
     }).strict()).max(4096),
 }).strict();
-const snapshot = z.union([legacySnapshot, receiptProjects.extend({ version: z.literal(2) }), receiptProjects.extend({ version: z.literal(3),
-    folders: z.array(z.object({ projectId: z.string().min(1).max(256), directory: z.string().min(1).max(8192) }).strict()).max(4096),
-})]);
+const folderInventory = z.array(z.object({ projectId: z.string().min(1).max(256), directory: z.string().min(1).max(8192) }).strict()).max(4096);
+const snapshot = z.union([legacySnapshot, receiptProjects.extend({ version: z.literal(2) }),
+    receiptProjects.extend({ version: z.literal(3), folders: folderInventory }),
+    receiptProjects.extend({ version: z.literal(4), folders: folderInventory,
+        revision: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).refine(value => BigInt(value) <= 9223372036854775807n) }),
+]);
 async function readBounded(response: Response, limit: number): Promise<unknown> {
     if (!response.ok || !response.body) { await response.body?.cancel(); throw new Error(); }
     const reader = response.body.getReader(); const chunks: Uint8Array[] = []; let length = 0;
@@ -48,18 +51,20 @@ export async function synchronizePiiProtection(input: SynchronizationInput): Pro
         const saveLegacy = async (value: z.infer<typeof legacySnapshot>) => input.fence.recordBatch(value.projects.map(project => ({ ...project,
             changeId: `snapshot-${createHash('sha256').update(JSON.stringify(project)).digest('hex')}`, sessionIds: [],
         })));
-        let value = await readSnapshot('3');
-        // Previous servers interpret unknown protocols as v1 even when they support v2.
+        let value = await readSnapshot('4');
+        // Previous servers interpret unknown protocols as v1 even when they support v2/v3.
         // Preserve that positive evidence before negotiation can fail.
+        if (value.version === 1) { await saveLegacy(value); value = await readSnapshot('3'); }
         if (value.version === 1) { await saveLegacy(value); value = await readSnapshot('2'); }
         if (new Set(value.projects.map(p => p.projectId)).size !== value.projects.length) throw new Error();
-        if (value.version === 3 && (new Set(value.folders.map(folder => folder.projectId)).size !== value.folders.length
+        if ((value.version === 3 || value.version === 4) && (new Set(value.folders.map(folder => folder.projectId)).size !== value.folders.length
             || value.projects.some(project => !value.folders.some(folder => folder.projectId === project.projectId && folder.directory === project.directory)))) throw new Error();
         if (value.version === 1) {
             await saveLegacy(value);
         } else {
-            const saved = await input.fence.recordBatch(value.projects.map(({ projectId, changeId, directory }) => ({ projectId, changeId, directory, sessionIds: [] })), value.version === 3 ? value.folders : []);
+            const saved = await input.fence.recordBatch(value.projects.map(({ projectId, changeId, directory }) => ({ projectId, changeId, directory, sessionIds: [] })), (value.version === 3 || value.version === 4) ? value.folders : []);
             await input.fence.assertNoFolderOverlap();
+            if (value.version === 4 && value.revision === '0' && value.projects.length) throw new Error();
             for (const project of value.projects) {
                 if (project.state !== 'pending' && project.state !== 'recorded') continue;
                 const record = saved.find(record => record.projectId === project.projectId && record.changeId === project.changeId);
@@ -67,13 +72,31 @@ export async function synchronizePiiProtection(input: SynchronizationInput): Pro
                 if (!input.signReceipt) throw new Error();
                 const receipt = { projectId: project.projectId, changeId: project.changeId, machineId: input.machineId,
                     directory: project.directory, canonicalDirectory: record.directory, platform: process.platform };
-                const proof = input.signReceipt(receipt, origin.origin);
-                const response = await (input.fetcher ?? fetch)(new URL('/api/pii-protection/daemon/ack', origin).toString(), {
-                    method: 'POST', headers: { Authorization: `Bearer ${input.token}`, 'Content-Type': 'application/json' },
-                    redirect: 'error', signal: AbortSignal.timeout(10000),
-                    body: JSON.stringify({ ...receipt, proof }),
-                });
-                z.object({ recorded: z.literal(true), executionReady: z.literal(false) }).strict().parse(await readBounded(response, 1024));
+                if (value.version !== 4 || project.state === 'pending') {
+                    const proof = input.signReceipt(receipt, origin.origin);
+                    const response = await (input.fetcher ?? fetch)(new URL('/api/pii-protection/daemon/ack', origin).toString(), {
+                        method: 'POST', headers: { Authorization: `Bearer ${input.token}`, 'Content-Type': 'application/json' },
+                        redirect: 'error', signal: AbortSignal.timeout(10000), body: JSON.stringify({ ...receipt, proof }),
+                    });
+                    z.object({ recorded: z.literal(true), executionReady: z.literal(false) }).strict().parse(await readBounded(response, 1024));
+                }
+                if (value.version === 4) {
+                    const folders = await input.fence.prepareFolderFinalization(value.folders, project.projectId, project.changeId);
+                    if (folders) {
+                        const finalizedReceipt = { ...receipt, finalization: { revision: value.revision, folders } };
+                        const proof = input.signReceipt(finalizedReceipt, origin.origin);
+                        const body = JSON.stringify({ ...finalizedReceipt, proof });
+                        if (Buffer.byteLength(body, 'utf8') > 4 * 1024 * 1024) throw new Error();
+                        const finalUrl = new URL('/api/pii-protection/daemon/ack', origin);
+                        finalUrl.searchParams.set('machineId', input.machineId);
+                        const response = await (input.fetcher ?? fetch)(finalUrl.toString(), {
+                            method: 'POST', headers: { Authorization: `Bearer ${input.token}`, 'Content-Type': 'application/json' },
+                            redirect: 'error', signal: AbortSignal.timeout(10000), body,
+                        });
+                        z.object({ recorded: z.literal(true), executionReady: z.literal(false), folderFinalized: z.literal(true), revision: z.literal(value.revision) })
+                            .strict().parse(await readBounded(response, 1024));
+                    }
+                }
                 receipts.push(receipt);
             }
         }

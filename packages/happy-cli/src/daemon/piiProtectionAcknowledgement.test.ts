@@ -103,13 +103,64 @@ it('negotiates protocol 2 when an older server interprets the new version as leg
         const url = new URL(String(input));
         if (url.pathname.endsWith('/snapshot')) {
             requested.push(url.searchParams.get('protocol')!);
-            return new Response(JSON.stringify(url.searchParams.get('protocol') === '3'
+            return new Response(JSON.stringify(url.searchParams.get('protocol') !== '2'
                 ? { version: 1, projects: [{ projectId: 'p', directory: s.directory }] }
                 : { version: 2, projects: [s.project] }));
         }
         return new Response('{"recorded":true,"executionReady":false}');
     });
     await synchronizePiiProtection({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher });
-    expect(requested).toEqual(['3', '2']);
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(requested).toEqual(['4', '3', '2']);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+});
+
+it('sends a distinct inventory-bound final ACK only after the target exists and is durable', async () => {
+    const s = await setup();
+    const sent: any[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, options?: RequestInit) => {
+        if (String(input).includes('/snapshot')) return new Response(JSON.stringify({ version: 4, revision: '7', projects: [s.project], folders: [{ projectId: 'p', directory: s.directory }] }));
+        const receipt = JSON.parse(options!.body as string); sent.push(receipt);
+        const persisted = JSON.parse(await readFile(join(s.state, 'launch-fence.json'), 'utf8'));
+        expect(persisted.records).toContainEqual(expect.objectContaining({ projectId: 'p', directory: s.real }));
+        if (receipt.finalization) {
+            expect(receipt.finalization).toEqual({ revision: '7', folders: [{ projectId: 'p', directory: s.directory, canonicalDirectory: s.real }] });
+            expect(receipt.proof.signature).not.toBe(sent[0].proof.signature);
+            return new Response('{"recorded":true,"executionReady":false,"folderFinalized":true,"revision":"7"}');
+        }
+        return new Response('{"recorded":true,"executionReady":false}');
+    });
+    await synchronizePiiProtection({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher });
+    expect(sent).toHaveLength(2);
+    expect(sent[0].finalization).toBeUndefined();
+});
+
+it('does not finalize an uncreated folder and retries finalization with the same change after creation', async () => {
+    const s = await setup(); const directory = join(s.root, 'uncreated');
+    const finals: any[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, options?: RequestInit) => {
+        if (String(input).includes('/snapshot')) return new Response(JSON.stringify({ version: 4, revision: '7', projects: [{ ...s.project, directory }], folders: [{ projectId: 'p', directory }] }));
+        const receipt = JSON.parse(options!.body as string);
+        if (receipt.finalization) { finals.push(receipt); return new Response('{"recorded":true,"executionReady":false,"folderFinalized":true,"revision":"7"}'); }
+        return new Response('{"recorded":true,"executionReady":false}');
+    });
+    const args = { configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher };
+    await synchronizePiiProtection(args); expect(finals).toHaveLength(0);
+    await mkdir(directory); await synchronizePiiProtection(args);
+    expect(finals).toHaveLength(1); expect(finals[0].changeId).toBe(s.project.changeId);
+});
+
+it('retries a lost final ACK and rejects a response bound to another inventory revision', async () => {
+    const s = await setup(); let fail = true; let wrongRevision = false; const finalReceipts: any[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, options?: RequestInit) => {
+        if (String(input).includes('/snapshot')) return new Response(JSON.stringify({ version: 4, revision: '7', projects: [{ ...s.project, state: 'recorded' }], folders: [{ projectId: 'p', directory: s.directory }] }));
+        const receipt = JSON.parse(options!.body as string); finalReceipts.push(receipt);
+        if (fail) throw new Error('synthetic lost response');
+        return new Response(JSON.stringify({ recorded: true, executionReady: false, folderFinalized: true, revision: wrongRevision ? '8' : '7' }));
+    });
+    const args = { configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher };
+    await expect(synchronizePiiProtection(args)).rejects.toThrow('pii-protection-sync-required');
+    fail = false; await synchronizePiiProtection(args);
+    expect(finalReceipts[1]).toEqual(finalReceipts[0]);
+    wrongRevision = true;
+    await expect(synchronizePiiProtection(args)).rejects.toThrow('pii-protection-sync-required');
 });

@@ -15,7 +15,7 @@ it('persists server evidence before launch and never removes it from an empty la
     fence.setSynchronizer(refresh);
     const start = vi.fn(async () => 'ordinary');
     await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-not-ready');
-    expect(fetcher).toHaveBeenCalledWith('https://studio.test/api/pii-protection/daemon/snapshot?machineId=pc&protocol=3', expect.objectContaining({ redirect: 'error', headers: { Authorization: 'Bearer synthetic' } }));
+    expect(fetcher).toHaveBeenCalledWith('https://studio.test/api/pii-protection/daemon/snapshot?machineId=pc&protocol=4', expect.objectContaining({ redirect: 'error', headers: { Authorization: 'Bearer synthetic' } }));
     fetcher.mockImplementation(async () => new Response('{"version":1,"projects":[]}'));
     await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-not-ready');
     const restarted = new PiiLaunchFence(join(root, 'state'));
