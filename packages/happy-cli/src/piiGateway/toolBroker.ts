@@ -8,6 +8,9 @@ import { authorizeBrokerCall, mintBrokerGrant, type BrokerGrant } from '../launc
 
 export interface PiiHostTool {
     definition: Tool;
+    /** Optional session-owned work outliving individual calls. */
+    close?(): Promise<boolean>;
+    signal?: AbortSignal;
     /** Original policy name, selected by the host, never by model arguments. */
     policyName: string;
     /** Host executor owns its original proxy/sandbox. Never inherit provider env here. */
@@ -68,7 +71,21 @@ export async function startPiiToolBroker(options: Options): Promise<PiiToolBroke
     const servers = new Set<Server>();
     let proven = true, opening = 0;
     const revoked = new AbortController();
-    const fence = () => { grant = null; revoked.abort(); for (const controller of controllers) controller.abort(); };
+    let ownedClosing: Promise<void> | undefined, ownedClosed = false;
+    const closeOwned = () => ownedClosing ??= Promise.all([...tools.values()].filter(tool => tool.close).map(async tool => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            const stopped = await Promise.race([Promise.resolve().then(() => tool.close!()).catch(() => false),
+                new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), stopWait); })]);
+            if (!stopped) proven = false;
+        } finally { clearTimeout(timer); }
+    })).then(() => { ownedClosed = true; });
+    const fence = () => { grant = null; for (const controller of controllers) controller.abort(); void closeOwned(); revoked.abort(); };
+    const toolFailed = () => { proven = false; fence(); };
+    for (const tool of tools.values()) {
+        tool.signal?.addEventListener('abort', toolFailed, { once: true });
+        if (tool.signal?.aborted) toolFailed();
+    }
     const lifetime = setTimeout(fence, Math.min(ttl, 2_147_483_647));
     lifetime.unref();
     const execute = async (name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> => {
@@ -150,11 +167,13 @@ export async function startPiiToolBroker(options: Options): Promise<PiiToolBroke
     let port = 0;
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); }); });
     port = (server.address() as { port: number }).port;
-    return { url: `http://127.0.0.1:${port}/mcp`, token, signal: revoked.signal, terminationProven: () => proven,
-        revoke: async () => { fence(); await Promise.allSettled([...pending]); return proven; },
+    return { url: `http://127.0.0.1:${port}/mcp`, token, signal: revoked.signal, terminationProven: () => proven && controllers.size === 0 && (!ownedClosing || ownedClosed),
+        revoke: async () => { fence(); await Promise.allSettled([...pending]); await closeOwned(); return proven; },
         close: async () => {
             clearTimeout(lifetime); fence();
             await Promise.allSettled([...pending]);
+            await closeOwned();
+            for (const tool of tools.values()) tool.signal?.removeEventListener('abort', toolFailed);
             await Promise.allSettled([...servers].map(mcp => mcp.close()));
             await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
             return proven;

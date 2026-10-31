@@ -148,3 +148,37 @@ it('lets a host MCP tool finish after the SDK default minute while respecting th
         expect(await outcome).toEqual({ value: result });
     } finally { await remote.close(); await server.close(); vi.useRealTimers(); }
 });
+
+it.each(['false', 'throw', 'timeout'] as const)('fails closed when session-owned background termination is %s', async failure => {
+    const { broker } = await connect({ tools: [{ definition, policyName: 'Bash',
+        start: () => ({ result: Promise.resolve(result), stop: async () => true }),
+        close: async () => { if (failure === 'throw') throw new Error('private'); if (failure === 'timeout') return new Promise<boolean>(() => {}); return false; },
+    }], authorize: async () => true, terminationWaitMs: 25 });
+    expect(await broker.revoke()).toBe(false);
+    expect(broker.signal.aborted).toBe(true);
+    expect(broker.terminationProven()).toBe(false);
+});
+it('revokes the broker on asynchronous owned-task failure', async () => {
+    const failure = new AbortController();
+    const { broker } = await connect({ tools: [{ definition, policyName: 'Bash', signal: failure.signal,
+        start: () => ({ result: Promise.resolve(result), stop: async () => true }), close: async () => true,
+    }], authorize: async () => true });
+    failure.abort();
+    expect(broker.signal.aborted).toBe(true);
+    expect(await broker.revoke()).toBe(false);
+});
+
+it('does not claim termination while owned close is still pending', async () => {
+    let finish: (value: boolean) => void = () => {};
+    const { broker } = await connect({ tools: [{ definition, policyName: 'Bash',
+        start: () => ({ result: Promise.resolve(result), stop: async () => true }),
+        close: () => new Promise<boolean>(resolve => { finish = resolve; }),
+    }], authorize: async () => true });
+    let observed: boolean | undefined;
+    broker.signal.addEventListener('abort', () => { observed = broker.terminationProven(); });
+    const revoking = broker.revoke();
+    await Promise.resolve();
+    expect(observed).toBe(false); finish(true);
+    expect(await revoking).toBe(true);
+    expect(broker.terminationProven()).toBe(true);
+});

@@ -25,7 +25,7 @@ interface Options {
 const resultError = () => ({ isError: true, content: [{ type: 'text' as const, text: 'pii-shell-unavailable' }] });
 
 /** Foreground shell adapter. Activation stays closed until background and sandbox parity is accepted. */
-export function createPiiShellTool(input: Options): PiiHostTool {
+export function createPiiShellTool(input: Options): PiiHostTool & { currentDirectory(): string } {
     const options = { ...input, linuxLauncher: input.linuxLauncher && { ...input.linuxLauncher }, windowsLauncher: input.windowsLauncher && { ...input.windowsLauncher } };
     let cwd = options.cwd, busy = false, unavailable = false;
     const environment = sanitizeChildEnv(options.environment);
@@ -33,7 +33,7 @@ export function createPiiShellTool(input: Options): PiiHostTool {
         if (/^(?:ANTHROPIC_|OPENAI_|CLAUDE_CODE_OAUTH_TOKEN$|CLAUDE_CONFIG_DIR$|SAYCODE_PROVIDER_)/i.test(key)) delete environment[key];
     }
     const name = options.kind === 'bash' ? 'Bash' : 'PowerShell';
-    return { definition: { name, description: 'Run a foreground command in the protected session host shell.',
+    return { currentDirectory: () => cwd, definition: { name, description: 'Run a foreground command in the protected session host shell.',
         inputSchema: { type: 'object', properties: { command: { type: 'string' }, timeout: { type: 'number' } }, required: ['command'], additionalProperties: false } },
         policyName: name,
         start(args, signal) {

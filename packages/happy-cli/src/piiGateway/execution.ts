@@ -1,3 +1,4 @@
+import { createPiiBackgroundShellTools } from './backgroundShellTools';
 import { startPiiNativeWebTools } from './nativeWebTools';
 import { startPiiSession } from './session';
 import { startPiiEgress } from './egress';
@@ -8,6 +9,7 @@ type Broker = Parameters<typeof startPiiToolBroker>[0];
 interface Options extends Session, Broker {
     /** The host's already selected credential/environment, before provider-only overrides. */
     environment: NodeJS.ProcessEnv;
+    shell?: Omit<Parameters<typeof createPiiBackgroundShellTools>[0], 'environment'>;
     nativeWeb?: Pick<Parameters<typeof startPiiNativeWebTools>[0], 'executable' | 'sha256' | 'privateRoot'>;
 }
 
@@ -34,7 +36,7 @@ export async function startPiiExecution(options: Options) {
         egress = await startPiiEgress({ originalProxy: original.https_proxy || original.HTTPS_PROXY || original.all_proxy || original.ALL_PROXY });
         session = await startPiiSession({ ...options, gateway: { ...options.gateway, transportEnvironment: original } });
         if (options.nativeWeb) nativeWeb = await startPiiNativeWebTools({ ...options.nativeWeb, environment: original, gatewayUrl: session.baseUrl, timeoutMs: options.timeoutMs });
-        const tools = [...options.tools, ...(nativeWeb?.tools ?? [])];
+        const tools = [...options.tools, ...(nativeWeb?.tools ?? []), ...(options.shell ? createPiiBackgroundShellTools({ ...options.shell, environment: original }) : [])];
         broker = await startPiiToolBroker({ ...options, tools });
         broker.signal.addEventListener('abort', () => { void close(); }, { once: true });
         if (broker.signal.aborted) { await close(); throw new Error('pii-execution-unavailable'); }

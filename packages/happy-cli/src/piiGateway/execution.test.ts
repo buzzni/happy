@@ -114,3 +114,60 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs the real CLI through maske
     expect(requests[1]).toContain('⟦SECRET_1⟧');
     expect(JSON.stringify(messages)).toContain('done syntheticRoundTripValue');
 }, 40_000);
+
+it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY || process.platform === 'win32')('runs SDK background shell and TaskOutput through masked model requests', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pii-sdk-task-')); cleanup.push(() => rm(root, { recursive: true, force: true }));
+    await mkdir(join(root, 'home')); await mkdir(join(root, 'config'));
+    const requests: string[] = [], policies: string[] = [];
+    const server = createServer(async (req, res) => {
+        let raw = ''; for await (const chunk of req) raw += chunk;
+        requests.push(raw); const body = JSON.parse(raw), step = requests.length;
+        let taskId = '';
+        for (const message of body.messages ?? []) for (const block of Array.isArray(message.content) ? message.content : []) {
+            if (block.type === 'tool_result') for (const content of Array.isArray(block.content) ? block.content : [{ text: block.content }]) {
+                try { taskId = JSON.parse(content.text).task_id || taskId; } catch { /* Other tool content. */ }
+            }
+        }
+        const tool = step === 1 ? 'Bash' : 'TaskOutput';
+        const name = body.tools?.find((entry: { name: string }) => entry.name.endsWith('__' + tool))?.name;
+        const usingTool = step <= 2;
+        const input = step === 1 ? { command: 'printf "%s" "⟦SECRET_1⟧"', run_in_background: true } : { task_id: taskId, block: true, timeout: 5000 };
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const events = [
+            { type: 'message_start', message: { id: `msg_task_${step}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } },
+            { type: 'content_block_start', index: 0, content_block: usingTool ? { type: 'tool_use', id: `toolu_task_${step}`, name, input: {} } : { type: 'text', text: '' } },
+            { type: 'content_block_delta', index: 0, delta: usingTool ? { type: 'input_json_delta', partial_json: JSON.stringify(input) } : { type: 'text_delta', text: 'done ⟦SECRET_1⟧' } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'message_delta', delta: { stop_reason: usingTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 10 } },
+            { type: 'message_stop' },
+        ];
+        for (const event of events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        res.end();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    cleanup.push(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+    const store = new PiiProtectionStore(join(root, 'records'), new PiiKeyCustody(join(root, 'keys'), { platform: 'linux', headlessServiceAbsent: () => true }));
+    const execution = await startPiiExecution({ store, providerId: 'background', sessionId: 'background', state: { kind: 'create' },
+        gateway: { upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}` },
+        environment: { PATH: process.env.PATH, HOME: join(root, 'home'), CLAUDE_CONFIG_DIR: join(root, 'config'), ANTHROPIC_API_KEY: 'synthetic-auth-only' },
+        shell: { kind: 'bash', executable: '/bin/bash', cwd: root, privateRoot: join(root, 'shell'), sandbox: 'disabled', allowUncontainedPosixForProbe: true },
+        tools: [], authorize: async call => { policies.push(call.name); return true; } }); cleanup.push(execution.close);
+    const abortController = new AbortController(), timer = setTimeout(() => abortController.abort(), 30000);
+    const run = query({ prompt: 'password=syntheticBackgroundValue Run background then read the task output.', options: {
+        ...execution.providerOptions, env: execution.providerEnvironment, cwd: root, persistSession: false,
+        model: 'claude-sonnet-4-6', maxTurns: 4, abortController, pathToClaudeCodeExecutable: process.env.HAPPY_PII_CLAUDE_BINARY,
+        spawnClaudeCodeProcess: options => {
+            const child = spawn(options.command, options.args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] }); child.stderr.resume(); return child;
+        },
+    } }); cleanup.push(async () => { clearTimeout(timer); run.close(); });
+    const messages: unknown[] = [];
+    for await (const message of run) messages.push(message);
+    clearTimeout(timer);
+    expect(policies).toEqual(['Bash', 'TaskOutput']);
+    expect(requests.length).toBe(3);
+    expect(requests.join('')).not.toContain('syntheticBackgroundValue');
+    expect(requests[2]).toContain('completed');
+    expect(requests[2]).toContain('⟦SECRET_1⟧');
+    expect(JSON.stringify(messages)).toContain('done syntheticBackgroundValue');
+    expect(await execution.close()).toBe(true);
+}, 40000);
