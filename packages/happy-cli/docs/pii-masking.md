@@ -398,3 +398,18 @@ Validation: 28 related tests passed, including real native Claude CLI/SDK with s
 ## Desktop-requested folder confirmation
 
 The account machine exposes `pii:refresh-project` outside trial/managed lanes. It returns only a newly acknowledged final receipt's raw directory/change ID/revision, with `executionReady: false`. Legacy evidence or an absent/uncreated folder cannot claim confirmation. Desktop compares these fields against the displayed folder and server observation before committing. All synchronization calls on the same fence are serialized with an eight-call bound; this does not authorize provider execution. Targeted acknowledgement/synchronization/machine RPC regressions: 59 passed. Full daemon SDK activation, mandatory sandbox, macOS containment and live protected-run acceptance remain incomplete.
+
+## Final provider environment check (2026-10-31)
+
+The local execution composition rejects nonempty provider-switch/custom-header
+variables before opening state. Its `guardProviderSpawn` checks the SDK's final
+spawn environment against the gateway, egress and telemetry pins, rejects
+case-variant duplicates, and refuses launches after close or cancellation. The
+original host environment is snapshotted separately; host tools retain its proxy.
+Use this check at the last launch callback, not before later environment merging.
+It does not attest CLI file/managed settings, a downstream launcher that rewrites
+environment, OS containment, or production daemon readiness. The daemon gate stays
+closed until those contracts and full protected execution acceptance are complete.
+Linux/Windows are the user's chosen first targets; macOS stays unsupported without
+introducing a VM. A Windows Job is lifetime containment, not filesystem/network
+sandboxing, and does not satisfy mandatory sandbox policy.

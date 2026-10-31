@@ -1,6 +1,6 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createServer, request } from 'node:http';
 import { mkdtemp, rm, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,8 +10,25 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { PiiProtectionStore } from '../pii/protectionStore';
 import { PiiKeyCustody } from '../pii/keyCustody';
 import { startPiiExecution } from './execution';
+import * as egress from './egress';
 const cleanup: Array<() => Promise<unknown>> = [];
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
+it.each(['ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'claude_code_use_vertex'])('rejects provider routing override %s before opening durable state', async key => {
+    const create = vi.fn();
+    await expect(startPiiExecution({ store: { create } as unknown as PiiProtectionStore,
+        providerId: 'p', sessionId: 's', state: { kind: 'create' }, gateway: { upstream: 'http://127.0.0.1:1' },
+        environment: { [key]: 'synthetic-override' }, tools: [], authorize: async () => true })).rejects.toThrow('pii-provider-environment');
+    expect(create).not.toHaveBeenCalled();
+});
+
+it('rejects conflicting case variants before creating state', async () => {
+    const create = vi.fn();
+    await expect(startPiiExecution({ store: { create } as unknown as PiiProtectionStore,
+        providerId: 'p', sessionId: 's', state: { kind: 'create' }, gateway: { upstream: 'http://127.0.0.1:1' },
+        environment: { HTTPS_PROXY: 'http://one.invalid', https_proxy: 'http://two.invalid' }, tools: [], authorize: async () => true })).rejects.toThrow('pii-provider-environment');
+    expect(create).not.toHaveBeenCalled();
+});
+
 it('separates model proxy routing from host tools and retains durable masked upstream content', async () => {
     const root = await mkdtemp(join(tmpdir(), 'pii-execution-')); cleanup.push(() => rm(root, { recursive: true, force: true }));
     const store = new PiiProtectionStore(join(root, 'records'), new PiiKeyCustody(join(root, 'keys'), { platform: 'linux', headlessServiceAbsent: () => true }));
@@ -25,14 +42,29 @@ it('separates model proxy routing from host tools and retains durable masked ups
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     cleanup.push(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
     const upstream = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-    const environment = { PATH: process.env.PATH, HTTPS_PROXY: 'http://original.invalid:3128', NO_PROXY: '127.0.0.1' };
+    const environment = { PATH: process.env.PATH, Https_Proxy: 'http://original.invalid:3128', NO_PROXY: '127.0.0.1' };
+    const proxyStart = vi.spyOn(egress, 'startPiiEgress');
     const execution = await startPiiExecution({ store, providerId: 'p', sessionId: 's', state: { kind: 'create' }, gateway: { upstream }, environment,
         tools: [{ definition: { name: 'fixture', inputSchema: { type: 'object' } }, policyName: 'fixture', start: (_args, signal) => ({
             result: fetch(upstream + '/tool', { signal }).then(async res => ({ content: [{ type: 'text' as const, text: await res.text() }] })),
             stop: async () => false,
         }) }], authorize: async () => true }); cleanup.push(execution.close);
-    expect(environment.HTTPS_PROXY).toBe('http://original.invalid:3128');
-    expect(execution.providerEnvironment.HTTPS_PROXY).not.toBe(environment.HTTPS_PROXY);
+    const launch = vi.fn(() => 'launched');
+    const guarded = execution.guardProviderSpawn(launch);
+    const spawnOptions = { command: '/synthetic/claude', args: [], env: { ...execution.providerEnvironment }, signal: new AbortController().signal };
+    expect(guarded(spawnOptions)).toBe('launched');
+    for (const patch of [
+        { ANTHROPIC_BASE_URL: 'https://direct.invalid' }, { HTTPS_PROXY: undefined },
+        { ALL_PROXY: 'http://direct.invalid' }, { HTTP_PROXY: 'http://direct.invalid' }, { http_proxy: 'http://direct.invalid' },
+        { NO_PROXY: '*' }, { no_proxy: 'direct.invalid' }, { Https_Proxy: 'http://direct.invalid' },
+        { CLAUDE_CODE_USE_BEDROCK: '1' }, { DISABLE_TELEMETRY: '0' },
+    ]) {
+        expect(() => guarded({ ...spawnOptions, env: { ...spawnOptions.env, ...patch } })).toThrow('pii-provider-environment');
+    }
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(environment.Https_Proxy).toBe('http://original.invalid:3128');
+    expect(proxyStart).toHaveBeenCalledWith({ originalProxy: environment.Https_Proxy });
+    expect(execution.providerEnvironment.HTTPS_PROXY).not.toBe(environment.Https_Proxy);
     expect(execution.providerOptions.tools).toEqual([]);
     expect(Object.keys(execution.providerOptions.mcpServers)).toEqual(['saycode-protected']);
     const proxy = new URL(execution.providerEnvironment.HTTPS_PROXY!);
@@ -50,6 +82,8 @@ it('separates model proxy routing from host tools and retains durable masked ups
     expect(seen[0]).not.toContain('syntheticOnly');
     expect((await store.load('p')).table.restore('⟦SECRET_1⟧')).toBe('syntheticOnly');
     expect(await execution.close()).toBe(true);
+    expect(() => guarded(spawnOptions)).toThrow('pii-execution-unavailable');
+    expect(launch).toHaveBeenCalledTimes(1);
 });
 
 it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs the real CLI through masked model and host tool boundaries', async () => {
@@ -93,10 +127,10 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs the real CLI through maske
         ...execution.providerOptions, env: execution.providerEnvironment, cwd: root, persistSession: false,
         model: 'claude-sonnet-4-6', maxTurns: 3, abortController: controller,
         pathToClaudeCodeExecutable: process.env.HAPPY_PII_CLAUDE_BINARY,
-        spawnClaudeCodeProcess: options => {
+        spawnClaudeCodeProcess: execution.guardProviderSpawn(options => {
             const spawned = spawn(options.command, options.args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] });
             child = spawned; spawned.stderr.resume(); return spawned;
-        },
+        }),
     } });
     cleanup.push(async () => {
         clearTimeout(timer); run.close();
@@ -156,9 +190,9 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY || process.platform === 'win32')(
     const run = query({ prompt: 'password=syntheticBackgroundValue Run background then read the task output.', options: {
         ...execution.providerOptions, env: execution.providerEnvironment, cwd: root, persistSession: false,
         model: 'claude-sonnet-4-6', maxTurns: 4, abortController, pathToClaudeCodeExecutable: process.env.HAPPY_PII_CLAUDE_BINARY,
-        spawnClaudeCodeProcess: options => {
+        spawnClaudeCodeProcess: execution.guardProviderSpawn(options => {
             const child = spawn(options.command, options.args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] }); child.stderr.resume(); return child;
-        },
+        }),
     } }); cleanup.push(async () => { clearTimeout(timer); run.close(); });
     const messages: unknown[] = [];
     for await (const message of run) messages.push(message);
