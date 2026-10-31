@@ -1,3 +1,4 @@
+import { SessionDetailGuard } from '@/-session/SessionDetailGuard';
 import * as React from 'react';
 import { View, ActivityIndicator, Platform, TextInput } from 'react-native';
 import { t } from '@/text';
@@ -17,7 +18,7 @@ import { FileIcon } from '@/components/FileIcon';
 import { Shaker, ShakeInstance } from '@/components/Shaker';
 import { usePrefetchFileContents } from '@/hooks/usePrefetchFileContents';
 
-export default React.memo(function FilesScreen() {
+const DetailScreen = React.memo(function FilesScreen() {
     const router = useRouter();
     const { id: sessionId } = useLocalSearchParams<{ id: string }>();
 
@@ -440,3 +441,7 @@ const styles = StyleSheet.create((theme) => ({
         width: '100%',
     }
 }));
+
+export default function GuardedDetailScreen() {
+    return <SessionDetailGuard><DetailScreen /></SessionDetailGuard>;
+}

@@ -1,3 +1,4 @@
+import { SessionDetailGuard } from '@/-session/SessionDetailGuard';
 import * as React from 'react';
 import { View, ScrollView, ActivityIndicator, Platform, Pressable } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
@@ -81,7 +82,7 @@ const DiffDisplay: React.FC<{ diffContent: string }> = ({ diffContent }) => {
     );
 };
 
-export default React.memo(function FileScreen() {
+const DetailScreen = React.memo(function FileScreen() {
     const { theme } = useUnistyles();
     const { id: sessionId } = useLocalSearchParams<{ id: string }>();
     const searchParams = useLocalSearchParams();
@@ -525,3 +526,7 @@ const styles = StyleSheet.create((theme) => ({
         flex: 1,
     }
 }));
+
+export default function GuardedDetailScreen() {
+    return <SessionDetailGuard><DetailScreen /></SessionDetailGuard>;
+}

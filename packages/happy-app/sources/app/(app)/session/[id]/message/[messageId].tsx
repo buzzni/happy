@@ -1,3 +1,4 @@
+import { SessionDetailGuard } from '@/-session/SessionDetailGuard';
 import * as React from 'react';
 import { useLocalSearchParams, Stack, useRouter } from "expo-router";
 import { Text, View, ActivityIndicator } from "react-native";
@@ -29,7 +30,7 @@ const stylesheet = StyleSheet.create((theme) => ({
     },
 }));
 
-export default React.memo(() => {
+const DetailScreen = React.memo(() => {
     const { id: sessionId, messageId } = useLocalSearchParams<{ id: string; messageId: string }>();
     const router = useRouter();
     const session = useSession(sessionId!);
@@ -122,4 +123,7 @@ function FullView(props: { message: Message }) {
         )
     }
     return null;
+}
+export default function GuardedDetailScreen() {
+    return <SessionDetailGuard><DetailScreen /></SessionDetailGuard>;
 }

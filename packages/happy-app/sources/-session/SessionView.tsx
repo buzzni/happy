@@ -1,3 +1,4 @@
+import { ProtectedSessionView } from './ProtectedSessionView';
 import { AgentContentView } from '@/components/AgentContentView';
 import { AgentGoalBar, type AgentGoalAction } from '@/components/AgentGoalBar';
 import { AgentInput } from '@/components/AgentInput';
@@ -76,7 +77,7 @@ export const SessionView = React.memo((props: { id: string }) => {
     const zenMode = useLocalSetting('zenMode');
 
     // Base condition: can we show the diff sidebar at all?
-    const canShowSidebar = fileDiffsSidebarEnabled
+    const canShowSidebar = session?.piiProtection !== true && fileDiffsSidebarEnabled
         && (isRunningOnMac() || Platform.OS === 'web')
         && windowWidth >= SIDEBAR_MIN_WINDOW_WIDTH
         && isDataReady && !!session;
@@ -200,7 +201,7 @@ export const SessionView = React.memo((props: { id: string }) => {
             isConnected,
         };
     }, [session, isDataReady]);
-    const headerRight = session && deviceType === 'phone' && Platform.OS !== 'web'
+    const headerRight = session && session.piiProtection !== true && deviceType === 'phone' && Platform.OS !== 'web'
         ? (
             <Pressable
                 onPress={() => router.push(`/session/${sessionId}/info`)}
@@ -253,20 +254,20 @@ export const SessionView = React.memo((props: { id: string }) => {
                         folderName={headerProps.folderName}
                         isConnected={headerProps.isConnected}
                         extraPathSegment={fileViewPath ?? undefined}
-                        rightSlot={(diffViewOpen || !!fileViewPath) ? headerRightSlot : headerRight}
-                        onTitlePress={session ? () => router.push(`/session/${sessionId}/info`) : undefined}
+                        rightSlot={session?.piiProtection ? undefined : (diffViewOpen || !!fileViewPath) ? headerRightSlot : headerRight}
+                        onTitlePress={session && session.piiProtection !== true ? () => router.push(`/session/${sessionId}/info`) : undefined}
                         onBackPress={() => router.back()}
-                        onNewSessionPress={() => router.navigate('/new')}
+                        onNewSessionPress={session?.piiProtection === true ? undefined : () => router.navigate('/new')}
                     />
                     {/* Voice status bar below header - not on tablet (shown in sidebar) */}
-                    {!isTablet && realtimeStatus !== 'disconnected' && (
+                    {session?.piiProtection !== true && !isTablet && realtimeStatus !== 'disconnected' && (
                         <VoiceAssistantStatusBar variant="full" />
                     )}
                 </View>
             )}
 
             {/* Content based on state */}
-            <View style={{ flex: 1, paddingTop: !(isLandscape && deviceType === 'phone' && Platform.OS !== 'web') ? safeArea.top + headerHeight + (!isTablet && realtimeStatus !== 'disconnected' ? 32 : 0) : 0 }}>
+            <View style={{ flex: 1, paddingTop: !(isLandscape && deviceType === 'phone' && Platform.OS !== 'web') ? safeArea.top + headerHeight + (session?.piiProtection !== true && !isTablet && realtimeStatus !== 'disconnected' ? 32 : 0) : 0 }}>
                 {!isDataReady ? (
                     <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
                         <ActivityIndicator size="small" color={theme.colors.textSecondary} />
@@ -278,7 +279,7 @@ export const SessionView = React.memo((props: { id: string }) => {
                         <Text style={{ color: theme.colors.textSecondary, fontSize: 15, marginTop: 8, textAlign: 'center', paddingHorizontal: 32 }}>{t('errors.sessionDeletedDescription')}</Text>
                     </View>
                 ) : (
-                    <SessionViewLoaded key={sessionId} sessionId={sessionId} session={session} />
+                    session.piiProtection === true ? <ProtectedSessionView key={sessionId} sessionId={sessionId} /> : <SessionViewLoaded key={sessionId} sessionId={sessionId} session={session} />
                 )}
             </View>
         </>

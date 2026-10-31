@@ -423,6 +423,8 @@ export const ru: TranslationStructure = {
     },
 
     session: {
+        piiReadOnly: "Работать с защищёнными проектами можно только в Saycode Desktop. Здесь доступен только просмотр переписки.",
+        piiLoadOlder: "Загрузить предыдущие сообщения",
         inputPlaceholder: 'Введите сообщение...',
         inactiveArchived: 'Эта сессия неактивна.',
         resumeFromTerminal: 'Чтобы возобновить её из терминала:',

@@ -304,6 +304,8 @@ export const zhHans: TranslationStructure = {
     },
 
     session: {
+        piiReadOnly: "隐私保护项目在此为只读。请在 Saycode 桌面应用中继续操作。",
+        piiLoadOlder: "加载更早的消息",
         inputPlaceholder: '输入消息...',
         inactiveArchived: '此会话处于非活动状态。',
         resumeFromTerminal: '要从终端恢复它：',

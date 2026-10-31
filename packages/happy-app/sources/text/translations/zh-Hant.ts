@@ -303,6 +303,8 @@ export const zhHant: TranslationStructure = {
     },
 
     session: {
+        piiReadOnly: "隱私保護專案在此為唯讀。請在 Saycode 桌面應用程式中繼續操作。",
+        piiLoadOlder: "載入更早的訊息",
         inputPlaceholder: '輸入訊息...',
         inactiveArchived: '此會話處於非活動狀態。',
         resumeFromTerminal: '若要從終端恢復它：',

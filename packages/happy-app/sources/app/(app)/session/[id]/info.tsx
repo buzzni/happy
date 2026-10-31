@@ -1,3 +1,4 @@
+import { SessionDetailGuard } from '@/-session/SessionDetailGuard';
 import React, { useCallback } from 'react';
 import { View, Text, Animated } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
@@ -606,7 +607,7 @@ function SessionInfoContent({ session }: { session: Session }) {
     );
 }
 
-export default React.memo(() => {
+const DetailScreen = React.memo(() => {
     const { theme } = useUnistyles();
     const { id } = useLocalSearchParams<{ id: string }>();
     const session = useSession(id);
@@ -653,4 +654,8 @@ function CopyableItem({ title, subtitle, icon, copyText }: { title: string; subt
             }}
         />
     );
+}
+
+export default function GuardedDetailScreen() {
+    return <SessionDetailGuard><DetailScreen /></SessionDetailGuard>;
 }

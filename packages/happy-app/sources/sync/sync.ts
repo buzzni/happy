@@ -292,11 +292,12 @@ class Sync {
     onSessionVisible = (sessionId: string) => {
         this.getMessagesSync(sessionId).invalidate();
 
-        // Also invalidate git status sync for this session
+        // Protected history must not start machine RPC or voice work.
+        const session = storage.getState().sessions[sessionId];
+        if (!canUseSessionOnMobile(session)) return;
         gitStatusSync.getSync(sessionId).invalidate();
 
         // Notify voice assistant about session visibility
-        const session = storage.getState().sessions[sessionId];
         if (session) {
             voiceHooks.onSessionFocus(sessionId, session.metadata || undefined);
         }
