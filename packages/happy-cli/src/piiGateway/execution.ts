@@ -13,7 +13,7 @@ interface Options extends Session, Broker {
     /** The host's already selected credential/environment, before provider-only overrides. */
     environment: NodeJS.ProcessEnv;
     shell?: Omit<Parameters<typeof createPiiBackgroundShellTools>[0], 'environment'>;
-    nativeWeb?: Pick<Parameters<typeof startPiiNativeWebTools>[0], 'executable' | 'sha256' | 'privateRoot'>;
+    nativeWeb?: Pick<Parameters<typeof startPiiNativeWebTools>[0], 'executable' | 'sha256' | 'privateRoot' | 'mandatorySandbox'>;
 }
 
 // Credentials remain selected by the host. All other auth overrides can select a

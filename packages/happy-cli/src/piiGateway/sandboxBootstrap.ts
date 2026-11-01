@@ -3,7 +3,7 @@
  */
 export const PII_SANDBOX_BOOTSTRAP = String.raw`
 const net = require('node:net'), {spawn} = require('node:child_process');
-let input=Buffer.alloc(0), child, started=false;
+let input=Buffer.alloc(0), child, started=false, settingsRoot;
 const sockets=new Set(), servers=[];
 const stop=()=>{for(const s of sockets)s.destroy();for(const s of servers)s.close();child?.kill('SIGTERM');setTimeout(()=>process.exit(125),1000).unref();if(!child)process.exit(125)};
 process.on('SIGTERM',stop);process.on('SIGINT',stop);
@@ -24,9 +24,11 @@ const receive=chunk=>{
   });servers.push(server);server.on('error',error=>{reject(error);stop()});server.listen(port,'127.0.0.1',resolve);
  }))).then(()=>{
   clearTimeout(timer);started=true;
-  child=spawn(m.command,m.args,{cwd:process.cwd(),env:{...process.env,ANTHROPIC_API_KEY:'',ANTHROPIC_AUTH_TOKEN:'',CLAUDE_CODE_OAUTH_TOKEN:'',...m.env},stdio:['pipe','inherit','inherit']});
+  let args=m.args;
+  if(m.settings){const fs=require('node:fs');settingsRoot=fs.mkdtempSync('/tmp/pii-settings-');fs.chmodSync(settingsRoot,0o700);const file=settingsRoot+'/provider.json';fs.writeFileSync(file,JSON.stringify(m.settings),{mode:0o600,flag:'wx'});args=['--settings',file,...args];}
+  child=spawn(m.command,args,{cwd:process.cwd(),env:{...process.env,ANTHROPIC_API_KEY:'',ANTHROPIC_AUTH_TOKEN:'',CLAUDE_CODE_OAUTH_TOKEN:'',...m.env},stdio:['pipe','inherit','inherit']});
   child.on('error',stop);child.stdin.on('error',()=>{});
-  child.once('exit',code=>{for(const s of sockets)s.destroy();for(const s of servers)s.close();process.exit(code??125)});
+  child.once('exit',code=>{if(settingsRoot)require('node:fs').rmSync(settingsRoot,{recursive:true,force:true});for(const s of sockets)s.destroy();for(const s of servers)s.close();process.exit(code??125)});
   if(rest.length)child.stdin.write(rest);process.stdin.pipe(child.stdin);process.stdin.resume();
  }).catch(stop);
 };
