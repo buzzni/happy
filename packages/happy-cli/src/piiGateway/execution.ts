@@ -1,5 +1,6 @@
-import type { SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
-import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from '../claude/utils/claudeAuthOverrideEnv';
+import type { ChildProcess } from 'node:child_process';
+import type { SpawnOptions, Options as SdkOptions, SDKUserMessage, query } from '@anthropic-ai/claude-agent-sdk';
+import { createProtectedQuery, PII_PROVIDER_AUTH_KEYS, PII_PROVIDER_TELEMETRY_ENV } from './providerQuery';
 import { createPiiBackgroundShellTools } from './backgroundShellTools';
 import { startPiiNativeWebTools } from './nativeWebTools';
 import { startPiiSession } from './session';
@@ -18,7 +19,7 @@ interface Options extends Session, Broker {
 // Credentials remain selected by the host. All other auth overrides can select a
 // different provider route or override the gateway's credential headers.
 const credentialKeys = new Set(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
-const forbiddenKeys = new Set<string>(CLAUDE_AUTH_OVERRIDE_ENV_KEYS.filter(key => key !== 'ANTHROPIC_BASE_URL' && !credentialKeys.has(key)));
+const forbiddenKeys = new Set<string>(PII_PROVIDER_AUTH_KEYS.filter(key => key !== 'ANTHROPIC_BASE_URL' && !credentialKeys.has(key)));
 function rejectProviderOverrides(environment: NodeJS.ProcessEnv): void {
     for (const [key, value] of Object.entries(environment)) {
         if (forbiddenKeys.has(key.toUpperCase()) && value) throw new Error('pii-provider-environment');
@@ -41,20 +42,40 @@ export async function startPiiExecution(options: Options) {
     // spellings of values that the host pins below (including empty overrides).
     const providerSource = { ...original };
     for (const key of Object.keys(providerSource)) {
-        if (forbiddenKeys.has(key.toUpperCase()) || /^(?:ANTHROPIC_BASE_URL|(?:HTTP|HTTPS|ALL|NO)_PROXY)$/i.test(key)) delete providerSource[key];
+        if (forbiddenKeys.has(key.toUpperCase()) || key.toUpperCase() in PII_PROVIDER_TELEMETRY_ENV || /^(?:ANTHROPIC_BASE_URL|(?:HTTP|HTTPS|ALL|NO)_PROXY)$/i.test(key)) delete providerSource[key];
     }
     const originalProxy = original.https_proxy || original.HTTPS_PROXY || original.all_proxy || original.ALL_PROXY;
     let session: Awaited<ReturnType<typeof startPiiSession>> | undefined;
     let egress: Awaited<ReturnType<typeof startPiiEgress>> | undefined;
     let broker: Awaited<ReturnType<typeof startPiiToolBroker>> | undefined;
     let nativeWeb: Awaited<ReturnType<typeof startPiiNativeWebTools>> | undefined;
+    const children = new Set<ChildProcess>();
+    const stopProvider = (child: ChildProcess): Promise<boolean> => new Promise(resolve => {
+        if (child.exitCode !== null || child.signalCode !== null) { resolve(true); return; }
+        let kill: ReturnType<typeof setTimeout>, deadline: ReturnType<typeof setTimeout>;
+        const finish = (known: boolean) => { clearTimeout(kill); clearTimeout(deadline); child.removeListener('exit', exited); resolve(known); };
+        const exited = () => finish(true);
+        child.once('exit', exited);
+        kill = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* Deadline retains listeners. */ } }, 1000);
+        deadline = setTimeout(() => finish(false), 5000);
+        try { child.kill('SIGTERM'); } catch { /* Require actual exit evidence. */ }
+    });
+    const lifetime = new AbortController();
     let closed = false;
     let closing: Promise<boolean> | undefined;
     const close = (): Promise<boolean> => {
         if (closing) return closing;
         closed = true;
+        lifetime.abort();
         closing = Promise.resolve().then(async () => {
-            const results = await Promise.allSettled([session?.close(), egress?.close(), broker?.close(), nativeWeb?.close()]);
+            const revocation = broker?.revoke(); // Fence tool admission without freeing its port.
+            const stopped = await Promise.all([...children].map(stopProvider));
+            const revoked = await revocation;
+            // A still-live child retains its route and credential. Do not free the
+            // loopback ports for another local process until it has exited.
+            if (stopped.some(known => !known) || revoked === false) return false;
+            try { await nativeWeb?.close(); } catch { return false; }
+            const results = await Promise.allSettled([session?.close(), egress?.close(), broker?.close()]);
             return results.every(result => result.status === 'fulfilled' && result.value !== false);
         });
         return closing;
@@ -68,7 +89,7 @@ export async function startPiiExecution(options: Options) {
         broker = await startPiiToolBroker({ ...options, tools });
         broker.signal.addEventListener('abort', () => { void close(); }, { once: true });
         if (broker.signal.aborted) { await close(); throw new Error('pii-execution-unavailable'); }
-        const providerEnvironment: NodeJS.ProcessEnv = Object.freeze({ ...providerSource, ...egress.environment,
+        const providerEnvironment: NodeJS.ProcessEnv = Object.freeze({ ...providerSource, ...egress.environment, ...PII_PROVIDER_TELEMETRY_ENV,
             ANTHROPIC_BASE_URL: session.baseUrl, CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1',
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1' });
         const providerOptions = {
@@ -78,7 +99,7 @@ export async function startPiiExecution(options: Options) {
             // All permission decisions occur at the host broker, with original tool identities.
             allowedTools: tools.map(tool => `mcp__saycode-protected__${tool.definition.name}`),
         };
-        const pinnedKeys = new Set([...Object.keys(egress.environment), 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
+        const pinnedKeys = new Set([...Object.keys(egress.environment), ...Object.keys(PII_PROVIDER_TELEMETRY_ENV), 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
             'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING', 'DISABLE_AUTOUPDATER']);
         const pinnedUpper = new Set([...pinnedKeys].map(key => key.toUpperCase()));
         // Use at the SDK spawn callback, after SDK environment merging.
@@ -94,8 +115,18 @@ export async function startPiiExecution(options: Options) {
             for (const key of Object.keys(snapshot.env)) {
                 if (pinnedUpper.has(key.toUpperCase()) && !pinnedKeys.has(key)) throw new Error('pii-provider-environment');
             }
-            return launch(snapshot);
+            const launched = launch(snapshot);
+            if (launched && typeof launched === 'object' && 'once' in launched && 'kill' in launched && 'exitCode' in launched) {
+                const child = launched as unknown as ChildProcess;
+                children.add(child);
+                child.once('exit', () => children.delete(child));
+                child.once('error', () => { if (!child.pid) children.delete(child); });
+            }
+            return launched;
         };
-        return { providerEnvironment, providerOptions, guardProviderSpawn, close, isClosed: () => closed };
+        const sealedOptions = structuredClone(providerOptions);
+        const protectedQuery = (create: typeof query, params: { prompt: string | AsyncIterable<SDKUserMessage>; options: SdkOptions }) =>
+            createProtectedQuery(create, params, { environment: providerEnvironment, options: sealedOptions, guardSpawn: guardProviderSpawn, isClosed: () => closed, signal: lifetime.signal });
+        return { providerEnvironment, providerOptions, guardProviderSpawn, query: protectedQuery, close, isClosed: () => closed };
     } catch { await close(); throw new Error('pii-execution-unavailable'); }
 }

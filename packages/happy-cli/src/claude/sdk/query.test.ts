@@ -33,6 +33,22 @@ describe('query adapter', () => {
         return (sdkQuery.mock.calls as unknown as [{ options: Record<string, unknown> }][]).at(-1)![0].options;
     }
 
+    it('hands final SDK options to the protected execution without ordinary auth rebinding', () => {
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', 'org-bundle');
+        vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-org-token');
+        const protectedQuery = vi.fn(() => ({ protected: true }));
+        const piiExecution = { query: protectedQuery } as never;
+        const cancelled = new AbortController(); cancelled.abort();
+        expect(query({ prompt: 'protected', options: { piiExecution, tools: ['Bash'], resume: 'same-session', abort: cancelled.signal } })).toEqual({ protected: true });
+        expect(protectedQuery).toHaveBeenCalledWith(sdkQuery, expect.objectContaining({
+            prompt: 'protected', options: expect.objectContaining({ resume: 'same-session', tools: ['Bash'] }),
+        }));
+        expect((protectedQuery.mock.calls as unknown as [unknown, { options: { abortController: AbortController } }][])[0][1].options.abortController.signal.aborted).toBe(true);
+        expect(sdkQuery).not.toHaveBeenCalled(); expect(pinnedQuery).not.toHaveBeenCalled();
+        expect(() => query({ prompt: 'conflict', options: { piiExecution, personalClaudeAuth: { oauthToken: 'other' } } })).toThrow('pii-provider-auth-conflict');
+        expect(protectedQuery).toHaveBeenCalledTimes(1);
+    });
+
     it('pins the assigned organization token on every query, including resume and title calls', () => {
         vi.stubEnv('HAPPY_AI_AUTH_SOURCE', 'org-bundle');
         for (const token of ['fixture-first-generation', 'fixture-next-generation']) {

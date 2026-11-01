@@ -413,3 +413,17 @@ closed until those contracts and full protected execution acceptance are complet
 Linux/Windows are the user's chosen first targets; macOS stays unsupported without
 introducing a VM. A Windows Job is lifetime containment, not filesystem/network
 sandboxing, and does not satisfy mandatory sandbox policy.
+
+## Local protected SDK binding (2026-11-01)
+
+The internal query adapter accepts only a process-local execution capability. It
+pins credentials/routes over stdin control (not settings argv), verifies native
+2.1.308+ settings before input, and refuses mutable control/extra launch options.
+The facade hides SDK internals. Execution close notifies queries and waits for
+observed provider child exit before releasing listeners; uncertain termination
+retains listeners and returns false. This is not a descendant/sandbox proof.
+Linux and Windows actual internal SDK/native 2.1.308 synthetic roundtrips pass;
+Linux background TaskOutput and native web fixtures pass too. No live provider
+credentials or installed daemon were changed. The daemon factory, native Read
+proof, required UID/egress sandbox adapter, and full web/mobile app acceptance
+remain incomplete. Do not advertise execution readiness or receive opt-in.

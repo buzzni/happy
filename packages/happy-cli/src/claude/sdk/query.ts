@@ -19,6 +19,7 @@ import { sanitizeChildEnv } from '@/utils/childEnv'
  */
 export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): Query {
     const opts = params.options
+    if (opts?.piiExecution && opts.personalClaudeAuth) throw new Error('pii-provider-auth-conflict')
     const settings = resolveSettings(opts)
 
     // Build system prompt
@@ -70,6 +71,7 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     if (opts?.abort) {
         const controller = new AbortController()
         opts.abort.addEventListener('abort', () => controller.abort(), { once: true })
+        if (opts.abort.aborted) controller.abort()
         sdkOptions.abortController = controller
     }
 
@@ -95,6 +97,12 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
             return callback(toolName, input, options)
         }
     }
+
+    // A local protected execution owns both routing and selected authentication. Do
+    // not run an ordinary credential wrapper afterward and replace that binding.
+    if (opts?.piiExecution) return opts.piiExecution.query(sdkQuery, {
+        prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
+    })
 
     if (opts?.personalClaudeAuth) return queryWithPinnedCredential(sdkQuery, {
         prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,

@@ -45,7 +45,7 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY).each(process.platform === 'linux
     const execution = await startPiiExecution({ store, providerId: 'native-provider', sessionId: 'native-session', state: { kind: 'create' },
         gateway: { upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}` },
         nativeWeb: { executable, sha256: createHash('sha256').update(await readFile(executable)).digest('hex'), privateRoot: join(root, 'native') },
-        environment: { PATH: process.env.PATH, ANTHROPIC_API_KEY: 'synthetic', HTTPS_PROXY: `http://127.0.0.1:${(server.address() as { port: number }).port}`, HTTP_PROXY: `http://127.0.0.1:${(server.address() as { port: number }).port}`, NO_PROXY: 'example.com', no_proxy: 'another.example' },
+        environment: { PATH: process.env.PATH, ANTHROPIC_API_KEY: 'synthetic', HTTPS_PROXY: `http://127.0.0.1:${(server.address() as { port: number }).port}`, HTTP_PROXY: `http://127.0.0.1:${(server.address() as { port: number }).port}`, NO_PROXY: 'example.com', no_proxy: 'example.com' },
         tools: [], authorize: async call => { authorized.push(call.name); return true; } }); cleanup.push(execution.close);
     const config = execution.providerOptions.mcpServers['saycode-protected'];
     const client = new Client({ name: 'native-web-provider-fixture', version: '1' }); cleanup.push(() => client.close());

@@ -1,4 +1,5 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query as happyQuery } from '../claude/sdk/query';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createServer, request } from 'node:http';
@@ -12,8 +13,8 @@ import { PiiKeyCustody } from '../pii/keyCustody';
 import { startPiiExecution } from './execution';
 import * as egress from './egress';
 const cleanup: Array<() => Promise<unknown>> = [];
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
-it.each(['ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'claude_code_use_vertex'])('rejects provider routing override %s before opening durable state', async key => {
+afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+it.each(['ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'claude_code_use_vertex', 'ANTHROPIC_PROFILE', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'CLAUDE_CODE_USE_MANTLE'])('rejects provider routing override %s before opening durable state', async key => {
     const create = vi.fn();
     await expect(startPiiExecution({ store: { create } as unknown as PiiProtectionStore,
         providerId: 'p', sessionId: 's', state: { kind: 'create' }, gateway: { upstream: 'http://127.0.0.1:1' },
@@ -86,6 +87,20 @@ it('separates model proxy routing from host tools and retains durable masked ups
     expect(launch).toHaveBeenCalledTimes(1);
 });
 
+it('waits for a live provider process before releasing its gateway', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pii-lifetime-')); cleanup.push(() => rm(root, { recursive: true, force: true }));
+    const store = new PiiProtectionStore(join(root, 'records'), new PiiKeyCustody(join(root, 'keys'), { platform: 'linux', headlessServiceAbsent: () => true }));
+    const execution = await startPiiExecution({ store, providerId: 'lifetime', sessionId: 'lifetime', state: { kind: 'create' },
+        gateway: { upstream: 'http://127.0.0.1:1' }, environment: {}, tools: [], authorize: async () => true });
+    const child = execution.guardProviderSpawn(options => spawn(options.command, options.args, { env: options.env, stdio: 'ignore' }))({
+        command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], env: execution.providerEnvironment, signal: new AbortController().signal,
+    });
+    cleanup.push(async () => { child.kill('SIGKILL'); await execution.close(); });
+    await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    expect(await execution.close()).toBe(true);
+    expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+});
+
 it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs the real CLI through masked model and host tool boundaries', async () => {
     const root = await mkdtemp(join(tmpdir(), 'pii-cli-')); cleanup.push(() => rm(root, { recursive: true, force: true }));
     const home = join(root, 'home'), config = join(root, 'config');
@@ -123,14 +138,14 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs the real CLI through maske
     let child: ChildProcess | undefined;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30_000);
-    const run = query({ prompt: 'password=syntheticRoundTripValue Use fixture once then finish.', options: {
+    const run = execution.query(query, { prompt: 'password=syntheticRoundTripValue Use fixture once then finish.', options: {
         ...execution.providerOptions, env: execution.providerEnvironment, cwd: root, persistSession: false,
         model: 'claude-sonnet-4-6', maxTurns: 3, abortController: controller,
         pathToClaudeCodeExecutable: process.env.HAPPY_PII_CLAUDE_BINARY,
-        spawnClaudeCodeProcess: execution.guardProviderSpawn(options => {
+        spawnClaudeCodeProcess: options => {
             const spawned = spawn(options.command, options.args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] });
             child = spawned; spawned.stderr.resume(); return spawned;
-        }),
+        },
     } });
     cleanup.push(async () => {
         clearTimeout(timer); run.close();
@@ -187,12 +202,13 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY || process.platform === 'win32')(
         shell: { kind: 'bash', executable: '/bin/bash', cwd: root, privateRoot: join(root, 'shell'), sandbox: 'disabled', allowUncontainedPosixForProbe: true },
         tools: [], authorize: async call => { policies.push(call.name); return true; } }); cleanup.push(execution.close);
     const abortController = new AbortController(), timer = setTimeout(() => abortController.abort(), 30000);
-    const run = query({ prompt: 'password=syntheticBackgroundValue Run background then read the task output.', options: {
-        ...execution.providerOptions, env: execution.providerEnvironment, cwd: root, persistSession: false,
-        model: 'claude-sonnet-4-6', maxTurns: 4, abortController, pathToClaudeCodeExecutable: process.env.HAPPY_PII_CLAUDE_BINARY,
-        spawnClaudeCodeProcess: execution.guardProviderSpawn(options => {
+    vi.stubEnv('HAPPY_CLAUDE_PATH', process.env.HAPPY_PII_CLAUDE_BINARY);
+    const run = happyQuery({ prompt: 'password=syntheticBackgroundValue Run background then read the task output.', options: {
+        ...execution.providerOptions, cwd: root, persistSession: false,
+        model: 'claude-sonnet-4-6', maxTurns: 4, abort: abortController.signal, piiExecution: execution,
+        spawnClaudeCodeProcess: options => {
             const child = spawn(options.command, options.args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] }); child.stderr.resume(); return child;
-        }),
+        },
     } }); cleanup.push(async () => { clearTimeout(timer); run.close(); });
     const messages: unknown[] = [];
     for await (const message of run) messages.push(message);
