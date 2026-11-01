@@ -449,3 +449,10 @@ acceptance. Deployment/readiness stays closed.
 `startPiiPolicyExecution` joins the durable execution/session factory with the existing machine `ToolPolicyGate` and session `PermissionHandler`. Every registered tool, including the shell/background and native web adapters assembled by execution, uses that authorizer with its original policy identity. Updated approval arguments are rechecked. The session owner supplies a generation getter and a revocation signal: stale generations reject tools/queries; abort closes execution and pending work. The owner must abort on disposal or policy revocation, not merely change the generation. These are process-local dependencies, never RPC claims.
 
 The installed launcher SDK probe now exercises this factory and asserts machine-policy and session-approval calls before its synthetic tool executes. It still uses fixture policy/approval dependencies; it is not real permission-card UI acceptance. Production daemon admission remains closed pending native Read proof, complete executor isolation and authoritative child-session bootstrap. No mandatory sandbox guarantee is inferred from authorization alone.
+
+
+### Isolated Read proof producer
+
+`readPiiIsolatedFile` runs a bounded UTF-8 read worker through a host-owned prepared sandbox spawn. The worker opens a regular file without following the final link, checks descriptor/path identity and size/mtime/ctime before returning a slice, and hashes the complete bytes into the version. Proof and text are returned over stdout, with request paths on stdin. It refuses oversized/binary files and cancellation. The installed launcher probe runs this inside the existing UID/bwrap sandbox. This is not a portable file-sandbox substitute or complete native Read renderer (images/PDF/notebooks are unsupported).
+
+The result is not yet a `ReadProofResolver`: broker-generated call UUIDs are not provider tool-use IDs. A trusted completion correlation is still required before registering proofs for native/MCP Read transcript context. Never infer this binding from model arguments, path equality, or matching output alone. Production admission stays closed.

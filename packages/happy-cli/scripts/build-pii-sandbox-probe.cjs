@@ -8,7 +8,7 @@ const binary=process.env.HAPPY_PII_CLAUDE_BINARY;
 if(!binary||!path.isAbsolute(binary)||!fs.statSync(binary).isFile())throw Error('Set HAPPY_PII_CLAUDE_BINARY to the verified Linux x64 CLI 2.1.308 artifact');
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'pii-full-launch-'));
 try{
- const entry=[['startPiiPolicyExecution','piiGateway/policyExecution'],['PiiProtectionStore','pii/protectionStore'],['PiiKeyCustody','pii/keyCustody'],['query','claude/sdk/query'],['preparePiiSandboxProcess','piiGateway/sandboxProcess'],['firewallRules','sandbox/sandboxPreflight']].map(([name,file])=>`export { ${name} } from ${JSON.stringify(path.join(root,'src',file))};`).join('\n');
+ const entry=[['readPiiIsolatedFile','piiGateway/isolatedRead'],['startPiiPolicyExecution','piiGateway/policyExecution'],['PiiProtectionStore','pii/protectionStore'],['PiiKeyCustody','pii/keyCustody'],['query','claude/sdk/query'],['preparePiiSandboxProcess','piiGateway/sandboxProcess'],['firewallRules','sandbox/sandboxPreflight']].map(([name,file])=>`export { ${name} } from ${JSON.stringify(path.join(root,'src',file))};`).join('\n');
  fs.writeFileSync(path.join(directory,'entry.ts'),entry);
  const v=createRequire(require.resolve('vitest/package.json')),r=createRequire(v.resolve('vite'));
  r('esbuild').buildSync({entryPoints:[path.join(directory,'entry.ts')],bundle:true,platform:'node',format:'cjs',external:['@napi-rs/keyring'],define:{'import.meta.url':'__bundleUrl'},banner:{js:'const __bundleUrl=require("node:url").pathToFileURL(__filename).href;'},outfile:path.join(directory,'pii-runtime-bundle.cjs')});
