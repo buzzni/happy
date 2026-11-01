@@ -1,3 +1,4 @@
+import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { spawn } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import type { Options, Query, SDKUserMessage, SpawnOptions, query } from '@anthropic-ai/claude-agent-sdk';
@@ -14,6 +15,7 @@ interface Binding {
     guardSpawn<T>(launch: (input: SpawnOptions) => T): (input: SpawnOptions) => T;
     isClosed(): boolean;
     signal?: AbortSignal;
+    toolGuard?: HookCallback;
 }
 
 function inlineSettings(value: Options['settings']): Record<string, unknown> {
@@ -120,7 +122,9 @@ export function createProtectedQuery(create: typeof query,
         env: { ...callerEnv, ...binding.environment, ...authEnv }, // Credentials are pinned over SDK stdin control, never added to --settings argv.
         settings: JSON.stringify({ ...settings, apiKeyHelper: '', env: settingEnv }),
         spawnClaudeCodeProcess: binding.guardSpawn(launch),
-        hooks: { ...params.options.hooks, ConfigChange: [...(params.options.hooks?.ConfigChange ?? []),
+        hooks: { ...params.options.hooks,
+            ...(binding.toolGuard ? { PreToolUse: [...(params.options.hooks?.PreToolUse ?? []), { hooks: [binding.toolGuard] }] } : {}),
+            ConfigChange: [...(params.options.hooks?.ConfigChange ?? []),
             { hooks: [async () => refuse()] }] },
     } });
     binding.signal?.addEventListener('abort', end, { once: true });

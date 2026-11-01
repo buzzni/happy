@@ -1,3 +1,6 @@
+import { bindNativeReadProof } from './nativeReadProof';
+import { readPiiIsolatedFile } from './isolatedRead';
+import type { ReadProofResolver } from '../pii/readContext';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { SandboxConfig } from '../persistence';
 import { preparePiiSandboxProcess } from './sandboxProcess';
@@ -21,15 +24,18 @@ import type { PiiHostTool } from './toolBroker';
  */
 export async function startPiiNativeWebTools(options: {
     executable: string; sha256: string; privateRoot: string; gatewayUrl: string; environment: NodeJS.ProcessEnv; timeoutMs?: number;
+    nativeFiles?: boolean;
     mandatorySandbox?: { sessionPath: string; config: SandboxConfig };
-}): Promise<{ tools: PiiHostTool[]; close: () => Promise<void> }> {
+}): Promise<{ tools: PiiHostTool[]; readProof?: ReadProofResolver; close: () => Promise<void> }> {
     options = { ...options, environment: { ...options.environment }, mandatorySandbox: options.mandatorySandbox && structuredClone(options.mandatorySandbox) };
     let client: Client | undefined; let transport: Transport | undefined;
     let workRoot: string | undefined;
+    let nativeRead: ReturnType<typeof bindNativeReadProof> | undefined;
     let sandbox: Awaited<ReturnType<typeof preparePiiSandboxProcess>> | undefined;
     let childClosed: Promise<void> = Promise.resolve();
     let closing: Promise<void> | undefined;
     const close = (): Promise<void> => closing ??= (async () => {
+        await nativeRead?.tool.close?.();
         const results = await Promise.allSettled([client?.close(), transport?.close()]);
         if (results.some(result => result.status === 'rejected')) throw new Error('pii-native-web-close-failed');
         // SDK close may return immediately after SIGKILL; wait for the actual stdio child close event.
@@ -43,6 +49,7 @@ export async function startPiiNativeWebTools(options: {
         if (workRoot) await rm(workRoot, { recursive: true, force: true });
     })();
     try {
+        if (options.nativeFiles && !options.mandatorySandbox) throw new Error();
         const gateway = new URL(options.gatewayUrl);
         if (gateway.protocol !== 'http:' || gateway.hostname !== '127.0.0.1' || !gateway.port || gateway.username || gateway.password
             || gateway.search || gateway.hash || !isAbsolute(options.executable) || !/^[a-f0-9]{64}$/.test(options.sha256)) throw new Error();
@@ -83,7 +90,7 @@ export async function startPiiNativeWebTools(options: {
             if (proxy.protocol !== 'http:' || proxy.hostname !== '127.0.0.1' || proxy.port !== '3128' || proxy.username || proxy.password || proxy.pathname !== '/' || proxy.search || proxy.hash) throw new Error();
             Object.assign(environment, { HTTPS_PROXY: proxy.href, HTTP_PROXY: proxy.href, https_proxy: proxy.href, http_proxy: proxy.href, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' });
             sandbox = await preparePiiSandboxProcess({ sessionPath: options.mandatorySandbox.sessionPath,
-                sandboxConfig: options.mandatorySandbox.config, stderr: 'pipe', ports: [Number(gateway.port), 3128], nativeSettings: { apiKeyHelper: '', env: pinned } });
+                sandboxConfig: options.mandatorySandbox.config, stderr: 'pipe', ports: [Number(gateway.port), 3128], nativeSettings: { command: options.executable, apiKeyHelper: '', env: pinned } });
             const owned = sandbox;
             const isolated = new SandboxMcpTransport(() => owned.spawn({ command: options.executable, args,
                 cwd: options.mandatorySandbox!.sessionPath, env: environment, signal: new AbortController().signal }));
@@ -98,12 +105,18 @@ export async function startPiiNativeWebTools(options: {
         client = new Client({ name: 'saycode-native-web', version: '1' });
         await client.connect(transport, { timeout: 15000 });
         const catalogue = await piiMcpTools(client, 'saycode-native-web', options.timeoutMs);
-        const tools = ['WebFetch', 'WebSearch'].map(name => {
+        const names = ['WebFetch', 'WebSearch', ...(options.nativeFiles ? ['Read', 'Edit', 'Write', 'NotebookEdit'] : [])];
+        const tools = names.map(name => {
             const tool = catalogue.find(tool => tool.policyName === `mcp__saycode-native-web__${name}`);
             if (!tool) throw new Error();
             // Only this factory may borrow native policy identity: its peer is the hash-pinned local CLI.
             return { ...tool, policyName: name, definition: { ...tool.definition, name } };
         });
-        return { tools, close };
+        if (options.nativeFiles) {
+            const index = tools.findIndex(tool => tool.policyName === 'Read');
+            nativeRead = bindNativeReadProof(tools[index], input => readPiiIsolatedFile({ ...input, cwd: options.mandatorySandbox!.sessionPath, spawn: sandbox!.spawn }));
+            tools[index] = nativeRead.tool;
+        }
+        return { tools, readProof: nativeRead?.resolve, close };
     } catch { await close().catch(() => {}); throw new Error('pii-native-web-unavailable'); }
 }

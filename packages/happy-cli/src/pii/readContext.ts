@@ -44,10 +44,17 @@ export class PiiReadContexts {
                 if (!proof || proof.path !== path || !proof.identity || !proof.version) { this.files.delete(path); continue; }
                 const previous = this.files.get(path);
                 const same = previous?.identity === proof.identity && previous.version === proof.version;
-                const own = normalizeTextBlock(text).context;
+                let fileText = text;
+                if (read.protectedRead) {
+                    try {
+                        const native = JSON.parse(text);
+                        if (native?.type === 'text' && native.file?.filePath === path && typeof native.file.content === 'string') fileText = native.file.content;
+                    } catch { /* The bounded text reader returns plain text. */ }
+                }
+                const own = normalizeTextBlock(fileText).context;
                 const next: FileContext = { ...proof, account: own.account || !!(same && previous.account), passport: own.passport || !!(same && previous.passport) };
                 this.files.set(path, next);
-                result.set(block.tool_use_id, text + '\n' + [next.account ? 'account' : '', next.passport ? 'passport' : ''].filter(Boolean).join(' '));
+                result.set(block.tool_use_id, fileText + '\n' + [next.account ? 'account' : '', next.passport ? 'passport' : ''].filter(Boolean).join(' '));
             }
         }
         return result;

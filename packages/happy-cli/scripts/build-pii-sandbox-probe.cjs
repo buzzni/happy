@@ -12,7 +12,7 @@ try{
  fs.writeFileSync(path.join(directory,'entry.ts'),entry);
  const v=createRequire(require.resolve('vitest/package.json')),r=createRequire(v.resolve('vite'));
  r('esbuild').buildSync({entryPoints:[path.join(directory,'entry.ts')],bundle:true,platform:'node',format:'cjs',external:['@napi-rs/keyring'],define:{'import.meta.url':'__bundleUrl'},banner:{js:'const __bundleUrl=require("node:url").pathToFileURL(__filename).href;'},outfile:path.join(directory,'pii-runtime-bundle.cjs')});
- for(const [source,target]of [['probe-pii-native-auth.cjs','native-auth.cjs'],['probe-pii-sandbox.cjs','probe.cjs'],['probe-pii-sandbox-setup.cjs','setup.cjs'],['probe-pii-sandbox.Dockerfile','Dockerfile'],['agent-browser/claude-sbx-launch','claude-sbx-launch'],['agent-browser/abp-firewall-read.c','abp-firewall-read.c']])fs.copyFileSync(path.join(__dirname,source),path.join(directory,target));
+ for(const [source,target]of [['probe-pii-agent.cjs','agent.cjs'],['probe-pii-native-auth.cjs','native-auth.cjs'],['probe-pii-sandbox.cjs','probe.cjs'],['probe-pii-sandbox-setup.cjs','setup.cjs'],['probe-pii-sandbox.Dockerfile','Dockerfile'],['agent-browser/claude-sbx-launch','claude-sbx-launch'],['agent-browser/abp-firewall-read.c','abp-firewall-read.c']])fs.copyFileSync(path.join(__dirname,source),path.join(directory,target));
  fs.copyFileSync(binary,path.join(directory,'claude'));
  console.log(directory);
 }catch(error){fs.rmSync(directory,{recursive:true,force:true});throw error;}

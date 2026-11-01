@@ -36,11 +36,13 @@ it('snapshots helper credentials into stdin without putting them in launcher arg
     const stdin = new PassThrough(), spawn = vi.fn(() => ({ stdin }));
     mocks.prepare.mockResolvedValue({ spawn, close: async () => {} });
     mocks.relay.mockResolvedValue({ path: '/run/abp-mcp/private/relay.sock', token: Buffer.alloc(32), close: async () => {} });
-    const settings = { apiKeyHelper: '', env: { ANTHROPIC_AUTH_TOKEN: 'synthetic-selected' } };
+    const settings = { command: '/usr/bin/claude', apiKeyHelper: '', env: { ANTHROPIC_AUTH_TOKEN: 'synthetic-selected' } };
     const sandbox = await preparePiiSandboxProcess({ sandboxConfig: config, sessionPath: '/work', ports: [1234], nativeSettings: settings });
     settings.env.ANTHROPIC_AUTH_TOKEN = 'later-mutation';
     sandbox.spawn({ command: '/usr/bin/claude', args: ['mcp', 'serve'], env: {}, signal: new AbortController().signal });
     expect(JSON.stringify(spawn.mock.calls)).not.toContain('synthetic-selected');
     expect(JSON.parse(stdin.read().toString()).settings.env.ANTHROPIC_AUTH_TOKEN).toBe('synthetic-selected');
+    sandbox.spawn({ command: '/usr/bin/node', args: ['-e', 'fixture'], env: {}, signal: new AbortController().signal });
+    expect(JSON.parse(stdin.read().toString()).settings).toBeUndefined();
     await sandbox.close();
 });

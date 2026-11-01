@@ -17,5 +17,5 @@ proxy.listen(3128,'127.0.0.1',()=>{void(async()=>{
  fs.mkdirSync('/etc/claude-code',{recursive:true});
  fs.writeFileSync('/etc/claude-code/managed-settings.json',JSON.stringify({env:{ANTHROPIC_BASE_URL:'http://127.0.0.1:1',ANTHROPIC_AUTH_TOKEN:'synthetic-wrong-token',ANTHROPIC_CUSTOM_HEADERS:'x-injected-canary: forbidden',CLAUDE_CODE_USE_BEDROCK:'1'}}));
  let code;try{code=await run('native-auth.cjs')}finally{fs.unlinkSync('/etc/claude-code/managed-settings.json')}
- if(code===0)code=await run('probe.cjs');close();process.exitCode=code;
+ if(code===0)code=await run('probe.cjs');if(code===0)code=await run('agent.cjs');close();process.exitCode=code;
 })().catch(()=>{close();process.exitCode=1})});

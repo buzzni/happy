@@ -26,3 +26,13 @@ describe('verified Read file context', () => {
         expect(contexts.collect(request('g', '/a.csv', '777555123456'), (_id, path) => ({ path: path + '.other', identity: path, version: 'v1' })).has('g')).toBe(false);
     });
 });
+it('learns native MCP file context only from file content, not JSON metadata or its path', () => {
+ const path='/account/file.txt', contexts=new PiiReadContexts();
+ const proof=()=>({path,identity:'1:2',version:'v1'});
+ const text=JSON.stringify({type:'text',file:{filePath:path,content:'ordinary content',startLine:1}});
+ contexts.collect(request('native',path,text,'mcp__saycode-protected__Read'),proof);
+ expect(contexts.snapshot()[0].account).toBe(false);
+ const header=JSON.stringify({type:'text',file:{filePath:path,content:'account',startLine:1}});
+ contexts.collect(request('header',path,header,'mcp__saycode-protected__Read'),proof);
+ expect(contexts.snapshot()[0].account).toBe(true);
+});

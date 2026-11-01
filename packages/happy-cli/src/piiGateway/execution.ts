@@ -1,3 +1,4 @@
+import { createProviderToolGuard } from './providerToolGuard';
 import type { ChildProcess } from 'node:child_process';
 import type { SpawnOptions, Options as SdkOptions, SDKUserMessage, query } from '@anthropic-ai/claude-agent-sdk';
 import { createProtectedQuery, PII_PROVIDER_AUTH_KEYS, PII_PROVIDER_TELEMETRY_ENV } from './providerQuery';
@@ -12,8 +13,9 @@ type Broker = Parameters<typeof startPiiToolBroker>[0];
 interface Options extends Session, Broker {
     /** The host's already selected credential/environment, before provider-only overrides. */
     environment: NodeJS.ProcessEnv;
+    nativeOrchestration?: boolean;
     shell?: Omit<Parameters<typeof createPiiBackgroundShellTools>[0], 'environment'>;
-    nativeWeb?: Pick<Parameters<typeof startPiiNativeWebTools>[0], 'executable' | 'sha256' | 'privateRoot' | 'mandatorySandbox'>;
+    nativeWeb?: Pick<Parameters<typeof startPiiNativeWebTools>[0], 'executable' | 'sha256' | 'privateRoot' | 'mandatorySandbox' | 'nativeFiles'>;
 }
 
 // Credentials remain selected by the host. All other auth overrides can select a
@@ -83,7 +85,7 @@ export async function startPiiExecution(options: Options) {
     try {
         // Host routes stay separate; no global env mutation is allowed.
         egress = await startPiiEgress({ originalProxy });
-        session = await startPiiSession({ ...options, gateway: { ...options.gateway, transportEnvironment: original } });
+        session = await startPiiSession({ ...options, readProof: (id, path, text) => nativeWeb?.readProof?.(id, path, text) ?? options.readProof?.(id, path, text), gateway: { ...options.gateway, transportEnvironment: original } });
         if (options.nativeWeb) nativeWeb = await startPiiNativeWebTools({ ...options.nativeWeb, environment: original, gatewayUrl: session.baseUrl, timeoutMs: options.timeoutMs });
         const tools = [...options.tools, ...(nativeWeb?.tools ?? []), ...(options.shell ? createPiiBackgroundShellTools({ ...options.shell, environment: original }) : [])];
         broker = await startPiiToolBroker({ ...options, tools });
@@ -92,12 +94,15 @@ export async function startPiiExecution(options: Options) {
         const providerEnvironment: NodeJS.ProcessEnv = Object.freeze({ ...providerSource, ...egress.environment, ...PII_PROVIDER_TELEMETRY_ENV,
             ANTHROPIC_BASE_URL: session.baseUrl, CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1',
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1' });
+        const nativeNames = options.nativeOrchestration ? ['Agent', 'TaskOutput', 'TaskStop'] : [];
+        const brokerNames = tools.map(tool => `mcp__saycode-protected__${tool.definition.name}`);
+        const toolGuard = createProviderToolGuard({ brokerNames, nativeNames, authorize: options.authorize, isClosed: () => closed });
         const providerOptions = {
-            tools: [] as string[], settingSources: [] as [], strictMcpConfig: true,
+            tools: nativeNames, settingSources: [] as [], strictMcpConfig: true,
             mcpServers: { 'saycode-protected': { type: 'http' as const, url: broker.url, headers: { authorization: 'Bearer ' + broker.token } } },
             permissionMode: 'default' as const,
             // All permission decisions occur at the host broker, with original tool identities.
-            allowedTools: tools.map(tool => `mcp__saycode-protected__${tool.definition.name}`),
+            allowedTools: [...brokerNames, ...nativeNames],
         };
         const pinnedKeys = new Set([...Object.keys(egress.environment), ...Object.keys(PII_PROVIDER_TELEMETRY_ENV), 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
             'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING', 'DISABLE_AUTOUPDATER']);
@@ -126,7 +131,7 @@ export async function startPiiExecution(options: Options) {
         };
         const sealedOptions = structuredClone(providerOptions);
         const protectedQuery = (create: typeof query, params: { prompt: string | AsyncIterable<SDKUserMessage>; options: SdkOptions }) =>
-            createProtectedQuery(create, params, { environment: providerEnvironment, options: sealedOptions, guardSpawn: guardProviderSpawn, isClosed: () => closed, signal: lifetime.signal });
+            createProtectedQuery(create, params, { environment: providerEnvironment, options: sealedOptions, guardSpawn: guardProviderSpawn, isClosed: () => closed, signal: lifetime.signal, toolGuard });
         return { providerEnvironment, providerOptions, guardProviderSpawn, query: protectedQuery, close, isClosed: () => closed };
     } catch { await close(); throw new Error('pii-execution-unavailable'); }
 }
