@@ -442,3 +442,10 @@ The fixture passed with native CLI 2.1.308: installed preflight, sudo, distinct 
 bwrap private network, bootstrap, actual internal SDK, masked model request and
 restored tool/response. This is not daemon admission or complete host-tool policy
 acceptance. Deployment/readiness stays closed.
+
+
+### Host-owned policy execution factory
+
+`startPiiPolicyExecution` joins the durable execution/session factory with the existing machine `ToolPolicyGate` and session `PermissionHandler`. Every registered tool, including the shell/background and native web adapters assembled by execution, uses that authorizer with its original policy identity. Updated approval arguments are rechecked. The session owner supplies a generation getter and a revocation signal: stale generations reject tools/queries; abort closes execution and pending work. The owner must abort on disposal or policy revocation, not merely change the generation. These are process-local dependencies, never RPC claims.
+
+The installed launcher SDK probe now exercises this factory and asserts machine-policy and session-approval calls before its synthetic tool executes. It still uses fixture policy/approval dependencies; it is not real permission-card UI acceptance. Production daemon admission remains closed pending native Read proof, complete executor isolation and authoritative child-session bootstrap. No mandatory sandbox guarantee is inferred from authorization alone.
