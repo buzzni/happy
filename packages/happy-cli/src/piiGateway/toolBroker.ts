@@ -14,7 +14,7 @@ export interface PiiHostTool {
     /** Original policy name, selected by the host, never by model arguments. */
     policyName: string;
     /** Host executor owns its original proxy/sandbox. Never inherit provider env here. */
-    start(args: Record<string, unknown>, signal: AbortSignal): {
+    start(args: Record<string, unknown>, signal: AbortSignal, context?: { toolUseId?: string }): {
         result: Promise<CallToolResult>;
         /** True means the executor proved the call stopped, not just sent an abort. */
         stop(): Promise<boolean>;
@@ -88,7 +88,7 @@ export async function startPiiToolBroker(options: Options): Promise<PiiToolBroke
     }
     const lifetime = setTimeout(fence, Math.min(ttl, 2_147_483_647));
     lifetime.unref();
-    const execute = async (name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> => {
+    const execute = async (name: string, args: Record<string, unknown>, signal: AbortSignal, toolUseId?: string): Promise<CallToolResult> => {
         const tool = tools.get(name), admitted = grant;
         if (!tool || !admitted || controllers.size >= maxActive || performance.now() >= admitted.expiresMonotonic) return errorResult('pii-tool-denied');
         const controller = new AbortController(); controllers.add(controller);
@@ -107,7 +107,7 @@ export async function startPiiToolBroker(options: Options): Promise<PiiToolBroke
             clearTimeout(timer);
             timer = setTimeout(cancel, Math.min(timeout, admitted.expiresMonotonic - performance.now()));
             startEntered = true;
-            execution = tool.start(input, controller.signal);
+            execution = tool.start(input, controller.signal, { toolUseId });
             return await bounded(execution.result, controller.signal);
         } catch {
             if (startEntered && !execution) { proven = false; fence(); }
@@ -155,7 +155,7 @@ export async function startPiiToolBroker(options: Options): Promise<PiiToolBroke
                         return { tools: [...tools.values()].map(tool => structuredClone(tool.definition)) };
                     });
                     mcp.setRequestHandler(CallToolRequestSchema, (request, extra) => {
-                        const work = execute(request.params.name, request.params.arguments ?? {}, extra.signal);
+                        const work = execute(request.params.name, request.params.arguments ?? {}, extra.signal, typeof request.params._meta?.['claudecode/toolUseId'] === 'string' ? request.params._meta['claudecode/toolUseId'] : undefined);
                         pending.add(work); void work.finally(() => pending.delete(work)); return work;
                     });
                     await mcp.connect(owned);

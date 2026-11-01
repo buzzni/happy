@@ -64,11 +64,11 @@ export class PiiProtectionStore {
     async create(id: string, session: string, masker = new PiiRequestMasker()): Promise<void> {
         return this.locked(() => this.createLocked(id, session, masker));
     }
-    async load(id: string): Promise<PiiRequestMasker> {
+    async load(id: string, readProof: ReadProofResolver | undefined = this.readProof): Promise<PiiRequestMasker> {
         return this.locked(async () => {
             const { state, key } = await this.read(id); key.fill(0);
             if (!state.refs.length) throw unavailable();
-            const masker = PiiRequestMasker.restore(state.snapshot, this.readProof);
+            const masker = PiiRequestMasker.restore(state.snapshot, readProof);
             this.loaded.set(masker, { id, generation: state.generation }); return masker;
         });
     }

@@ -1,9 +1,11 @@
 import { PiiProtectionStore } from '../pii/protectionStore';
+import type { ReadProofResolver } from '../pii/readContext';
 import type { PiiRequestMasker } from '../pii/request';
 import { startPiiGateway, type PiiGatewayOptions } from './gateway';
 
 interface Options {
     store: PiiProtectionStore;
+    readProof?: ReadProofResolver;
     providerId: string;
     sessionId: string;
     state: { kind: 'create' } | { kind: 'resume' } | { kind: 'fork'; sourceProviderId: string };
@@ -17,11 +19,11 @@ export async function startPiiSession(options: Options): Promise<Awaited<ReturnT
         let masker: PiiRequestMasker;
         if (state.kind === 'create') {
             await store.create(providerId, sessionId);
-            masker = await store.load(providerId);
+            masker = await store.load(providerId, options.readProof);
         } else {
             if (state.kind === 'fork') await store.fork(state.sourceProviderId, providerId, sessionId);
             else await store.attach(providerId, sessionId);
-            masker = await store.load(providerId);
+            masker = await store.load(providerId, options.readProof);
         }
         return await startPiiGateway({ ...options.gateway, masker,
             persistBeforeForward: () => store.save(providerId, sessionId, masker) });

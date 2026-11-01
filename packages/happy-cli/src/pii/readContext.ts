@@ -11,7 +11,7 @@ export class PiiReadContexts {
     collect(body: unknown, verify?: ReadProofResolver): Map<string, string> {
         const result = new Map<string, string>();
         if (!verify || !record(body) || !Array.isArray(body.messages)) return result;
-        const reads = new Map<string, string>();
+        const reads = new Map<string, { path: string; protectedRead: boolean }>();
         const seen = new Set<string>();
         for (const message of body.messages) {
             if (!record(message) || !Array.isArray(message.content)) continue;
@@ -20,15 +20,27 @@ export class PiiReadContexts {
                 if (block.type === 'tool_use' && typeof block.id === 'string') {
                     if (seen.has(block.id)) { reads.delete(block.id); continue; }
                     seen.add(block.id);
-                    if (block.name === 'Read' && record(block.input) && typeof block.input.file_path === 'string') reads.set(block.id, block.input.file_path);
+                    if ((block.name === 'Read' || block.name === 'mcp__saycode-protected__Read') && record(block.input) && typeof block.input.file_path === 'string') reads.set(block.id, { path: block.input.file_path, protectedRead: block.name === 'mcp__saycode-protected__Read' });
                 }
                 if (block.type !== 'tool_result' || block.is_error === true || typeof block.tool_use_id !== 'string') continue;
-                const path = reads.get(block.tool_use_id);
+                const read = reads.get(block.tool_use_id);
                 reads.delete(block.tool_use_id);
-                if (!path) continue;
-                const text = typeof block.content === 'string' ? block.content : Array.isArray(block.content)
+                if (!read) continue;
+                const { path } = read;
+                let text = typeof block.content === 'string' ? block.content : Array.isArray(block.content)
                     ? block.content.filter(record).filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : '';
-                const proof = verify(block.tool_use_id, path, text);
+                // The pinned SDK appends a newline and separate reminder blocks to MCP text.
+                // Verify only the actual first text result; never let reminders establish file context.
+                if (read.protectedRead && Array.isArray(block.content)) {
+                    const first = block.content[0];
+                    text = record(first) && first.type === 'text' && typeof first.text === 'string' ? first.text : '';
+                }
+                let proof = verify(block.tool_use_id, path, text);
+                if (!proof && read.protectedRead && text.endsWith('\n')) {
+                    const original = text.slice(0, -1);
+                    proof = verify(block.tool_use_id, path, original);
+                    if (proof) text = original;
+                }
                 if (!proof || proof.path !== path || !proof.identity || !proof.version) { this.files.delete(path); continue; }
                 const previous = this.files.get(path);
                 const same = previous?.identity === proof.identity && previous.version === proof.version;

@@ -51,7 +51,10 @@ export async function readPiiIsolatedFile(input: {
         child.stdout?.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > 8 * 1024 * 1024) abort(); else chunks.push(chunk); });
         child.stderr?.resume();
         child.stdin?.on('error', abort);
-        child.once('error', () => { cleanup(); reject(new Error('pii-read-unavailable')); });
+        child.once('error', () => {
+            if (child.pid) { abort(); return; } // A started reader is not stopped until close.
+            cleanup(); reject(new Error('pii-read-unavailable'));
+        });
         child.once('close', code => {
             cleanup();
             try {
