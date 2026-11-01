@@ -30,7 +30,8 @@ export function createPiiBackgroundShellTools(input: Options): PiiHostTool[] {
                 const running = foreground.start(command, signal);
                 return { ...running, result: running.result.catch(error => { failed.abort(); throw error; }) };
             }
-            if (options.sandbox !== 'disabled' || (process.platform !== 'win32' && !(process.platform === 'linux' && options.linuxLauncher) && options.allowUncontainedPosixForProbe !== true)
+            const mandatory = options.sandbox === 'required' && options.kind === 'bash' && options.mandatoryConfig?.enabled && process.platform === 'linux';
+            if ((!mandatory && options.sandbox !== 'disabled') || (!mandatory && process.platform !== 'win32' && !(process.platform === 'linux' && options.linuxLauncher) && options.allowUncontainedPosixForProbe !== true)
                 || (process.platform === 'win32' && !options.windowsLauncher)
                 || typeof command.command !== 'string' || !command.command || command.command.length > 1024 * 1024
                 || Object.keys(command).some(key => !['command', 'timeout'].includes(key))

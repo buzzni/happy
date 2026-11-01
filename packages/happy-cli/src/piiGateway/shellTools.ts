@@ -1,3 +1,5 @@
+import { createPiiMandatoryShell } from './mandatoryShell';
+import type { SandboxConfig } from '../persistence';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp, realpath, rm, lstat, readFile } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
@@ -16,6 +18,7 @@ interface Options {
     environment: NodeJS.ProcessEnv;
     /** Caller must preserve the existing sandbox decision; unsupported wrappers fail closed. */
     sandbox: 'disabled' | 'required';
+    mandatoryConfig?: SandboxConfig;
     /** Isolated synthetic probes only; a process group is not containment of escaped descendants. */
     allowUncontainedPosixForProbe?: boolean;
     /** Host-selected immutable bubblewrap artifact; the model never selects this executable. */
@@ -26,6 +29,7 @@ const resultError = () => ({ isError: true, content: [{ type: 'text' as const, t
 
 /** Foreground shell adapter. Activation stays closed until background and sandbox parity is accepted. */
 export function createPiiShellTool(input: Options): PiiHostTool & { currentDirectory(): string } {
+    if (input.sandbox === 'required' && input.kind === 'bash' && input.mandatoryConfig) return createPiiMandatoryShell({ cwd: input.cwd, executable: input.executable, config: input.mandatoryConfig });
     const options = { ...input, linuxLauncher: input.linuxLauncher && { ...input.linuxLauncher }, windowsLauncher: input.windowsLauncher && { ...input.windowsLauncher } };
     let cwd = options.cwd, busy = false, unavailable = false;
     const environment = sanitizeChildEnv(options.environment);

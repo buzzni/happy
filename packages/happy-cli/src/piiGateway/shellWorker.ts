@@ -3,9 +3,11 @@ export const PII_SHELL_WORKER = String.raw`
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const pipeMode = process.argv[1] === '--pii-stdio';
 const inputPath = process.argv[2];
-const item = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
-const root = path.dirname(inputPath);
+const item = JSON.parse(fs.readFileSync(pipeMode ? 0 : inputPath, 'utf8'));
+const root = pipeMode ? '/tmp' : path.dirname(inputPath);
+if(pipeMode){if(item.kind!=='bash')process.exit(1);for(const key of Object.keys(process.env))if(/^(ANTHROPIC_|OPENAI_|CLAUDE_CODE_OAUTH_TOKEN$|CLAUDE_CONFIG_DIR$|SAYCODE_PROVIDER_)/i.test(key))delete process.env[key];}
 const statePath = path.join(root, 'cwd.txt');
 const limit = 64 * 1024;
 const chunks = []; let bytes = 0, clipped = false, state = '';
@@ -39,6 +41,7 @@ child.once('close', (code, signal) => {
     if (signal || code === null) {process.exitCode=1; return;}
     const cwd = item.kind === 'bash' ? state.slice(state.indexOf('\0') + 1) : fs.existsSync(statePath) ? fs.readFileSync(statePath, 'utf8') : '';
     if (!cwd || (item.kind === 'bash' && !state.includes('\0'))) {process.exitCode=1; return;}
-    fs.writeFileSync(path.join(root,'result.json'), JSON.stringify({exitCode:code,cwd,output:Buffer.concat(chunks).toString('utf8'),clipped}), {mode:0o600});
+    const result=JSON.stringify({exitCode:code,cwd,output:Buffer.concat(chunks).toString('utf8'),clipped});
+    if(pipeMode)process.stdout.end(result);else fs.writeFileSync(path.join(root,'result.json'), result, {mode:0o600});
 });
 `;
