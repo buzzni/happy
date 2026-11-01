@@ -427,3 +427,18 @@ Linux background TaskOutput and native web fixtures pass too. No live provider
 credentials or installed daemon were changed. The daemon factory, native Read
 proof, required UID/egress sandbox adapter, and full web/mobile app acceptance
 remain incomplete. Do not advertise execution readiness or receive opt-in.
+
+## Installed UID launcher integration probe
+
+`HAPPY_PII_CLAUDE_BINARY=/absolute/verified/linux-x64/claude node scripts/build-pii-sandbox-probe.cjs`
+creates a disposable Docker context and prints its path. Build it with
+`docker build --platform linux/amd64 -t pii-sandbox-probe <printed-directory>` and
+run `docker run --rm --privileged --platform linux/amd64 pii-sandbox-probe`.
+Use a disposable validation Docker host without host mounts: privilege is needed
+for the real owner firewall and nested namespaces. Remove the owned image/context
+after validation. Do not run setup.cjs on a host or point this at real credentials.
+
+The fixture passed with native CLI 2.1.308: installed preflight, sudo, distinct UID,
+bwrap private network, bootstrap, actual internal SDK, masked model request and
+restored tool/response. This is not daemon admission or complete host-tool policy
+acceptance. Deployment/readiness stays closed.
