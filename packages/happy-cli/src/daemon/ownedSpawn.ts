@@ -177,7 +177,7 @@ export function createOwnedSpawn(deps: OwnedSpawnDependencies) {
                         || c.subject.issuer !== i.subject.issuer || c.subject.userId !== i.subject.userId) refusal('confirmation-mismatch');
                     r.confirmedReceipt = c; r.ownershipOutcome = 'confirmed';
                     r.created = { ...candidate, ownershipBindingId: c.bindingId, registrationState: 'confirmed' }; r.unprovenReason = undefined;
-                } else if (r.intent.ownershipPolicy === 'require-owned') refusal('ownership-required');
+                } else if (r.intent.ownershipPolicy === 'require-owned' || (r.intent.piiMode ?? 'none') !== 'none') refusal('ownership-required');
                 else if (r.creationMode === 'signed') r.unprovenReason = 'confirmation-pending';
                 if (submitted) { await scope(r); await deps.journal.write(r); return view(r); }
                 await deps.prepareStart?.(r);

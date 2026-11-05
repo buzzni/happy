@@ -23,10 +23,12 @@ async function fixture(piiMode?: 'host-masking') {
     let posts = 0, starts = 0, lose = false, current = true;
     const fetcher = vi.fn(async (url: string | URL | Request, options?: RequestInit) => {
         if (String(url).endsWith('/v1/account/profile')) return Response.json({ id: 'account' });
-        if (String(url).includes('/v2/sessions')) return Response.json({ sessions: raw ? [raw] : [], hasNext: false, nextCursor: null });
+        if (String(url).includes('/v2/sessions')) {
+            if (piiMode) expect(new Headers(options?.headers).get('X-Happy-Pii-Protection')).toBe('1');
+            return Response.json({ sessions: raw ? [raw] : [], hasNext: false, nextCursor: null }); }
         expect(String(url)).toBe('https://happy.test/v1/sessions'); posts++;
         const body = JSON.parse(String(options?.body));
-        raw = { id: 'session', seq: 0, metadataVersion: 0, agentStateVersion: 0, metadata: body.metadata,
+        raw = { ...(body.piiMode ? { piiMode: body.piiMode, piiProtection: body.piiMode !== 'none' } : {}), id: 'session', seq: 0, metadataVersion: 0, agentStateVersion: 0, metadata: body.metadata,
             agentState: body.executionProof || body.ownershipProof ? body.agentState ?? null : null, dataEncryptionKey: body.dataEncryptionKey ?? null };
         if (lose) throw new Error('lost ACK');
         const { ownershipProof, executionProof: _executionProof, ...create } = body;
@@ -46,7 +48,7 @@ async function fixture(piiMode?: 'host-masking') {
             return { type: 'success', sessionId: 'session' };
         },
     });
-    return { spawn, intent, build, persist, journal: createOwnedSpawnJournal(home), clearAgentState: () => { raw!.agentState = null }, counts: () => ({ posts, starts }), lose: () => { lose = true }, logout: () => { current = false },
+    return { spawn, intent, build, persist, setMode: (mode:string) => { raw!.piiMode=mode;raw!.piiProtection=mode!=='none' }, journal: createOwnedSpawnJournal(home), clearAgentState: () => { raw!.agentState = null }, counts: () => ({ posts, starts }), lose: () => { lose = true }, logout: () => { current = false },
         proof: (p: { sessionCreateBodyHash: string; sessionTagHash: string }) => signOwnership({ ...signed, ...scope, type: 'saycode-session-ownership',
             nonce: Buffer.alloc(32, 1).toString('base64url'), createBodyHash: p.sessionCreateBodyHash, tagHash: p.sessionTagHash }, keys.secretKey) };
 }
@@ -138,4 +140,24 @@ it('includes the verified intent mode in the durable creation body and digest', 
  expect(stored?.snapshot?.body.piiMode).toBe('host-masking');
  expect(prepared.sessionCreateBodyHash).toBe(await sessionCreateBodyHash(stored!.snapshot!.body));
  expect(f.counts().posts).toBe(0);
+});
+
+it('refuses a stored protected mode that differs from the signed creation during recovery', async () => {
+ const f=await fixture(),runtime=f.build();
+ const p=await runtime.prepare({intent:f.intent,spawn:f.spawn});f.lose();
+ await runtime.commit({creationRequestId:'creation',preparationId:p.preparationId,ownershipProof:f.proof(p)});
+ f.setMode('host-masking');
+ await runtime.status({creationRequestId:'creation'}).catch(()=>undefined);
+ await expect(runtime.start({creationRequestId:'creation',preparationId:p.preparationId,sessionId:'session'})).rejects.toThrow();
+ expect(f.counts().starts).toBe(0);expect(f.persist).not.toHaveBeenCalled();
+});
+
+it('recovers the signed host-masking mode with protected visibility and waits for confirmation', async () => {
+ const f=await fixture('host-masking'),runtime=f.build();
+ const p=await runtime.prepare({intent:f.intent,spawn:f.spawn});
+ expect(await runtime.commit({creationRequestId:'creation',preparationId:p.preparationId,ownershipProof:f.proof(p)})).toMatchObject({state:'created'});
+ const next=f.build();
+ expect(await next.status({creationRequestId:'creation'})).toMatchObject({state:'created',sessionId:'session'});
+ await expect(next.start({creationRequestId:'creation',preparationId:p.preparationId,sessionId:'session'})).rejects.toThrow('ownership-required');
+ expect(f.counts()).toEqual({posts:1,starts:0});
 });

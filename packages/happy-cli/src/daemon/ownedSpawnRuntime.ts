@@ -23,7 +23,7 @@ const spawnSchema = z.object({ directory: z.string().min(1), agent: z.enum(['cla
     mcpConfigProjectId: z.string().optional(), mcpCallerGrantEnvelope: z.string().optional(), expectedConnectors: z.array(z.string()).optional(),
     approvedNewDirectoryCreation: z.boolean().optional(), aiAuthSelection: z.unknown().optional(),
 }).strict();
-const rawSessionSchema = z.object({ id: z.string(), seq: z.number().int().nonnegative(), metadata: z.string(), metadataVersion: z.number().int().nonnegative(),
+const rawSessionSchema = z.object({ piiMode: z.enum(['none', 'host-masking', 'isolated']).optional(), piiProtection: z.boolean().optional(), id: z.string(), seq: z.number().int().nonnegative(), metadata: z.string(), metadataVersion: z.number().int().nonnegative(),
     agentState: z.string().nullable(), agentStateVersion: z.number().int().nonnegative(), dataEncryptionKey: z.string().nullable().optional() });
 type RawSession = z.infer<typeof rawSessionSchema>;
 type PreparedLaunch = Awaited<ReturnType<MachineSetupTokenRuntime['prepareLaunch']>>;
@@ -75,10 +75,10 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
         if (parsed.aiAuthSelection !== undefined && !aiAuthSelection) throw new Error('invalid-ai-selection');
         return { ...parsed, aiAuthSelection } as SpawnSessionOptions;
     }
-    async function json(path: string, body?: unknown) {
+    async function json(path: string, body?: unknown, receiveProtection = false) {
         const state = await deps.registration();
         const response = await fetcher(deps.happyOrigin + path, { method: body === undefined ? 'GET' : 'POST', redirect: 'error',
-            signal: AbortSignal.timeout(15_000), headers: { Authorization: `Bearer ${state.credentials.token}`, 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' },
+            signal: AbortSignal.timeout(15_000), headers: { Authorization: `Bearer ${state.credentials.token}`, 'Content-Type': 'application/json', 'Cache-Control': 'no-cache', ...(receiveProtection ? { 'X-Happy-Pii-Protection': '1' } : {}) },
             ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
         if (!response.ok) {
             if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) throw new OwnedSpawnRejected();
@@ -105,6 +105,12 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             return verifyOwnership(raw as Parameters<typeof verifyOwnership>[0], rotationDecodeBinary(keys[doc.keyId], 32));
         } catch { return false; }
     }
+    function assertMode(record: OwnedSpawnRecord, raw: RawSession) {
+        const mode = record.intent.piiMode ?? 'none';
+        if ((raw.piiMode ?? 'none') !== mode || (raw.piiProtection ?? false) !== (mode !== 'none')) {
+            throw new OwnedSpawnRejected('pii-mode-mismatch');
+        }
+    }
     function session(snapshot: OwnedSpawnSnapshot, raw: RawSession): Session {
         const encryptionKey = decodeBase64(snapshot.encryptionKey), encryptionVariant = snapshot.encryptionVariant;
         return { id: raw.id, seq: raw.seq, encryptionKey, encryptionVariant,
@@ -116,7 +122,7 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
         const seen = new Set<string>(); let cursor: string | null = null, candidate: RawSession | null = null;
         for (;;) {
             const page = z.object({ sessions: z.array(rawSessionSchema), nextCursor: z.string().nullable(), hasNext: z.boolean() })
-                .parse(await json(`/v2/sessions?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`));
+                .parse(await json(`/v2/sessions?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, undefined, (record.intent.piiMode ?? 'none') !== 'none'));
             const body = record.snapshot!.body;
             // Legacy proof-less creation does not persist agentState. Proof-bound creation does,
             // so retain its exact encrypted-state binding (including execution-only launches).
@@ -125,6 +131,7 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
                 if (record.created ? raw.id === record.created.sessionId
                     : raw.metadata === body.metadata && (!bindsAgentState || raw.agentState === (body.agentState ?? null))
                         && (raw.dataEncryptionKey ?? null) === (body.dataEncryptionKey ?? null)) {
+                    assertMode(record, raw);
                     if (record.created) return raw;
                     if (candidate && candidate.id !== raw.id) throw new Error('ambiguous-created-session');
                     candidate = raw;
@@ -136,6 +143,7 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
         }
     }
     async function complete(record: OwnedSpawnRecord, raw: RawSession) {
+        assertMode(record, raw);
         const flight = launchFlights.get(record.preparationId);
         if (flight) { flight.resolve(session(record.snapshot!, raw)); await flight.complete; }
     }
