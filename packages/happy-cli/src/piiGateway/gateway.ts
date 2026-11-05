@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { maskResponsesRequest, restoreResponses, ResponsesSseTransformer } from './responses';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
@@ -97,6 +98,7 @@ async function readBody(request: IncomingMessage, limit: number): Promise<unknow
 
 export interface PiiGatewayOptions {
     upstream: string;
+    protocol?: 'messages' | 'responses';
     /** Capture the host route before provider-only proxy overrides. Never mutate process.env. */
     transportEnvironment?: NodeJS.ProcessEnv;
     masker?: PiiRequestMasker;
@@ -109,6 +111,8 @@ export interface PiiGatewayOptions {
 
 export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ baseUrl: string; close: () => Promise<void> }> {
     const upstream = new URL(options.upstream);
+    const responses = options.protocol === 'responses';
+    const endpoint = responses ? '/responses' : '/v1/messages';
     const transportEnvironment = { ...(options.transportEnvironment ?? process.env) };
     requireValue(['http:', 'https:'].includes(upstream.protocol) && !upstream.username && !upstream.password && !upstream.search && !upstream.hash);
     const token = randomBytes(32).toString('hex');
@@ -141,12 +145,13 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
             const url = new URL(request.url!, 'http://127.0.0.1');
             const supplied = url.pathname.split('/')[1] ?? '';
             requireValue(supplied.length === token.length && timingSafeEqual(Buffer.from(supplied), Buffer.from(token)));
-            requireValue(url.pathname === `/${token}/v1/messages` && (url.search === '' || url.search === '?beta=true'));
-            const body = requestBody(await readBody(request, options.maxBodyBytes ?? 32 * 1024 * 1024));
+            requireValue(url.pathname === `/${token}${endpoint}` && (url.search === '' || (!responses && url.search === '?beta=true')));
+            const rawBody = await readBody(request, options.maxBodyBytes ?? 32 * 1024 * 1024);
+            const body = responses ? { body: rawBody, blockedMedia: 0 } : requestBody(rawBody);
             const { masked, counts } = await serializeState(async () => {
                 requireValue(!stateUnavailable && !controller.signal.aborted && performance.now() < deadline);
                 const before = masker.table.counts;
-                const masked = masker.mask(body.body);
+                const masked = responses ? maskResponsesRequest(body.body, masker) : masker.mask(body.body);
                 const counts = Object.fromEntries(Object.entries(masker.table.counts).map(([kind, count]) => [kind, count - (before[kind as keyof typeof before] ?? 0)]).filter(([, count]) => Number(count) > 0));
                 // Persist exposure before sending. A crash/cancellation can over-report exposure,
                 // but can never lose mappings for bytes already sent to the provider.
@@ -161,7 +166,7 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
                 if (typeof value === 'string' && (/^(?:authorization|x-api-key|anthropic-version|anthropic-beta|user-agent|accept)$/.test(key) || key.startsWith('x-stainless-'))) headers.set(key, value);
             }
             const target = new URL(upstream.toString());
-            target.pathname = target.pathname.replace(/\/$/, '') + '/v1/messages';
+            target.pathname = target.pathname.replace(/\/$/, '') + endpoint;
             target.search = url.search;
             transport = await upstreamTransport(target, controller.signal, transportEnvironment);
             requireValue(!controller.signal.aborted && performance.now() < deadline);
@@ -183,7 +188,7 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
             if (type.includes('text/event-stream')) {
                 response.writeHead(result.status, responseHeaders);
                 const decoder = new TextDecoder('utf-8', { fatal: true });
-                const transform = new PiiSseTransformer(masker.table);
+                const transform = responses ? new ResponsesSseTransformer(masker.table) : new PiiSseTransformer(masker.table);
                 for await (const chunk of result.data) {
                     resetIdle();
                     if (!response.write(transform.push(decoder.decode(chunk, { stream: true })))) await once(response, 'drain', { signal: controller.signal });
@@ -202,7 +207,7 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
                 let output: string | Buffer = raw;
                 if (type.includes('application/json')) {
                     const json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
-                    output = JSON.stringify(object(json) && Array.isArray(json.content) ? restoreResponse({ ...json, content: json.content }, masker.table) : json);
+                    output = JSON.stringify(responses ? restoreResponses(json, masker.table) : object(json) && Array.isArray(json.content) ? restoreResponse({ ...json, content: json.content }, masker.table) : json);
                 }
                 response.writeHead(result.status, responseHeaders);
                 response.end(output);

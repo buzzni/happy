@@ -1,0 +1,140 @@
+import { expect, it } from 'vitest';
+import { PiiRequestMasker } from '../pii/request';
+import { maskResponsesRequest, ResponsesSseTransformer } from './responses';
+
+it('masks messages, tool output and JSON arguments without changing routing or signed reasoning', () => {
+    const masker = new PiiRequestMasker();
+    const result = maskResponsesRequest({ model: 'test', stream: true, input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Email alice@example.com' }] },
+        { type: 'function_call', name: 'edit', call_id: 'c1', arguments: JSON.stringify({ email: 'alice@example.com' }) },
+        { type: 'function_call_output', call_id: 'c1', output: 'alice@example.com' },
+        { type: 'reasoning', encrypted_content: 'signed', summary: [] },
+    ] }, masker);
+    expect(JSON.stringify(result.body)).not.toContain('alice@example.com');
+    expect(result.body.input[3]).toEqual({ type: 'reasoning', encrypted_content: 'signed', summary: [] });
+    expect(result.body.input[1].call_id).toBe('c1');
+    expect(JSON.parse(result.body.input[1].arguments).email).toContain('⟦');
+    result.commitExposure();
+    const resumed = PiiRequestMasker.restore(masker.snapshot());
+    expect(maskResponsesRequest({ model: 'test', input: 'alice@example.com' }, resumed).body.input).toContain('⟦');
+});
+it.each([{ input: [{ type: 'unknown', text: 'alice@example.com' }] }, { input: [], unrecognized: 'alice@example.com' },
+    { input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'secret' }] }] }])('refuses unsupported payloads %j', body => {
+    expect(() => maskResponsesRequest({ model: 'test', ...body }, new PiiRequestMasker())).toThrow();
+});
+it('restores fragmented response text and JSON tool deltas and completed output', () => {
+    const masker = new PiiRequestMasker();
+    const alias = maskResponsesRequest({ model: 'test', input: 'alice@example.com' }, masker).body.input;
+    const transform = new ResponsesSseTransformer(masker.table);
+    const events = [
+        { type: 'response.output_text.delta', item_id: 'a', content_index: 0, delta: alias.slice(0, 4) },
+        { type: 'response.output_text.delta', item_id: 'a', content_index: 0, delta: alias.slice(4) },
+        { type: 'response.output_text.done', item_id: 'a', content_index: 0, text: alias },
+        { type: 'response.function_call_arguments.delta', item_id: 'b', delta: JSON.stringify({ email: alias }) },
+        { type: 'response.function_call_arguments.done', item_id: 'b', arguments: JSON.stringify({ email: alias }) },
+        { type: 'response.completed', response: { output: [{ type: 'message', content: [{ type: 'output_text', text: alias }] }] } },
+    ];
+    const source = events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('');
+    let output = '';
+    for (const char of source) output += transform.push(char);
+    output += transform.finish();
+    const decoded = output.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+    expect(decoded.filter(event => event.type === 'response.output_text.delta').map(event => event.delta).join('')).toBe('alice@example.com');
+    expect(JSON.parse(decoded.find(event => event.type === 'response.function_call_arguments.done').arguments).email).toBe('alice@example.com');
+    expect(decoded.at(-1).response.output[0].content[0].text).toBe('alice@example.com');
+});
+
+it('routes Responses through durable masking and never forwards after storage failure', async () => {
+    const { createServer } = await import('node:http');
+    const { startPiiGateway } = await import('./gateway');
+    const seen: any[] = [];
+    const server = createServer(async (request, response) => {
+        let raw = ''; for await (const chunk of request) raw += chunk;
+        const body = JSON.parse(raw); seen.push({ path: request.url, body });
+        response.setHeader('content-type', 'application/json');
+        response.end(JSON.stringify({ output: [{ type: 'message', content: [{ type: 'output_text', text: body.input }] }] }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    let fail = false;
+    const gateway = await startPiiGateway({ protocol: 'responses', upstream: `http://127.0.0.1:${(server.address() as any).port}/v1`,
+        persistBeforeForward: async () => { if (fail) throw new Error('synthetic storage failure'); } });
+    try {
+        const send = () => fetch(gateway.baseUrl + '/responses', { method: 'POST', body: JSON.stringify({ model: 'test', input: 'alice@example.com' }) });
+        const response = await send(); expect(response.status).toBe(200);
+        expect((await response.json() as any).output[0].content[0].text).toBe('alice@example.com');
+        expect(seen).toHaveLength(1); expect(seen[0].path).toBe('/v1/responses');
+        expect(JSON.stringify(seen)).not.toContain('alice@example.com');
+        fail = true; expect((await send()).status).toBe(400);
+        fail = false; expect((await send()).status).toBe(400); expect(seen).toHaveLength(1);
+    } finally {
+        await gateway.close(); await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    }
+});
+
+it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read'])('accepts official Codex %s content through the gateway', async mode => {
+    const { createServer } = await import('node:http');
+    const { startPiiGateway } = await import('./gateway');
+    const { spawn } = await import('node:child_process');
+    const { mkdtemp, rm, mkdir, writeFile } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const root = await mkdtemp(join(tmpdir(), 'pii-codex-'));
+    await mkdir(join(root, 'home'));
+    await writeFile(join(root, 'fixture.txt'), 'alice@example.com');
+    const errors: string[] = [], seen: string[] = [];
+    const masker = new PiiRequestMasker();
+    const server = createServer(async (request, response) => {
+        let raw = ''; for await (const chunk of request) raw += chunk;
+        try {
+            const original = JSON.parse(raw);
+            const masked = { body: original }; seen.push(JSON.stringify(masked.body));
+            const alias = JSON.stringify(masked.body).match(/⟦EMAIL_\d+⟧/)?.[0];
+            const read = mode === 'read' && seen.length === 1;
+            if (!read && !alias) throw new Error('missing alias: ' + JSON.stringify(original.input.at(-1)?.output));
+            const output = { type: 'message', id: 'msg_test', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: alias, annotations: [] }] };
+            response.writeHead(200, { 'content-type': 'text/event-stream' });
+            if (read) {
+                const call = { type: 'function_call', id: 'fc_read', call_id: 'call_read', name: 'exec_command', arguments: JSON.stringify({ cmd: 'cat fixture.txt', max_output_tokens: 1000 }) };
+                for (const event of [{ type: 'response.output_item.done', output_index: 0, item: call }, { type: 'response.completed', response: { id: 'resp_read', status: 'completed', output: [call], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } }]) response.write(`data: ${JSON.stringify(event)}\n\n`);
+                response.end(); return;
+            }
+            for (const event of [
+                { type: 'response.created', response: { id: 'resp_test', object: 'response', status: 'in_progress', output: [] } },
+                { type: 'response.output_item.added', output_index: 0, item: { ...output, status: 'in_progress', content: [] } },
+                { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: 'msg_test', delta: alias },
+                { type: 'response.output_text.done', output_index: 0, content_index: 0, item_id: 'msg_test', text: alias },
+                { type: 'response.output_item.done', output_index: 0, item: output },
+                { type: 'response.completed', response: { id: 'resp_test', object: 'response', status: 'completed', output: [output], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+            ]) response.write(`data: ${JSON.stringify(event)}\n\n`);
+            response.end();
+        } catch (error) { errors.push(String(error) + ' keys=' + JSON.stringify({ top: Object.keys(JSON.parse(raw)), input: JSON.parse(raw).input.map((item: any) => ({ type: item.type, keys: Object.keys(item) })), tools: JSON.parse(raw).tools.map((tool: any) => ({ type: tool.type, keys: Object.keys(tool) })) })); response.writeHead(400); response.end('{}'); }
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    let saves = 0;
+    const gateway = await startPiiGateway({ protocol: 'responses', masker, upstream: `http://127.0.0.1:${(server.address() as any).port}`, persistBeforeForward: async () => { saves++; } });
+    const provider = 'model_providers.pii_fixture';
+    const args = ['exec', '--skip-git-repo-check', '-m', 'gpt-5.1-codex-mini', '-c', 'model_provider="pii_fixture"',
+        '-c', `${provider}.name="fixture"`, '-c', `${provider}.base_url="${gateway.baseUrl}"`,
+        '-c', `${provider}.env_key="OPENAI_API_KEY"`, '-c', `${provider}.wire_api="responses"`,
+        '-c', `${provider}.supports_websockets=false`, '-c', `${provider}.request_max_retries=0`, '-c', `${provider}.stream_max_retries=0`,
+        mode === 'read' ? 'Read fixture.txt and repeat its contents.' : 'Repeat alice@example.com without using tools.'];
+    try {
+        const child = spawn(process.env.HAPPY_PII_CODEX_BINARY!, args, { cwd: root,
+            env: { PATH: process.env.PATH, HOME: join(root, 'home'), CODEX_HOME: join(root, 'home'), OPENAI_API_KEY: 'synthetic' }, stdio: ['ignore', 'pipe', 'pipe'] });
+        let output = ''; child.stdout.on('data', chunk => { output += chunk; }); child.stderr.resume();
+        const timer = setTimeout(() => child.kill('SIGKILL'), 25000);
+        const code = await new Promise<number | null>((resolve, reject) => { child.once('exit', resolve); child.once('error', reject); }); clearTimeout(timer);
+        expect(errors).toEqual([]); expect(code).toBe(0); expect(seen.length).toBe(mode === 'read' ? 2 : 1); expect(saves).toBe(seen.length);
+        expect(seen.join('')).not.toContain('alice@example.com'); expect(output).toContain('alice@example.com');
+    } finally { await gateway.close(); await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); await rm(root, { recursive: true, force: true }); }
+}, 30000);
+
+it('masks plaintext reasoning summaries while preserving encrypted reasoning and schema controls', () => {
+    const result = maskResponsesRequest({ model: 'test', input: [{ type: 'reasoning', encrypted_content: 'signed',
+        summary: [{ type: 'summary_text', text: 'alice@example.com' }], content: [{ type: 'reasoning_text', text: 'alice@example.com' }] }],
+        text: { format: { type: 'json_schema', name: 'answer', schema: { type: 'string', description: 'alice@example.com' } } },
+    }, new PiiRequestMasker());
+    expect(JSON.stringify(result.body)).not.toContain('alice@example.com');
+    expect(result.body.input[0].encrypted_content).toBe('signed');
+    expect(result.body.text.format.name).toBe('answer');
+});
