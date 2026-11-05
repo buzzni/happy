@@ -175,7 +175,7 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             const rotation = record.snapshot && company === null ? null : await deps.rotation(opts, typeof company === 'string' ? company : undefined);
             const makeSnapshot = (metadata: Metadata, tag: string) => {
                 const prepared = api.prepareSessionCreation({ tag, metadata, state: { controlledByUser: false } });
-                return { body: prepared.body, encryptionKey: encodeBase64(prepared.encryptionKey), encryptionVariant: prepared.encryptionVariant };
+                return { body: { ...prepared.body, ...(record.intent.piiMode === undefined ? {} : { piiMode: record.intent.piiMode }) }, encryptionKey: encodeBase64(prepared.encryptionKey), encryptionVariant: prepared.encryptionVariant };
             };
             if (!rotation) {
                 if (company) throw new Error('execution-unavailable');

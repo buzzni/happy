@@ -11,13 +11,13 @@ import { registerOwnedSpawnRpc } from './ownedSpawnRpc';
 import { createOwnedSpawnJournal } from './ownedSpawnJournal';
 const homes: string[] = [];
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(homes.splice(0).map(home => rm(home, { recursive: true, force: true }))); });
-async function fixture() {
+async function fixture(piiMode?: 'host-masking') {
     const home = await mkdtemp(join(tmpdir(), 'owned-runtime-')); homes.push(home);
     const keys = nacl.sign.keyPair(), now = Date.now();
     const signed = { version: 1, issuer: 'https://studio.test', audience: 'https://happy.test', keyId: await rotationSha256(keys.publicKey), issuedAt: now, expiresAt: now + 60_000 };
     const spawn = { directory: '/project', agent: 'codex' };
     const scope = { intentId: 'intent', operationId: 'operation', creationRequestId: 'creation', ownershipPolicy: 'prefer-owned', subject: { issuer: signed.issuer, userId: 'person' },
-        companyId: null, projectId: null, machineId: 'machine', machineAccountId: 'account', sessionAccountId: 'account', parentHubSessionId: null, spawnDigest: await ownershipDigest(spawn) };
+        ...(piiMode ? { piiMode } : {}), companyId: null, projectId: piiMode ? 'project' : null, machineId: 'machine', machineAccountId: 'account', sessionAccountId: 'account', parentHubSessionId: null, spawnDigest: await ownershipDigest(spawn) };
     const intent = signOwnership({ ...signed, ...scope, type: 'saycode-session-ownership-intent' }, keys.secretKey);
     let raw: Record<string, unknown> | null = null, tracked: TrackedSession | undefined;
     let posts = 0, starts = 0, lose = false, current = true;
@@ -129,4 +129,13 @@ it.each([
     expect(await guard.start(options, async () => { guard.submitted(options); expect(guard.wasSubmitted(options)).toBe(true); return result; })).toBe(result);
     expect(guard.wasSubmitted(options)).toBe(false);
     await expect(guard.start(options, async () => { throw new Error('uncertain'); })).rejects.toThrow('uncertain');
+});
+
+it('includes the verified intent mode in the durable creation body and digest', async () => {
+ const f=await fixture('host-masking'),runtime=f.build();
+ const prepared=await runtime.prepare({intent:f.intent,spawn:f.spawn});
+ const stored=await f.journal.read('creation');
+ expect(stored?.snapshot?.body.piiMode).toBe('host-masking');
+ expect(prepared.sessionCreateBodyHash).toBe(await sessionCreateBodyHash(stored!.snapshot!.body));
+ expect(f.counts().posts).toBe(0);
 });

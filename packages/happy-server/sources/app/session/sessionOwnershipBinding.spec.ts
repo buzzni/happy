@@ -176,13 +176,17 @@ describe('T4o creation ownership at the HTTP and SQL boundary', () => {
       publicKey: string; body: SessionExecutionCreateBody; proof: SessionOwnershipProof;
     };
     const p = artifact.proof;
+    process.env.HAPPY_SESSION_OWNERSHIP_ISSUER = p.issuer;
+    process.env.HAPPY_SESSION_OWNERSHIP_AUDIENCE = p.audience;
     vi.spyOn(Date, 'now').mockReturnValue(p.issuedAt);
     process.env.HAPPY_SESSION_OWNERSHIP_PUBLIC_KEYS = JSON.stringify({ [p.keyId]: artifact.publicKey });
     await client.machine.create({ data: { id: p.machineId, accountId: p.machineAccountId, metadata: 'synthetic' } });
-    const created = await create(p, artifact.body, {}, p.sessionAccountId);
-    expect(created.statusCode, created.body).toBe(200);
-    expect(created.json().ownership).toMatchObject({ registrationState: 'pending', createDigest: p.createBodyHash });
-    expect((await create(p, artifact.body, {}, p.sessionAccountId)).json().session.id).toBe(created.json().session.id);
+    // Protected HTTP rollout stays closed; exercise the real transactional receiver
+    // with the producer's signature unchanged, not a locally re-signed mock.
+    const created = await createOwnershipBoundSession(p.sessionAccountId, artifact.body, p);
+    expect(created.ownership).toMatchObject({ registrationState: 'pending', createDigest: p.createBodyHash });
+    expect(created.session.piiMode).toBe(artifact.body.piiMode ?? 'none');
+    expect((await createOwnershipBoundSession(p.sessionAccountId, artifact.body, p)).session.id).toBe(created.session.id);
     expect(await ownershipDigest(p)).toBe((await client.sessionOwnershipBinding.findFirstOrThrow()).proofDigest);
   });
   it('leaves legacy creation unowned and refuses malformed proofs instead of unsigned downgrade', async () => {
