@@ -24,7 +24,7 @@ export const OwnershipIntentRequestSchema = z.object({
     normalizedSpawnDigest: ownershipHash,
 }).strict();
 export type OwnershipIntentRequest = z.infer<typeof OwnershipIntentRequestSchema>;
-const scope = { intentId: ownershipId, operationId: ownershipId, creationRequestId: ownershipId,
+const scope = { piiMode: z.enum(['none', 'host-masking', 'isolated']).optional(), intentId: ownershipId, operationId: ownershipId, creationRequestId: ownershipId,
     ownershipPolicy: z.enum(['prefer-owned', 'require-owned']), subject: OwnershipSubjectSchema,
     companyId: ownershipId.nullable(), projectId: ownershipId.nullable(), machineId: ownershipId,
     machineAccountId: ownershipId, sessionAccountId: ownershipId, parentHubSessionId: ownershipId.nullable(),

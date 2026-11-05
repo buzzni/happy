@@ -151,3 +151,17 @@ it.each(['prepare', 'commit'])('settles failed launch resources even when the %s
     }
     expect(settled).toBe(1);
 });
+
+it('rejects a proof that adds masking absent from its signed intent before POST', async () => {
+    const f = await fixture(); const r = f.runtime(); const p = await f.prepare(r);
+    await expect(r.commit({ creationRequestId: 'creation', preparationId: p.preparationId,
+        ownershipProof: { ...f.proof, piiMode: 'host-masking' } })).rejects.toThrow();
+    expect(f.counts().commits).toBe(0);
+});
+it('never falls back to unsigned creation for a protected intent', async () => {
+    const f = await fixture(); const r = f.runtime();
+    const p = await r.prepare({ intent: { ...f.intent, piiMode: 'host-masking' }, spawn: f.spawn });
+    await expect(r.commit({ creationRequestId: 'creation', preparationId: p.preparationId,
+        unprovenReason: 'ownership-timeout' })).rejects.toThrow();
+    expect(f.counts().commits).toBe(0);
+});

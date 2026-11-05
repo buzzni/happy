@@ -41,6 +41,8 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   pg = new PGlite(); await pg.exec(sql);
+  await pg.exec('ALTER TABLE "Session" DROP COLUMN "piiMode";');
+  await pg.exec(await readFile('prisma/migrations/20261105130000_session_pii_mode/migration.sql', 'utf8'));
   // Exercise the actual additive migration against preexisting owner/machine/session rows.
   await pg.exec('DROP TABLE "SessionExecutionBinding"; DROP INDEX "Session_id_accountId_key"; DROP INDEX "Machine_id_accountId_key";');
   // Adapter 0.7.2 returns Uint8Array bytea cells; Prisma's Rust bridge expects

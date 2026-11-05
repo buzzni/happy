@@ -73,6 +73,8 @@ export async function createOwnershipBoundSession(accountId: string, rawBody: un
     const parsed = SessionExecutionCreateBodySchema.safeParse(rawBody);
     if (!parsed.success) throw new OwnershipError(400, 'Invalid ownership create body');
     const body = parsed.data;
+    const piiMode = body.piiMode ?? 'none';
+    if (piiMode !== (proof.piiMode ?? 'none') || (piiMode !== 'none' && !proof.projectId)) refuse();
     if (proof.subject.issuer !== proof.issuer || proof.sessionAccountId !== accountId ||
         proof.createBodyHash !== await sessionCreateBodyHash(body) || proof.tagHash !== await sessionTagHash(body.tag)) refuse();
     const proofDigest = await ownershipDigest(proof);
@@ -85,6 +87,8 @@ export async function createOwnershipBoundSession(accountId: string, rawBody: un
     let binding: SessionOwnershipBinding | undefined;
     const participate = async (tx: Prisma.TransactionClient, session: { id: string }, created: boolean) => {
         binding = await bind(tx, session.id, created, proof, proofDigest);
+        const stored = await tx.session.findUnique({ where: { id: session.id } });
+        if (!stored || stored.piiMode !== piiMode || stored.piiProtection !== (piiMode !== 'none')) conflict();
     };
     for (let attempt = 0; ; attempt++) {
         try {
@@ -95,6 +99,7 @@ export async function createOwnershipBoundSession(accountId: string, rawBody: un
                     const existing = await tx.session.findUnique({ where: { accountId_tag: { accountId, tag: body.tag } } });
                     if (existing) { await participate(tx, existing, false); return existing; }
                     const created = await tx.session.create({ data: { accountId, tag: body.tag, metadata: body.metadata,
+                        piiMode, piiProtection: piiMode !== 'none',
                         agentState: body.agentState, dataEncryptionKey: body.dataEncryptionKey
                             ? new Uint8Array(Buffer.from(body.dataEncryptionKey, 'base64')) : undefined } });
                     await participate(tx, created, true);
@@ -102,7 +107,7 @@ export async function createOwnershipBoundSession(accountId: string, rawBody: un
                     if (!ownershipFresh(proof)) refuse();
                     afterTx(tx, () => eventRouter.emitUpdate({ userId: accountId,
                         payload: buildNewSessionUpdate(created, account.seq, randomKeyNaked(12)),
-                        recipientFilter: { type: 'user-scoped-only' } }));
+                        recipientFilter: { type: 'user-scoped-only' }, sessionProtection: created.piiProtection }));
                     return created;
                 });
             return { session, ownership: { sessionId: session.id, ownershipBindingId: binding!.bindingId,

@@ -25,6 +25,8 @@ vi.mock('@/app/events/eventRouter', () => ({
 }));
 vi.mock('@/app/session/sessionDelete', () => ({ sessionDelete: vi.fn() }));
 vi.mock('@/app/session/sessionArchive', () => ({ sessionArchive: vi.fn() }));
+import { createExecutionBoundSession } from '@/app/session/sessionExecutionBinding';
+import { createOwnershipBoundSession } from '@/app/session/sessionOwnershipBinding';
 import { sessionOwnershipRoutes } from '@/app/api/routes/sessionOwnershipRoutes';
 import { signOwnership, ownershipDigest, ownershipFresh, SessionOwnershipProofSchema, type SessionOwnershipProof } from '@session-ownership';
 import { sessionRoutes } from '@/app/api/routes/sessionRoutes';
@@ -43,6 +45,8 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   pg = new PGlite(); await pg.exec(sql);
+  await pg.exec('ALTER TABLE "Session" DROP COLUMN "piiMode";');
+  await pg.exec(await readFile('prisma/migrations/20261105130000_session_pii_mode/migration.sql', 'utf8'));
   // Exercise the actual additive migration against preexisting owner/machine/session rows.
   await pg.exec('DROP TABLE "SessionOwnershipBinding";');
   // Adapter 0.7.2 returns Uint8Array bytea cells; Prisma's Rust bridge expects
@@ -143,6 +147,30 @@ async function empty() {
 }
 
 describe('T4o creation ownership at the HTTP and SQL boundary', () => {
+  it('binds a signed canonical masking mode to the session row and refuses mode substitution', async () => {
+    const body = { ...createBody, piiMode: 'host-masking' as const };
+    const signed = await proof(body, { piiMode: 'host-masking' });
+    const created = await createOwnershipBoundSession('personal-account', body, signed);
+    expect(created.session).toMatchObject({ piiProtection: true, piiMode: 'host-masking' });
+    expect(state.emitted).toEqual([expect.objectContaining({ sessionProtection: true })]);
+    expect((await createOwnershipBoundSession('personal-account', body, signed)).session.id).toBe(created.session.id);
+    await expect(createOwnershipBoundSession('personal-account', { ...body, piiMode: 'isolated' }, signed)).rejects.toThrow();
+    await expect(createOwnershipBoundSession('personal-account', body, await proof(body))).rejects.toThrow();
+    await expect(createOwnershipBoundSession('personal-account', body, await proof(body, { piiMode: 'host-masking', projectId: null }))).rejects.toThrow();
+  });
+
+  it('requires project ownership alongside the device execution proof for masking', async () => {
+    const body = { ...fixture.createBody, piiMode: 'host-masking' as const };
+    const execution = await signed(body);
+    await expect(createExecutionBoundSession('personal-account', body, execution)).rejects.toThrow();
+    const owned = await proof(body, { piiMode: 'host-masking' });
+    const result = await createOwnershipBoundSession('personal-account', body, owned, execution);
+    expect(result.session).toMatchObject({ piiProtection: true, piiMode: 'host-masking' });
+    expect(await client.sessionExecutionBinding.count()).toBe(1);
+    expect(await client.sessionOwnershipBinding.count()).toBe(1);
+    expect(state.emitted).toEqual([expect.objectContaining({ sessionProtection: true })]);
+  });
+
   it.skipIf(!process.env.OWNERSHIP_PRODUCER_FIXTURE)('accepts the actual A+ intent/seal output without re-signing', async () => {
     const artifact = JSON.parse(await readFile(process.env.OWNERSHIP_PRODUCER_FIXTURE!, 'utf8')) as {
       publicKey: string; body: SessionExecutionCreateBody; proof: SessionOwnershipProof;
