@@ -514,6 +514,7 @@ export const eventRouter = new EventRouter();
 
 export function buildNewSessionUpdate(session: {
     piiProtection?: boolean;
+    piiMode?: string;
     id: string;
     seq: number;
     metadata: string;
@@ -531,7 +532,7 @@ export function buildNewSessionUpdate(session: {
         seq: updateSeq,
         body: {
             t: 'new-session',
-            ...(session.piiProtection ? { piiProtection: true } : {}),
+            ...(session.piiProtection ? { piiProtection: true, piiMode: session.piiMode ?? 'isolated' } : {}),
             id: session.id,
             seq: session.seq,
             metadata: session.metadata,

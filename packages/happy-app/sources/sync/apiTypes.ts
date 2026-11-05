@@ -25,6 +25,7 @@ export type { ApiMessage };
 export const ApiUpdateNewSessionSchema = z.object({
     t: z.literal('new-session'),
     piiProtection: z.boolean().optional(),
+    piiMode: z.enum(['none', 'isolated', 'host-masking']).optional(),
     id: z.string(), // Session ID
     createdAt: z.number(),
     updatedAt: z.number(),

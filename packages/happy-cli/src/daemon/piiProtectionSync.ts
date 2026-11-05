@@ -14,7 +14,9 @@ const receiptProjects = z.object({
     }).strict()).max(4096),
 }).strict();
 const folderInventory = z.array(z.object({ projectId: z.string().min(1).max(256), directory: z.string().min(1).max(8192) }).strict()).max(4096);
-const snapshot = z.union([legacySnapshot, receiptProjects.extend({ version: z.literal(2) }),
+const modeProjects = receiptProjects.shape.projects.element.extend({ piiMode: z.enum(['isolated', 'host-masking']) });
+const snapshot = z.union([receiptProjects.extend({ version: z.literal(5), projects: z.array(modeProjects).max(4096), folders: folderInventory,
+    revision: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).refine(value => BigInt(value) <= 9223372036854775807n) }), legacySnapshot, receiptProjects.extend({ version: z.literal(2) }),
     receiptProjects.extend({ version: z.literal(3), folders: folderInventory }),
     receiptProjects.extend({ version: z.literal(4), folders: folderInventory,
         revision: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).refine(value => BigInt(value) <= 9223372036854775807n) }),
@@ -62,20 +64,21 @@ async function synchronizeOnce(input: SynchronizationInput): Promise<PiiFolderRe
         const saveLegacy = async (value: z.infer<typeof legacySnapshot>) => input.fence.recordBatch(value.projects.map(project => ({ ...project,
             changeId: `snapshot-${createHash('sha256').update(JSON.stringify(project)).digest('hex')}`, sessionIds: [],
         })));
-        let value = await readSnapshot('4');
+        let value = await readSnapshot('5');
+        if (value.version === 1) { await saveLegacy(value); value = await readSnapshot('4'); }
         // Previous servers interpret unknown protocols as v1 even when they support v2/v3.
         // Preserve that positive evidence before negotiation can fail.
         if (value.version === 1) { await saveLegacy(value); value = await readSnapshot('3'); }
         if (value.version === 1) { await saveLegacy(value); value = await readSnapshot('2'); }
         if (new Set(value.projects.map(p => p.projectId)).size !== value.projects.length) throw new Error();
-        if ((value.version === 3 || value.version === 4) && (new Set(value.folders.map(folder => folder.projectId)).size !== value.folders.length
+        if ((value.version === 3 || value.version === 4 || value.version === 5) && (new Set(value.folders.map(folder => folder.projectId)).size !== value.folders.length
             || value.projects.some(project => !value.folders.some(folder => folder.projectId === project.projectId && folder.directory === project.directory)))) throw new Error();
         if (value.version === 1) {
             await saveLegacy(value);
         } else {
-            const saved = await input.fence.recordBatch(value.projects.map(({ projectId, changeId, directory }) => ({ projectId, changeId, directory, sessionIds: [] })), (value.version === 3 || value.version === 4) ? value.folders : []);
+            const saved = await input.fence.recordBatch(value.projects.map(project => ({ projectId: project.projectId, changeId: project.changeId, directory: project.directory, ...('piiMode' in project ? { piiMode: project.piiMode } : {}), sessionIds: [] })), (value.version === 3 || value.version === 4 || value.version === 5) ? value.folders : []);
             await input.fence.assertNoFolderOverlap();
-            if (value.version === 4 && value.revision === '0' && value.projects.length) throw new Error();
+            if ((value.version === 4 || value.version === 5) && value.revision === '0' && value.projects.length) throw new Error();
             for (const project of value.projects) {
                 if (project.state !== 'pending' && project.state !== 'recorded') continue;
                 const record = saved.find(record => record.projectId === project.projectId && record.changeId === project.changeId);
@@ -83,7 +86,7 @@ async function synchronizeOnce(input: SynchronizationInput): Promise<PiiFolderRe
                 if (!input.signReceipt) throw new Error();
                 const receipt = { projectId: project.projectId, changeId: project.changeId, machineId: input.machineId,
                     directory: project.directory, canonicalDirectory: record.directory, platform: process.platform };
-                if (value.version !== 4 || project.state === 'pending') {
+                if ((value.version !== 4 && value.version !== 5) || project.state === 'pending') {
                     const proof = input.signReceipt(receipt, origin.origin);
                     const response = await (input.fetcher ?? fetch)(new URL('/api/pii-protection/daemon/ack', origin).toString(), {
                         method: 'POST', headers: { Authorization: `Bearer ${input.token}`, 'Content-Type': 'application/json' },
@@ -91,7 +94,7 @@ async function synchronizeOnce(input: SynchronizationInput): Promise<PiiFolderRe
                     });
                     z.object({ recorded: z.literal(true), executionReady: z.literal(false) }).strict().parse(await readBounded(response, 1024));
                 }
-                if (value.version === 4) {
+                if (value.version === 4 || value.version === 5) {
                     const folders = await input.fence.prepareFolderFinalization(value.folders, project.projectId, project.changeId);
                     if (folders) {
                         const finalizedReceipt = { ...receipt, finalization: { revision: value.revision, folders } };

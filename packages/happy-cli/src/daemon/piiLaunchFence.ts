@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
 import { z } from 'zod';
 import { PiiPrivateFiles } from '../pii/privateFiles';
 const id = z.string().min(1).max(256);
-const recordSchema = z.object({ projectId: id, changeId: id, directory: z.string().min(1).max(8192), sessionIds: z.array(id).max(4096) }).strict();
+const recordSchema = z.object({ piiMode: z.enum(['isolated', 'host-masking']).optional(), projectId: id, changeId: id, directory: z.string().min(1).max(8192), sessionIds: z.array(id).max(4096) }).strict();
 const adoptionSchema = z.object({
     installationId: id,
     revision: z.string().regex(/^[1-9][0-9]{0,18}$/).refine(value => BigInt(value) <= 9223372036854775807n),
@@ -101,6 +101,7 @@ export class PiiLaunchFence {
                 const records = previous?.records ?? [];
                 let changed = allFolders.length !== (previous?.folders?.length ?? 0);
                 for (const record of checked) {
+                    if (records.some(old => old.projectId === record.projectId && (old.piiMode ?? 'isolated') !== (record.piiMode ?? 'isolated'))) throw new Error('pii-mode-immutable');
                     if (!records.some(old => JSON.stringify(old) === JSON.stringify(record))) { records.push(record); changed = true; }
                 }
                 // A project may become known as protected after its installation inventory arrived.

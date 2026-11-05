@@ -110,8 +110,8 @@ it('negotiates protocol 2 when an older server interprets the new version as leg
         return new Response('{"recorded":true,"executionReady":false}');
     });
     await synchronizePiiProtection({ configUrl: 'https://studio.test', token: 'synthetic', machineId: 'pc', fence: s.fence, signReceipt, fetcher });
-    expect(requested).toEqual(['4', '3', '2']);
-    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(requested).toEqual(['5', '4', '3', '2']);
+    expect(fetcher).toHaveBeenCalledTimes(5);
 });
 
 it('sends a distinct inventory-bound final ACK only after the target exists and is durable', async () => {

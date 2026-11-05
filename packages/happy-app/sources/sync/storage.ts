@@ -439,7 +439,8 @@ export const storage = create<StorageState>()((set, get) => {
                 mergedSessions[session.id] = {
                     ...session,
                     // An older projection cannot erase a previously observed immutable flag.
-                    piiProtection: state.sessions[session.id]?.piiProtection === true ? true : session.piiProtection,
+                    piiProtection: state.sessions[session.id]?.piiProtection === true || (session.piiMode !== undefined && session.piiMode !== 'none') ? true : session.piiProtection,
+                    piiMode: state.sessions[session.id]?.piiMode ?? session.piiMode,
                     presence,
                     draft: existingDraft || savedDraft || session.draft || null,
                     permissionMode: resolvedPermissionMode,

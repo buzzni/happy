@@ -41,3 +41,9 @@ it('retains legacy ordinary compatibility without accepting an unknown session',
     expect(canUseSessionOnMobile({})).toBe(true); expect(canUseSessionOnMobile(undefined)).toBe(false);
     expect(canUseSessionOnMobile({ piiProtection: 'false' } as never)).toBe(false);
 });
+
+it.each(['host-masking', 'isolated', 'future', null])('blocks a non-ordinary authoritative mode without a protection flag (%s)', async piiMode => {
+    fixture.sessions.ordinary = { piiMode };
+    await expect(apiSocket.sessionRPC('ordinary', 'permission', {})).rejects.toThrow('pii-protection-mobile-read-only');
+    expect(fixture.encrypt).not.toHaveBeenCalled(); expect(fixture.emit).not.toHaveBeenCalled();
+});

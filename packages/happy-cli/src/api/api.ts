@@ -305,7 +305,8 @@ export class ApiClient {
       // Authoritative server protection must never be dropped by the ordinary
       // session decoder. A protected producer needs its own verified binding.
       const authoritative = response.data.session;
-      if ('piiProtection' in authoritative && authoritative.piiProtection !== undefined && authoritative.piiProtection !== false) {
+      if (('piiProtection' in authoritative && authoritative.piiProtection !== undefined && authoritative.piiProtection !== false)
+        || ('piiMode' in authoritative && authoritative.piiMode !== undefined && authoritative.piiMode !== 'none')) {
         throw new ProtectedSessionAdmissionError();
       }
       if (ownershipProof) {

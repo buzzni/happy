@@ -33,6 +33,7 @@ export function sessionRoutes(app: Fastify) {
                 createdAt: true,
                 updatedAt: true,
                 piiProtection: true,
+                piiMode: true,
                 metadata: true,
                 metadataVersion: true,
                 agentState: true,
@@ -67,7 +68,7 @@ export function sessionRoutes(app: Fastify) {
                     updatedAt: sessionUpdatedAt,
                     active: v.active,
                     activeAt: v.lastActiveAt.getTime(),
-                    ...(v.piiProtection ? { piiProtection: true } : {}),
+                    ...(v.piiProtection ? { piiProtection: true, piiMode: v.piiMode } : {}),
                     metadata: v.metadata,
                     metadataVersion: v.metadataVersion,
                     agentState: v.agentState,
@@ -105,6 +106,7 @@ export function sessionRoutes(app: Fastify) {
                 createdAt: true,
                 updatedAt: true,
                 piiProtection: true,
+                piiMode: true,
                 metadata: true,
                 metadataVersion: true,
                 agentState: true,
@@ -123,7 +125,7 @@ export function sessionRoutes(app: Fastify) {
                 updatedAt: v.updatedAt.getTime(),
                 active: v.active,
                 activeAt: v.lastActiveAt.getTime(),
-                ...(v.piiProtection ? { piiProtection: true } : {}),
+                ...(v.piiProtection ? { piiProtection: true, piiMode: v.piiMode } : {}),
                     metadata: v.metadata,
                 metadataVersion: v.metadataVersion,
                 agentState: v.agentState,
@@ -245,6 +247,7 @@ export function sessionRoutes(app: Fastify) {
                 createdAt: true,
                 updatedAt: true,
                 piiProtection: true,
+                piiMode: true,
                 metadata: true,
                 metadataVersion: true,
                 agentState: true,
@@ -264,7 +267,7 @@ export function sessionRoutes(app: Fastify) {
                     updatedAt: v.updatedAt.getTime(),
                     active: v.active,
                     activeAt: v.lastActiveAt.getTime(),
-                    ...(v.piiProtection ? { piiProtection: true } : {}),
+                    ...(v.piiProtection ? { piiProtection: true, piiMode: v.piiMode } : {}),
                     metadata: v.metadata,
                     metadataVersion: v.metadataVersion,
                     agentState: v.agentState,
@@ -328,6 +331,7 @@ export function sessionRoutes(app: Fastify) {
                 createdAt: true,
                 updatedAt: true,
                 piiProtection: true,
+                piiMode: true,
                 metadata: true,
                 metadataVersion: true,
                 agentState: true,
@@ -357,7 +361,7 @@ export function sessionRoutes(app: Fastify) {
                 updatedAt: v.updatedAt.getTime(),
                 active: v.active,
                 activeAt: v.lastActiveAt.getTime(),
-                ...(v.piiProtection ? { piiProtection: true } : {}),
+                ...(v.piiProtection ? { piiProtection: true, piiMode: v.piiMode } : {}),
                     metadata: v.metadata,
                 metadataVersion: v.metadataVersion,
                 agentState: v.agentState,
@@ -441,6 +445,7 @@ export function sessionRoutes(app: Fastify) {
                 createdAt: true,
                 updatedAt: true,
                 piiProtection: true,
+                piiMode: true,
                 metadata: true,
                 metadataVersion: true,
                 dataEncryptionKey: true,
@@ -464,7 +469,7 @@ export function sessionRoutes(app: Fastify) {
                 updatedAt: v.updatedAt.getTime(),
                 active: v.active,
                 activeAt: v.lastActiveAt.getTime(),
-                ...(v.piiProtection ? { piiProtection: true } : {}),
+                ...(v.piiProtection ? { piiProtection: true, piiMode: v.piiMode } : {}),
                     metadata: v.metadata,
                 metadataVersion: v.metadataVersion,
                 dataEncryptionKey: v.dataEncryptionKey ? Buffer.from(v.dataEncryptionKey).toString('base64') : null,
@@ -502,6 +507,7 @@ export function sessionRoutes(app: Fastify) {
             body: z.object({
                 tag: z.string(),
                 piiProtection: z.boolean().optional(),
+                piiMode: z.enum(['none', 'isolated', 'host-masking']).optional(),
                 metadata: z.string(),
                 agentState: z.string().nullish(),
                 dataEncryptionKey: z.string().nullish(),
@@ -514,7 +520,7 @@ export function sessionRoutes(app: Fastify) {
         const userId = request.userId;
         const { tag, metadata, dataEncryptionKey } = request.body;
         // Socket filtering and the final daemon binding must be accepted before enabling creation.
-        if (request.body.piiProtection === true) return reply.code(409).send({ error: 'pii-protection-not-ready' });
+        if (request.body.piiProtection === true || (request.body.piiMode !== undefined && request.body.piiMode !== 'none')) return reply.code(409).send({ error: 'pii-protection-not-ready' });
 
         const hasOwnership = Object.prototype.hasOwnProperty.call(request.body, 'ownershipProof');
         if (hasOwnership || Object.prototype.hasOwnProperty.call(request.body, 'executionProof')) {

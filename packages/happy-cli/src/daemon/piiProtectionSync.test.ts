@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PiiLaunchFence } from './piiLaunchFence';
@@ -15,7 +15,7 @@ it('persists server evidence before launch and never removes it from an empty la
     fence.setSynchronizer(refresh);
     const start = vi.fn(async () => 'ordinary');
     await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-not-ready');
-    expect(fetcher).toHaveBeenCalledWith('https://studio.test/api/pii-protection/daemon/snapshot?machineId=pc&protocol=4', expect.objectContaining({ redirect: 'error', headers: { Authorization: 'Bearer synthetic' } }));
+    expect(fetcher).toHaveBeenCalledWith('https://studio.test/api/pii-protection/daemon/snapshot?machineId=pc&protocol=5', expect.objectContaining({ redirect: 'error', headers: { Authorization: 'Bearer synthetic' } }));
     fetcher.mockImplementation(async () => new Response('{"version":1,"projects":[]}'));
     await expect(fence.run({ directory }, start)).rejects.toThrow('pii-protection-not-ready');
     const restarted = new PiiLaunchFence(join(root, 'state'));
@@ -94,3 +94,19 @@ it('rejects incomplete protocol 3 inventories instead of acknowledging their pro
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(signReceipt).not.toHaveBeenCalled();
 });
+
+it('retains authoritative host mode across restart and rejects later mode loss', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pii-mode-')); roots.push(root);
+    const directory = join(root, 'work'); await mkdir(directory);
+    const fence = new PiiLaunchFence(join(root, 'state'));
+    const project = { projectId: 'p', directory, changeId: '1', state: 'deleted', piiMode: 'host-masking' };
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ version: 5, revision: '1', projects: [project], folders: [{ projectId: 'p', directory }] })));
+    const args = { configUrl: 'https://studio.test/config', token: 'synthetic', machineId: 'pc', fence, fetcher };
+    await synchronizePiiProtection(args);
+    const saved = JSON.parse(await readFile(join(root, 'state', 'launch-fence.json'), 'utf8'));
+    expect(saved.records[0].piiMode).toBe('host-masking');
+    const restarted = new PiiLaunchFence(join(root, 'state'));
+    await expect(restarted.run({ directory }, async () => 'unmasked')).rejects.toThrow('pii-protection-not-ready');
+    fetcher.mockImplementation(async () => new Response(JSON.stringify({ version: 4, revision: '1', projects: [{ projectId: 'p', directory, changeId: '1', state: 'deleted' }], folders: [{ projectId: 'p', directory }] })));
+    await expect(synchronizePiiProtection({ ...args, fence: restarted })).rejects.toThrow('pii-protection-sync-required');
+})
