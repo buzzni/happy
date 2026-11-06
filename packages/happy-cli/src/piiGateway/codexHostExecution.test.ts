@@ -65,3 +65,20 @@ it('closes the route if the persisted provider namespace cannot be read', async 
     const gateway = await vi.mocked(startPiiSession).mock.results.at(-1)!.value;
     expect(gateway.close).toHaveBeenCalledOnce();
 });
+
+it('pins native ChatGPT routing and keeps refreshed tokens bound to the same account provider', async () => {
+    const { startPiiSession } = await import('./session');
+    const create = (accountId: string, accessToken: string, subject = 'user-a') => startCodexHostExecution({ ...options(), environment: {},
+        oauth: { route: 'codex-chatgpt', subject, accessToken, accountId, expiresAt: Date.now() + 60000 } });
+    const first = await create('account-a', 'synthetic-a');
+    expect(vi.mocked(startPiiSession).mock.lastCall?.[0].gateway.upstream).toBe('https://chatgpt.com/backend-api/codex');
+    const renewed = await create('account-a', 'synthetic-renewed');
+    const other = await create('account-b', 'synthetic-b');
+    const anotherUser = await create('account-a', 'synthetic-other-user', 'user-b');
+    expect(first.args).toEqual(renewed.args);
+    expect(first.args).not.toEqual(other.args);
+    expect(first.args).not.toEqual(anotherUser.args);
+    expect(JSON.stringify(first.environment)).not.toContain('synthetic-a');
+    expect(first.args.join(' ')).not.toContain('synthetic-a');
+    await Promise.all([first.close(), renewed.close(), other.close(), anotherUser.close()]);
+});

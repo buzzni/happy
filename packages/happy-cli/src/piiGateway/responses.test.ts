@@ -188,26 +188,28 @@ it('masks plaintext reasoning summaries while preserving encrypted reasoning and
     expect(result.body.text.format.name).toBe('answer');
 });
 
-it('pins OAuth identity in the gateway instead of trusting provider headers', async () => {
+it.each([false, true])('pins OAuth identity and native originator instead of trusting provider headers: %s', async native => {
     const { createServer } = await import('node:http');
     const { startPiiGateway } = await import('./gateway');
-    const seen: Array<{ authorization?: string; account?: string | string[]; body: string }> = [];
+    const seen: Array<{ authorization?: string; account?: string | string[]; body: string; originator?: string | string[]; version?: string | string[] }> = [];
     const server = createServer(async (req, res) => {
         let body = ''; for await (const chunk of req) body += chunk;
-        seen.push({ authorization: req.headers.authorization, account: req.headers['chatgpt-account-id'], body });
+        seen.push({ authorization: req.headers.authorization, account: req.headers['chatgpt-account-id'], body, originator: req.headers.originator, version: req.headers.version });
         res.setHeader('content-type', 'application/json'); res.end('{"output":[]}');
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    const auth = { accessToken: 'synthetic-selected-token', accountId: 'synthetic-selected-account', expiresAt: Date.now() + 60000 };
+    const auth = { ...(native ? { route: 'codex-chatgpt' as const } : {}), accessToken: 'synthetic-selected-token', accountId: 'synthetic-selected-account', expiresAt: Date.now() + 60000 };
     const gateway = await startPiiGateway({ upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}`, protocol: 'responses', responsesAuth: auth });
     const expiresAt = auth.expiresAt;
     auth.accessToken = 'mutated'; auth.accountId = 'mutated';
     try {
-        const response = await fetch(gateway.baseUrl + '/responses', { method: 'POST', headers: { Authorization: 'Bearer attacker', 'ChatGPT-Account-Id': 'attacker' }, body: JSON.stringify({ model: 'test', input: 'alice@example.com' }) });
+        const response = await fetch(gateway.baseUrl + '/responses', { method: 'POST', headers: { Authorization: 'Bearer attacker', 'ChatGPT-Account-Id': 'attacker', originator: 'attacker@example.com', version: '0.166.0' }, body: JSON.stringify({ model: 'test', input: 'alice@example.com' }) });
         expect(response.status).toBe(200);
         expect(seen).toHaveLength(1);
         expect(seen[0].authorization).toBe('Bearer synthetic-selected-token');
         expect(seen[0].account).toBe('synthetic-selected-account');
+        expect(seen[0].originator).toBe(native ? 'happy-codex' : undefined);
+        expect(seen[0].version).toBe(native ? '0.166.0' : undefined);
         expect(seen[0].body).not.toContain('alice@example.com');
         const clock = vi.spyOn(Date, 'now').mockReturnValue(expiresAt);
         try {

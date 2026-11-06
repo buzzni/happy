@@ -24,8 +24,9 @@ async function main() {
     const root = await mkdtemp(join(tmpdir(), 'pii-live-codex-'));
     let relay: Server | undefined;
     let execution: Awaited<ReturnType<typeof startCodexHostExecution>> | undefined;
+    const nativeChatgpt = process.argv.includes('--native-chatgpt');
     const transportOnly = process.argv.includes('--transport-only');
-    const result = { requestShape: null as unknown, productionCustodyVerified: false, custody: transportOnly ? 'memory-fixture' : 'os-service', model, upstream: 'https://api.openai.com/v1', storageBarriers: 0, masked: 0, blocked: 0,
+    const result = { requestShape: null as unknown, productionCustodyVerified: false, custody: transportOnly ? 'memory-fixture' : 'os-service', model, upstream: nativeChatgpt ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1', storageBarriers: 0, masked: 0, blocked: 0,
         originalInMaskedContent: false, aliasInMaskedContent: false, childExit: null as number | null,
         responseCompleted: false, failureStatus: null as number | null, restoredSyntheticEmail: false, childError: false, cleanup: false };
     const ephemeralKeys = new Map<string, Uint8Array>();
@@ -62,7 +63,7 @@ async function main() {
         execution = await startCodexHostExecution({ store, providerId: 'live-codex', sessionId: 'live-session', state: { kind: 'create' },
             environment: { PATH: process.env.PATH, HOME: join(root, 'home'), CODEX_HOME: join(root, 'codex'),
                 XDG_CONFIG_HOME: join(root, 'home', '.config') },
-            oauth: { accessToken, accountId, expiresAt: claims.exp * 1000 },
+            oauth: { ...(nativeChatgpt ? { route: 'codex-chatgpt' as const, subject: claims.sub } : {}), accessToken, accountId, expiresAt: claims.exp * 1000 },
             gateway: { upstream: result.upstream, timeoutMs: 45_000, onEvent: event => {
                 if (event.code === 'masked') result.masked++;
                 if (event.code === 'blocked') result.blocked++;

@@ -10,7 +10,9 @@ const path = z.string().min(1).max(4096).refine(isAbsolute);
 const schema = z.object({ version: z.literal(1), mode: z.literal('host-masking'),
     sessionId: id, projectId: id, providerId: id, agent: z.enum(['claude', 'codex']), directory: path,
     stateRoot: path, state: z.enum(['create', 'resume']),
-}).strict();
+    oauth: z.object({ route: z.literal('codex-chatgpt'), subject: z.string().regex(/^[\x21-\x7e]{1,256}$/), accessToken: z.string().regex(/^[\x21-\x7e]{1,8192}$/),
+        accountId: z.string().regex(/^[\x21-\x7e]{1,256}$/), expiresAt: z.number().int().positive() }).strict().optional(),
+}).strict().refine(value => !value.oauth || value.agent === 'codex');
 export type PiiChildLaunch = z.infer<typeof schema>;
 const limit = 16384;
 

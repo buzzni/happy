@@ -1,3 +1,4 @@
+import { resolvePiiCodexLaunch } from './piiCodexAuth';
 import { preparePiiChildBootstrap, type PiiChildLaunch } from './piiChildBootstrap';
 import { signPiiReceipt, type PiiReceiptSigner } from './piiReceiptProof';
 import { synchronizePiiProtection, recordAndAcknowledgePiiAdoptions, refreshPiiProject } from './piiProtectionSync';
@@ -2549,6 +2550,7 @@ export async function startDaemon(): Promise<void> {
           return finishSpawn(spawnTrackedHappyProcess({
             onProcessSubmission: () => ownedStartGuard.submitted(options),
             piiLaunch: ownedPiiLaunches.get(options),
+            piiPersonalSelected: options.aiAuthSelection?.kind === 'machine-personal' && spawnSelection.appliedSource === 'personal-subscription',
             args,
             cwd: directory,
             env: spawnEnvironment,
@@ -2587,11 +2589,12 @@ export async function startDaemon(): Promise<void> {
       userHomeDir,
       resumeTargetSessionId,
       managedAiCredentialEnvironment = {},
-      piiLaunch,
+      piiLaunch, piiPersonalSelected = false,
     }: {
       /** Internal dispatch evidence; never transported in provider env or RPC options. */
       onProcessSubmission?: () => void;
       piiLaunch?: PiiChildLaunch;
+      piiPersonalSelected?: boolean;
       args: string[];
       cwd: string;
       env: NodeJS.ProcessEnv;
@@ -2610,7 +2613,9 @@ export async function startDaemon(): Promise<void> {
         return { type: 'error', errorMessage: 'Windows trial launch is closed or this provider is unsupported' };
       }
       if (piiLaunch && (standaloneWindows || args[0] !== 'codex')) return { type: 'error', errorMessage: 'pii-execution-unavailable' };
-      const piiBootstrap = piiLaunch ? preparePiiChildBootstrap(piiLaunch) : undefined;
+      const selectedPiiLaunch = piiLaunch ? await resolvePiiCodexLaunch({ launch: piiLaunch, personalSelected: piiPersonalSelected,
+        homeDir: os.homedir(), daemonEnvironment: process.env, childEnvironment: env }) : undefined;
+      const piiBootstrap = selectedPiiLaunch ? preparePiiChildBootstrap(selectedPiiLaunch) : undefined;
       // Native preparation creates a suspended root; authorize execution at resume below.
       const prepareStartedAt = Date.now();
       if (standaloneWindows) onProcessSubmission?.();

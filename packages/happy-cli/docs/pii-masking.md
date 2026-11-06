@@ -527,3 +527,27 @@ ordered function/custom/namespace definitions now pass through the same tool mas
 and strict validation as request-level tools. Unknown tool kinds, extra fields and
 non-developer additional-tools roles remain refused. The official contract is described
 in [tool search](https://developers.openai.com/api/docs/guides/tools-tool-search).
+
+
+## Daemon-owned personal Codex OAuth handoff
+
+For an owned host-masking create, the daemon now resolves an explicitly selected
+`machine-personal` subscription after the final auth selection check. `piiCodexAuth`
+reads only its own configured CLI credential file, rejects child-selected alternate
+paths, unsafe POSIX file modes, expired or ambiguous credentials, and mixed API keys.
+The token, subject, account and expiry travel only on the inherited bootstrap pipe;
+they are not added to RPC options, environment variables or the owned-spawn journal.
+The runner passes them to the existing execution factory. Native ChatGPT credentials
+pin the upstream to `https://chatgpt.com/backend-api/codex`, rather than treating a CLI
+login as an SIWC Responses API credential. Originator is fixed to the app identifier.
+
+OAuth provider names are keyed to route, user subject and account. Refreshing the token
+for the same identity preserves its provider; another user in the same workspace or
+another account gets a different provider, so it cannot silently resume a saved provider.
+Existing unpublished OAuth test threads with the older namespace are not migrated.
+
+`--native-chatgpt` on the live probe prepares this route; executing it requires fresh
+explicit authorization after the earlier API-v1 request. No native live call was made
+while adding this handoff. This is not full daemon OAuth renewal, trusted-journal
+resume/fork recovery, org-bundle, Windows or public capability acceptance. OS custody
+still fails closed in an agent environment that forbids Unix sockets.

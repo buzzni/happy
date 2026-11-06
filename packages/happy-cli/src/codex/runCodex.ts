@@ -284,7 +284,7 @@ export async function runCodex(opts: {
         if (process.env.OPENAI_BASE_URL && process.env.OPENAI_BASE_URL !== 'https://api.openai.com/v1') throw new Error('pii-provider-route');
         const store = new PiiProtectionStore(join(piiLaunch.stateRoot, 'records'), new PiiKeyCustody(join(piiLaunch.stateRoot, 'keys')));
         piiExecution = await startCodexHostExecution({ store, sessionId: piiLaunch.sessionId, providerId: piiLaunch.providerId,
-            state: { kind: piiLaunch.state }, environment: { ...process.env },
+            state: { kind: piiLaunch.state }, environment: { ...process.env }, oauth: piiLaunch.oauth,
             gateway: { upstream: 'https://api.openai.com/v1' } });
     }
     const allowAutomationReconnectPrompt = process.env.HAPPY_AUTOMATION_RESUME_PROMPT === '1';

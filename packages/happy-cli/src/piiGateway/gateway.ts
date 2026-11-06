@@ -100,7 +100,7 @@ export interface PiiGatewayOptions {
     upstream: string;
     protocol?: 'messages' | 'responses';
     /** Selected runner identity; never populated from incoming HTTP headers. */
-    responsesAuth?: { accessToken: string; accountId: string; expiresAt: number };
+    responsesAuth?: { route?: 'codex-chatgpt'; accessToken: string; accountId: string; expiresAt: number };
     /** Capture the host route before provider-only proxy overrides. Never mutate process.env. */
     transportEnvironment?: NodeJS.ProcessEnv;
     masker?: PiiRequestMasker;
@@ -176,6 +176,11 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
                 headers.set('authorization', `Bearer ${responsesAuth.accessToken}`);
                 headers.set('chatgpt-account-id', responsesAuth.accountId);
                 headers.delete('x-api-key');
+                if (responsesAuth.route === 'codex-chatgpt') {
+                    headers.set('originator', 'happy-codex');
+                    const version = request.headers.version;
+                    if (typeof version === 'string' && /^\d{1,3}\.\d{1,3}\.\d{1,4}(?:[-+][a-zA-Z0-9.-]{1,64})?$/.test(version)) headers.set('version', version);
+                }
             }
             const target = new URL(upstream.toString());
             target.pathname = target.pathname.replace(/\/$/, '') + endpoint;

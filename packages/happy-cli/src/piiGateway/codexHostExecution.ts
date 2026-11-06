@@ -1,9 +1,9 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { startPiiSession } from './session';
 
 type Options = Parameters<typeof startPiiSession>[0] & { environment: NodeJS.ProcessEnv;
-    oauth?: { accessToken: string; accountId: string; expiresAt: number } };
+    oauth?: { route?: 'codex-chatgpt'; subject?: string; accessToken: string; accountId: string; expiresAt: number } };
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
 /** Explicit host masking, not OS isolation. The runner owns this object's lifetime.
@@ -12,6 +12,8 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
 export async function startCodexHostExecution(options: Options) {
     const original = { ...options.environment };
     if (options.oauth) {
+        if ((options.oauth.route !== undefined && options.oauth.route !== 'codex-chatgpt')
+            || (options.oauth.route === 'codex-chatgpt' && !/^[\x21-\x7e]{1,256}$/.test(options.oauth.subject ?? ''))) throw new Error('pii-provider-route');
         if (!/^[\x21-\x7e]{1,16384}$/.test(options.oauth.accessToken) || !/^[\x21-\x7e]{1,256}$/.test(options.oauth.accountId)
             || !Number.isFinite(options.oauth.expiresAt) || options.oauth.expiresAt <= Date.now()) throw new Error('pii-provider-auth');
         original.OPENAI_API_KEY = randomBytes(32).toString('hex');
@@ -23,11 +25,17 @@ export async function startCodexHostExecution(options: Options) {
         for (const [key] of entries) delete original[key];
         if (entries.length) original[name] = original[name.toLowerCase()] = entries[0][1];
     }
-    const gateway = await startPiiSession({ ...options, gateway: { ...options.gateway, protocol: 'responses', responsesAuth: options.oauth, transportEnvironment: original } });
+    const gateway = await startPiiSession({ ...options, gateway: { ...options.gateway,
+        ...(options.oauth?.route === 'codex-chatgpt' ? { upstream: 'https://chatgpt.com/backend-api/codex' } : {}), protocol: 'responses', responsesAuth: options.oauth, transportEnvironment: original } });
     // Codex validates the saved provider before applying thread/resume overrides.
     // Keep its private namespace stable across process restarts and token renewal.
     let provider: string;
-    try { provider = `saycode_pii_${await options.store.providerNamespace(options.providerId, options.sessionId)}`; }
+    try {
+        const namespace = await options.store.providerNamespace(options.providerId, options.sessionId);
+        // Token renewal preserves the identity; another account/route cannot resume its provider.
+        provider = `saycode_pii_${options.oauth ? createHmac('sha256', Buffer.from(namespace, 'hex'))
+            .update(JSON.stringify(['oauth-provider-v1', options.oauth.route ?? 'responses-api', options.oauth.accountId, options.oauth.subject ?? ''])).digest('hex') : namespace}`;
+    }
     catch { await gateway.close(); throw new Error('pii-protection-unavailable'); }
     const config: Readonly<Record<string, string | boolean | number>> = Object.freeze({
         model_provider: provider,
