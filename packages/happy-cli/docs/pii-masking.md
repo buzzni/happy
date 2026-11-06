@@ -614,3 +614,14 @@ encrypted envelope, restored output, reloaded mapping, clean root exit, empty Jo
 key/input cleanup passed. This is not installed-app, daemon RPC or server storage-ACK
 acceptance. Main fresh-confirm integration, protected forks and complete web/mobile
 acceptance still gate public activation; mandatory isolation never falls back to host.
+
+## Durable requester and credential-free selection fields
+
+Owned preparation preserves requester account/display name, source and the closed
+machine-personal/org-bundle selection in the signed spawn digest. Requester IDs
+must match the verified Studio subject or its Happy session account alias. The
+initial metadata snapshot and child receive the same fields. Unsupported scope,
+continuation, credential-bearing selections and redeemable setup-token grants
+remain ineligible; the runtime validates the complete spawn DTO before writing
+even its initial durable operation record. Capability checks alone cannot protect
+the journal from callers that directly invoke preparation.

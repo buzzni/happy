@@ -24,7 +24,9 @@ const spawnSchema = z.object({ directory: z.string().min(1), agent: z.enum(['cla
     permissionMode: z.enum(['default', 'acceptEdits', 'bypassPermissions', 'plan', 'read-only', 'safe-yolo', 'yolo']).optional(),
     additionalDirectories: z.array(z.string()).optional(), environmentVariables: z.record(z.string(), z.string()).optional(),
     mcpConfigProjectId: z.string().optional(), mcpCallerGrantEnvelope: z.string().optional(), expectedConnectors: z.array(z.string()).optional(),
-    approvedNewDirectoryCreation: z.boolean().optional(), aiAuthSelection: z.unknown().optional(),
+    approvedNewDirectoryCreation: z.boolean().optional(), aiAuthSelection: z.object({ kind: z.enum(['machine-personal', 'org-bundle']) }).strict().optional(),
+    createdByAccountId: z.string().min(1).max(128).optional(), createdByDisplayName: z.string().max(256).optional(),
+    sessionSource: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/).optional(),
 }).strict();
 const rawSessionSchema = z.object({ piiMode: z.enum(['none', 'host-masking', 'isolated']).optional(), piiProtection: z.boolean().optional(), id: z.string(), seq: z.number().int().nonnegative(), metadata: z.string(), metadataVersion: z.number().int().nonnegative(),
     agentState: z.string().nullable(), agentStateVersion: z.number().int().nonnegative(), dataEncryptionKey: z.string().nullable().optional() });
@@ -184,7 +186,9 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
     }
     const coordinator = createOwnedSpawn({ journal, now: Date.now, verify, scope,
         async prepare(record, publish) {
-            const opts = options(record), state = await deps.registration(), api = await ApiClient.create(state.credentials);
+            const opts = options(record);
+            if (opts.createdByAccountId && ![record.intent.subject.userId, record.intent.sessionAccountId].includes(opts.createdByAccountId)) throw new Error('identity-changed');
+            const state = await deps.registration(), api = await ApiClient.create(state.credentials);
             const company = record.snapshot?.runtimeState?.executionCompanyId;
             const rotation = record.snapshot && company === null ? null : await deps.rotation(opts, typeof company === 'string' ? company : undefined);
             const makeSnapshot = (metadata: Metadata, tag: string) => {
@@ -279,6 +283,11 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
         },
     });
     return { ...coordinator,
+        async prepare(raw) {
+            // Validate durable fields before the coordinator records even its initial intent.
+            const input = z.object({ spawn: spawnSchema, intent: z.unknown() }).strict().parse(raw);
+            return coordinator.prepare(input);
+        },
         async preparePiiResume(sessionId, receipt) {
             z.string().min(1).max(128).parse(sessionId);
             const candidates = (await journal.list()).filter(record => record.created?.sessionId === sessionId && (record.intent.piiMode ?? 'none') !== 'none');

@@ -11,11 +11,11 @@ import { registerOwnedSpawnRpc } from './ownedSpawnRpc';
 import { createOwnedSpawnJournal } from './ownedSpawnJournal';
 const homes: string[] = [];
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(homes.splice(0).map(home => rm(home, { recursive: true, force: true }))); });
-async function fixture(piiMode?: 'host-masking') {
+async function fixture(piiMode?: 'host-masking', extras: Record<string, unknown> = {}) {
     const home = await mkdtemp(join(tmpdir(), 'owned-runtime-')); homes.push(home);
     const keys = nacl.sign.keyPair(), now = Date.now();
     const signed = { version: 1, issuer: 'https://studio.test', audience: 'https://happy.test', keyId: await rotationSha256(keys.publicKey), issuedAt: now, expiresAt: now + 60_000 };
-    const spawn = { directory: '/project', agent: 'codex' };
+    const spawn = { directory: '/project', agent: 'codex', ...extras };
     const scope = { intentId: 'intent', operationId: 'operation', creationRequestId: 'creation', ownershipPolicy: 'prefer-owned', subject: { issuer: signed.issuer, userId: 'person' },
         ...(piiMode ? { piiMode } : {}), companyId: null, projectId: piiMode ? 'project' : null, machineId: 'machine', machineAccountId: 'account', sessionAccountId: 'account', parentHubSessionId: null, spawnDigest: await ownershipDigest(spawn) };
     const intent = signOwnership({ ...signed, ...scope, type: 'saycode-session-ownership-intent' }, keys.secretKey);
@@ -219,4 +219,21 @@ it('hands a protected descriptor only to the confirmed authoritative start callb
     await runtime.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
     await runtime.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: f.receipt(prepared) });
     expect(f.counts()).toEqual({ posts: 1, starts: 1 });
+});
+
+it('preserves requester metadata and explicit personal auth in the signed journal and resumed launch', async () => {
+    const f = await fixture('host-masking', { createdByAccountId: 'person', createdByDisplayName: 'Person', sessionSource: 'user', aiAuthSelection: { kind: 'machine-personal' } }), runtime = f.build();
+    const prepared = await runtime.prepare({ spawn: f.spawn, intent: f.intent });
+    await runtime.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
+    await runtime.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: f.receipt(prepared) });
+    expect((await f.journal.read('creation'))?.spawn).toEqual(f.spawn);
+    expect(await f.build().preparePiiResume('session', f.receipt(prepared))).toMatchObject({ personalSelected: true });
+});
+it('does not advertise grant-bearing or unknown credential selections for durable owned preparation', async () => {
+    for (const aiAuthSelection of [{ kind: 'claude-setup-token', bindingGrant: 'opaque.not-persistable' }, { kind: 'machine-personal', accessToken: 'must-not-be-journaled' }]) {
+        const f = await fixture(undefined, { aiAuthSelection }), runtime = f.build();
+        expect(await runtime.capabilities({ spawn: f.spawn })).toEqual({ ownedSpawnPrepareV1: false });
+        await expect(runtime.prepare({ spawn: f.spawn, intent: f.intent })).rejects.toThrow();
+        expect(await f.journal.list()).toEqual([]);
+    }
 });
