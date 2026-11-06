@@ -18,6 +18,7 @@ import type { LessonSessionHost } from '@/memory/lessonSessionHost';
 import type { ClaudeTitleBridge } from './claudeOffTurnTitle';
 import type { PolicyApprover } from '@/toolPolicy/policyGate';
 import type { ClaudeOutputFormat } from './structuredOutput';
+import type { QueryOptions } from './sdk/types';
 
 /** Survives SDK generations, but is reset with the actual conversation. */
 export interface ClaudeLessonReviewLifecycle {
@@ -26,6 +27,7 @@ export interface ClaudeLessonReviewLifecycle {
 }
 
 export class Session {
+    readonly piiExecution?: QueryOptions['piiExecution'];
     readonly scopeProcessSandbox?: ScopeClaudeSandbox;
     prepareChannelExecution?: (requestId: string) => Promise<boolean>;
     beginChannelExecution?: (requestId: string) => boolean;
@@ -119,6 +121,7 @@ export class Session {
         claudeEnvVars?: Record<string, string>,
         managedSettingsLockdown?: boolean,
         managedRun?: boolean,
+        piiExecution?: QueryOptions['piiExecution'],
         standaloneDrain?: ClaudeStandaloneDrain,
         lessons?: LessonSessionHost,
         lessonProposalTurn?: LessonProposalTurn,
@@ -161,6 +164,7 @@ export class Session {
         this.claudeEnvVars = opts.claudeEnvVars;
         this.managedSettingsLockdown = opts.managedSettingsLockdown;
         this.managedRun = opts.managedRun;
+        this.piiExecution = opts.piiExecution;
         this.standaloneDrain = opts.standaloneDrain;
         this.lessons = opts.lessons;
         this.lessonProposalTurn = opts.lessonProposalTurn;
@@ -215,6 +219,7 @@ export class Session {
     }
 
     onModeChange = (mode: 'local' | 'remote') => {
+        if (this.piiExecution && mode !== 'remote') throw new Error('pii-execution-unavailable');
         this.client.setInputMode?.(mode);
         // A terminal session has no turn result to name the window; take the meter down
         // while this client still sends it (Saycode specs/desktop-chat-context-window-meter R2).

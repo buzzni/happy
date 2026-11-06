@@ -1135,7 +1135,7 @@ describe('claudeRemote', () => {
         ]);
     });
 
-    it('refreshes MCP config after idle input arrives and before the next turn starts', async () => {
+    it.each(['ordinary', 'host-masking'])('refreshes %s MCP config after idle input arrives and before the next turn starts', async executionMode => {
         const setMcpServers = vi.fn(async () => ({ added: ['argos'], removed: [], errors: {} }));
         vi.mocked(query).mockReturnValue({
             setPermissionMode: vi.fn(),
@@ -1158,6 +1158,7 @@ describe('claudeRemote', () => {
             allowedTools: [],
             hookSettingsPath: '/tmp/happy-test-settings.json',
             beforeTurn,
+            piiExecution: executionMode === 'host-masking' ? { mode: 'host-masking', query: vi.fn() } : undefined,
             nextMessage: async () => {
                 boundaryOrder.push('next-message');
                 messageCount += 1;

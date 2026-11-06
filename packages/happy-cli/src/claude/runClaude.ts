@@ -6,6 +6,10 @@ import { prepareSessionWriteScopeClaude } from '@/daemon/sessionWriteScopeClaude
 import { createLessonProposalTurn } from '@/utils/lessonProposalTurn';
 import { createTurnCardSwitch } from './utils/turnCardTools';
 import { randomUUID } from 'node:crypto';
+import { consumePiiChildBootstrap } from '@/daemon/piiChildBootstrap';
+import { startPiiHostExecution } from '@/piiGateway/hostExecution';
+import { PiiProtectionStore } from '@/pii/protectionStore';
+import { PiiKeyCustody } from '@/pii/keyCustody';
 
 import { ApiClient } from '@/api/api';
 import { consumeInputEvidenceOption, inputEvidenceMetadata, resolveInputEvidenceOption } from '@/utils/inputEvidenceSettings';
@@ -216,6 +220,11 @@ export type RunnerPrincipal =
     | { kind: 'managed'; startup: ManagedStartup };
 
 export async function runClaude(principal: RunnerPrincipal, options: StartOptions = {}): Promise<void> {
+    let piiExecution: Awaited<ReturnType<typeof startPiiHostExecution>> | undefined;
+    const closePiiExecution = async () => {
+        if (piiExecution && !await piiExecution.close()) throw new Error('pii-execution-close-unproven');
+    };
+    try {
     const inputEvidenceOption = consumeInputEvidenceOption(process.env);
     await initializeScopeReportSigner();
     const scopeLaunch = takeScopeLaunchBootstrap();
@@ -366,6 +375,18 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // otherwise pass CAS while deleting the existing summary/title.
     const reconnectSession = consumeReconnectSessionEnvironment(process.env);
     const reconnectSessionId = reconnectSession?.id;
+    const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'claude', directory: workingDirectory });
+    if (piiLaunch) {
+        if (managedStartup || standaloneLaunch || options.startedBy !== 'daemon' || options.startingMode !== 'remote'
+            || options.claudeArgs?.length || options.claudeEnvVars && Object.keys(options.claudeEnvVars).length
+            || sandboxPolicyMode === 'mandatory' || forkedFromSessionId || forkedFromMessageId) throw new Error('pii-execution-unavailable');
+        if (process.env.ANTHROPIC_BASE_URL && process.env.ANTHROPIC_BASE_URL !== 'https://api.anthropic.com') throw new Error('pii-provider-route');
+        // An absent selected credential must never fall back to native disk auth.
+        if (!['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'].some(key => process.env[key])) throw new Error('pii-provider-auth');
+        const store = new PiiProtectionStore(join(piiLaunch.stateRoot, 'records'), new PiiKeyCustody(join(piiLaunch.stateRoot, 'keys')));
+        piiExecution = await startPiiHostExecution({ store, sessionId: piiLaunch.sessionId, providerId: piiLaunch.providerId,
+            state: { kind: piiLaunch.state }, environment: { ...process.env }, gateway: { upstream: 'https://api.anthropic.com' } });
+    }
     const inputEvidenceEnabled = resolveInputEvidenceOption(inputEvidenceOption, reconnectSession?.metadata);
     const metadata = inputEvidenceMetadata(mergeReconnectSessionMetadata(reconnectSession?.metadata, freshMetadata), inputEvidenceEnabled);
     const allowAutomationReconnectPrompt = process.env.HAPPY_AUTOMATION_RESUME_PROMPT === '1';
@@ -407,6 +428,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // Handle server unreachable case - run Claude locally with hot reconnection
     // Note: connectionState.notifyOffline() was already called by api.ts with error details
     if (!response) {
+        if (piiLaunch) throw new Error('pii-execution-unavailable');
         // The drain proves storage on the server; an offline local run cannot.
         if (launchControl) throw new Error('Standalone launch requires an online session');
         if (sandboxConfig?.checkpointProtection) {
@@ -734,6 +756,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         sessionId: initialScannerSessionId,
         workingDirectory,
         onMessage: (raw) => {
+            if (piiLaunch) return;
             if (currentRunMode !== 'remote') return;
             // Only user-typed prompts. SDK pipeline owns assistant and
             // tool_result-bearing user messages.
@@ -775,7 +798,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         sameUidSandbox: Boolean(scopeLaunch),
         // claudeLocal wraps Claude (and so the bridge) with sandbox-runtime; the session may switch to local mode.
         wrappedSandbox: checkpointComposition.sandboxConfig?.enabled === true && process.platform !== 'win32',
-        ...(principal.kind === 'account' ? { proposeLesson: lessonProposalTurn.submit } : {}),
+        ...(principal.kind === 'account' && !piiLaunch ? { proposeLesson: lessonProposalTurn.submit } : {}),
         turnCards,
         checkpointReader: checkpointComposition.agentReader,
         protectedBashCwd: checkpointComposition.protectedBashCwd,
@@ -858,7 +881,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // options (see claudeOffTurnTitle). Managed runs, process sandboxes (scoped
     // or mandatory policy) and run-once hosts keep the in-turn instruction.
     const offTurnTitleBridge = createClaudeTitleBridge();
-    const offTurnTitleEligible = managedStartup === null && !scopeLaunch && !exitAfterFirstTurn
+    const offTurnTitleEligible = !piiLaunch && managedStartup === null && !scopeLaunch && !exitAfterFirstTurn
         && sandboxPolicyMode !== 'mandatory';
     const offTurnTitle = createOffTurnTitleJob({
         run: offTurnTitleBridge.run,
@@ -1894,9 +1917,11 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             await remoteScanner.cleanup();
 
             logger.debug('[START] Cleanup complete, exiting');
+            await closePiiExecution();
             process.exit(0);
         } catch (error) {
             logger.debug('[START] Error during cleanup:', error);
+            await closePiiExecution();
             process.exit(1);
         }
     };
@@ -2002,7 +2027,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
      * one. When it is null the loop behaves exactly as it did before.
      */
     const lessons = createLazyLessonSessionHost({
-        accountToken,
+        accountToken: piiLaunch ? null : accountToken,
         machineId: principal.kind === 'account' ? (machineId ?? null) : null,
         sessionId: session.sessionId,
         happyHomeDir: configuration.happyHomeDir,
@@ -2047,10 +2072,11 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     try {
         exitCode = await loop({
         scopeProcessSandbox,
+        piiExecution,
         turnAttendance,
         path: workingDirectory,
         ...(lessons ? { lessons } : {}),
-        lessonProposalTurn,
+        lessonProposalTurn: piiLaunch ? undefined : lessonProposalTurn,
         // A mandatory sandbox registers no next_steps tool, so its turns get no card guidance either.
         ...(sandboxPolicyMode !== 'mandatory' ? { turnCards } : {}),
         sandboxPolicyMode,
@@ -2124,7 +2150,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         sandboxConfig: checkpointComposition.sandboxConfig,
         checkpointComposition,
         hookSettingsPath,
-        offTurnTitle: offTurnTitleBridge,
+        offTurnTitle: piiLaunch ? undefined : offTurnTitleBridge,
         jsRuntime: options.jsRuntime,
         exitAfterFirstTurn,
         outputFormat,
@@ -2188,5 +2214,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
 
     launchControl?.close();
     // Exit with the code from Claude
+    await closePiiExecution();
     process.exit(exitCode);
+    } finally { await closePiiExecution(); }
 }

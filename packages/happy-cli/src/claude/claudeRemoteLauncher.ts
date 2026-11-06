@@ -418,7 +418,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
      */
     const runningAuthority = () => process.env[SETUP_TOKEN_BINDING_ENV] ?? sharedMachineSetupTokenAuthority(process.env);
     const initialPersonalAuthority = (() => { try { return readSetupTokenResumeSelection({ [SETUP_TOKEN_BINDING_ENV]: process.env[SETUP_TOKEN_BINDING_ENV]! })?.binding } catch { return undefined } })();
-    const personalFallback = initialPersonalAuthority && !isMachineSetupTokenBinding(initialPersonalAuthority) && !session.managedRun && !session.exitAfterFirstTurn ? createPersonalClaudeFallback({
+    const personalFallback = initialPersonalAuthority && !isMachineSetupTokenBinding(initialPersonalAuthority) && !session.managedRun && !session.piiExecution && !session.exitAfterFirstTurn ? createPersonalClaudeFallback({
         env: process.env, now: Date.now, binding: () => process.env[SETUP_TOKEN_BINDING_ENV], busy: () => session.thinking || lastTurnChannel,
         availability: (binding, consent, failure) => requestSetupTokenAvailability(session.client.sessionId, binding, consent, failure),
         personal: readPersonalClaudeCredential,
@@ -865,6 +865,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     managedSettingsLockdown: session.managedSettingsLockdown,
                     personalClaudeAuth: personalFallback?.identity() ? { oauthToken: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? '' } : undefined,
                     managedRun: session.managedRun,
+                    piiExecution: session.piiExecution,
                     /*
                      * A fresh observer for **this** generation.
                      *

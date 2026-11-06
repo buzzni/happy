@@ -24,6 +24,7 @@ export type { PermissionMode } from "@/api/types"
 import type { PermissionMode } from "@/api/types"
 import type { ClaudeTitleBridge } from './claudeOffTurnTitle'
 import type { ClaudeOutputFormat } from './structuredOutput'
+import type { QueryOptions } from './sdk/types'
 
 export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
@@ -43,6 +44,7 @@ export interface EnhancedMode {
 }
 
 interface LoopOptions {
+    piiExecution?: QueryOptions['piiExecution']
     scopeProcessSandbox?: ScopeClaudeSandbox
     path: string
     model?: string
@@ -118,6 +120,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
         claudeArgs: opts.claudeArgs,
         managedSettingsLockdown: opts.managedSettingsLockdown,
         managedRun: opts.managedRun,
+        piiExecution: opts.piiExecution,
         standaloneDrain: opts.standaloneDrain,
         scopeProcessSandbox: opts.scopeProcessSandbox,
         mcpServers: opts.mcpServers,
@@ -159,6 +162,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
         if (opts.scopeProcessSandbox && mode !== 'remote') throw new Error('Scope approval supports Claude remote mode only');
         switch (mode) {
             case 'local': {
+                if (opts.piiExecution) throw new Error('pii-execution-unavailable');
                 // The terminal draws no card.
                 opts.turnCards?.set(false);
                 const result = await claudeLocalLauncher(session, {

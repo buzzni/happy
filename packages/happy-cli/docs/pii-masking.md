@@ -565,3 +565,30 @@ originalForwarded=false, restored/completed/storeReloaded=true, custodyBackend=d
 originalAtRest=false, childExit=0, cleanup=true. Existing user auth/config was not used.
 This accepts host masking and DPAPI on that PC; it does not accept AppContainer isolation,
 standalone daemon private-pipe/Job integration, real OAuth or complete app navigation.
+
+## Claude daemon host execution (2026-11-07)
+
+The owned daemon's existing private descriptor now reaches the Claude runner. The
+runner constructs the persistent host factory and carries its process-local query
+capability through loop → Session → remote launcher → SDK. Only daemon remote starts
+with an already selected environment credential and official Anthropic route qualify.
+Missing credentials, offline/local fallback, managed/mandatory/standalone conflicts,
+native argv/env overrides and fork lineage fail closed. Personal file/Keychain credential
+selection and renewal are not inferred or activated by this path.
+
+Host MCP configuration, MCP reconnect/toggle and permission-mode controls retain the
+normal host behavior. The SDK wrapper pins settings once, verifies model auth/route before
+and after each allowed operation, and ends the query if anything changes. Isolation
+bindings continue to reject these controls. Provider settings and raw control replacement
+remain unavailable. A protected session cannot switch to an ordinary local terminal.
+
+Separate title/lesson model calls and external JSONL user input are disabled on this
+runner path. The factory is closed on normal exit, startup failure and signal cleanup;
+closing must prove child exit before freeing the gateway. Public admission stays closed.
+
+Related tests: 308 cases, including official Claude2.1.308 native Read/MCP/permission
+control acceptance against a synthetic local provider, then five additional startup
+refusal cases (313 unique passed). The entire 77-case runner suite passed after attaching
+its expected startup rejection observer immediately, removing asynchronous rejection
+warnings. Typecheck passed. These are component/runner acceptance; full daemon owned
+create, live Claude OAuth, journal recovery and web/native-mobile acceptance remain open.

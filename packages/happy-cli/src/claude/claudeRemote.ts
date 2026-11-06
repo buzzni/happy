@@ -735,7 +735,7 @@ function readTurnText(content: unknown): string {
      * 필드를 몰라서 조용히 사라진다(실제로 `tools`·`effort` 가 그랬다).
      * 검증된 계획이 없으면 기존 동작으로 돌아가지 않고 여기서 멈춘다.
      */
-    if (opts.piiExecution && (opts.managedRun || opts.mcpConfig)) throw new Error('pii-provider-runtime-conflict');
+    if (opts.piiExecution && (opts.managedRun || (opts.mcpConfig && opts.piiExecution.mode !== 'host-masking'))) throw new Error('pii-provider-runtime-conflict');
     const sdkOptions = bindManagedQueryOptions(assembledOptions, {
         managed: opts.managedRun === true,
         env: process.env,

@@ -76,6 +76,6 @@ export async function startPiiHostExecution(options: Options) {
             createProtectedQuery(create, params, { environment: providerEnvironment,
                 // Preserve native tools and file-based permission policy. The shared query
                 // verifies the effective model route before every input.
-                options: {}, guardSpawn, isClosed: () => lifetime.signal.aborted, signal: lifetime.signal }),
+                options: {}, guardSpawn, isClosed: () => lifetime.signal.aborted, signal: lifetime.signal, hostControls: true }),
     };
 }

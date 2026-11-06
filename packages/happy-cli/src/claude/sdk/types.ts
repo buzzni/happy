@@ -33,7 +33,7 @@ export type CanCallToolCallback = CanUseTool
  */
 export interface QueryOptions {
     /** Local lifetime capability; never accept this object from RPC/JSON. */
-    piiExecution?: Pick<Awaited<ReturnType<typeof import('../../piiGateway/execution').startPiiExecution>>, 'query'>
+    piiExecution?: Pick<Awaited<ReturnType<typeof import('../../piiGateway/execution').startPiiExecution>>, 'query'> & { mode?: 'host-masking' }
     /** Process-local selected personal credential, delivered only over SDK stdin control. */
     personalClaudeAuth?: { oauthToken: string }
     abort?: AbortSignal

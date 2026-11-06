@@ -16,6 +16,8 @@ interface Binding {
     isClosed(): boolean;
     signal?: AbortSignal;
     toolGuard?: HookCallback;
+    /** Native host permissions/MCP remain user-controlled; never enable for isolation. */
+    hostControls?: boolean;
 }
 
 function inlineSettings(value: Options['settings']): Record<string, unknown> {
@@ -101,14 +103,19 @@ export function createProtectedQuery(create: typeof query,
             if (reserved.has(key.toUpperCase()) && !(key in authEnv)) return refuse();
         }
     }
-    async function* input(): AsyncGenerator<SDKUserMessage> {
-        await Promise.resolve();
-        try {
+    let initialized: Promise<void> | undefined;
+    function initialize(): Promise<void> {
+        return initialized ??= Promise.resolve().then(async () => {
             if (typeof response.initializationResult !== 'function' || typeof response.applyFlagSettings !== 'function') return refuse();
             const init = await bounded(() => response.initializationResult());
             const version = init.claude_code_version?.match(/^2\.1\.(\d+)$/);
             if (!version || Number(version[1]) < 308 || init.hooks_applied !== true) return refuse();
             await bounded(() => response.applyFlagSettings(pinnedSettings));
+        });
+    }
+    async function* input(): AsyncGenerator<SDKUserMessage> {
+        try {
+            await initialize();
             const prompt = typeof params.prompt === 'string'
                 ? (async function* () { yield { type: 'user' as const, parent_tool_use_id: null, message: { role: 'user' as const, content: params.prompt as string } }; })()
                 : params.prompt;
@@ -139,6 +146,13 @@ export function createProtectedQuery(create: typeof query,
         if (key === 'next') return async (...args: [] | [undefined]) => {
             try { const result = await Promise.race([target.next(...args), failed]); if (result.done) cleanup(); return result; }
             catch (error) { cleanup(); throw error; }
+        };
+        if (binding.hostControls && ['setMcpServers', 'setPermissionMode', 'reconnectMcpServer', 'toggleMcpServer'].includes(String(key))) return async (...args: unknown[]) => {
+            await initialize(); await verify();
+            const control = Reflect.get(target, key, target);
+            if (typeof control !== 'function') return refuse();
+            const result = await bounded(() => control.apply(target, args));
+            await verify(); return result;
         };
         if (['streamInput', 'setMcpServers', 'applyFlagSettings', 'setPermissionMode', 'setMcpPermissionModeOverride',
             'updateSettings', 'reinitialize', 'seedReadState', 'rewindFiles', 'reconnectMcpServer', 'toggleMcpServer', 'reloadSkills', 'reloadOutputStyles'].includes(String(key))) return () => refuse();

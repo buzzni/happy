@@ -111,6 +111,10 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs native Read on the host an
         }
     });
     const messages: unknown[] = [];
+    // The real remote runner applies dynamic MCP and permission changes even
+    // before iterating input. These controls must retain the verified route.
+    await run.setMcpServers({});
+    await run.setPermissionMode('default');
     for await (const message of run) messages.push(message);
     clearTimeout(timer);
     expect(requests.length).toBeGreaterThanOrEqual(2);

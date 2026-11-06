@@ -2612,7 +2612,7 @@ export async function startDaemon(): Promise<void> {
       if (standaloneWindows && (!standaloneWindows.owner.acceptingLaunches || !acceptsStandaloneWindowsLaunch(args))) {
         return { type: 'error', errorMessage: 'Windows trial launch is closed or this provider is unsupported' };
       }
-      if (piiLaunch && (standaloneWindows || args[0] !== 'codex')) return { type: 'error', errorMessage: 'pii-execution-unavailable' };
+      if (piiLaunch && (standaloneWindows || !['codex', 'claude'].includes(args[0]))) return { type: 'error', errorMessage: 'pii-execution-unavailable' };
       const selectedPiiLaunch = piiLaunch ? await resolvePiiCodexLaunch({ launch: piiLaunch, personalSelected: piiPersonalSelected,
         homeDir: os.homedir(), daemonEnvironment: process.env, childEnvironment: env }) : undefined;
       const piiBootstrap = selectedPiiLaunch ? preparePiiChildBootstrap(selectedPiiLaunch) : undefined;

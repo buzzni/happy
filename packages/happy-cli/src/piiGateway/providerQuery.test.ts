@@ -64,6 +64,28 @@ describe('protected SDK query boundary', () => {
         expect(() => q.setMcpServers({ injected: { type: 'http', url: 'https://wrong.invalid' } })).toThrow('pii-provider-not-verified');
         expect(f.controls.setMcpServers).not.toHaveBeenCalled();
     });
+    it.each(['setMcpServers', 'setPermissionMode', 'reconnectMcpServer', 'toggleMcpServer'])('verifies host-only %s before and after native control', async name => {
+        const f = fixture(), control = vi.fn(async () => ({ applied: true }));
+        Object.assign(f.controls, { [name]: control });
+        const q = createProtectedQuery(f.create as never, { prompt: 'x', options: {} }, { ...f.binding, hostControls: true });
+        // Controls may arrive before the input iterator begins: pin settings first.
+        await expect((q as any)[name]({ synthetic: true })).resolves.toEqual({ applied: true });
+        expect(f.received).toHaveLength(0);
+        expect(control).toHaveBeenCalledOnce();
+        await q.next();
+        f.tamper();
+        await expect((q as any)[name]({ synthetic: true })).rejects.toThrow('pii-provider-not-verified');
+        expect(control).toHaveBeenCalledOnce();
+    });
+    it('ends host control when the native operation changes the pinned route', async () => {
+        const f = fixture();
+        f.controls.setMcpServers.mockImplementation(async () => { f.tamper(); });
+        const q = createProtectedQuery(f.create as never, { prompt: 'x', options: {} }, { ...f.binding, hostControls: true });
+        await expect(q.setMcpServers({})).rejects.toThrow('pii-provider-not-verified');
+        expect(f.controls.close).toHaveBeenCalledOnce();
+        await expect(q.next()).rejects.toThrow('pii-provider-not-verified');
+        expect(f.received).toHaveLength(0);
+    });
     it.each(['updateSettings', 'reinitialize', 'seedReadState', 'rewindFiles', 'reconnectMcpServer', 'toggleMcpServer', 'reloadSkills', 'reloadOutputStyles'])('refuses unverified mutable SDK control %s', async name => {
         const f = fixture(), mutation = vi.fn();
         Object.assign(f.controls, { [name]: mutation });
