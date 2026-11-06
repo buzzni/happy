@@ -71,7 +71,7 @@ it('routes Responses through durable masking and never forwards after storage fa
     }
 });
 
-it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read'])('accepts official Codex %s content through the gateway', async mode => {
+it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-read', 'host-app-server'])('accepts official Codex %s content through the gateway', async mode => {
     const { createServer } = await import('node:http');
     const { startPiiGateway } = await import('./gateway');
     const { spawn } = await import('node:child_process');
@@ -89,7 +89,7 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read'])('accepts
             const original = JSON.parse(raw);
             const masked = { body: original }; seen.push(JSON.stringify(masked.body));
             const alias = JSON.stringify(masked.body).match(/⟦EMAIL_\d+⟧/)?.[0];
-            const read = mode === 'read' && seen.length === 1;
+            const read = mode !== 'prompt' && seen.length === 1;
             if (!read && !alias) throw new Error('missing alias: ' + JSON.stringify(original.input.at(-1)?.output));
             const output = { type: 'message', id: 'msg_test', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: alias, annotations: [] }] };
             response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -111,22 +111,46 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read'])('accepts
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     let saves = 0;
-    const gateway = await startPiiGateway({ protocol: 'responses', masker, upstream: `http://127.0.0.1:${(server.address() as any).port}`, persistBeforeForward: async () => { saves++; } });
+    const upstream = `http://127.0.0.1:${(server.address() as any).port}`;
+    const environment = { PATH: process.env.PATH, HOME: join(root, 'home'), CODEX_HOME: join(root, 'home'), OPENAI_API_KEY: 'synthetic' };
+    const { startCodexHostExecution } = await import('./codexHostExecution');
+    const { PiiProtectionStore } = await import('../pii/protectionStore');
+    const { PiiKeyCustody } = await import('../pii/keyCustody');
+    const store = new PiiProtectionStore(join(root, 'records'), new PiiKeyCustody(join(root, 'keys'), { platform: 'linux', headlessServiceAbsent: () => true }));
+    const execution = mode.startsWith('host-') ? await startCodexHostExecution({ store, sessionId: 's', providerId: 'p', state: { kind: 'create' }, environment, gateway: { upstream } }) : null;
+    const gateway = execution ? null : await startPiiGateway({ protocol: 'responses', masker, upstream, persistBeforeForward: async () => { saves++; } });
     const provider = 'model_providers.pii_fixture';
-    const args = ['exec', '--skip-git-repo-check', '-m', 'gpt-5.1-codex-mini', '-c', 'model_provider="pii_fixture"',
-        '-c', `${provider}.name="fixture"`, '-c', `${provider}.base_url="${gateway.baseUrl}"`,
+    const routing = execution ? [...execution.args, '--sandbox', 'danger-full-access'] : [
+        '-c', 'model_provider="pii_fixture"', '-c', `${provider}.name="fixture"`, '-c', `${provider}.base_url="${gateway!.baseUrl}"`,
         '-c', `${provider}.env_key="OPENAI_API_KEY"`, '-c', `${provider}.wire_api="responses"`,
         '-c', `${provider}.supports_websockets=false`, '-c', `${provider}.request_max_retries=0`, '-c', `${provider}.stream_max_retries=0`,
-        mode === 'read' ? 'Read fixture.txt and repeat its contents.' : 'Repeat alice@example.com without using tools.'];
+    ];
+    const args = ['exec', '--skip-git-repo-check', '-m', 'gpt-5.1-codex-mini', ...routing,
+        mode !== 'prompt' ? 'Read fixture.txt and repeat its contents.' : 'Repeat alice@example.com without using tools.'];
+    let client: import('../codex/codexAppServerClient').CodexAppServerClient | undefined;
     try {
-        const child = spawn(process.env.HAPPY_PII_CODEX_BINARY!, args, { cwd: root,
-            env: { PATH: process.env.PATH, HOME: join(root, 'home'), CODEX_HOME: join(root, 'home'), OPENAI_API_KEY: 'synthetic' }, stdio: ['ignore', 'pipe', 'pipe'] });
-        let output = ''; child.stdout.on('data', chunk => { output += chunk; }); child.stderr.resume();
-        const timer = setTimeout(() => child.kill('SIGKILL'), 25000);
-        const code = await new Promise<number | null>((resolve, reject) => { child.once('exit', resolve); child.once('error', reject); }); clearTimeout(timer);
-        expect(errors).toEqual([]); expect(code).toBe(0); expect(seen.length).toBe(mode === 'read' ? 2 : 1); expect(saves).toBe(seen.length);
+        let output = '', code: number | null = 0;
+        if (mode === 'host-app-server') {
+            const { CodexAppServerClient } = await import('../codex/codexAppServerClient');
+            client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, execution!);
+            client.setEventHandler(event => { output += JSON.stringify(event); });
+            await client.connect();
+            await client.startThread({ model: 'gpt-5.1-codex-mini', cwd: root, approvalPolicy: 'never', sandbox: 'danger-full-access' });
+            expect(await client.sendTurnAndWait('Read fixture.txt and repeat its contents.', { turnTimeoutMs: 15000 })).toEqual({ aborted: false });
+            await client.disconnect();
+        } else {
+            const child = spawn(process.env.HAPPY_PII_CODEX_BINARY!, args, { cwd: root,
+                env: execution?.environment ?? environment, stdio: ['ignore', 'pipe', 'pipe'] });
+            execution?.track(child);
+            child.stdout.on('data', chunk => { output += chunk; }); child.stderr.resume();
+            const timer = setTimeout(() => child.kill('SIGKILL'), 25000);
+            try { code = await new Promise<number | null>((resolve, reject) => { child.once('exit', resolve); child.once('error', reject); }); }
+            finally { clearTimeout(timer); }
+        }
+        expect(errors).toEqual([]); expect(code).toBe(0); expect(seen.length).toBe(mode !== 'prompt' ? 2 : 1); if (!execution) expect(saves).toBe(seen.length);
+        else expect(JSON.stringify((await store.load('p')).snapshot())).toContain('alice@example.com');
         expect(seen.join('')).not.toContain('alice@example.com'); expect(output).toContain('alice@example.com');
-    } finally { await gateway.close(); await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); await rm(root, { recursive: true, force: true }); }
+    } finally { await client?.disconnect(); await execution?.close(); await gateway?.close(); await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); await rm(root, { recursive: true, force: true }); }
 }, 30000);
 
 it('masks plaintext reasoning summaries while preserving encrypted reasoning and schema controls', () => {

@@ -1,0 +1,46 @@
+import { expect, it, vi } from 'vitest';
+import { startCodexHostExecution } from './codexHostExecution';
+
+vi.mock('./session', () => ({ startPiiSession: vi.fn(async () => ({ baseUrl: 'http://127.0.0.1:1234/private', close: vi.fn() })) }));
+const options = () => ({ store: {} as never, providerId: 'p', sessionId: 's', state: { kind: 'create' as const },
+    gateway: { upstream: 'https://api.openai.com/v1' }, environment: { OPENAI_API_KEY: 'fixture', PATH: '/bin' } });
+it('pins Responses transport across new, resumed and forked app-server threads', async () => {
+    const execution = await startCodexHostExecution(options());
+    expect(execution.args.join(' ')).toContain('supports_websockets=false');
+    expect(execution.environment.OPENAI_API_KEY).toBe('fixture');
+    for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
+        const original = { modelProvider: null, profile: null, config: { 'mcp_servers.test.enabled': true } };
+        const result = execution.request(method, original) as typeof original;
+        expect(result.modelProvider).toMatch(/^saycode_pii_[a-f0-9]{32}$/);
+        expect(result.config).toHaveProperty(`model_providers.${result.modelProvider}.base_url`, 'http://127.0.0.1:1234/private');
+        expect(result.config).toHaveProperty('mcp_servers.test.enabled', true);
+        expect(original.modelProvider).toBeNull();
+        expect(() => execution.request(method, { modelProvider: 'openai' })).toThrow('pii-provider-route');
+        expect(() => execution.request(method, { profile: 'other' })).toThrow('pii-provider-route');
+        expect(() => execution.request(method, { config: { model_provider: 'openai' } })).toThrow('pii-provider-route');
+    }
+    expect(() => execution.request('config/value/write', {})).toThrow('pii-provider-route');
+    await execution.close();
+    expect(() => execution.request('turn/start', {})).toThrow('pii-execution-unavailable');
+});
+it('refuses missing auth and ambiguous proxy environment before starting a session', async () => {
+    const { startPiiSession } = await import('./session'); vi.mocked(startPiiSession).mockClear();
+    await expect(startCodexHostExecution({ ...options(), environment: {} })).rejects.toThrow('pii-provider-auth');
+    await expect(startCodexHostExecution({ ...options(), environment: { OPENAI_API_KEY: 'fixture', HTTPS_PROXY: 'one', https_proxy: 'two' } })).rejects.toThrow('pii-provider-environment');
+    expect(startPiiSession).not.toHaveBeenCalled();
+});
+it('waits for child exit before releasing the route and refuses work while closing', async () => {
+    const { EventEmitter } = await import('node:events');
+    const { startPiiSession } = await import('./session');
+    const execution = await startCodexHostExecution(options());
+    const gateway = await vi.mocked(startPiiSession).mock.results.at(-1)!.value;
+    const child = Object.assign(new EventEmitter(), { pid: 1, exitCode: null, signalCode: null, kill: vi.fn() });
+    execution.track(child as never);
+    const closing = execution.close();
+    expect(child.kill).toHaveBeenCalledOnce();
+    expect(gateway.close).not.toHaveBeenCalled();
+    expect(() => execution.request('turn/start', {})).toThrow('pii-execution-unavailable');
+    child.emit('exit', 0, null);
+    expect(await closing).toBe(true);
+    expect(gateway.close).toHaveBeenCalledOnce();
+});

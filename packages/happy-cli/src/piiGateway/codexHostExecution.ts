@@ -1,0 +1,80 @@
+import { randomBytes } from 'node:crypto';
+import type { ChildProcess } from 'node:child_process';
+import { startPiiSession } from './session';
+
+type Options = Parameters<typeof startPiiSession>[0] & { environment: NodeJS.ProcessEnv };
+const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+
+/** Explicit host masking, not OS isolation. The runner owns this object's lifetime.
+ * API-key Responses only: unsupported OAuth/WebSocket transports must not fall back.
+ */
+export async function startCodexHostExecution(options: Options) {
+    // A new name avoids deep-merging headers/auth from a pre-existing provider table.
+    const provider = `saycode_pii_${randomBytes(16).toString('hex')}`;
+    const original = { ...options.environment };
+    if (!original.OPENAI_API_KEY?.trim()) throw new Error('pii-provider-auth');
+    for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+        const entries = Object.entries(original).filter(([key, value]) => key.toUpperCase() === name && value !== undefined);
+        if (new Set(entries.map(([, value]) => value)).size > 1) throw new Error('pii-provider-environment');
+        for (const [key] of entries) delete original[key];
+        if (entries.length) original[name] = original[name.toLowerCase()] = entries[0][1];
+    }
+    const gateway = await startPiiSession({ ...options, gateway: { ...options.gateway, protocol: 'responses', transportEnvironment: original } });
+    const config: Readonly<Record<string, string | boolean | number>> = Object.freeze({
+        model_provider: provider,
+        [`model_providers.${provider}.name`]: 'Saycode host masking',
+        [`model_providers.${provider}.base_url`]: gateway.baseUrl,
+        [`model_providers.${provider}.env_key`]: 'OPENAI_API_KEY',
+        [`model_providers.${provider}.requires_openai_auth`]: false,
+        [`model_providers.${provider}.wire_api`]: 'responses',
+        [`model_providers.${provider}.supports_websockets`]: false,
+        [`model_providers.${provider}.request_max_retries`]: 0,
+        [`model_providers.${provider}.stream_max_retries`]: 0,
+        'otel.exporter': 'none', 'otel.trace_exporter': 'none',
+    });
+    const bypass = [original.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
+    const environment: Readonly<NodeJS.ProcessEnv> = Object.freeze({ ...original, NO_PROXY: bypass, no_proxy: bypass });
+    const args = Object.freeze(Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]));
+    const children = new Set<ChildProcess>();
+    let closed = false, closing: Promise<boolean> | undefined;
+    const assertOpen = () => { if (closed) throw new Error('pii-execution-unavailable'); };
+    return {
+        mode: 'host-masking' as const, environment, args,
+        assertOpen,
+        track(child: ChildProcess) {
+            assertOpen(); children.add(child);
+            child.once('exit', () => children.delete(child));
+            child.once('error', () => { if (!child.pid) children.delete(child); });
+        },
+        request(method: string, params: unknown): unknown {
+            assertOpen();
+            // These APIs can replace the pinned provider or credentials after launch.
+            if (/^(config\/.*(?:write|Write)|account\/login|account\/logout)/.test(method)) throw new Error('pii-provider-route');
+            if (!['thread/start', 'thread/resume', 'thread/fork'].includes(method)) return params;
+            if (!object(params) || (params.profile != null) || (params.modelProvider != null && params.modelProvider !== provider)) throw new Error('pii-provider-route');
+            if (params.config != null && !object(params.config)) throw new Error('pii-provider-route');
+            const supplied = object(params.config) ? params.config : {};
+            for (const key of Object.keys(supplied)) {
+                if (/^(model_provider|model_providers|profile|profiles|otel)(\.|$)/.test(key)) throw new Error('pii-provider-route');
+            }
+            return { ...params, modelProvider: provider, profile: null, config: { ...supplied, ...config } };
+        },
+        close(): Promise<boolean> {
+            if (closing) return closing;
+            closed = true;
+            closing = (async () => {
+                const stopped = await Promise.all([...children].map(child => new Promise<boolean>(resolve => {
+                    if (child.exitCode !== null || child.signalCode !== null) { resolve(true); return; }
+                    const exited = () => { clearTimeout(timer); resolve(true); };
+                    const timer = setTimeout(() => { child.removeListener('exit', exited); resolve(false); }, 5000);
+                    child.once('exit', exited);
+                    try { child.kill(); } catch { /* Keep the gateway until child exit is proven. */ }
+                })));
+                if (stopped.some(value => !value)) return false;
+                await gateway.close(); return true;
+            })();
+            return closing;
+        },
+    };
+}
+export type CodexHostExecution = Awaited<ReturnType<typeof startCodexHostExecution>>;
