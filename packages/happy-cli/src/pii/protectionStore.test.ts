@@ -85,3 +85,17 @@ describe('local encrypted protection lifetime', () => {
     });
 
 });
+
+it('keeps provider namespaces stable across reloads and distinct across independent keys', async () => {
+    const { root, keys, store } = await setup();
+    await store.create('provider', 'session');
+    const first = await store.providerNamespace('provider', 'session');
+    expect(first).toMatch(/^[a-f0-9]{64}$/);
+    const reopened = new PiiProtectionStore(join(root, 'records'), keys);
+    expect(await reopened.providerNamespace('provider', 'session')).toBe(first);
+    await expect(reopened.providerNamespace('provider', 'unbound')).rejects.toThrow('pii-protection-unavailable');
+    await store.fork('provider', 'fork', 'fork-session');
+    expect(await store.providerNamespace('fork', 'fork-session')).not.toBe(first);
+    await store.release('provider', 'session');
+    await expect(reopened.providerNamespace('provider', 'session')).rejects.toThrow('pii-protection-unavailable');
+});

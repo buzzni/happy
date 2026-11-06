@@ -71,7 +71,7 @@ it('routes Responses through durable masking and never forwards after storage fa
     }
 });
 
-it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-read', 'host-app-server', 'host-oauth'])('accepts official Codex %s content through the gateway', async mode => {
+it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-read', 'host-app-server', 'host-oauth', 'host-oauth-resume'])('accepts official Codex %s content through the gateway', async mode => {
     const { createServer } = await import('node:http');
     const { startPiiGateway } = await import('./gateway');
     const { spawn } = await import('node:child_process');
@@ -86,8 +86,9 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
     const server = createServer(async (request, response) => {
         let raw = ''; for await (const chunk of request) raw += chunk;
         try {
-            if (mode === 'host-oauth') {
-                expect(request.headers.authorization).toBe('Bearer synthetic-oauth-token');
+            if (mode.startsWith('host-oauth')) {
+                expect(request.headers.authorization).toBe(mode === 'host-oauth-resume' && seen.length >= 2
+                    ? 'Bearer synthetic-refreshed-token' : 'Bearer synthetic-oauth-token');
                 expect(request.headers['chatgpt-account-id']).toBe('synthetic-account');
             }
             const original = JSON.parse(raw);
@@ -121,7 +122,7 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
     const { PiiProtectionStore } = await import('../pii/protectionStore');
     const { PiiKeyCustody } = await import('../pii/keyCustody');
     const store = new PiiProtectionStore(join(root, 'records'), new PiiKeyCustody(join(root, 'keys'), { platform: 'linux', headlessServiceAbsent: () => true }));
-    const execution = mode.startsWith('host-') ? await startCodexHostExecution({ store, sessionId: 's', providerId: 'p', state: { kind: 'create' }, environment, ...(mode === 'host-oauth' ? { oauth: { accessToken: 'synthetic-oauth-token', accountId: 'synthetic-account', expiresAt: Date.now() + 60000 } } : {}), gateway: { upstream } }) : null;
+    let execution = mode.startsWith('host-') ? await startCodexHostExecution({ store, sessionId: 's', providerId: 'p', state: { kind: 'create' }, environment, ...(mode.startsWith('host-oauth') ? { oauth: { accessToken: 'synthetic-oauth-token', accountId: 'synthetic-account', expiresAt: Date.now() + 60000 } } : {}), gateway: { upstream } }) : null;
     const gateway = execution ? null : await startPiiGateway({ protocol: 'responses', masker, upstream, persistBeforeForward: async () => { saves++; } });
     const provider = 'model_providers.pii_fixture';
     const routing = execution ? [...execution.args, '--sandbox', 'danger-full-access'] : [
@@ -134,14 +135,34 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
     let client: import('../codex/codexAppServerClient').CodexAppServerClient | undefined;
     try {
         let output = '', code: number | null = 0;
-        if (mode === 'host-app-server' || mode === 'host-oauth') {
+        const statuses: unknown[] = [];
+        const record = (event: any) => { output += JSON.stringify(event); if (event.type === 'task_complete') statuses.push(event.status); };
+        if (mode === 'host-app-server' || mode.startsWith('host-oauth')) {
             const { CodexAppServerClient } = await import('../codex/codexAppServerClient');
             client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, execution!);
-            client.setEventHandler(event => { output += JSON.stringify(event); });
+            client.setEventHandler(record);
             await client.connect();
             await client.startThread({ model: 'gpt-5.1-codex-mini', cwd: root, approvalPolicy: 'never', sandbox: 'danger-full-access' });
             expect(await client.sendTurnAndWait('Read fixture.txt and repeat its contents.', { turnTimeoutMs: 15000 })).toEqual({ aborted: false });
+            const threadId = client.threadId!;
             await client.disconnect();
+            if (mode === 'host-oauth-resume') {
+                expect(await execution!.close()).toBe(true);
+                execution = await startCodexHostExecution({ store, sessionId: 's', providerId: 'p',
+                    state: { kind: 'resume' }, environment,
+                    oauth: { accessToken: 'synthetic-refreshed-token', accountId: 'synthetic-account', expiresAt: Date.now() + 60000 },
+                    gateway: { upstream } });
+                client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, execution);
+                client.setEventHandler(record);
+                await client.connect();
+                await client.resumeThread({ threadId, cwd: root, model: 'gpt-5.1-codex-mini', approvalPolicy: 'never', sandbox: 'danger-full-access' });
+                expect(await client.sendTurnAndWait('Repeat the same fixture contents.', { turnTimeoutMs: 15000 })).toEqual({ aborted: false });
+                expect(client.threadId).toBe(threadId);
+                expect(errors).toEqual([]);
+                expect(seen).toHaveLength(3);
+                expect(statuses).toEqual(['completed', 'completed']);
+                await client.disconnect();
+            }
         } else {
             const child = spawn(process.env.HAPPY_PII_CODEX_BINARY!, args, { cwd: root,
                 env: execution?.environment ?? environment, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -151,7 +172,7 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
             try { code = await new Promise<number | null>((resolve, reject) => { child.once('exit', resolve); child.once('error', reject); }); }
             finally { clearTimeout(timer); }
         }
-        expect(errors).toEqual([]); expect(code).toBe(0); expect(seen.length).toBe(mode !== 'prompt' ? 2 : 1); if (!execution) expect(saves).toBe(seen.length);
+        expect(errors).toEqual([]); expect(code).toBe(0); expect(seen.length).toBe(mode === 'host-oauth-resume' ? 3 : mode !== 'prompt' ? 2 : 1); if (!execution) expect(saves).toBe(seen.length);
         else expect(JSON.stringify((await store.load('p')).snapshot())).toContain('alice@example.com');
         expect(seen.join('')).not.toContain('alice@example.com'); expect(output).toContain('alice@example.com');
     } finally { await client?.disconnect(); await execution?.close(); await gateway?.close(); await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); await rm(root, { recursive: true, force: true }); }
@@ -195,4 +216,14 @@ it('pins OAuth identity in the gateway instead of trusting provider headers', as
             expect(seen).toHaveLength(1);
         } finally { clock.mockRestore(); }
     } finally { await gateway.close(); await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); }
+});
+
+it('masks resumed assistant output with empty annotations but rejects unhandled citation payloads', () => {
+    const request = { model: 'test', input: [{ type: 'message', role: 'assistant', content: [
+        { type: 'output_text', text: 'alice@example.com', annotations: [] as unknown[] },
+    ] }] };
+    const masked = maskResponsesRequest(request, new PiiRequestMasker());
+    expect(masked.body.input[0].content[0]).toEqual({ type: 'output_text', text: '⟦EMAIL_1⟧', annotations: [] });
+    request.input[0].content[0].annotations.push({ type: 'url_citation', url: 'https://example.test/alice@example.com' });
+    expect(() => maskResponsesRequest(request, new PiiRequestMasker())).toThrow('pii-responses-unsupported');
 });

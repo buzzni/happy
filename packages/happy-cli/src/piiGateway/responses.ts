@@ -39,7 +39,11 @@ export function maskResponsesRequest(input: unknown, masker: PiiRequestMasker) {
     const content = (value: unknown) => {
         if (!Array.isArray(value)) throw new Error('pii-responses-invalid');
         for (const block of value) {
-            object(block); keys(block, ['type', 'text']);
+            object(block); keys(block, ['type', 'text', 'annotations']);
+            // Codex replays output_text history with empty annotations. Nonempty
+            // citations can contain additional sensitive text/URLs; fail closed.
+            if (block.annotations !== undefined && (block.type !== 'output_text'
+                || !Array.isArray(block.annotations) || block.annotations.length !== 0)) throw new Error('pii-responses-unsupported');
             if (!['input_text', 'output_text'].includes(block.type)) throw new Error('pii-responses-unsupported');
             text(block, 'text');
         }

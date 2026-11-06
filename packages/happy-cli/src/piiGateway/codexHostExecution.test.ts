@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { startCodexHostExecution } from './codexHostExecution';
 
 vi.mock('./session', () => ({ startPiiSession: vi.fn(async () => ({ baseUrl: 'http://127.0.0.1:1234/private', close: vi.fn() })) }));
-const options = () => ({ store: {} as never, providerId: 'p', sessionId: 's', state: { kind: 'create' as const },
+const options = () => ({ store: { providerNamespace: vi.fn(async () => 'a'.repeat(64)) } as never, providerId: 'p', sessionId: 's', state: { kind: 'create' as const },
     gateway: { upstream: 'https://api.openai.com/v1' }, environment: { OPENAI_API_KEY: 'fixture', PATH: '/bin' } });
 it('pins Responses transport across new, resumed and forked app-server threads', async () => {
     const execution = await startCodexHostExecution(options());
@@ -11,7 +11,7 @@ it('pins Responses transport across new, resumed and forked app-server threads',
     for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
         const original = { modelProvider: null, profile: null, config: { 'mcp_servers.test.enabled': true } };
         const result = execution.request(method, original) as typeof original;
-        expect(result.modelProvider).toMatch(/^saycode_pii_[a-f0-9]{32}$/);
+        expect(result.modelProvider).toMatch(/^saycode_pii_[a-f0-9]{64}$/);
         expect(result.config).toHaveProperty(`model_providers.${result.modelProvider}.base_url`, 'http://127.0.0.1:1234/private');
         expect(result.config).toHaveProperty('mcp_servers.test.enabled', true);
         expect(original.modelProvider).toBeNull();
@@ -56,4 +56,12 @@ it('keeps selected OAuth credentials out of child arguments and environment', as
     expect(execution.args.join(' ')).not.toContain(oauth.accessToken);
     await execution.close();
     await expect(startCodexHostExecution({ ...options(), oauth: { ...oauth, expiresAt: Date.now() - 1 } })).rejects.toThrow('pii-provider-auth');
+});
+
+it('closes the route if the persisted provider namespace cannot be read', async () => {
+    const { startPiiSession } = await import('./session');
+    await expect(startCodexHostExecution({ ...options(), store: { providerNamespace: async () => { throw Error('missing key'); } } as never }))
+        .rejects.toThrow('pii-protection-unavailable');
+    const gateway = await vi.mocked(startPiiSession).mock.results.at(-1)!.value;
+    expect(gateway.close).toHaveBeenCalledOnce();
 });

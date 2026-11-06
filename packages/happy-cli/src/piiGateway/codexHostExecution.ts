@@ -10,8 +10,6 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
  * Selected API-key or OAuth Responses; unsupported WebSocket transport never falls back.
  */
 export async function startCodexHostExecution(options: Options) {
-    // A new name avoids deep-merging headers/auth from a pre-existing provider table.
-    const provider = `saycode_pii_${randomBytes(16).toString('hex')}`;
     const original = { ...options.environment };
     if (options.oauth) {
         if (!/^[\x21-\x7e]{1,16384}$/.test(options.oauth.accessToken) || !/^[\x21-\x7e]{1,256}$/.test(options.oauth.accountId)
@@ -26,6 +24,11 @@ export async function startCodexHostExecution(options: Options) {
         if (entries.length) original[name] = original[name.toLowerCase()] = entries[0][1];
     }
     const gateway = await startPiiSession({ ...options, gateway: { ...options.gateway, protocol: 'responses', responsesAuth: options.oauth, transportEnvironment: original } });
+    // Codex validates the saved provider before applying thread/resume overrides.
+    // Keep its private namespace stable across process restarts and token renewal.
+    let provider: string;
+    try { provider = `saycode_pii_${await options.store.providerNamespace(options.providerId, options.sessionId)}`; }
+    catch { await gateway.close(); throw new Error('pii-protection-unavailable'); }
     const config: Readonly<Record<string, string | boolean | number>> = Object.freeze({
         model_provider: provider,
         [`model_providers.${provider}.name`]: 'Saycode host masking',

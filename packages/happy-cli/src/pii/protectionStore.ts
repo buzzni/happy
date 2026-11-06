@@ -1,4 +1,4 @@
-import { createHash, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+import { createHash, createHmac, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import { withOwnedFileLock } from '../utils/ownedFileLock';
 import { PiiPrivateFiles } from './privateFiles';
 import { PiiKeyCustody, type PiiKeyBackend } from './keyCustody';
@@ -63,6 +63,16 @@ export class PiiProtectionStore {
     }
     async create(id: string, session: string, masker = new PiiRequestMasker()): Promise<void> {
         return this.locked(() => this.createLocked(id, session, masker));
+    }
+    /** Stable, private provider config namespace; never export the custody key itself. */
+    async providerNamespace(id: string, session: string): Promise<string> {
+        return this.locked(async () => {
+            const { state, key } = await this.read(id);
+            try {
+                if (!state.refs.includes(session)) throw unavailable();
+                return createHmac('sha256', key).update(JSON.stringify(['pii-provider-namespace-v1', id])).digest('hex');
+            } finally { key.fill(0); }
+        });
     }
     async load(id: string, readProof: ReadProofResolver | undefined = this.readProof): Promise<PiiRequestMasker> {
         return this.locked(async () => {
