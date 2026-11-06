@@ -592,3 +592,25 @@ refusal cases (313 unique passed). The entire 77-case runner suite passed after 
 its expected startup rejection observer immediately, removing asynchronous rejection
 warnings. Typecheck passed. These are component/runner acceptance; full daemon owned
 create, live Claude OAuth, journal recovery and web/native-mobile acceptance remain open.
+
+## Windows standalone private handoff and protected resume (2026-11-07)
+
+The existing authenticated launch-control WebSocket carries a one-use PII descriptor.
+A separate HMAC domain binds its normalized payload to the launch, native instance,
+port and client nonce. Native helper arguments, environment and journal never carry
+the descriptor or OAuth token; only an explicit control-required marker is inherited.
+POSIX fd4 remains separate. Invalid, missing, oversized or mismatched handoffs refuse
+startup before provider factory creation. Ordinary drain/Job ownership is unchanged.
+
+The internal resume resolver requires a confirmed signed journal record plus a fresh
+matching receipt; it rechecks the current account/session mode and checks expiry again
+after network lookup. Only that resolver derives providerId/stateRoot/state=resume.
+A caller-supplied descriptor is not an RPC. Extra environment overrides, automation,
+write-scope changes and mismatched projects refuse instead of resuming unprotected.
+
+Actual Windows x64 acceptance used the unchanged C# launcher, a real Job, official
+Codex 0.163.0 and DPAPI with synthetic local Responses. Original absent upstream and
+encrypted envelope, restored output, reloaded mapping, clean root exit, empty Job and
+key/input cleanup passed. This is not installed-app, daemon RPC or server storage-ACK
+acceptance. Main fresh-confirm integration, protected forks and complete web/mobile
+acceptance still gate public activation; mandatory isolation never falls back to host.

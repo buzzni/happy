@@ -114,10 +114,11 @@ it('preserves protection through both resume and recovery machine RPCs', async (
     client.setRPCHandlers({ spawnSession: vi.fn(), resumeSession: resume, recoverSession: recover,
         stopSession: vi.fn(), requestShutdown: vi.fn(), portRegistry: { allocate() {}, get() {}, release() {}, list: () => [], sweep() {} } } as any);
     const claim = { version: 1, projectId: 'synthetic' };
+    const receipt = { type: 'saycode-session-ownership-receipt', signature: 'synthetic-signature' };
     const handlers = (client as any).rpcHandlerManager.handlers;
-    await handlers.get('machine-1:resume-happy-session')({ sessionId: 's', piiProtection: claim });
+    await handlers.get('machine-1:resume-happy-session')({ sessionId: 's', piiProtection: claim, piiResumeReceipt: receipt });
     await handlers.get('machine-1:recover-happy-session')({ sessionId: 's', initialPrompt: 'synthetic', piiProtection: claim });
-    expect(resume).toHaveBeenCalledWith('s', expect.objectContaining({ piiProtection: claim }));
+    expect(resume).toHaveBeenCalledWith('s', expect.objectContaining({ piiProtection: claim, piiResumeReceipt: receipt }));
     expect(recover).toHaveBeenCalledWith('s', expect.objectContaining({ piiProtection: claim }));
 });
 

@@ -1857,6 +1857,8 @@ export async function startDaemon(): Promise<void> {
     const pendingMachineStarts = new Set<string>();
     const ownedStartGuard = createOwnedStartGuard();
     const ownedPiiLaunches = new WeakMap<SpawnSessionOptions, PiiChildLaunch>();
+    const activePiiProcesses = new WeakMap<TrackedSession, PiiChildLaunch>();
+    let ownedSpawn: ReturnType<typeof createOwnedSpawnRuntime> | undefined;
     const ownedMachineLaunches = new WeakMap<SpawnSessionOptions, Awaited<ReturnType<MachineSetupTokenRuntime['prepareLaunch']>>>();
     const channelSessionKeys = new WeakMap<SpawnSessionOptions, { key: Uint8Array; wrapped: Uint8Array }>();
     /** The runtime of an existing machine-rotation launch; recovery never depends on new issuance being accepted. */
@@ -2612,14 +2614,14 @@ export async function startDaemon(): Promise<void> {
       if (standaloneWindows && (!standaloneWindows.owner.acceptingLaunches || !acceptsStandaloneWindowsLaunch(args))) {
         return { type: 'error', errorMessage: 'Windows trial launch is closed or this provider is unsupported' };
       }
-      if (piiLaunch && (standaloneWindows || !['codex', 'claude'].includes(args[0]))) return { type: 'error', errorMessage: 'pii-execution-unavailable' };
+      if (piiLaunch && !['codex', 'claude'].includes(args[0])) return { type: 'error', errorMessage: 'pii-execution-unavailable' };
       const selectedPiiLaunch = piiLaunch ? await resolvePiiCodexLaunch({ launch: piiLaunch, personalSelected: piiPersonalSelected,
         homeDir: os.homedir(), daemonEnvironment: process.env, childEnvironment: env }) : undefined;
-      const piiBootstrap = selectedPiiLaunch ? preparePiiChildBootstrap(selectedPiiLaunch) : undefined;
+      const piiBootstrap = selectedPiiLaunch && !standaloneWindows ? preparePiiChildBootstrap(selectedPiiLaunch) : undefined;
       // Native preparation creates a suspended root; authorize execution at resume below.
       const prepareStartedAt = Date.now();
       if (standaloneWindows) onProcessSubmission?.();
-      const prepared = standaloneWindows ? await standaloneWindows.owner.prepare({ args, cwd, env }) : undefined;
+      const prepared = standaloneWindows ? await standaloneWindows.owner.prepare({ args, cwd, env, ...(selectedPiiLaunch ? { piiLaunch: selectedPiiLaunch } : {}) }) : undefined;
       if (prepared) logger.debug(`[timing] spawn windows-prepare ${Date.now() - prepareStartedAt}ms`);
       const scopeReports = env.HAPPY_WRITE_SCOPE_SESSION === '1' ? writeScopeRuntime?.prepareReports(resumeTargetSessionId) : undefined;
       const startupLogFileName = 'daemon-session-startup.log';
@@ -2654,6 +2656,7 @@ export async function startDaemon(): Promise<void> {
         // What an account switch of this session must name (Saycode specs/shared-pc-session-account-continuation).
         ...(sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) ? { sharedSetupTokenAccount: sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) } : {}),
       };
+      if (piiLaunch) activePiiProcesses.set(trackedSession, piiLaunch);
 
       recoveredPendingSpawnStartedAt.delete(rootPid);
       pidToTrackedSession.set(rootPid, trackedSession);
@@ -2826,6 +2829,7 @@ export async function startDaemon(): Promise<void> {
 
     type ResumeSessionOptions = {
       piiProtection?: unknown;
+      piiResumeReceipt?: unknown;
       model?: string;
       /** Saycode specs/claude-org-personal-coexistence I: resume only on the recorded organization binding. */
       aiAuthRequirement?: ResumeAuthRequirement;
@@ -2871,7 +2875,8 @@ export async function startDaemon(): Promise<void> {
 
     /** Sessions being resumed: an account switch at resume finds their record here, as it finds a live child's. */
     const resumingSetupTokenSessions = new Map<string, TrackedSession>();
-    const spawnResumedSessionUnchecked = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> => {
+    const spawnResumedSessionUnchecked = async (happySessionId: string, options?: ResumeSessionOptions,
+      ownedPiiResume?: { launch: PiiChildLaunch; personalSelected: boolean }): Promise<ResumeSessionResult> => {
       if (writeScopeRuntime?.isApplying(happySessionId) && !options?.writeScopeEnvironment) return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'Session folder permissions are being replaced' };
 
       if (!launchReadiness.isReady()) return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'Daemon is initializing; retry the resume shortly' };
@@ -2883,6 +2888,10 @@ export async function startDaemon(): Promise<void> {
       let endResumeLaunch: (() => void) | undefined;
       try {
         if (hasLiveDaemonChild(happySessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob)) {
+          if (ownedPiiResume && !Array.from(pidToTrackedSession.values()).some(tracked => tracked.happySessionId === happySessionId
+            && activePiiProcesses.get(tracked)?.providerId === ownedPiiResume.launch.providerId)) {
+            return { type: 'error', code: 'SESSION_LIVE', errorMessage: 'pii-live-owner-unavailable' };
+          }
           // The record vouches only for a process this resume starts: a live child may be on a consented personal fallback.
           if (options?.aiAuthRequirement) return { type: 'error', code: 'CLAUDE_ORGANIZATION_RESUME_REQUIRED', errorMessage: `Session ${happySessionId} is still running; its account cannot be vouched for by the record.` };
           if (options?.automation || options?.writeScopeEnvironment) {
@@ -3190,7 +3199,7 @@ export async function startDaemon(): Promise<void> {
           projectId: authoritativeCheckpointProjectId ?? null,
           hasSessionAuthority: Boolean(authoritativeCheckpointProjectId
             && mcpEnvironment.environmentVariables.HAPPY_APLUS_MCP_CALLER_GRANT),
-          eligible: !standaloneWindows && Boolean(process.env.HAPPY_APLUS_MCP_CONFIG_URL && machineId),
+          eligible: !ownedPiiResume && !standaloneWindows && Boolean(process.env.HAPPY_APLUS_MCP_CONFIG_URL && machineId),
           hostIsReady: async () => Boolean(
             authoritativeCheckpointProjectId
             && await lessonHosts.ensureOpen(authoritativeCheckpointProjectId),
@@ -3238,6 +3247,8 @@ export async function startDaemon(): Promise<void> {
               userHomeDir: credentialDecision.kind === 'user-staged' ? credentialDecision.homeDir : undefined,
               resumeTargetSessionId: happySessionId,
               managedAiCredentialEnvironment,
+              piiLaunch: ownedPiiResume?.launch,
+              piiPersonalSelected: ownedPiiResume?.personalSelected,
             });
           },
           ownerPid: () => Array.from(pidToTrackedSession.values()).find((session) => session.happySessionId === happySessionId)?.pid,
@@ -3261,6 +3272,14 @@ export async function startDaemon(): Promise<void> {
 
     const spawnResumedSession = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> => {
       try {
+        if (options?.piiProtection !== undefined) throw new Error('pii-protection-unavailable');
+        const piiResume = await ownedSpawn?.preparePiiResume(happySessionId, options?.piiResumeReceipt);
+        if (piiResume) {
+          if (options?.automation || options?.writeScopeEnvironment || Object.keys(options?.environmentVariables ?? {}).length
+            || options?.mcpConfigProjectId && options.mcpConfigProjectId !== piiResume.launch.projectId) throw new Error('pii-resume-unavailable');
+          return await piiLaunchFence.runOwnedHost(piiResume.launch, () => spawnResumedSessionUnchecked(happySessionId, options, piiResume));
+        }
+        if (options?.piiResumeReceipt !== undefined) throw new Error('pii-resume-unavailable');
         return await piiLaunchFence.run({ sessionId: happySessionId, piiProtection: options?.piiProtection,
           directory: findTrackedSessionById(happySessionId)?.directory }, () => spawnResumedSessionUnchecked(happySessionId, options));
       } catch {
@@ -5353,7 +5372,7 @@ export async function startDaemon(): Promise<void> {
       logger.debug(`[channel-host] not started: ${channelHostEntry.code}`);
     }
 
-    const ownedSpawn = createOwnedSpawnRuntime({ home: configuration.happyHomeDir, happyOrigin: configuration.serverUrl, env: process.env,
+    ownedSpawn = createOwnedSpawnRuntime({ home: configuration.happyHomeDir, happyOrigin: configuration.serverUrl, env: process.env,
       registration: async () => {
         const [currentCredentials, settings] = await Promise.all([readCredentials(), readSettings()]);
         if (!currentCredentials || settings.machineId !== machineId || !settings.machineIdConfirmedByServer) throw new Error('identity-changed');

@@ -3,7 +3,8 @@ import type { PiiChildLaunch } from './piiChildBootstrap';
 /** Production T4rt adapter. Credentials stay in daemon custody; only creation POST carries proofs. */
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
-import { rotationIsFresh, verifyOwnership, rotationDecodeBinary, sessionCreateBodyHash, OwnershipCallerBindingSchema } from '@slopus/happy-wire';
+import { rotationIsFresh, verifyOwnership, rotationDecodeBinary, sessionCreateBodyHash, OwnershipCallerBindingSchema,
+    OwnershipConfirmedReceiptSchema, ownershipFresh, ownershipDigest } from '@slopus/happy-wire';
 import { ApiClient } from '@/api/api';
 import { decodeBase64, decrypt, encodeBase64 } from '@/api/encryption';
 import type { Metadata, Session } from '@/api/types';
@@ -60,7 +61,10 @@ export function createOwnedStartGuard() {
         },
     };
 }
-export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): OwnedSpawnRpc {
+export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): OwnedSpawnRpc & {
+    /** Daemon-internal resolver. Never registered as a caller-supplied launch descriptor RPC. */
+    preparePiiResume(sessionId: string, receipt?: unknown): Promise<{ launch: PiiChildLaunch; personalSelected: boolean } | undefined>;
+} {
     const journal = createOwnedSpawnJournal(deps.home), fetcher = deps.fetch ?? fetch;
     let local: { machineId: string; happyAccountId: string; epoch: string } | null = null;
     const running = new Map<string, { stamp: string; binding: z.infer<typeof OwnershipCallerBindingSchema> }>();
@@ -275,6 +279,40 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
         },
     });
     return { ...coordinator,
+        async preparePiiResume(sessionId, receipt) {
+            z.string().min(1).max(128).parse(sessionId);
+            const candidates = (await journal.list()).filter(record => record.created?.sessionId === sessionId && (record.intent.piiMode ?? 'none') !== 'none');
+            if (!candidates.length && receipt === undefined) return undefined;
+            if (candidates.length !== 1) throw new Error('pii-resume-unavailable');
+            const record = candidates[0], intent = record.intent;
+            const confirmed = OwnershipConfirmedReceiptSchema.parse(receipt);
+            if (intent.piiMode !== 'host-masking' || !intent.projectId || record.creationMode !== 'signed'
+                || !['starting', 'started'].includes(record.state) || record.ownershipOutcome !== 'confirmed'
+                || !record.snapshot || !record.created || record.created.registrationState !== 'confirmed'
+                || !await verify(intent) || !ownershipFresh(confirmed, Date.now()) || !await verify(confirmed)
+                || await ownershipDigest(record.spawn) !== intent.spawnDigest
+                || await sessionCreateBodyHash(record.snapshot.body) !== confirmed.createDigest) throw new Error('pii-resume-unavailable');
+            const expected = { requestId: intent.creationRequestId, creationRequestId: intent.creationRequestId,
+                operationId: intent.operationId, preparationId: record.preparationId, sessionId,
+                bindingId: record.created.ownershipBindingId, ownershipPolicy: intent.ownershipPolicy,
+                createDigest: record.created.createDigest, parentHubSessionId: intent.parentHubSessionId,
+                spawnDigest: intent.spawnDigest, subject: intent.subject };
+            for (const [key, value] of Object.entries(expected)) {
+                if (await ownershipDigest(confirmed[key as keyof typeof confirmed]) !== await ownershipDigest(value)) throw new Error('pii-resume-unavailable');
+            }
+            const current = await scope();
+            if (intent.machineId !== current.machineId || intent.machineAccountId !== current.machineAccountId
+                || intent.sessionAccountId !== current.sessionAccountId) throw new Error('identity-changed');
+            const raw = await find(record); if (!raw) throw new Error('pii-resume-unavailable');
+            if (!ownershipFresh(confirmed, Date.now())) throw new Error('pii-resume-unavailable');
+            const actual = session(record.snapshot, raw), opts = options(record);
+            if (actual.metadata.path !== opts.directory || actual.metadata.flavor && actual.metadata.flavor !== opts.agent) throw new Error('pii-resume-unavailable');
+            return { personalSelected: opts.aiAuthSelection?.kind === 'machine-personal', launch: {
+                version: 1, mode: 'host-masking', projectId: intent.projectId, sessionId,
+                providerId: `${opts.agent}:${sessionId}`, agent: opts.agent as 'claude' | 'codex', directory: opts.directory,
+                stateRoot: join(deps.home, 'pii-protection'), state: 'resume',
+            } };
+        },
         async capabilities(raw) {
             const parsed = z.object({ spawn: spawnSchema }).strict().safeParse(raw);
             const configured = deps.env.HAPPY_SESSION_OWNERSHIP_ENABLED === '1' && !!deps.env.HAPPY_SESSION_OWNERSHIP_PUBLIC_KEYS

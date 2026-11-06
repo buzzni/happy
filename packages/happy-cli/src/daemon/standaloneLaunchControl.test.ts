@@ -4,9 +4,40 @@ import type { AddressInfo } from 'node:net';
 import { StandaloneLaunchControl } from './standaloneLaunchControl';
 import { SessionLaunchControl } from '../sessionDrain/sessionLaunchControl';
 import { RuntimeProducerGate } from '../sessionDrain/runtimeProducerGate';
-import { consumeStandaloneLaunchBootstrap, launchAuthProof, type StandaloneLaunchBootstrap } from './standaloneLaunchProtocol';
+import { consumeStandaloneLaunchBootstrap, launchAuthProof, launchPiiProof, type StandaloneLaunchBootstrap } from './standaloneLaunchProtocol';
 
 const cleanup: Array<() => Promise<void> | void> = [];
+it.each(['proof', 'payload', 'missing-proof', 'oversized', 'extra-field'])('refuses private launch %s even after valid channel authentication', async variant => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  cleanup.push(() => new Promise<void>(resolve => { for (const socket of server.clients) socket.terminate(); server.close(() => resolve()); }));
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const bootstrap = { version: 1 as const, instanceId: 'instance', launchId: 'launch', port: (server.address() as AddressInfo).port, secret: 'a'.repeat(64) };
+  let ready = false;
+  server.on('connection', (socket, request) => {
+    socket.on('message', () => { ready = true; });
+    const nonce = request.headers['x-launch-nonce'] as string;
+    const launch = { version: 1, mode: 'host-masking', sessionId: 's', projectId: 'project', providerId: 'p', agent: 'codex', directory: process.cwd(), stateRoot: process.cwd(), state: 'create' };
+    const signed = launchPiiProof(bootstrap, nonce, launch);
+    socket.send(JSON.stringify({ type: 'authenticated', nonce, proof: launchAuthProof(bootstrap, 'server', nonce),
+      piiLaunch: { ...launch, ...(variant === 'payload' ? { sessionId: 'another' } : {}), ...(variant === 'extra-field' ? { extra: 'refuse' } : {}),
+        ...(variant === 'oversized' ? { directory: '/' + 'x'.repeat(21000) } : {}) },
+      ...(variant === 'missing-proof' ? {} : { piiProof: variant === 'proof' ? '0'.repeat(64) : signed }) }));
+  });
+  await expect(SessionLaunchControl.connect(bootstrap)).rejects.toThrow('Standalone launch control');
+  expect(ready).toBe(false);
+});
+it('delivers a reserved private descriptor once without adding it to launch environment', async () => {
+  const parent = await StandaloneLaunchControl.open('private-instance'); cleanup.push(() => parent.close());
+  const launch = { version: 1 as const, mode: 'host-masking' as const, sessionId: 's', projectId: 'project', providerId: 'p',
+    agent: 'codex' as const, directory: process.cwd(), stateRoot: process.cwd(), state: 'create' as const,
+    oauth: { route: 'codex-chatgpt' as const, subject: 'subject', accessToken: 'synthetic-private-token', accountId: 'account', expiresAt: Date.now() + 60000 } };
+  const bootstrap = parent.reserve('private-launch', launch);
+  expect(JSON.stringify(bootstrap)).not.toContain('synthetic-private-token');
+  launch.oauth.accessToken = 'changed-after-reservation';
+  const child = await SessionLaunchControl.connect(bootstrap); cleanup.push(() => child.close());
+  expect(child.takePiiLaunch()).toMatchObject({ oauth: { accessToken: 'synthetic-private-token' } });
+  expect(child.takePiiLaunch()).toBeUndefined();
+});
 afterEach(async () => { vi.useRealTimers(); for (const close of cleanup.splice(0).reverse()) await close(); });
 async function fixture() {
   const parent = await StandaloneLaunchControl.open('instance-1');

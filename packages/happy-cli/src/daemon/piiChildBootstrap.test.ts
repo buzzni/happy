@@ -1,6 +1,16 @@
 import { expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
-import { preparePiiChildBootstrap, PII_CHILD_FD } from './piiChildBootstrap';
+import { preparePiiChildBootstrap, consumePiiChildBootstrap, PII_CHILD_FD } from './piiChildBootstrap';
+
+it.each(['accepted', 'missing', 'marker', 'session'])('requires the reserved channel and actual child identity: %s', async variant => {
+    const value = { version: 1, mode: 'host-masking', sessionId: 's', projectId: 'project', providerId: 'p',
+        agent: 'codex', directory: process.cwd(), stateRoot: process.cwd(), state: 'create' };
+    const env: NodeJS.ProcessEnv = variant === 'marker' ? {} : { [PII_CHILD_FD]: 'control' };
+    const result = consumePiiChildBootstrap(env, { sessionId: variant === 'session' ? 'other' : 's', agent: 'codex', directory: process.cwd() }, variant === 'missing' ? undefined : value);
+    if (variant === 'accepted') expect(await result).toEqual(value);
+    else await expect(result).rejects.toThrow('pii-bootstrap-unavailable');
+    expect(env[PII_CHILD_FD]).toBeUndefined();
+});
 
 it.each(['accepted', 'oauth', 'session', 'directory', 'agent'])('binds the inherited descriptor to its actual child: %s', async variant => {
     const cwd = process.cwd();

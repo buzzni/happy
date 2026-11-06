@@ -278,8 +278,8 @@ export async function runCodex(opts: {
     const automationRunOnceRequested = consumeAutomationRunOnce(process.env);
     const reconnectSession = consumeReconnectSessionEnvironment(process.env);
     const reconnectSessionId = reconnectSession?.id;
-    const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'codex', directory: process.cwd() });
-    if (piiLaunch && (managedStartup || opts.startedBy !== 'daemon')) throw new Error('pii-execution-unavailable');
+    const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'codex', directory: process.cwd() }, launchControl?.takePiiLaunch?.());
+    if (piiLaunch && (managedStartup || scopeLaunch || opts.startedBy !== 'daemon')) throw new Error('pii-execution-unavailable');
     if (piiLaunch) {
         if (process.env.OPENAI_BASE_URL && process.env.OPENAI_BASE_URL !== 'https://api.openai.com/v1') throw new Error('pii-provider-route');
         const store = new PiiProtectionStore(join(piiLaunch.stateRoot, 'records'), new PiiKeyCustody(join(piiLaunch.stateRoot, 'keys')));

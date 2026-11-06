@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
+import { parsePiiChildLaunch } from './piiChildBootstrap';
 
 const id = z.string().min(1).max(128).regex(/^[a-zA-Z0-9._-]+$/);
 export const STANDALONE_LAUNCH_ENV = 'HAPPY_STANDALONE_LAUNCH_V1';
@@ -62,4 +63,12 @@ export function equalLaunchProof(actual: unknown, expected: string): boolean {
     && timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'));
 }
 export const launchAuthenticationSchema = z.object({ type: z.literal('authenticated'),
-  nonce: z.string().regex(/^[a-f0-9]{64}$/), proof: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+  nonce: z.string().regex(/^[a-f0-9]{64}$/), proof: z.string().regex(/^[a-f0-9]{64}$/),
+  piiLaunch: z.unknown().optional(), piiProof: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict().refine(value => (value.piiLaunch === undefined) === (value.piiProof === undefined));
+/** Separate domain binds private contents to this launch, server and client nonce. */
+export function launchPiiProof(config: StandaloneLaunchBootstrap, nonce: string, input: unknown): string {
+  const payload = parsePiiChildLaunch(input);
+  return createHmac('sha256', Buffer.from(config.secret, 'hex'))
+    .update(JSON.stringify(['saycode-pii-launch/v1', config.instanceId, config.launchId, config.port, nonce, payload])).digest('hex');
+}

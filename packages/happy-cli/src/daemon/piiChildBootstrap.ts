@@ -16,11 +16,20 @@ const schema = z.object({ version: z.literal(1), mode: z.literal('host-masking')
 export type PiiChildLaunch = z.infer<typeof schema>;
 const limit = 16384;
 
+/** Normalize before channel signing; reject oversized private payloads on both ends. */
+export function parsePiiChildLaunch(input: unknown): PiiChildLaunch {
+    try {
+        const value = schema.parse(input);
+        if (Buffer.byteLength(JSON.stringify(value)) > limit) throw new Error();
+        return value;
+    } catch { throw new Error('pii-bootstrap-unavailable'); }
+}
+
 /** The caller must obtain this descriptor from verified owned-spawn state, never RPC input.
  * Descriptor 4 is a one-use inherited pipe, not an environment-carried protection claim.
  */
 export function preparePiiChildBootstrap(input: PiiChildLaunch) {
-    const value = schema.parse(structuredClone(input));
+    const value = parsePiiChildLaunch(input);
     const bytes = Buffer.from(JSON.stringify(value));
     if (bytes.length > limit) throw new Error('pii-bootstrap-unavailable');
     let attached = false;
@@ -41,10 +50,20 @@ export function preparePiiChildBootstrap(input: PiiChildLaunch) {
 /** Read before provider startup, clear the environment marker and close the fd on every path. */
 export async function consumePiiChildBootstrap(env: NodeJS.ProcessEnv, expected: {
     sessionId?: string; agent: 'claude' | 'codex'; directory: string;
-}): Promise<PiiChildLaunch | undefined> {
+}, controlPayload?: unknown): Promise<PiiChildLaunch | undefined> {
     const fd = env[PII_CHILD_FD]; delete env[PII_CHILD_FD];
-    if (fd === undefined) return undefined;
+    if (fd === undefined && controlPayload === undefined) return undefined;
+    if (fd === 'control') {
+        try { return bind(parsePiiChildLaunch(controlPayload)); }
+        catch { throw new Error('pii-bootstrap-unavailable'); }
+    }
+    if (controlPayload !== undefined) throw new Error('pii-bootstrap-unavailable');
     if (fd !== '4') throw new Error('pii-bootstrap-unavailable');
+    function bind(value: PiiChildLaunch) {
+        if (value.sessionId !== expected.sessionId || value.agent !== expected.agent
+            || resolve(value.directory) !== resolve(expected.directory)) throw new Error('pii-bootstrap-unavailable');
+        return value;
+    }
     const chunks: Buffer[] = []; let size = 0;
     try {
         for (;;) {
@@ -56,10 +75,7 @@ export async function consumePiiChildBootstrap(env: NodeJS.ProcessEnv, expected:
             if (size > limit) throw new Error();
             chunks.push(buffer.subarray(0, count));
         }
-        const value = schema.parse(JSON.parse(Buffer.concat(chunks).toString()));
-        if (value.sessionId !== expected.sessionId || value.agent !== expected.agent
-            || resolve(value.directory) !== resolve(expected.directory)) throw new Error();
-        return value;
+        return bind(parsePiiChildLaunch(JSON.parse(Buffer.concat(chunks).toString())));
     } catch { throw new Error('pii-bootstrap-unavailable'); }
     finally {
         chunks.forEach(chunk => chunk.fill(0));

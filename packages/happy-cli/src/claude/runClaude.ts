@@ -375,9 +375,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // otherwise pass CAS while deleting the existing summary/title.
     const reconnectSession = consumeReconnectSessionEnvironment(process.env);
     const reconnectSessionId = reconnectSession?.id;
-    const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'claude', directory: workingDirectory });
+    const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'claude', directory: workingDirectory }, launchControl?.takePiiLaunch?.());
     if (piiLaunch) {
-        if (managedStartup || standaloneLaunch || options.startedBy !== 'daemon' || options.startingMode !== 'remote'
+        if (managedStartup || scopeLaunch || options.startedBy !== 'daemon' || options.startingMode !== 'remote'
             || options.claudeArgs?.length || options.claudeEnvVars && Object.keys(options.claudeEnvVars).length
             || sandboxPolicyMode === 'mandatory' || forkedFromSessionId || forkedFromMessageId) throw new Error('pii-execution-unavailable');
         if (process.env.ANTHROPIC_BASE_URL && process.env.ANTHROPIC_BASE_URL !== 'https://api.anthropic.com') throw new Error('pii-provider-route');

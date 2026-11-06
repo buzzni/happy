@@ -4,6 +4,17 @@ import { classifyNativeReceipt, StandaloneLaunchFailure, StandaloneSessionOwner,
 
 function deferred<T>() { let resolve!: (value: T) => void; let reject!: (error: unknown) => void; const promise = new Promise<T>((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; }
 afterEach(() => vi.useRealTimers());
+it('keeps the protected descriptor in the control reservation and out of native launch and journal', async () => {
+  const f = await fixture();
+  const piiLaunch = { version: 1 as const, mode: 'host-masking' as const, sessionId: 's', projectId: 'project', providerId: 'p',
+    agent: 'codex' as const, directory: process.cwd(), stateRoot: process.cwd(), state: 'create' as const };
+  const launch = await f.owner.prepare({ ...f.input, piiLaunch });
+  expect(f.control.reserve).toHaveBeenCalledWith(launch.launchId, piiLaunch);
+  expect(f.launch.mock.calls[0][0]).not.toHaveProperty('piiLaunch');
+  expect(f.launch.mock.calls[0][0].env.HAPPY_PII_CHILD_FD).toBe('control');
+  expect(f.journal.reserve).toHaveBeenCalledWith('instance', launch.launchId);
+  f.end(launch.launchId); await f.owner.close();
+});
 const budget = { remainingMs: () => 30000 };
 const signal = () => new AbortController().signal;
 async function fixture() {

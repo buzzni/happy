@@ -574,6 +574,7 @@ type MachineRpcHandlers = {
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     resumeSession?: (sessionId: string, options?: {
         piiProtection?: unknown;
+        piiResumeReceipt?: unknown;
         model?: string;
         permissionMode?: string;
         environmentVariables?: Record<string, string>;
@@ -882,6 +883,7 @@ export class ApiMachineClient {
     private browserCdpPipes = new Map<number, BrowserCdpPipe>();
     private resumeSessionHandler: ((sessionId: string, options?: {
         piiProtection?: unknown;
+        piiResumeReceipt?: unknown;
         model?: string;
         permissionMode?: string;
         environmentVariables?: Record<string, string>;
@@ -3428,6 +3430,7 @@ export class ApiMachineClient {
                     const {
                         sessionId,
                         piiProtection,
+                        piiResumeReceipt,
                         model,
                         permissionMode,
                         environmentVariables,
@@ -3472,6 +3475,7 @@ export class ApiMachineClient {
 
                     const result = await handler(sessionId, {
                         piiProtection,
+                        ...(piiResumeReceipt !== undefined ? { piiResumeReceipt } : {}),
                         model,
                         permissionMode,
                         environmentVariables,

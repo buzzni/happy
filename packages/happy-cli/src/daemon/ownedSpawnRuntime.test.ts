@@ -50,14 +50,59 @@ async function fixture(piiMode?: 'host-masking') {
             return { type: 'success', sessionId: 'session' };
         },
     });
-    return { spawn, intent, build, persist,
-        receipt: (p: {preparationId: string; sessionCreateBodyHash: string}) => signOwnership({ ...signed,
+    return { spawn, intent, build, persist, fetcher,
+        receipt: (p: {preparationId: string; sessionCreateBodyHash: string}, changes: Record<string, unknown> = {}) => signOwnership({ ...signed,
             type: 'saycode-session-ownership-receipt', requestId: 'creation', operationId: 'operation', creationRequestId: 'creation', ownershipPolicy: 'prefer-owned',
             preparationId: p.preparationId, sessionId: 'session', bindingId: 'binding', subject: scope.subject, createDigest: p.sessionCreateBodyHash,
-            parentHubSessionId: null, spawnDigest: scope.spawnDigest, state: 'confirmed' }, keys.secretKey), setMode: (mode:string) => { raw!.piiMode=mode;raw!.piiProtection=mode!=='none' }, journal: createOwnedSpawnJournal(home), clearAgentState: () => { raw!.agentState = null }, counts: () => ({ posts, starts }), lose: () => { lose = true }, logout: () => { current = false },
+            parentHubSessionId: null, spawnDigest: scope.spawnDigest, state: 'confirmed', ...changes }, keys.secretKey), setMode: (mode:string) => { raw!.piiMode=mode;raw!.piiProtection=mode!=='none' }, journal: createOwnedSpawnJournal(home), clearAgentState: () => { raw!.agentState = null }, counts: () => ({ posts, starts }), lose: () => { lose = true }, logout: () => { current = false },
         proof: (p: { sessionCreateBodyHash: string; sessionTagHash: string }) => signOwnership({ ...signed, ...scope, type: 'saycode-session-ownership',
             nonce: Buffer.alloc(32, 1).toString('base64url'), createBodyHash: p.sessionCreateBodyHash, tagHash: p.sessionTagHash }, keys.secretKey) };
 }
+it('derives resume state only from the confirmed journal and a fresh matching receipt after restart', async () => {
+    const f = await fixture('host-masking'), first = f.build();
+    const prepared = await first.prepare({ spawn: f.spawn, intent: f.intent });
+    await first.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
+    await first.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: f.receipt(prepared) });
+    const resumed = await f.build().preparePiiResume('session', f.receipt(prepared));
+    expect(resumed).toMatchObject({ personalSelected: false, launch: { state: 'resume', providerId: 'codex:session', sessionId: 'session', projectId: 'project', directory: '/project' } });
+    expect(JSON.stringify(resumed)).not.toContain('signature');
+    expect(f.counts()).toEqual({ posts: 1, starts: 1 });
+});
+it('rejects a receipt that expires while reading the current protected session', async () => {
+    const f = await fixture('host-masking'), runtime = f.build();
+    const prepared = await runtime.prepare({ spawn: f.spawn, intent: f.intent });
+    await runtime.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
+    const receipt = f.receipt(prepared);
+    await runtime.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: receipt });
+    const fetcher = vi.mocked(f.fetcher), implementation = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (...args) => {
+        const response = await implementation(...args);
+        if (String(args[0]).includes('/v2/sessions')) vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt);
+        return response;
+    });
+    await expect(f.build().preparePiiResume('session', receipt)).rejects.toThrow('pii-resume-unavailable');
+    expect(f.counts()).toEqual({ posts: 1, starts: 1 });
+});
+it.each(['missing', 'expired', 'binding', 'subject', 'mode', 'journal', 'identity'])('refuses protected resume %s without creating or starting a provider', async reason => {
+    const f = await fixture('host-masking'), runtime = f.build();
+    const prepared = await runtime.prepare({ spawn: f.spawn, intent: f.intent });
+    await runtime.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
+    await runtime.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: f.receipt(prepared) });
+    if (reason === 'mode') f.setMode('none');
+    if (reason === 'identity') f.logout();
+    if (reason === 'journal') { const record = (await f.journal.read('creation'))!; record.spawn.directory = '/another'; await f.journal.write(record); }
+    const changes = reason === 'expired' ? { issuedAt: Date.now() - 120000, expiresAt: Date.now() - 60000 }
+        : reason === 'binding' ? { bindingId: 'another-binding' } : reason === 'subject' ? { subject: { issuer: 'https://studio.test', userId: 'another' } } : {};
+    await expect(f.build().preparePiiResume('session', reason === 'missing' ? undefined : f.receipt(prepared, changes))).rejects.toThrow();
+    expect(f.counts()).toEqual({ posts: 1, starts: 1 });
+});
+it('does not turn a receipt for an unknown session into authority or advertise the private resolver', async () => {
+    const f = await fixture(), runtime = f.build(), methods: string[] = [];
+    expect(await runtime.preparePiiResume('unknown')).toBeUndefined();
+    await expect(runtime.preparePiiResume('unknown', {})).rejects.toThrow();
+    registerOwnedSpawnRpc(name => { methods.push(name); }, runtime);
+    expect(methods).not.toContain('preparePiiResume');
+});
 it('transports the signed snapshot through encrypted machine RPC and answers a mock main nonce verifier from live launch state', async () => {
     const f = await fixture(), runtime = f.build(), handlers = new Map<string, (raw: unknown) => Promise<any>>();
     registerOwnedSpawnRpc((name, handler) => handlers.set(name, handler), runtime);

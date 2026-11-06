@@ -3,10 +3,12 @@ import { WebSocket } from 'ws';
 import type { Socket } from 'node:net';
 import { SessionDrain, type DrainReceipt, type DrainProvider } from './sessionDrain';
 import type { RuntimeProducerGate } from './runtimeProducerGate';
-import { launchAuthProof, equalLaunchProof, launchAuthenticationSchema, launchBootstrapSchema, launchCommandSchema, type StandaloneLaunchBootstrap } from '../daemon/standaloneLaunchProtocol';
+import { launchAuthProof, launchPiiProof, equalLaunchProof, launchAuthenticationSchema, launchBootstrapSchema, launchCommandSchema, type StandaloneLaunchBootstrap } from '../daemon/standaloneLaunchProtocol';
+import { parsePiiChildLaunch, type PiiChildLaunch } from '../daemon/piiChildBootstrap';
 
 /** One child dials its reserving daemon. This channel never supplies OS/Job evidence. */
 export class SessionLaunchControl {
+  private piiLaunch?: PiiChildLaunch;
   private readonly socket: WebSocket;
   private drain: SessionDrain | undefined;
   private runtime: RuntimeProducerGate | undefined;
@@ -33,7 +35,7 @@ export class SessionLaunchControl {
     let authenticated = false;
     let readyResolve!: () => void;
     let readyReject!: (error: Error) => void;
-    this.socket = new WebSocket(`ws://127.0.0.1:${config.port}/launch-control/v1`, { maxPayload: 4096,
+    this.socket = new WebSocket(`ws://127.0.0.1:${config.port}/launch-control/v1`, { maxPayload: 20 * 1024,
       handshakeTimeout: 5000, followRedirects: false, headers: { 'x-launch-proof': launchAuthProof(config, 'client', clientNonce), 'x-launch-nonce': clientNonce,
         'x-launch-id': config.launchId, 'x-instance-id': config.instanceId } });
     // Keep authentication/binding alive; otherwise a new parent can exit before readiness.
@@ -59,6 +61,11 @@ export class SessionLaunchControl {
         if (!authenticated) {
           const answer = launchAuthenticationSchema.parse(JSON.parse(raw.toString()));
           if (answer.nonce !== clientNonce || !equalLaunchProof(answer.proof, launchAuthProof(config, 'server', clientNonce))) throw new Error();
+          if (answer.piiLaunch !== undefined) {
+            const payload = parsePiiChildLaunch(answer.piiLaunch);
+            if (!equalLaunchProof(answer.piiProof, launchPiiProof(config, clientNonce, payload))) throw new Error();
+            this.piiLaunch = payload;
+          }
           authenticated = true; clearTimeout(authenticationTimer);
           this.socket.send(JSON.stringify({ type: 'ready', instanceId: config.instanceId, launchId: config.launchId }), error => {
             if (error) readyReject(new Error('Standalone launch control unavailable')); else readyResolve();
@@ -107,6 +114,10 @@ export class SessionLaunchControl {
         this.transport?.unref();
   }
   ready(): Promise<void> { return this.connected; }
+  /** Runner consumes once, before any provider startup. Never expose through RPC. */
+  takePiiLaunch(): PiiChildLaunch | undefined {
+    const payload = this.piiLaunch; this.piiLaunch = undefined; return payload;
+  }
   private async begin(current: NonNullable<SessionLaunchControl['current']>, budgetMs: number, releaseBudgetMs: number) {
     const drain = this.drain!;
     try {
@@ -135,6 +146,7 @@ export class SessionLaunchControl {
     }
   }
   close(): void {
+    this.piiLaunch = undefined;
     if (this.closed) return;
     this.closed = true;
     this.lost();

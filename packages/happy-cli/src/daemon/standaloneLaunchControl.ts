@@ -1,12 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
-import { launchAuthProof, equalLaunchProof, launchBootstrapSchema, launchReplySchema, type StandaloneLaunchBootstrap } from './standaloneLaunchProtocol';
+import { launchAuthProof, launchPiiProof, equalLaunchProof, launchBootstrapSchema, launchReplySchema, type StandaloneLaunchBootstrap } from './standaloneLaunchProtocol';
+import { parsePiiChildLaunch, type PiiChildLaunch } from './piiChildBootstrap';
 
 type Proof = { stored: boolean; releaseAcknowledged: boolean };
 const nativeExitAndJournalReserveMs = 5500;
 const blocked: Proof = { stored: false, releaseAcknowledged: false };
 type Entry = { bootstrap: StandaloneLaunchBootstrap; claimed: boolean; socket?: WebSocket;
+  piiLaunch?: PiiChildLaunch;
   retryable?: boolean; retiredNonce?: string; retiredFailed?: boolean; operationNonce?: string; ready: Promise<boolean>; markReady: (value: boolean) => void; operation?: Promise<Proof> };
 
 /** Per-launch transport only. Journal reservation, runtime exit and Job accounting belong to the launch owner. */
@@ -36,8 +38,11 @@ export class StandaloneLaunchControl {
     control.server.on('connection', (socket, request) => {
       const entry = control.entries.get(request.headers['x-launch-id'] as string)!;
       entry.socket = socket;
-      socket.send(JSON.stringify({ type: 'authenticated', nonce: request.headers['x-launch-nonce'],
-        proof: launchAuthProof(entry.bootstrap, 'server', request.headers['x-launch-nonce'] as string) }), () => {});
+      const nonce = request.headers['x-launch-nonce'] as string;
+      const privatePayload = entry.piiLaunch ? { piiLaunch: entry.piiLaunch, piiProof: launchPiiProof(entry.bootstrap, nonce, entry.piiLaunch) } : {};
+      entry.piiLaunch = undefined;
+      socket.send(JSON.stringify({ type: 'authenticated', nonce,
+        proof: launchAuthProof(entry.bootstrap, 'server', nonce), ...privatePayload }), () => {});
       const timer = setTimeout(() => socket.terminate(), 5000); timer.unref?.();
       socket.on('error', () => {});
       socket.once('close', () => { clearTimeout(timer); entry.markReady(false); });
@@ -63,13 +68,14 @@ export class StandaloneLaunchControl {
     return control;
   }
   /** Caller must durably reserve the same ID before spawning with this bootstrap. */
-  reserve(launchId: string): StandaloneLaunchBootstrap {
+  reserve(launchId: string, input?: PiiChildLaunch): StandaloneLaunchBootstrap {
     if (this.closing || this.entries.has(launchId) || this.entries.size >= 256) throw new Error('Launch reservation unavailable');
+    const piiLaunch = input === undefined ? undefined : parsePiiChildLaunch(input);
     const bootstrap = launchBootstrapSchema.parse({ version: 1, instanceId: this.instanceId, launchId, port: this.port,
       secret: randomBytes(32).toString('hex') });
     let markReady!: (value: boolean) => void;
     const ready = new Promise<boolean>(resolve => { markReady = resolve; });
-    this.entries.set(launchId, { bootstrap, claimed: false, ready, markReady });
+    this.entries.set(launchId, { bootstrap, claimed: false, ready, markReady, piiLaunch });
     return { ...bootstrap };
   }
   drain(launchId: string, signal: AbortSignal, budget: { remainingMs(): number }): Promise<Proof> {
