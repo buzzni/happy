@@ -235,7 +235,12 @@ export class PiiLaunchFence {
     run<T>(input: Launch, launch: () => Promise<T>): Promise<T> {
         return this.synchronize ? this.synchronize().then(() => this.admit(input, launch)) : this.admit(input, launch);
     }
-    private admit<T>(input: Launch, launch: () => Promise<T>): Promise<T> {
+    /** Only the daemon's private verified-owned-spawn dispatch may call this entry. */
+    runOwnedHost<T>(binding: { projectId: string; sessionId: string; directory: string; mode: 'host-masking' }, launch: () => Promise<T>): Promise<T> {
+        const input = { ...binding };
+        return this.synchronize ? this.synchronize().then(() => this.admit(input, launch, true)) : this.admit(input, launch, true);
+    }
+    private admit<T>(input: Launch, launch: () => Promise<T>, ownedHost = false): Promise<T> {
         const priorWrites = this.tail;
         let release!: () => void;
         const admission = new Promise<void>(resolve => { release = resolve; });
@@ -244,6 +249,13 @@ export class PiiLaunchFence {
             // Malformed/false claims cannot become an ordinary launch through coercion or schema stripping.
             if (input.piiProtection !== undefined) throw new Error('pii-protection-not-ready');
             const state = await this.read();
+            if (ownedHost) {
+                if (!state || !input.directory || !input.projectId || !input.sessionId) throw new Error('pii-protection-unavailable');
+                const directory = await canonical(input.directory);
+                if (!state.records.some(record => record.projectId === input.projectId && record.piiMode === 'host-masking' && record.directory === directory)
+                    || state.records.some(record => record.projectId !== input.projectId && overlaps(record.directory, directory))) throw new Error('pii-protection-unavailable');
+                return launch();
+            }
             if (!state) return launch(); // Rollout is closed and this daemon has never recorded protection.
             if (state.records.some(record => record.projectId === input.projectId || record.sessionIds.includes(input.sessionId ?? '') || record.sessionIds.includes(input.parentSessionId ?? ''))) throw new Error('pii-protection-not-ready');
             if (input.directory === undefined) throw new Error('pii-protection-sync-required');

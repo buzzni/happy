@@ -185,3 +185,15 @@ it('rechecks a previously missing suffix when it appears as a regular file', asy
     await writeFile(missing, 'synthetic');
     await expect(fence.record({ projectId: 'p', changeId: '1', directory: missing, sessionIds: [] })).rejects.toThrow('pii-protection-unavailable');
 });
+
+it('admits verified host launches only against the exact synchronized host-mode project path', async () => {
+    const { fence, directory } = await setup(), start = vi.fn(async () => 'started');
+    const binding = { projectId: 'p', sessionId: 's', directory, mode: 'host-masking' as const };
+    await expect(fence.runOwnedHost(binding, start)).rejects.toThrow('pii-protection-unavailable');
+    await fence.record({ projectId: 'p', piiMode: 'host-masking', changeId: '1', directory, sessionIds: [] });
+    expect(await fence.runOwnedHost(binding, start)).toBe('started');
+    await expect(fence.runOwnedHost({ ...binding, projectId: 'other' }, start)).rejects.toThrow();
+    await expect(fence.runOwnedHost({ ...binding, directory: join(directory, 'child') }, start)).rejects.toThrow();
+    await expect(fence.run({ projectId: 'p', directory }, start)).rejects.toThrow();
+    expect(start).toHaveBeenCalledOnce();
+});

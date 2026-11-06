@@ -60,6 +60,7 @@ export const NON_INHERITABLE_ENV: readonly NonInheritableEnvEntry[] = [
     // Run-once, resume prompt, browser continuation: read by the runner before agent code runs (lessonSessionHost).
     { prefix: 'HAPPY_AUTOMATION_', kind: 'spawn-seed' },
     { prefix: 'HAPPY_SCOPE_REPORT_', kind: 'session-scope' },
+    { prefix: 'HAPPY_PII_CHILD_', kind: 'session-scope' },
     { prefix: 'HAPPY_WRITE_SCOPE_', kind: 'session-scope' },
     { prefix: 'HAPPY_ADDITIONAL_DIRECTORIES', kind: 'session-scope' },
     { prefix: 'HAPPY_INPUT_EVIDENCE', kind: 'session-scope' },

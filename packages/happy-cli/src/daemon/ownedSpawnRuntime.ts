@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+import type { PiiChildLaunch } from './piiChildBootstrap';
 /** Production T4rt adapter. Credentials stay in daemon custody; only creation POST carries proofs. */
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
@@ -33,7 +35,7 @@ export interface OwnedSpawnRuntimeDependencies {
     registration(): Promise<{ machineId: string; credentials: Credentials; epoch: string }>;
     metadata(options: SpawnSessionOptions): Metadata;
     rotation(options: SpawnSessionOptions, companyId?: string): Promise<MachineSetupTokenRuntime | null>;
-    start(options: SpawnSessionOptions, launch?: PreparedLaunch): Promise<SpawnSessionResult>;
+    start(options: SpawnSessionOptions, launch?: PreparedLaunch, pii?: PiiChildLaunch): Promise<SpawnSessionResult>;
     tracked(sessionId: string): TrackedSession | undefined;
     live(session: TrackedSession): boolean;
     persist(session: Session): Promise<SessionPersistenceResult>;
@@ -62,7 +64,7 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
     const journal = createOwnedSpawnJournal(deps.home), fetcher = deps.fetch ?? fetch;
     let local: { machineId: string; happyAccountId: string; epoch: string } | null = null;
     const running = new Map<string, { stamp: string; binding: z.infer<typeof OwnershipCallerBindingSchema> }>();
-    const startPrepared = new Map<string, { options: SpawnSessionOptions; launch?: PreparedLaunch }>();
+    const startPrepared = new Map<string, { options: SpawnSessionOptions; launch?: PreparedLaunch; pii?: PiiChildLaunch }>();
     const launchFlights = new Map<string, { reject(error: Error): void; runtime: MachineSetupTokenRuntime; resolve(session: Session): void; complete: Promise<PreparedLaunch> }>();
     const stamps = new WeakMap<TrackedSession, string>();
     const stamp = (s: TrackedSession) => { let value = stamps.get(s); if (!value) { value = randomUUID(); stamps.set(s, value); } return `${s.pid}:${value}`; };
@@ -248,12 +250,17 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             const launch = await recoverLaunch(record, created);
             if ((await deps.persist(created)).status !== 'committed') throw new Error('session-persistence-failed');
             const reconnectEnvironment = { ...buildReconnectSessionEnvironment({ sessionId: created.id, encryption: created, serverSnapshot: created, baselineSeq: 0 }), [RECONNECT_FRESH_LAUNCH_ENV]: '1' };
-            startPrepared.set(record.preparationId, { options: { ...opts, reconnectEnvironment }, launch });
+            const pii: PiiChildLaunch | undefined = record.intent.piiMode === 'host-masking' ? {
+                version: 1, mode: 'host-masking', projectId: record.intent.projectId!, sessionId: created.id, providerId: `${opts.agent}:${created.id}`,
+                agent: opts.agent as 'claude' | 'codex', directory: opts.directory,
+                stateRoot: join(deps.home, 'pii-protection'), state: 'create',
+            } : undefined;
+            startPrepared.set(record.preparationId, { options: { ...opts, reconnectEnvironment }, launch, pii });
         },
         async start(record) {
             const prepared = startPrepared.get(record.preparationId); if (!prepared) throw new Error('start-not-prepared');
             startPrepared.delete(record.preparationId);
-            const result = await deps.start(prepared.options, prepared.launch);
+            const result = await deps.start(prepared.options, prepared.launch, prepared.pii);
             launchFlights.delete(record.preparationId);
             const created = { id: record.created!.sessionId };
             if (result.type !== 'success' || result.sessionId !== created.id) throw new Error('provider-start-unknown');

@@ -1,3 +1,7 @@
+import { consumePiiChildBootstrap } from '@/daemon/piiChildBootstrap';
+import { startCodexHostExecution, type CodexHostExecution } from '@/piiGateway/codexHostExecution';
+import { PiiProtectionStore } from '@/pii/protectionStore';
+import { PiiKeyCustody } from '@/pii/keyCustody';
 import { installCodexUserInputBoundary } from './utils/codexUserInput';
 /** Orchestrates Codex sessions, initial prompts, MCP tools and session lifecycle. */
 import type { CodexBackgroundTask } from './codexBackgroundTasks';
@@ -239,6 +243,7 @@ export async function runCodex(opts: {
         sessionKind: LessonTurnKind;
     };
 }): Promise<void> {
+    let piiExecution: CodexHostExecution | undefined;
     const inputEvidenceOption = consumeInputEvidenceOption(process.env);
     await initializeScopeReportSigner();
     const scopeLaunch = takeScopeLaunchBootstrap();
@@ -273,6 +278,15 @@ export async function runCodex(opts: {
     const automationRunOnceRequested = consumeAutomationRunOnce(process.env);
     const reconnectSession = consumeReconnectSessionEnvironment(process.env);
     const reconnectSessionId = reconnectSession?.id;
+    const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'codex', directory: process.cwd() });
+    if (piiLaunch && (managedStartup || opts.startedBy !== 'daemon')) throw new Error('pii-execution-unavailable');
+    if (piiLaunch) {
+        if (process.env.OPENAI_BASE_URL && process.env.OPENAI_BASE_URL !== 'https://api.openai.com/v1') throw new Error('pii-provider-route');
+        const store = new PiiProtectionStore(join(piiLaunch.stateRoot, 'records'), new PiiKeyCustody(join(piiLaunch.stateRoot, 'keys')));
+        piiExecution = await startCodexHostExecution({ store, sessionId: piiLaunch.sessionId, providerId: piiLaunch.providerId,
+            state: { kind: piiLaunch.state }, environment: { ...process.env },
+            gateway: { upstream: 'https://api.openai.com/v1' } });
+    }
     const allowAutomationReconnectPrompt = process.env.HAPPY_AUTOMATION_RESUME_PROMPT === '1';
     delete process.env.HAPPY_AUTOMATION_RESUME_PROMPT;
     const preparedInitialPrompt = prepareCodexInitialPrompt({
@@ -295,6 +309,7 @@ export async function runCodex(opts: {
         console.error('  \x1b[36mbrew install --cask codex\x1b[0m\n');
         console.error('Alternatively, use Claude Code:');
         console.error('  \x1b[36mhappy claude\x1b[0m\n');
+        await piiExecution?.close();
         process.exit(1);
     }
 
@@ -336,6 +351,7 @@ export async function runCodex(opts: {
     // See runClaude: a managed child has no account home and no machine id.
     if (!machineId && !managedStartup) {
         console.error(`[START] No machine ID found in settings, which is unexpected since authAndSetupMachineIfNeeded should have created it. Please report this issue on https://github.com/slopus/happy-cli/issues`);
+        await piiExecution?.close();
         process.exit(1);
     }
     logger.debug(`Using machineId: ${machineId}`);
@@ -1046,7 +1062,7 @@ export async function runCodex(opts: {
      * Every failure resolves to null and the turn loop then behaves exactly as
      * it did before lessons existed.
      */
-    const lessonSession = opts.lessons
+    const lessonSession = piiLaunch || opts.lessons
         ? null
         : createLazyLessonSessionHost({
             accountToken,
@@ -1055,8 +1071,8 @@ export async function runCodex(opts: {
             happyHomeDir: configuration.happyHomeDir,
             announceCandidate: (envelope) => session.sendSessionProtocolMessage(envelope),
         });
-    const lessonTurn = opts.lessons?.turn ?? lessonSession?.turn ?? null;
-    const lessonReview = opts.lessons?.review ?? lessonSession?.review ?? null;
+    const lessonTurn = piiLaunch ? null : opts.lessons?.turn ?? lessonSession?.turn ?? null;
+    const lessonReview = piiLaunch ? null : opts.lessons?.review ?? lessonSession?.review ?? null;
     // Unknown means automation: a session this host cannot classify must not
     // be allowed to teach the project.
     const lessonSessionKind = opts.lessons?.sessionKind ?? lessonSession?.sessionKind ?? 'automation';
@@ -1221,9 +1237,11 @@ export async function runCodex(opts: {
             }
 
             logger.debug('[Codex] Session termination complete, exiting');
+            if (piiExecution && !await piiExecution.close()) throw new Error("pii-execution-close-unproven");
             process.exit(0);
         } catch (error) {
             logger.debug('[Codex] Error during session termination:', error);
+            await piiExecution?.close();
             process.exit(1);
         }
     };
@@ -1254,11 +1272,12 @@ export async function runCodex(opts: {
     // the Codex runner never grew them.
     const handleTerminationSignal = createTerminationSignalHandler({
         terminate: handleKillSession,
-        forceExit: (code) => {
+        forceExit: async (code) => {
             if (runtimeGate?.isFrozen()) {
                 logger.warn('[Codex] Signal timeout cannot force-exit a frozen runtime with live ownership');
                 return;
             }
+            if (piiExecution && !await piiExecution.close()) code = 1;
             process.exit(code);
         },
     });
@@ -1321,7 +1340,7 @@ export async function runCodex(opts: {
         sessionId: session.sessionId,
     });
     const projectMemoryPath = memoryScope.kind === 'project' ? memoryScope.projectPath : null;
-    const recallHost = await prepareCodexRecallHost({
+    const recallHost = piiLaunch ? null : await prepareCodexRecallHost({
         accountOwned: opts.principal.kind === 'account',
         sandboxEnabled: checkpointComposition.sandboxConfig?.enabled === true,
         sandboxPolicyMode,
@@ -1330,7 +1349,7 @@ export async function runCodex(opts: {
         report: ({ event, reason, contextChars }) => logger.debug('[CodexMemoryHost]', { event, reason, contextChars }),
     });
     logger.debug('[CodexMemoryHost]', { status: recallHost ? 'prepared' : sandboxPolicyMode === 'mandatory' ? 'policy_requires_binding' : 'unsupported' });
-    memoryIngestHost = await prepareCodexIngestHost({
+    memoryIngestHost = piiLaunch ? null : await prepareCodexIngestHost({
         accountOwned: opts.principal.kind === 'account',
         sandboxEnabled: checkpointComposition.sandboxConfig?.enabled === true,
         sandboxPolicyMode,
@@ -1368,6 +1387,8 @@ export async function runCodex(opts: {
         }),
         checkpointComposition.markTurnDispatched,
         recallHost !== null,
+        undefined,
+        piiExecution,
     );
 
     let ingestThreadMetadata: { threadId: string; path: Promise<string | null> } | null = null;
@@ -2988,6 +3009,7 @@ export async function runCodex(opts: {
         }
     }
     } finally {
+        if (piiExecution && !await piiExecution.close()) process.exitCode = 1;
         launchControl?.close();
     }
 }

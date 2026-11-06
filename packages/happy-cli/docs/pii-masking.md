@@ -490,3 +490,9 @@ The opt-in `HAPPY_PII_CODEX_BINARY` Responses test has separate `host-read` and 
 The host execution factory accepts a runner-selected access token, account ID and expiry. The gateway snapshots this identity, overrides inbound authorization/account headers and refuses requests at expiry. The child receives a random local API key; the selected OAuth token is not placed in its argv or environment, and inherited CODEX_ACCESS_TOKEN is cleared. Automatic token refresh or account switching is not enabled.
 
 The official Linux 0.166.0 app-server passed the host-oauth native-file fixture against a synthetic local provider, including masking and durable mapping restoration. This proves the HTTP adapter, not live subscription authentication or daemon credential selection. Windows SSH timed out before authentication and no ADB device was connected during this run. Production admission remains closed.
+
+### Owned Codex child handoff (2026-11-06)
+
+Owned-spawn derives the initial host-mode descriptor from the confirmed creation record and passes it through a daemon-private WeakMap into an inherited fd 4 pipe. The child consumes and closes the bounded pipe before provider startup, checks session/agent/cwd and creates the persistent host execution before publishing its session startup. RPC environment cannot inject this descriptor; ordinary launches remain fenced. The Codex runner passes the object to its app-server client and closes it on exit, while separate lesson/memory model paths remain disabled.
+
+This internal path currently covers initial API-key Codex execution only, with the official API upstream pinned. Public creation capability remains closed. Resumption/fork recovery, selected OAuth custody/refresh, Claude and standalone Windows handoff still need implementation and full daemon/provider acceptance. Do not infer those from pipe or app-server unit tests.

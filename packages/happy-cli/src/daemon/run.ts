@@ -1,3 +1,4 @@
+import { preparePiiChildBootstrap, type PiiChildLaunch } from './piiChildBootstrap';
 import { signPiiReceipt, type PiiReceiptSigner } from './piiReceiptProof';
 import { synchronizePiiProtection, recordAndAcknowledgePiiAdoptions, refreshPiiProject } from './piiProtectionSync';
 import { PiiLaunchFence } from './piiLaunchFence';
@@ -1854,6 +1855,7 @@ export async function startDaemon(): Promise<void> {
     let sharedMachineScope = async (): Promise<string | null> => null;
     const pendingMachineStarts = new Set<string>();
     const ownedStartGuard = createOwnedStartGuard();
+    const ownedPiiLaunches = new WeakMap<SpawnSessionOptions, PiiChildLaunch>();
     const ownedMachineLaunches = new WeakMap<SpawnSessionOptions, Awaited<ReturnType<MachineSetupTokenRuntime['prepareLaunch']>>>();
     const channelSessionKeys = new WeakMap<SpawnSessionOptions, { key: Uint8Array; wrapped: Uint8Array }>();
     /** The runtime of an existing machine-rotation launch; recovery never depends on new issuance being accepted. */
@@ -2359,7 +2361,7 @@ export async function startDaemon(): Promise<void> {
         });
 
         // Check if tmux is available and should be used
-        const tmuxAvailable = !standaloneWindows && await isTmuxAvailable();
+        const tmuxAvailable = !standaloneWindows && !ownedPiiLaunches.has(options) && await isTmuxAvailable();
         let useTmux = tmuxAvailable;
 
         // Get tmux session name from environment variables (now set by profile system)
@@ -2546,6 +2548,7 @@ export async function startDaemon(): Promise<void> {
           }
           return finishSpawn(spawnTrackedHappyProcess({
             onProcessSubmission: () => ownedStartGuard.submitted(options),
+            piiLaunch: ownedPiiLaunches.get(options),
             args,
             cwd: directory,
             env: spawnEnvironment,
@@ -2584,9 +2587,11 @@ export async function startDaemon(): Promise<void> {
       userHomeDir,
       resumeTargetSessionId,
       managedAiCredentialEnvironment = {},
+      piiLaunch,
     }: {
       /** Internal dispatch evidence; never transported in provider env or RPC options. */
       onProcessSubmission?: () => void;
+      piiLaunch?: PiiChildLaunch;
       args: string[];
       cwd: string;
       env: NodeJS.ProcessEnv;
@@ -2604,6 +2609,8 @@ export async function startDaemon(): Promise<void> {
       if (standaloneWindows && (!standaloneWindows.owner.acceptingLaunches || !acceptsStandaloneWindowsLaunch(args))) {
         return { type: 'error', errorMessage: 'Windows trial launch is closed or this provider is unsupported' };
       }
+      if (piiLaunch && (standaloneWindows || args[0] !== 'codex')) return { type: 'error', errorMessage: 'pii-execution-unavailable' };
+      const piiBootstrap = piiLaunch ? preparePiiChildBootstrap(piiLaunch) : undefined;
       // Native preparation creates a suspended root; authorize execution at resume below.
       const prepareStartedAt = Date.now();
       if (standaloneWindows) onProcessSubmission?.();
@@ -2613,12 +2620,13 @@ export async function startDaemon(): Promise<void> {
       const startupLogFileName = 'daemon-session-startup.log';
       const happyProcess = prepared?.childProcess ?? await launchManagedAiCredentialSession(managedAiCredentialEnvironment,
         () => {
-          const stdio: import('child_process').SpawnOptions['stdio'] = scopeReports ? ['ignore', 'ignore', 'ignore', 'pipe']
+          const stdio: import('child_process').SpawnOptions['stdio'] = piiBootstrap ? ['ignore', 'ignore', 'ignore', scopeReports ? 'pipe' : 'ignore', 'pipe'] : scopeReports ? ['ignore', 'ignore', 'ignore', 'pipe']
             : captureSpawnOutputStdio(startupLogFileName, `session ${resumeTargetSessionId ?? 'new'} from ${cwd}`);
-          try { onProcessSubmission?.(); return spawnHappyCLI(args, { cwd, detached: true, stdio, env: { ...env, ...scopeReports?.environment } }); }
+          try { onProcessSubmission?.(); return spawnHappyCLI(args, { cwd, detached: true, stdio, env: { ...env, ...scopeReports?.environment, ...piiBootstrap?.environment } }); }
           finally { closeCapturedSpawnOutputStdio(stdio); }
         });
       scopeReports?.attach(happyProcess);
+      piiBootstrap?.attach(happyProcess);
       const rootPid = prepared?.pid ?? happyProcess.pid;
       if (!rootPid) return { type: 'error', errorMessage: 'Failed to spawn Happy process - no PID returned' };
       logger.debug(`[DAEMON RUN] Spawned session root PID ${rootPid}`);
@@ -3273,6 +3281,11 @@ export async function startDaemon(): Promise<void> {
         const removalRefusal = await spawnRefusalForRemoval(options.directory);
         if (removalRefusal) return { type: 'error', errorMessage: removalRefusal };
         try {
+          const ownedPii = ownedPiiLaunches.get(options);
+          if (ownedPii) {
+            if (ownedPii.agent !== 'codex' || standaloneWindows) throw new Error('pii-protection-unavailable');
+            return await piiLaunchFence.runOwnedHost(ownedPii, () => spawnSessionUnchecked(options, trustedMcpContext));
+          }
           return await piiLaunchFence.run(options, () => spawnSessionUnchecked(options, trustedMcpContext));
         } catch (error) {
           if (error instanceof Error && ['pii-protection-not-ready', 'pii-protection-sync-required', 'pii-protection-unavailable'].includes(error.message)) {
@@ -5347,7 +5360,7 @@ export async function startDaemon(): Promise<void> {
         homeDir: os.homedir(), happyHomeDir: configuration.happyHomeDir, happyLibDir: projectPath(), happyToolsDir: join(projectPath(), 'tools', 'unpacked'),
         flavor: options.agent ?? 'claude', startedFromDaemon: true, startedBy: 'daemon', lifecycleState: 'running', lifecycleStateSince: Date.now() }),
       rotation: (options, companyId) => companyId ? machineRuntimeFor(companyId) : machineRotationFor(options),
-      start: (options, launch) => { if (launch) ownedMachineLaunches.set(options, launch); return ownedStartGuard.start(options, () => spawnSessionAdmitted(options)); },
+      start: (options, launch, pii) => { if (pii) ownedPiiLaunches.set(options, pii); if (launch) ownedMachineLaunches.set(options, launch); return ownedStartGuard.start(options, () => spawnSessionAdmitted(options)); },
       tracked: sessionId => findTrackedSessionById(sessionId) ?? sessionIdToFinishedSession.get(sessionId), live: tracked => tracked.pid > 0 && isPidAlive(tracked.pid),
       persist: async session => {
         // Rotation has already persisted its execution binding; retain that trusted resume state.

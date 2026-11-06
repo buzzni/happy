@@ -41,14 +41,20 @@ async function fixture(piiMode?: 'host-masking') {
         metadata: () => ({ path: '/project', host: 'box', machineId: 'machine', flavor: 'codex' }) as Metadata,
         rotation: async () => null, fetch: fetcher, persist,
         tracked: () => tracked, live: s => s.pid > 0,
-        start: async options => {
+        start: async (options, _launch, pii) => {
+            if (piiMode) expect(pii).toEqual({ version: 1, mode: 'host-masking', projectId: 'project', sessionId: 'session', providerId: 'codex:session', agent: 'codex', directory: '/project', stateRoot: join(home, 'pii-protection'), state: 'create' });
+            else expect(pii).toBeUndefined();
             starts++; expect(options.reconnectEnvironment?.HAPPY_RECONNECT_SESSION_ID).toBe('session');
             expect(JSON.stringify(options)).not.toContain('signature'); expect(JSON.stringify(options)).not.toContain('synthetic-machine-bearer');
             tracked = { pid: 123, happySessionId: 'session', startedBy: 'daemon', directory: '/project' };
             return { type: 'success', sessionId: 'session' };
         },
     });
-    return { spawn, intent, build, persist, setMode: (mode:string) => { raw!.piiMode=mode;raw!.piiProtection=mode!=='none' }, journal: createOwnedSpawnJournal(home), clearAgentState: () => { raw!.agentState = null }, counts: () => ({ posts, starts }), lose: () => { lose = true }, logout: () => { current = false },
+    return { spawn, intent, build, persist,
+        receipt: (p: {preparationId: string; sessionCreateBodyHash: string}) => signOwnership({ ...signed,
+            type: 'saycode-session-ownership-receipt', requestId: 'creation', operationId: 'operation', creationRequestId: 'creation', ownershipPolicy: 'prefer-owned',
+            preparationId: p.preparationId, sessionId: 'session', bindingId: 'binding', subject: scope.subject, createDigest: p.sessionCreateBodyHash,
+            parentHubSessionId: null, spawnDigest: scope.spawnDigest, state: 'confirmed' }, keys.secretKey), setMode: (mode:string) => { raw!.piiMode=mode;raw!.piiProtection=mode!=='none' }, journal: createOwnedSpawnJournal(home), clearAgentState: () => { raw!.agentState = null }, counts: () => ({ posts, starts }), lose: () => { lose = true }, logout: () => { current = false },
         proof: (p: { sessionCreateBodyHash: string; sessionTagHash: string }) => signOwnership({ ...signed, ...scope, type: 'saycode-session-ownership',
             nonce: Buffer.alloc(32, 1).toString('base64url'), createBodyHash: p.sessionCreateBodyHash, tagHash: p.sessionTagHash }, keys.secretKey) };
 }
@@ -160,4 +166,12 @@ it('recovers the signed host-masking mode with protected visibility and waits fo
  expect(await next.status({creationRequestId:'creation'})).toMatchObject({state:'created',sessionId:'session'});
  await expect(next.start({creationRequestId:'creation',preparationId:p.preparationId,sessionId:'session'})).rejects.toThrow('ownership-required');
  expect(f.counts()).toEqual({posts:1,starts:0});
+});
+
+it('hands a protected descriptor only to the confirmed authoritative start callback', async () => {
+    const f = await fixture('host-masking'), runtime = f.build();
+    const prepared = await runtime.prepare({ intent: f.intent, spawn: f.spawn });
+    await runtime.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
+    await runtime.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: f.receipt(prepared) });
+    expect(f.counts()).toEqual({ posts: 1, starts: 1 });
 });
