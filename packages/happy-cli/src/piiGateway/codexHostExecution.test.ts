@@ -44,3 +44,16 @@ it('waits for child exit before releasing the route and refuses work while closi
     expect(await closing).toBe(true);
     expect(gateway.close).toHaveBeenCalledOnce();
 });
+
+it('keeps selected OAuth credentials out of child arguments and environment', async () => {
+    const oauth = { accessToken: 'synthetic-oauth-secret', accountId: 'selected-account', expiresAt: Date.now() + 60000 };
+    const { startPiiSession } = await import('./session');
+    const execution = await startCodexHostExecution({ ...options(), environment: { CODEX_ACCESS_TOKEN: 'old' }, oauth });
+    expect(startPiiSession).toHaveBeenLastCalledWith(expect.objectContaining({ gateway: expect.objectContaining({ responsesAuth: oauth }) }));
+    expect(JSON.stringify(execution.environment)).not.toContain(oauth.accessToken);
+    expect(execution.environment.CODEX_ACCESS_TOKEN).toBe('');
+    expect(execution.environment.OPENAI_API_KEY).toMatch(/^[a-f0-9]{64}$/);
+    expect(execution.args.join(' ')).not.toContain(oauth.accessToken);
+    await execution.close();
+    await expect(startCodexHostExecution({ ...options(), oauth: { ...oauth, expiresAt: Date.now() - 1 } })).rejects.toThrow('pii-provider-auth');
+});

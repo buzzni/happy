@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { PiiRequestMasker } from '../pii/request';
 import { maskResponsesRequest, ResponsesSseTransformer } from './responses';
 
@@ -71,7 +71,7 @@ it('routes Responses through durable masking and never forwards after storage fa
     }
 });
 
-it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-read', 'host-app-server'])('accepts official Codex %s content through the gateway', async mode => {
+it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-read', 'host-app-server', 'host-oauth'])('accepts official Codex %s content through the gateway', async mode => {
     const { createServer } = await import('node:http');
     const { startPiiGateway } = await import('./gateway');
     const { spawn } = await import('node:child_process');
@@ -86,6 +86,10 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
     const server = createServer(async (request, response) => {
         let raw = ''; for await (const chunk of request) raw += chunk;
         try {
+            if (mode === 'host-oauth') {
+                expect(request.headers.authorization).toBe('Bearer synthetic-oauth-token');
+                expect(request.headers['chatgpt-account-id']).toBe('synthetic-account');
+            }
             const original = JSON.parse(raw);
             const masked = { body: original }; seen.push(JSON.stringify(masked.body));
             const alias = JSON.stringify(masked.body).match(/⟦EMAIL_\d+⟧/)?.[0];
@@ -117,7 +121,7 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
     const { PiiProtectionStore } = await import('../pii/protectionStore');
     const { PiiKeyCustody } = await import('../pii/keyCustody');
     const store = new PiiProtectionStore(join(root, 'records'), new PiiKeyCustody(join(root, 'keys'), { platform: 'linux', headlessServiceAbsent: () => true }));
-    const execution = mode.startsWith('host-') ? await startCodexHostExecution({ store, sessionId: 's', providerId: 'p', state: { kind: 'create' }, environment, gateway: { upstream } }) : null;
+    const execution = mode.startsWith('host-') ? await startCodexHostExecution({ store, sessionId: 's', providerId: 'p', state: { kind: 'create' }, environment, ...(mode === 'host-oauth' ? { oauth: { accessToken: 'synthetic-oauth-token', accountId: 'synthetic-account', expiresAt: Date.now() + 60000 } } : {}), gateway: { upstream } }) : null;
     const gateway = execution ? null : await startPiiGateway({ protocol: 'responses', masker, upstream, persistBeforeForward: async () => { saves++; } });
     const provider = 'model_providers.pii_fixture';
     const routing = execution ? [...execution.args, '--sandbox', 'danger-full-access'] : [
@@ -130,7 +134,7 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
     let client: import('../codex/codexAppServerClient').CodexAppServerClient | undefined;
     try {
         let output = '', code: number | null = 0;
-        if (mode === 'host-app-server') {
+        if (mode === 'host-app-server' || mode === 'host-oauth') {
             const { CodexAppServerClient } = await import('../codex/codexAppServerClient');
             client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, execution!);
             client.setEventHandler(event => { output += JSON.stringify(event); });
@@ -161,4 +165,34 @@ it('masks plaintext reasoning summaries while preserving encrypted reasoning and
     expect(JSON.stringify(result.body)).not.toContain('alice@example.com');
     expect(result.body.input[0].encrypted_content).toBe('signed');
     expect(result.body.text.format.name).toBe('answer');
+});
+
+it('pins OAuth identity in the gateway instead of trusting provider headers', async () => {
+    const { createServer } = await import('node:http');
+    const { startPiiGateway } = await import('./gateway');
+    const seen: Array<{ authorization?: string; account?: string | string[]; body: string }> = [];
+    const server = createServer(async (req, res) => {
+        let body = ''; for await (const chunk of req) body += chunk;
+        seen.push({ authorization: req.headers.authorization, account: req.headers['chatgpt-account-id'], body });
+        res.setHeader('content-type', 'application/json'); res.end('{"output":[]}');
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const auth = { accessToken: 'synthetic-selected-token', accountId: 'synthetic-selected-account', expiresAt: Date.now() + 60000 };
+    const gateway = await startPiiGateway({ upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}`, protocol: 'responses', responsesAuth: auth });
+    const expiresAt = auth.expiresAt;
+    auth.accessToken = 'mutated'; auth.accountId = 'mutated';
+    try {
+        const response = await fetch(gateway.baseUrl + '/responses', { method: 'POST', headers: { Authorization: 'Bearer attacker', 'ChatGPT-Account-Id': 'attacker' }, body: JSON.stringify({ model: 'test', input: 'alice@example.com' }) });
+        expect(response.status).toBe(200);
+        expect(seen).toHaveLength(1);
+        expect(seen[0].authorization).toBe('Bearer synthetic-selected-token');
+        expect(seen[0].account).toBe('synthetic-selected-account');
+        expect(seen[0].body).not.toContain('alice@example.com');
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(expiresAt);
+        try {
+            const expired = await fetch(gateway.baseUrl + '/responses', { method: 'POST', body: JSON.stringify({ model: 'test', input: 'alice@example.com' }) });
+            expect(expired.status).toBeGreaterThanOrEqual(400);
+            expect(seen).toHaveLength(1);
+        } finally { clock.mockRestore(); }
+    } finally { await gateway.close(); await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); }
 });

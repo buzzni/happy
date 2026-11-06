@@ -99,6 +99,8 @@ async function readBody(request: IncomingMessage, limit: number): Promise<unknow
 export interface PiiGatewayOptions {
     upstream: string;
     protocol?: 'messages' | 'responses';
+    /** Selected runner identity; never populated from incoming HTTP headers. */
+    responsesAuth?: { accessToken: string; accountId: string; expiresAt: number };
     /** Capture the host route before provider-only proxy overrides. Never mutate process.env. */
     transportEnvironment?: NodeJS.ProcessEnv;
     masker?: PiiRequestMasker;
@@ -112,6 +114,10 @@ export interface PiiGatewayOptions {
 export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ baseUrl: string; close: () => Promise<void> }> {
     const upstream = new URL(options.upstream);
     const responses = options.protocol === 'responses';
+    const responsesAuth = options.responsesAuth ? { ...options.responsesAuth } : undefined;
+    if (responsesAuth && (!responses || !/^[\x21-\x7e]{1,16384}$/.test(responsesAuth.accessToken)
+        || !/^[\x21-\x7e]{1,256}$/.test(responsesAuth.accountId) || !Number.isFinite(responsesAuth.expiresAt)
+        || responsesAuth.expiresAt <= Date.now())) throw new Error('pii-provider-auth');
     const endpoint = responses ? '/responses' : '/v1/messages';
     const transportEnvironment = { ...(options.transportEnvironment ?? process.env) };
     requireValue(['http:', 'https:'].includes(upstream.protocol) && !upstream.username && !upstream.password && !upstream.search && !upstream.hash);
@@ -164,6 +170,12 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
             const headers = new Headers({ 'content-type': 'application/json', 'accept-encoding': 'identity' });
             for (const [key, value] of Object.entries(request.headers)) {
                 if (typeof value === 'string' && (/^(?:authorization|x-api-key|anthropic-version|anthropic-beta|user-agent|accept)$/.test(key) || key.startsWith('x-stainless-'))) headers.set(key, value);
+            }
+            if (responsesAuth) {
+                requireValue(responsesAuth.expiresAt > Date.now());
+                headers.set('authorization', `Bearer ${responsesAuth.accessToken}`);
+                headers.set('chatgpt-account-id', responsesAuth.accountId);
+                headers.delete('x-api-key');
             }
             const target = new URL(upstream.toString());
             target.pathname = target.pathname.replace(/\/$/, '') + endpoint;

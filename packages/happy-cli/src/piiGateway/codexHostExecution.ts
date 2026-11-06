@@ -2,24 +2,30 @@ import { randomBytes } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { startPiiSession } from './session';
 
-type Options = Parameters<typeof startPiiSession>[0] & { environment: NodeJS.ProcessEnv };
+type Options = Parameters<typeof startPiiSession>[0] & { environment: NodeJS.ProcessEnv;
+    oauth?: { accessToken: string; accountId: string; expiresAt: number } };
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
 /** Explicit host masking, not OS isolation. The runner owns this object's lifetime.
- * API-key Responses only: unsupported OAuth/WebSocket transports must not fall back.
+ * Selected API-key or OAuth Responses; unsupported WebSocket transport never falls back.
  */
 export async function startCodexHostExecution(options: Options) {
     // A new name avoids deep-merging headers/auth from a pre-existing provider table.
     const provider = `saycode_pii_${randomBytes(16).toString('hex')}`;
     const original = { ...options.environment };
-    if (!original.OPENAI_API_KEY?.trim()) throw new Error('pii-provider-auth');
+    if (options.oauth) {
+        if (!/^[\x21-\x7e]{1,16384}$/.test(options.oauth.accessToken) || !/^[\x21-\x7e]{1,256}$/.test(options.oauth.accountId)
+            || !Number.isFinite(options.oauth.expiresAt) || options.oauth.expiresAt <= Date.now()) throw new Error('pii-provider-auth');
+        original.OPENAI_API_KEY = randomBytes(32).toString('hex');
+        original.CODEX_ACCESS_TOKEN = '';
+    } else if (!original.OPENAI_API_KEY?.trim()) throw new Error('pii-provider-auth');
     for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
         const entries = Object.entries(original).filter(([key, value]) => key.toUpperCase() === name && value !== undefined);
         if (new Set(entries.map(([, value]) => value)).size > 1) throw new Error('pii-provider-environment');
         for (const [key] of entries) delete original[key];
         if (entries.length) original[name] = original[name.toLowerCase()] = entries[0][1];
     }
-    const gateway = await startPiiSession({ ...options, gateway: { ...options.gateway, protocol: 'responses', transportEnvironment: original } });
+    const gateway = await startPiiSession({ ...options, gateway: { ...options.gateway, protocol: 'responses', responsesAuth: options.oauth, transportEnvironment: original } });
     const config: Readonly<Record<string, string | boolean | number>> = Object.freeze({
         model_provider: provider,
         [`model_providers.${provider}.name`]: 'Saycode host masking',
