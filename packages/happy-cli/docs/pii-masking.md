@@ -551,3 +551,17 @@ explicit authorization after the earlier API-v1 request. No native live call was
 while adding this handoff. This is not full daemon OAuth renewal, trusted-journal
 resume/fork recovery, org-bundle, Windows or public capability acceptance. OS custody
 still fails closed in an agent environment that forbids Unix sockets.
+
+## Windows official host probe (2026-11-07)
+
+`scripts/probe-pii-codex-host.ts` runs the selected official binary against a loopback-only
+synthetic Responses server in a disposable workspace. It supplies no real account, reads
+a synthetic email via the native host shell, requires two masked upstream requests and a
+restored completed answer, then independently reloads the encrypted mapping with real
+OS custody. It reports only aggregate fields and removes its mapping and custody key.
+
+Windows x64 Node 22.23.1 and official Codex 0.163.0 passed: upstreamRequests=2,
+originalForwarded=false, restored/completed/storeReloaded=true, custodyBackend=dpapi,
+originalAtRest=false, childExit=0, cleanup=true. Existing user auth/config was not used.
+This accepts host masking and DPAPI on that PC; it does not accept AppContainer isolation,
+standalone daemon private-pipe/Job integration, real OAuth or complete app navigation.
