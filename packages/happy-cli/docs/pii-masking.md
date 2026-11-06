@@ -504,3 +504,26 @@ A real official-binary resume test exposed two defects hidden by first-turn test
 Empty output-text annotations are accepted and the text is masked again; nonempty/unhandled citation payloads still fail closed. The official app-server test closes the first process and gateway, reloads the same durable mapping, replaces a synthetic OAuth token for the same account, resumes the saved thread and requires both completed turn statuses and a third masked upstream request. This is a synthetic replacement-token test, not a real refresh-server flow or daemon resume acceptance.
 
 Current checks: 45 related cases passed after using the required official Claude 2.1.308 fixture, plus four official Codex host cases (file read, app-server, selected synthetic OAuth, process restart/resume). CLI typecheck passed. Default PATH Claude 2.1.299 was correctly refused by settings verification. A separate Codex sandboxed-read case failed because bwrap could not configure loopback (`Operation not permitted`); host masking success does not establish isolation support. Real account selection/refresh, daemon resume/Claude binding and Windows/native mobile/full web acceptance remain open.
+
+## Official Codex OAuth live probe
+
+`scripts/probe-pii-codex-oauth.ts --run-live` is an explicitly authorized, single-request
+acceptance probe for the selected file-backed ChatGPT account and configured model.
+It runs the installed official binary from `HAPPY_PII_CODEX_BINARY` with a clean temporary
+HOME, pins the existing masking execution, rejects a second storage/send barrier, and
+prints only aggregate evidence and request field names. Credentials and raw child output
+are never printed. `--transport-only` explicitly substitutes an ephemeral memory key
+fixture; it does not change production custody and cannot accept OS key storage.
+
+On 2026-11-06 the current Linux environment denied Unix sockets, so Secret Service
+custody failed before forwarding. A separate transport-only run sent one masked request
+to `https://api.openai.com/v1` and received HTTP 401 with the selected existing CLI token.
+This is not successful OAuth inference or daemon acceptance. No automatic request to
+another endpoint or account follows that failure. Revisit token provenance and the
+provider-native authentication route before another authorized live probe.
+
+The probe also found official Codex `additional_tools` developer input items. Their
+ordered function/custom/namespace definitions now pass through the same tool masking
+and strict validation as request-level tools. Unknown tool kinds, extra fields and
+non-developer additional-tools roles remain refused. The official contract is described
+in [tool search](https://developers.openai.com/api/docs/guides/tools-tool-search).

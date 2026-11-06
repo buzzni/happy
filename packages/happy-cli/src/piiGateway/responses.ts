@@ -48,6 +48,21 @@ export function maskResponsesRequest(input: unknown, masker: PiiRequestMasker) {
             text(block, 'text');
         }
     };
+    function tools(items: unknown, depth = 0): void {
+        if (!Array.isArray(items) || depth > 16) throw new Error('pii-responses-invalid');
+        for (const tool of items) {
+            object(tool);
+            if (tool.type === 'function') keys(tool, ['type', 'name', 'description', 'parameters', 'strict']);
+            else if (tool.type === 'custom') keys(tool, ['type', 'name', 'description', 'format']);
+            else if (tool.type === 'namespace') { keys(tool, ['type', 'name', 'description', 'tools']); tools(tool.tools, depth + 1); }
+            else if (tool.type === 'web_search') {
+                keys(tool, ['type', 'external_web_access']);
+                if (tool.external_web_access !== undefined && typeof tool.external_web_access !== 'boolean') throw new Error('pii-responses-invalid');
+            } else throw new Error('pii-responses-unsupported');
+            if (tool.description !== undefined) text(tool, 'description');
+            prose(tool.parameters);
+        }
+    }
     if (body.client_metadata !== undefined) {
         object(body.client_metadata);
         for (const key of Object.keys(body.client_metadata)) text(body.client_metadata, key);
@@ -62,6 +77,11 @@ export function maskResponsesRequest(input: unknown, masker: PiiRequestMasker) {
                 keys(item, ['type', 'id', 'role', 'content', 'status', 'phase']);
                 if (!['system', 'developer', 'user', 'assistant'].includes(item.role)) throw new Error('pii-responses-invalid');
                 if (typeof item.content === 'string') text(item, 'content'); else content(item.content);
+            } else if (item.type === 'additional_tools') {
+                keys(item, ['type', 'id', 'role', 'tools']);
+                if (item.role !== 'developer' || (item.id !== undefined && typeof item.id !== 'string')) throw new Error('pii-responses-invalid');
+                // Keep insertion order; definitions become available at this exact history position.
+                tools(item.tools);
             } else if (item.type === 'function_call') {
                 keys(item, ['type', 'id', 'name', 'namespace', 'call_id', 'arguments', 'status']); json(item, 'arguments');
             } else if (item.type === 'custom_tool_call') {
@@ -85,21 +105,6 @@ export function maskResponsesRequest(input: unknown, masker: PiiRequestMasker) {
             } else throw new Error('pii-responses-unsupported');
         }
     }
-    const tools = (items: unknown, depth = 0): void => {
-        if (!Array.isArray(items) || depth > 16) throw new Error('pii-responses-invalid');
-        for (const tool of items) {
-            object(tool);
-            if (tool.type === 'function') keys(tool, ['type', 'name', 'description', 'parameters', 'strict']);
-            else if (tool.type === 'custom') keys(tool, ['type', 'name', 'description', 'format']);
-            else if (tool.type === 'namespace') { keys(tool, ['type', 'name', 'description', 'tools']); tools(tool.tools, depth + 1); }
-            else if (tool.type === 'web_search') {
-                keys(tool, ['type', 'external_web_access']);
-                if (tool.external_web_access !== undefined && typeof tool.external_web_access !== 'boolean') throw new Error('pii-responses-invalid');
-            } else throw new Error('pii-responses-unsupported');
-            if (tool.description !== undefined) text(tool, 'description');
-            prose(tool.parameters);
-        }
-    };
     if (body.tools !== undefined) tools(body.tools);
     if (body.text !== undefined) prose(body.text);
     const masked = masker.mask({ messages: [{ role: 'user', content: blocks }] });

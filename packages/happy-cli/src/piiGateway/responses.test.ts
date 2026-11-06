@@ -227,3 +227,27 @@ it('masks resumed assistant output with empty annotations but rejects unhandled 
     request.input[0].content[0].annotations.push({ type: 'url_citation', url: 'https://example.test/alice@example.com' });
     expect(() => maskResponsesRequest(request, new PiiRequestMasker())).toThrow('pii-responses-unsupported');
 });
+
+it('masks ordered developer additional_tools definitions emitted by official Codex', () => {
+    const body = { model: 'test', input: [
+        { type: 'additional_tools', id: 'tools-1', role: 'developer', tools: [{ type: 'namespace', name: 'local',
+            description: 'Contact alice@example.com', tools: [{ type: 'function', name: 'read',
+                description: 'Read for alice@example.com', parameters: { type: 'object', properties: {
+                    path: { type: 'string', description: 'Contact alice@example.com' },
+                } } }] }] },
+        { type: 'message', role: 'user', content: 'alice@example.com' },
+    ] };
+    const masked = maskResponsesRequest(body, new PiiRequestMasker()).body;
+    expect(JSON.stringify(masked)).not.toContain('alice@example.com');
+    expect(JSON.stringify(masked)).toContain('⟦EMAIL_1⟧');
+    expect(masked.input[0]).toMatchObject({ type: 'additional_tools', id: 'tools-1', role: 'developer' });
+    expect(masked.input[1].type).toBe('message');
+    expect(body.input[1].content).toBe('alice@example.com');
+});
+it.each([
+    { type: 'additional_tools', role: 'user', tools: [] },
+    { type: 'additional_tools', role: 'developer', tools: [{ type: 'unsupported', text: 'alice@example.com' }] },
+    { type: 'additional_tools', role: 'developer', tools: [], unknown: 'alice@example.com' },
+])('refuses unsupported additional_tools data without forwarding', item => {
+    expect(() => maskResponsesRequest({ model: 'test', input: [item] }, new PiiRequestMasker())).toThrow();
+});
