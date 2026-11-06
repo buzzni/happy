@@ -28,7 +28,8 @@ async function main() {
     const transportOnly = process.argv.includes('--transport-only');
     const result = { requestShape: null as unknown, productionCustodyVerified: false, custody: transportOnly ? 'memory-fixture' : 'os-service', model, upstream: nativeChatgpt ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1', storageBarriers: 0, masked: 0, blocked: 0,
         originalInMaskedContent: false, aliasInMaskedContent: false, childExit: null as number | null,
-        responseCompleted: false, failureStatus: null as number | null, restoredSyntheticEmail: false, childError: false, cleanup: false };
+        responseCompleted: false, failureStatus: null as number | null, restoredSyntheticEmail: false,
+        agentMessages: 0, agentTextCharacters: 0, aliasInAgentOutput: false, childError: false, cleanup: false };
     const ephemeralKeys = new Map<string, Uint8Array>();
     try {
         await mkdir(join(root, 'home')); await mkdir(join(root, 'codex'));
@@ -100,7 +101,13 @@ async function main() {
         for (const line of output.split('\n')) {
             try { const event = JSON.parse(line); if (event.type === 'turn.completed') result.responseCompleted = true;
                 if (event.type === 'error' || event.type === 'turn.failed') { result.childError = true; const match = JSON.stringify(event).match(/(?:status|HTTP|returned)\s*(?:code)?[:= ]*([45]\d\d)/i); if (match) result.failureStatus = Number(match[1]); }
-                if (event.type === 'item.completed' && event.item?.type === 'agent_message') result.restoredSyntheticEmail ||= event.item.text?.includes('pii-live-001@example.com') === true;
+                if (event.type === 'item.completed' && event.item?.type === 'agent_message') {
+                    result.agentMessages++;
+                    const text = typeof event.item.text === 'string' ? event.item.text : '';
+                    result.agentTextCharacters += text.length;
+                    result.aliasInAgentOutput ||= /⟦EMAIL_\d+(?:_\d+)?⟧/.test(text);
+                    result.restoredSyntheticEmail ||= text.includes('pii-live-001@example.com');
+                }
             } catch { /* Raw output is deliberately withheld. */ }
         }
         output = ''; stderr = '';
