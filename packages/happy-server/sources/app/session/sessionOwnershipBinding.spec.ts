@@ -159,6 +159,21 @@ describe('T4o creation ownership at the HTTP and SQL boundary', () => {
     await expect(createOwnershipBoundSession('personal-account', body, await proof(body, { piiMode: 'host-masking', projectId: null }))).rejects.toThrow();
   });
 
+  it('refuses protection downgrades and scope changes when inheriting a confirmed parent', async () => {
+    const parentBody={...createBody,tag:'protected-parent',piiMode:'host-masking' as const};
+    const parent=await createOwnershipBoundSession('personal-account',parentBody,await proof(parentBody,{piiMode:'host-masking'}));
+    await confirm(parent.session.id,parent.ownership.ownershipBindingId,parent.ownership.createDigest);
+    const childBody={...createBody,tag:'fork-child',piiMode:'none' as const};
+    const changes={parentHubSessionId:parent.session.id,intentId:'child-intent',operationId:'child-op',nonce:rotationBase64url(new Uint8Array(32).fill(9))};
+    expect((await create(await proof(childBody,changes),childBody)).statusCode).toBe(403);
+    const protectedChild={...childBody,piiMode:'host-masking' as const};
+    await expect(createOwnershipBoundSession('personal-account',protectedChild,await proof(protectedChild,{...changes,piiMode:'host-masking',machineId:'machine-2'}))).rejects.toMatchObject({statusCode:403});
+    await expect(createOwnershipBoundSession('personal-account',protectedChild,await proof(protectedChild,{...changes,piiMode:'host-masking',projectId:'other'}))).rejects.toMatchObject({statusCode:403});
+    const child=await createOwnershipBoundSession('personal-account',protectedChild,await proof(protectedChild,{...changes,piiMode:'host-masking'}));
+    expect(child.session.piiMode).toBe('host-masking');
+    expect((await lookup(parent.session.id)).json().sessions[0].protection).toEqual({projectId:'project',machineId:'machine-1',machineAccountId:'company-account',companyId:'company-1',piiMode:'host-masking'});
+  });
+
   it('requires project ownership alongside the device execution proof for masking', async () => {
     const body = { ...fixture.createBody, piiMode: 'host-masking' as const };
     const execution = await signed(body);
@@ -368,5 +383,16 @@ it.skipIf(!process.env.OWNERSHIP_ISSUER_SOURCE)('round trips Studio issuance, Ha
         expect(await issuer.lookup('alice', { sessionIds: [created.session.id] })).toMatchObject({ ownership: [{ state: 'confirmed', bindingId: input.bindingId }] });
         expect((await issuer.confirm('alice', created.session.id, input)).receipt).toMatchObject({ sessionId: created.session.id, createDigest: input.createDigest });
         expect(await client.sessionOwnershipBinding.count()).toBe(1);
+        const forkIntent=await issuer.intent('alice',{operationId:'op-fork',creationRequestId:'create-fork',ownershipPolicy:'require-owned',projectId:'project',machineId:'machine-1',parentHubSessionId:created.session.id,normalizedSpawnDigest:'b'.repeat(64)});
+        const forkBody={...body,tag:'owned-fork'};
+        const forkPrepared={preparationId:'fork-prepared',operationId:forkIntent.operationId,intentDigest:await ownershipDigest(forkIntent),sessionCreateBodyHash:await sessionCreateBodyHash(forkBody),sessionTagHash:await sessionTagHash(forkBody.tag)};
+        const forkProof=await issuer.seal('alice',forkIntent.intentId,forkPrepared);
+        const fork=await createOwnershipBoundSession('personal-account',forkBody,forkProof);
+        const forkInput={requestId:forkIntent.creationRequestId,intentId:forkIntent.intentId,bindingId:fork.ownership.ownershipBindingId,createDigest:fork.ownership.createDigest};
+        expect((await issuer.confirm('alice',fork.session.id,forkInput)).receipt.parentHubSessionId).toBe(created.session.id);
+        expect(fork.session.piiMode).toBe('host-masking');
+        await client.session.delete({where:{id:created.session.id}});
+        expect((await issuer.confirm('alice',fork.session.id,forkInput)).state).toBe('confirmed');
+        expect(await client.sessionOwnershipBinding.count()).toBe(2);
     } finally { await issuerDb.close(); }
 });

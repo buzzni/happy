@@ -47,7 +47,13 @@ async function bind(tx: Prisma.TransactionClient, sessionId: string, created: bo
     if (proof.parentHubSessionId) {
         const parent = await tx.sessionOwnershipBinding.findUnique({ where: { sessionId: proof.parentHubSessionId } });
         if (!parent?.confirmedAt || !parent.sessionRowId || parent.subjectIssuer !== proof.subject.issuer ||
-            parent.ownerUserId !== proof.subject.userId || parent.sessionAccountId !== proof.sessionAccountId) refuse();
+            parent.ownerUserId !== proof.subject.userId || parent.sessionAccountId !== proof.sessionAccountId
+            || parent.originProjectId !== proof.projectId || parent.machineId !== proof.machineId
+            || parent.machineAccountId !== proof.machineAccountId || parent.companyId !== proof.companyId) return refuse();
+        const parentSession = await tx.session.findUnique({ where: { id: parent.sessionRowId } });
+        if (!parentSession || parentSession.accountId !== proof.sessionAccountId
+            || parentSession.piiMode !== (proof.piiMode ?? 'none')
+            || parentSession.piiProtection !== ((proof.piiMode ?? 'none') !== 'none')) refuse();
     }
     const existing = await tx.sessionOwnershipBinding.findFirst({ where: { OR: [
         { subjectIssuer: proof.issuer, intentId: proof.intentId },
@@ -158,7 +164,12 @@ export async function lookupOwnership(raw: unknown) {
             const machine = row ? await tx.machine.findUnique({ where: { id: row.machineId } }) : null;
             const available = accessible && (!row || (!!row.sessionRowId && machine?.accountId === row.machineAccountId));
             result.push({ ownership: ownershipView(target.sessionId, row, available),
-                binding: available ? row : null, accountId: accessible ? session.accountId : null });
+                binding: available ? row : null, accountId: accessible ? session.accountId : null,
+                protection: available && row?.confirmedAt && session
+                    && row.ownerUserId === assertion.subject.userId && row.subjectIssuer === assertion.subject.issuer
+                    && session.piiProtection === (session.piiMode !== 'none')
+                    ? { projectId: row.originProjectId, machineId: row.machineId, machineAccountId: row.machineAccountId,
+                        companyId: row.companyId, piiMode: session.piiMode } : null });
         }
         if (!ownershipFresh(assertion)) refuse();
         return result;
