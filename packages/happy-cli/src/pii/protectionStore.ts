@@ -5,7 +5,7 @@ import { PiiKeyCustody, type PiiKeyBackend } from './keyCustody';
 import { PiiRequestMasker } from './request';
 import type { ReadProofResolver } from './readContext';
 
-interface State { version: 1; generation: number; refs: string[]; snapshot: ReturnType<PiiRequestMasker['snapshot']> }
+interface State { version: 1; generation: number; refs: string[]; forkSource?: string; snapshot: ReturnType<PiiRequestMasker['snapshot']> }
 interface Envelope { version: 1; backend: PiiKeyBackend; iv: string; tag: string; data: string }
 const unavailable = () => new Error('pii-protection-unavailable');
 const validId = (value: string) => typeof value === 'string' && value.length > 0 && value.length <= 4096;
@@ -39,6 +39,7 @@ export class PiiProtectionStore {
             const decipher = createDecipheriv('aes-256-gcm', key, iv); decipher.setAAD(this.aad(id, envelope.backend)); decipher.setAuthTag(tag);
             const state: State = JSON.parse(Buffer.concat([decipher.update(Buffer.from(envelope.data, 'base64')), decipher.final()]).toString());
             if (state.version !== 1 || !Number.isSafeInteger(state.generation) || state.generation < 0 || !Array.isArray(state.refs)
+                || state.forkSource !== undefined && !validId(state.forkSource)
                 || state.refs.length > 100_000 || !state.refs.every(validId) || new Set(state.refs).size !== state.refs.length) throw unavailable();
             PiiRequestMasker.restore(state.snapshot);
             return { state, backend: envelope.backend, key };
@@ -52,12 +53,12 @@ export class PiiProtectionStore {
         const envelope: Envelope = { version: 1, backend, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
         await this.files.write(this.recordKey(id) + '.json', Buffer.from(JSON.stringify(envelope)));
     }
-    private async createLocked(id: string, session: string, masker: PiiRequestMasker): Promise<void> {
+    private async createLocked(id: string, session: string, masker: PiiRequestMasker, forkSource?: string): Promise<void> {
         if (!validId(session)) throw unavailable();
         // Marker precedes key creation: an interrupted create must never become an unprotected resume.
         await this.files.write(this.recordKey(id) + '.protected', Buffer.from('pii-v1'), true);
         const { key, backend } = await this.custody.create(this.keyId(id));
-        try { await this.write(id, { version: 1, generation: 0, refs: [session], snapshot: masker.snapshot() }, backend, key); }
+        try { await this.write(id, { version: 1, generation: 0, refs: [session], ...(forkSource === undefined ? {} : { forkSource }), snapshot: masker.snapshot() }, backend, key); }
         finally { key.fill(0); }
         this.loaded.set(masker, { id, generation: 0 });
     }
@@ -114,8 +115,18 @@ export class PiiProtectionStore {
     }
     async fork(source: string, target: string, session: string): Promise<void> {
         return this.locked(async () => {
+            if (!validId(source) || !validId(target) || !validId(session) || source === target) throw unavailable();
+            let existing = false;
+            try { await this.files.read(this.recordKey(target) + '.protected', 32); existing = true; }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw unavailable(); }
+            if (existing) {
+                const { state, key } = await this.read(target); key.fill(0);
+                if (state.forkSource !== source || !state.refs.includes(session)) throw unavailable();
+                // A repeated handoff resumes the independent child, even after source deletion.
+                return;
+            }
             const { state, key } = await this.read(source); key.fill(0); if (!state.refs.length) throw unavailable();
-            await this.createLocked(target, session, PiiRequestMasker.restore(state.snapshot, this.readProof));
+            await this.createLocked(target, session, PiiRequestMasker.restore(state.snapshot, this.readProof), source);
         });
     }
 }
