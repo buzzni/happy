@@ -3307,7 +3307,6 @@ export async function startDaemon(): Promise<void> {
         try {
           const ownedPii = ownedPiiLaunches.get(options);
           if (ownedPii) {
-            if (ownedPii.agent !== 'codex' || standaloneWindows) throw new Error('pii-protection-unavailable');
             return await piiLaunchFence.runOwnedHost(ownedPii, () => spawnSessionUnchecked(options, trustedMcpContext));
           }
           return await piiLaunchFence.run(options, () => spawnSessionUnchecked(options, trustedMcpContext));

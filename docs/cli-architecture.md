@@ -1,5 +1,7 @@
 # CLI Architecture
 
+The standalone Windows native owner admits the existing signed ownership coordinator and protection synchronization RPCs. It still refuses direct native fork RPCs and host command helpers. A trusted private host-masking launch for Claude or Codex goes through the same fresh canonical folder fence on Windows and POSIX; Windows forwards the descriptor through its authenticated suspended-child control channel. Missing signatures, trust configuration or folder acknowledgement cannot fall back to an ordinary launch. Public protected creation remains closed. Revisit when the standalone provider or RPC surface changes.
+
 ## Protected host forks
 
 The owned-spawn journal validates a confirmed parent's signed scope and receipt before

@@ -1082,7 +1082,9 @@ export class ApiMachineClient {
         const allowed = new Set(['spawn-happy-session', 'resume-happy-session', 'recover-happy-session',
             'stop-session', 'daemon-session-state', 'readFile', 'readFileChunk', 'writeFile', 'listDirectory',
             'renameFile', 'deleteFile', 'copyFile', 'ensureDirectory', 'getDirectoryTree', 'writeWorkspaceFile',
-            'allocate-port', 'get-port', 'release-port']);
+            'allocate-port', 'get-port', 'release-port', 'owned-spawn-capabilities', 'prepare-owned-spawn',
+            'commit-owned-spawn', 'start-created-session', 'start-owned-spawn', 'create-session-status',
+            'owned-spawn-status', 'agent-caller-binding', 'pii:refresh-project', 'pii:record-adoptions']);
         this.rpcHandlerManager.setMethodPolicy(method => allowed.has(method) ? null : {
             error: 'Method unavailable in the standalone Windows Codex trial', code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED',
         });
@@ -1128,9 +1130,9 @@ export class ApiMachineClient {
         channelHostCall,
         ownedSpawn,
     }: MachineRpcHandlers) {
-        if (!this.windowsStandaloneTrial) registerOwnedSpawnRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), ownedSpawn);
-        if (refreshPiiProject && !this.windowsStandaloneTrial && !this.managedHandlers) this.rpcHandlerManager.registerHandler('pii:refresh-project', refreshPiiProject);
-        if (recordPiiAdoptions && !this.windowsStandaloneTrial && !this.managedHandlers) {
+        registerOwnedSpawnRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), ownedSpawn);
+        if (refreshPiiProject && !this.managedHandlers) this.rpcHandlerManager.registerHandler('pii:refresh-project', refreshPiiProject);
+        if (recordPiiAdoptions && !this.managedHandlers) {
             this.rpcHandlerManager.registerHandler('pii:record-adoptions', recordPiiAdoptions);
         }
         this.daemonSessionStateRpcAvailable = !!daemonSessionState;

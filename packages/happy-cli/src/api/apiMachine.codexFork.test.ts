@@ -211,3 +211,22 @@ describe('standalone Windows machine admission', () => {
         expect(spawnSession).toHaveBeenCalledOnce();
     });
 });
+
+it('connects ownership RPC and protection synchronization on the native-owned Windows runtime', async () => {
+    const { ApiMachineClient } = await import('./apiMachine');
+    const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
+    const machine = machineClient(), client = new ApiMachineClient('token', machine);
+    const owned = { capabilities: vi.fn(async () => ({ ownedSpawnPrepareV1: false })),
+        prepare: vi.fn(async () => ({ preparationId: 'signed-only' })), commit: vi.fn(), start: vi.fn(), status: vi.fn(), callerBinding: vi.fn() };
+    const refresh = vi.fn(async () => ({ synced: true }));
+    client.setWindowsStandaloneTrial();
+    client.setRPCHandlers(rpcHandlers({ ownedSpawn: owned, refreshPiiProject: refresh }));
+    const call = async (method: string) => decrypt(machine.encryptionKey, 'legacy', decodeBase64(await (client as any).rpcHandlerManager.handleRequest({
+        method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', {})),
+    })));
+    expect(await call('owned-spawn-capabilities')).toEqual({ ownedSpawnPrepareV1: false });
+    expect(await call('prepare-owned-spawn')).toEqual({ preparationId: 'signed-only' });
+    expect(await call('pii:refresh-project')).toEqual({ synced: true });
+    expect(owned.prepare).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
+});
