@@ -62,7 +62,7 @@ function isUserPrompt(parsed: any): boolean {
  * level (single copyFile call), so concurrent writes by Claude to the
  * source do not corrupt the destination.
  */
-export async function forkSession(projectDir: string, sourceClaudeSessionId: string): Promise<string> {
+export async function forkSession(projectDir: string, sourceClaudeSessionId: string, options?: { validate: boolean }): Promise<string> {
     const newId = randomUUID();
     const src = jsonlPath(projectDir, sourceClaudeSessionId);
     const dst = jsonlPath(projectDir, newId);
@@ -76,6 +76,16 @@ export async function forkSession(projectDir: string, sourceClaudeSessionId: str
         throw error;
     }
 
+    if (options?.validate) {
+        try {
+            const raw = await readFile(dst, 'utf8');
+            if (!raw.trim() || !raw.endsWith('\n')) throw new Error('incomplete');
+            for (const line of raw.split('\n')) if (line.trim()) JSON.parse(line);
+        } catch {
+            await unlink(dst).catch(() => undefined);
+            throw new Error('pii-fork-unavailable');
+        }
+    }
     logger.debug(`[CLAUDE FORK] Forked ${sourceClaudeSessionId} -> ${newId}`);
     return newId;
 }

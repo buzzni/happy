@@ -26,6 +26,7 @@ const spawnSchema = z.object({ directory: z.string().min(1), agent: z.enum(['cla
     mcpConfigProjectId: z.string().optional(), mcpCallerGrantEnvelope: z.string().optional(), expectedConnectors: z.array(z.string()).optional(),
     approvedNewDirectoryCreation: z.boolean().optional(), aiAuthSelection: z.object({ kind: z.enum(['machine-personal', 'org-bundle']) }).strict().optional(),
     createdByAccountId: z.string().min(1).max(128).optional(), createdByDisplayName: z.string().max(256).optional(),
+    fork: z.object({ kind: z.literal('copy') }).strict().optional(),
     sessionSource: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/).optional(),
 }).strict();
 const rawSessionSchema = z.object({ piiMode: z.enum(['none', 'host-masking', 'isolated']).optional(), piiProtection: z.boolean().optional(), id: z.string(), seq: z.number().int().nonnegative(), metadata: z.string(), metadataVersion: z.number().int().nonnegative(),
@@ -73,15 +74,16 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
     const startPrepared = new Map<string, { options: SpawnSessionOptions; launch?: PreparedLaunch; pii?: PiiChildLaunch }>();
     const launchFlights = new Map<string, { reject(error: Error): void; runtime: MachineSetupTokenRuntime; resolve(session: Session): void; complete: Promise<PreparedLaunch> }>();
     const stamps = new WeakMap<TrackedSession, string>();
+    const forkParents = new Map<string, { depth: number; sourceSessionId: string; sourceProviderId: string; sourceNativeId: string }>();
     const stamp = (s: TrackedSession) => { let value = stamps.get(s); if (!value) { value = randomUUID(); stamps.set(s, value); } return `${s.pid}:${value}`; };
     const caller = createAgentCallerBindings({ identity: () => local, live: binding => {
         const session = deps.tracked(binding.sessionId), bound = running.get(binding.sessionId);
         return !!session && deps.live(session) && bound?.stamp === stamp(session) && bound.binding.callerBindingId === binding.callerBindingId;
     } });
-    function options(record: OwnedSpawnRecord): SpawnSessionOptions {
+    function options(record: OwnedSpawnRecord): SpawnSessionOptions & { fork?: { kind: 'copy' } } {
         const parsed = spawnSchema.parse(record.spawn), aiAuthSelection = parseAiAuthSelection(parsed.aiAuthSelection);
         if (parsed.aiAuthSelection !== undefined && !aiAuthSelection) throw new Error('invalid-ai-selection');
-        return { ...parsed, aiAuthSelection } as SpawnSessionOptions;
+        return { ...parsed, aiAuthSelection } as SpawnSessionOptions & { fork?: { kind: 'copy' } };
     }
     async function json(path: string, body?: unknown, receiveProtection = false) {
         const state = await deps.registration();
@@ -150,6 +152,40 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             seen.add(page.nextCursor); cursor = page.nextCursor;
         }
     }
+    async function parentForFork(record: OwnedSpawnRecord) {
+        const id = record.intent.parentHubSessionId, opts = options(record);
+        if (!opts.fork || !id || record.intent.piiMode !== 'host-masking') throw new Error('pii-fork-unavailable');
+        const parents = (await journal.list()).filter(value => value.created?.sessionId === id);
+        if (parents.length !== 1) throw new Error('pii-fork-unavailable');
+        const parent = parents[0], origin = parent.intent;
+        if (parent.creationMode !== 'signed' || parent.state !== 'started' || parent.ownershipOutcome !== 'confirmed'
+            || !parent.snapshot || !parent.created || !parent.proof || !parent.caller || parent.created.registrationState !== 'confirmed'
+            || !await verify(origin) || !await verify(parent.proof)
+            || await ownershipDigest(parent.spawn) !== origin.spawnDigest
+            || await sessionCreateBodyHash(parent.snapshot.body) !== parent.created.createDigest
+            || parent.proof.createBodyHash !== parent.created.createDigest
+            || await ownershipDigest(origin.subject) !== await ownershipDigest(record.intent.subject)
+            || ['projectId', 'machineId', 'machineAccountId', 'sessionAccountId', 'companyId', 'piiMode'].some(key =>
+                origin[key as keyof typeof origin] !== record.intent[key as keyof typeof origin])) throw new Error('pii-fork-unavailable');
+        const receipt = OwnershipConfirmedReceiptSchema.parse(parent.confirmedReceipt);
+        const expected = { requestId: origin.creationRequestId, creationRequestId: origin.creationRequestId,
+            operationId: origin.operationId, preparationId: parent.preparationId, sessionId: id,
+            bindingId: parent.created.ownershipBindingId, ownershipPolicy: origin.ownershipPolicy,
+            createDigest: parent.created.createDigest, parentHubSessionId: origin.parentHubSessionId,
+            spawnDigest: origin.spawnDigest, subject: origin.subject };
+        if (!await verify(receipt)) throw new Error('pii-fork-unavailable');
+        for (const [name, value] of Object.entries(expected)) {
+            if (await ownershipDigest(receipt[name as keyof typeof receipt]) !== await ownershipDigest(value)) throw new Error('pii-fork-unavailable');
+        }
+        const before = options(parent);
+        if (before.agent !== opts.agent || before.directory !== opts.directory
+            || await ownershipDigest(before.additionalDirectories ?? []) !== await ownershipDigest(opts.additionalDirectories ?? [])) throw new Error('pii-fork-unavailable');
+        const raw = await find(parent); if (!raw) throw new Error('pii-fork-unavailable');
+        const actual = session(parent.snapshot, raw);
+        if (actual.metadata.path !== opts.directory || actual.metadata.flavor !== opts.agent) throw new Error('pii-fork-unavailable');
+        const sourceNativeId = z.string().uuid().parse(opts.agent === 'claude' ? actual.metadata.claudeSessionId : actual.metadata.codexThreadId);
+        return { sourceSessionId: id, sourceProviderId: `${opts.agent}:${id}`, sourceNativeId, depth: parent.caller.depth + 1 };
+    }
     async function complete(record: OwnedSpawnRecord, raw: RawSession) {
         assertMode(record, raw);
         const flight = launchFlights.get(record.preparationId);
@@ -174,7 +210,11 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
         const sessionId = record.created!.sessionId;
         const parentId = record.intent.parentHubSessionId;
         let depth = 0, scopePath = options(record).directory;
-        if (parentId) {
+        if (options(record).fork) {
+            const parent = forkParents.get(record.preparationId);
+            if (!parent && (!record.caller || record.caller.scope !== scopePath || record.caller.sessionId !== sessionId)) throw new Error('pii-fork-unavailable');
+            depth = parent?.depth ?? record.caller!.depth;
+        } else if (parentId) {
             const parent = await caller.query({ sessionId: parentId, nonce: randomUUID() });
             depth = parent.caller.depth + 1; scopePath = parent.caller.scope;
             // Existing launch scope cannot widen while adding owner inheritance.
@@ -187,6 +227,7 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
     const coordinator = createOwnedSpawn({ journal, now: Date.now, verify, scope,
         async prepare(record, publish) {
             const opts = options(record);
+            if (opts.fork) await parentForFork(record);
             if (opts.createdByAccountId && ![record.intent.subject.userId, record.intent.sessionAccountId].includes(opts.createdByAccountId)) throw new Error('identity-changed');
             const state = await deps.registration(), api = await ApiClient.create(state.credentials);
             const company = record.snapshot?.runtimeState?.executionCompanyId;
@@ -197,7 +238,7 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             };
             if (!rotation) {
                 if (company) throw new Error('execution-unavailable');
-                return record.snapshot ?? { ...makeSnapshot(deps.metadata(opts), record.preparationId), runtimeState: { executionCompanyId: null } };
+                return record.snapshot ?? { ...makeSnapshot(deps.metadata({ ...opts, ...(opts.fork ? { parentSessionId: record.intent.parentHubSessionId! } : {}) }), record.preparationId), runtimeState: { executionCompanyId: null } };
             }
             if (!record.intent.companyId) throw new Error('execution-company-required');
             let resolveSession!: (value: Session) => void, rejectSession!: (error: Error) => void;
@@ -258,16 +299,19 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             const launch = await recoverLaunch(record, created);
             if ((await deps.persist(created)).status !== 'committed') throw new Error('session-persistence-failed');
             const reconnectEnvironment = { ...buildReconnectSessionEnvironment({ sessionId: created.id, encryption: created, serverSnapshot: created, baselineSeq: 0 }), [RECONNECT_FRESH_LAUNCH_ENV]: '1' };
+            const parent = opts.fork ? await parentForFork(record) : undefined;
+            if (parent) forkParents.set(record.preparationId, parent);
             const pii: PiiChildLaunch | undefined = record.intent.piiMode === 'host-masking' ? {
                 version: 1, mode: 'host-masking', projectId: record.intent.projectId!, sessionId: created.id, providerId: `${opts.agent}:${created.id}`,
                 agent: opts.agent as 'claude' | 'codex', directory: opts.directory,
-                stateRoot: join(deps.home, 'pii-protection'), state: 'create',
+                stateRoot: join(deps.home, 'pii-protection'), state: parent ? 'fork' : 'create',
+                ...(parent ? { fork: { sourceSessionId: parent.sourceSessionId, sourceProviderId: parent.sourceProviderId, sourceNativeId: parent.sourceNativeId } } : {}),
             } : undefined;
             startPrepared.set(record.preparationId, { options: { ...opts, reconnectEnvironment }, launch, pii });
         },
         async start(record) {
             const prepared = startPrepared.get(record.preparationId); if (!prepared) throw new Error('start-not-prepared');
-            startPrepared.delete(record.preparationId);
+            startPrepared.delete(record.preparationId); forkParents.delete(record.preparationId);
             const result = await deps.start(prepared.options, prepared.launch, prepared.pii);
             launchFlights.delete(record.preparationId);
             const created = { id: record.created!.sessionId };
@@ -316,6 +360,7 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             if (!ownershipFresh(confirmed, Date.now())) throw new Error('pii-resume-unavailable');
             const actual = session(record.snapshot, raw), opts = options(record);
             if (actual.metadata.path !== opts.directory || actual.metadata.flavor && actual.metadata.flavor !== opts.agent) throw new Error('pii-resume-unavailable');
+            if (opts.fork) z.string().uuid().parse(opts.agent === 'claude' ? actual.metadata.claudeSessionId : actual.metadata.codexThreadId);
             return { personalSelected: opts.aiAuthSelection?.kind === 'machine-personal', launch: {
                 version: 1, mode: 'host-masking', projectId: intent.projectId, sessionId,
                 providerId: `${opts.agent}:${sessionId}`, agent: opts.agent as 'claude' | 'codex', directory: opts.directory,

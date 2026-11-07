@@ -1,5 +1,18 @@
 # CLI Architecture
 
+## Protected host forks
+
+The owned-spawn journal validates a confirmed parent's signed scope and receipt before
+handing its native history ID to the one-use child channel. Native history is copied
+before cloning the latest encrypted masking table; repeated child recovery preserves
+its independent mappings after parent deletion. Claude validates complete JSONL before
+resume. Codex's copy-only source gateway refuses model requests, and its saved provider
+name comes only from encrypted lineage, pinned to the child's own gateway on restart.
+The native source header must match the recorded work folder and pinned provider before copying;
+mandatory isolation rejects host setup before any copy or gateway is created.
+The public creation/receive rollout remains closed; protected point truncation is unsupported.
+Revisit the lineage protocol when the official binary supports changing saved provider identity.
+
 ## GitHub automation artifact lifecycle
 
 The journal-driven worktree discard path retains dirty source while

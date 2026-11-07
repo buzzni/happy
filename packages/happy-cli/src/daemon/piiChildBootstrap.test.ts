@@ -32,3 +32,11 @@ it.each(['accepted', 'oauth', 'session', 'directory', 'agent'])('binds the inher
     expect(await exited).toBe(['accepted', 'oauth'].includes(variant) ? 0 : 23);
     expect(output.trim()).toBe(['accepted', 'oauth'].includes(variant) ? 'host-masking' : '');
 });
+
+it('accepts only a complete private fork descriptor bound to its source and target', async () => {
+ const base={version:1,mode:'host-masking',sessionId:'child',projectId:'project',providerId:'codex:child',agent:'codex',directory:process.cwd(),stateRoot:process.cwd(),state:'fork',
+  fork:{sourceSessionId:'parent',sourceProviderId:'codex:parent',sourceNativeId:'11111111-1111-4111-8111-111111111111'}};
+ const read=(value:unknown)=>consumePiiChildBootstrap({[PII_CHILD_FD]:'control'},{sessionId:'child',agent:'codex',directory:process.cwd()},value);
+ expect(await read(base)).toEqual(base);
+ for(const value of [{...base,fork:undefined},{...base,state:'resume'},{...base,fork:{...base.fork,sourceSessionId:'child'}},{...base,fork:{...base.fork,sourceProviderId:'codex:other'}}])await expect(read(value)).rejects.toThrow('pii-bootstrap-unavailable');
+});

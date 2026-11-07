@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -60,4 +60,14 @@ describe('durable session gateway lifetime', () => {
         await expect(startPiiSession({ store, providerId: 'missing', sessionId: 's', state: { kind: 'resume' }, gateway: { upstream } })).rejects.toThrow('pii-protection-unavailable');
         expect(requests).toHaveLength(0);
     });
+});
+
+it('refuses model transmission during native-only fork preparation before persistence or HTTP', async () => {
+ const {store,upstream,requests}=await fixture();
+ await store.create('provider','source-session');
+ const beforeModelRequest=vi.fn(async()=>{throw new Error('native-copy-only')});
+ const execution=await startPiiSession({store,providerId:'provider',sessionId:'source-session',state:{kind:'resume'},beforeModelRequest,gateway:{upstream}});cleanup.push(execution.close);
+ const response=await fetch(execution.baseUrl+'/v1/messages',{method:'POST',body:JSON.stringify({model:'fixture',max_tokens:32,messages:[{role:'user',content:'password=syntheticNeverForward'}]})});
+ expect(response.status).toBe(400);expect(beforeModelRequest).toHaveBeenCalledOnce();expect(requests).toHaveLength(0);
+ expect((await store.load('provider')).table.size).toBe(0);
 });

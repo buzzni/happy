@@ -103,6 +103,7 @@ import {
     mapCodexProcessorMessageToSessionEnvelopes,
 } from './utils/sessionProtocolMapper';
 import { resumeExistingThread } from './resumeExistingThread';
+import { forkProtectedThread } from './forkProtectedThread';
 import { CodexMcpConfigSynchronizer } from './codexMcpConfigSynchronizer';
 import {
     buildCodexMcpRecoveryMetadataStatuses,
@@ -279,12 +280,18 @@ export async function runCodex(opts: {
     const reconnectSession = consumeReconnectSessionEnvironment(process.env);
     const reconnectSessionId = reconnectSession?.id;
     const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'codex', directory: process.cwd() }, launchControl?.takePiiLaunch?.());
-    if (piiLaunch && (managedStartup || scopeLaunch || opts.startedBy !== 'daemon')) throw new Error('pii-execution-unavailable');
+    if (piiLaunch && (managedStartup || scopeLaunch || opts.startedBy !== 'daemon' || resolveSessionSandboxPolicyMode(process.env) === 'mandatory')) throw new Error('pii-execution-unavailable');
+    let piiForkNativeId: string | undefined;
     if (piiLaunch) {
         if (process.env.OPENAI_BASE_URL && process.env.OPENAI_BASE_URL !== 'https://api.openai.com/v1') throw new Error('pii-provider-route');
         const store = new PiiProtectionStore(join(piiLaunch.stateRoot, 'records'), new PiiKeyCustody(join(piiLaunch.stateRoot, 'keys')));
+        if (piiLaunch.fork) {
+            piiForkNativeId = await forkProtectedThread({ store, ...piiLaunch.fork, environment: { ...process.env },
+                oauth: piiLaunch.oauth, cwd: process.cwd() });
+            opts.resumeThreadId = piiForkNativeId;
+        }
         piiExecution = await startCodexHostExecution({ store, sessionId: piiLaunch.sessionId, providerId: piiLaunch.providerId,
-            state: { kind: piiLaunch.state }, environment: { ...process.env }, oauth: piiLaunch.oauth,
+            state: piiLaunch.fork ? { kind: 'fork', sourceProviderId: piiLaunch.fork.sourceProviderId } : { kind: piiLaunch.state as 'create' | 'resume' }, environment: { ...process.env }, oauth: piiLaunch.oauth,
             gateway: { upstream: 'https://api.openai.com/v1' } });
     }
     const allowAutomationReconnectPrompt = process.env.HAPPY_AUTOMATION_RESUME_PROMPT === '1';
@@ -392,6 +399,11 @@ export async function runCodex(opts: {
         source,
         approvalLifecycle: true,
     });
+
+    if (piiForkNativeId && piiLaunch?.fork) {
+        freshMetadata.codexThreadId = piiForkNativeId;
+        freshMetadata.parentSessionId = piiLaunch.fork.sourceSessionId;
+    }
 
     const skillCommands = await discoverCodexSkillCommands();
     if (skillCommands.length > 0) {
@@ -2177,8 +2189,8 @@ export async function runCodex(opts: {
             throw error;
         }
 
-        const forkCodexThreadId = process.env.HAPPY_FORK_CODEX_THREAD_ID;
-        if (!reconnectSessionId && forkCodexThreadId) {
+        const forkCodexThreadId = piiForkNativeId ?? process.env.HAPPY_FORK_CODEX_THREAD_ID;
+        if (forkCodexThreadId && (!reconnectSessionId || piiForkNativeId)) {
             try {
                 const { thread } = await client.readThread({
                     threadId: forkCodexThreadId,
@@ -2199,6 +2211,7 @@ export async function runCodex(opts: {
                 }));
                 logger.debug(`[CODEX FORK BACKFILL] Replayed ${envelopes.length} historical envelopes from thread ${forkCodexThreadId}`);
             } catch (error) {
+                if (piiForkNativeId) throw new Error('pii-fork-unavailable');
                 logger.debug(`[CODEX FORK BACKFILL] Failed to read thread ${forkCodexThreadId}:`, error);
             }
         }

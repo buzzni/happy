@@ -6,7 +6,7 @@ import nacl from 'tweetnacl';
 import { signOwnership, ownershipDigest, sessionCreateBodyHash, rotationSha256, sharedMachineRotationFixture } from '@slopus/happy-wire';
 import type { Metadata } from '@/api/types';
 import type { TrackedSession } from './types';
-import { createOwnedSpawnRuntime, createOwnedStartGuard } from './ownedSpawnRuntime';
+import { createOwnedSpawnRuntime, createOwnedStartGuard, type OwnedSpawnRuntimeDependencies } from './ownedSpawnRuntime';
 import { registerOwnedSpawnRpc } from './ownedSpawnRpc';
 import { createOwnedSpawnJournal } from './ownedSpawnJournal';
 const homes: string[] = [];
@@ -35,7 +35,7 @@ async function fixture(piiMode?: 'host-masking', extras: Record<string, unknown>
         return Response.json({ session: raw, ...(ownershipProof ? { ownership: { sessionId: 'session', ownershipBindingId: 'binding', registrationState: 'pending', createDigest: await sessionCreateBodyHash(create) } } : {}) });
     }) as typeof fetch;
     const persist = vi.fn(async () => ({ status: 'committed' as const }));
-    const build = () => createOwnedSpawnRuntime({ home, happyOrigin: signed.audience, env: { HAPPY_SESSION_OWNERSHIP_ENABLED: '1', HAPPY_SESSION_OWNERSHIP_ISSUER: signed.issuer,
+    const build = (overrides: Partial<OwnedSpawnRuntimeDependencies> = {}) => createOwnedSpawnRuntime({ home, happyOrigin: signed.audience, env: { HAPPY_SESSION_OWNERSHIP_ENABLED: '1', HAPPY_SESSION_OWNERSHIP_ISSUER: signed.issuer,
         HAPPY_SESSION_OWNERSHIP_AUDIENCE: signed.audience, HAPPY_SESSION_OWNERSHIP_PUBLIC_KEYS: JSON.stringify({ [signed.keyId]: Buffer.from(keys.publicKey).toString('base64url') }) },
         registration: async () => { if (!current) throw new Error('identity-changed'); return { machineId: 'machine', epoch: 'registration', credentials: { token: 'synthetic-machine-bearer', encryption: { type: 'legacy', secret: new Uint8Array(32) } } }; },
         metadata: () => ({ path: '/project', host: 'box', machineId: 'machine', flavor: 'codex' }) as Metadata,
@@ -48,9 +48,9 @@ async function fixture(piiMode?: 'host-masking', extras: Record<string, unknown>
             expect(JSON.stringify(options)).not.toContain('signature'); expect(JSON.stringify(options)).not.toContain('synthetic-machine-bearer');
             tracked = { pid: 123, happySessionId: 'session', startedBy: 'daemon', directory: '/project' };
             return { type: 'success', sessionId: 'session' };
-        },
+        }, ...overrides,
     });
-    return { spawn, intent, build, persist, fetcher,
+    return { spawn, intent, build, persist, fetcher, sign: <T extends { type: string }>(body: T) => signOwnership(body, keys.secretKey),
         receipt: (p: {preparationId: string; sessionCreateBodyHash: string}, changes: Record<string, unknown> = {}) => signOwnership({ ...signed,
             type: 'saycode-session-ownership-receipt', requestId: 'creation', operationId: 'operation', creationRequestId: 'creation', ownershipPolicy: 'prefer-owned',
             preparationId: p.preparationId, sessionId: 'session', bindingId: 'binding', subject: scope.subject, createDigest: p.sessionCreateBodyHash,
@@ -236,4 +236,34 @@ it('does not advertise grant-bearing or unknown credential selections for durabl
         await expect(runtime.prepare({ spawn: f.spawn, intent: f.intent })).rejects.toThrow();
         expect(await f.journal.list()).toEqual([]);
     }
+});
+
+it('derives a protected full fork from the parent journal rather than caller native ids', async () => {
+    const f=await fixture('host-masking'), native='11111111-1111-4111-8111-111111111111';
+    const parent=f.build({metadata:()=>({path:'/project',host:'box',machineId:'machine',flavor:'codex',codexThreadId:native}) as Metadata});
+    const p=await parent.prepare({spawn:f.spawn,intent:f.intent});
+    await parent.commit({creationRequestId:'creation',preparationId:p.preparationId,ownershipProof:f.proof(p)});
+    await parent.start({creationRequestId:'creation',preparationId:p.preparationId,sessionId:'session',confirmedReceipt:f.receipt(p)});
+    const parentRaw=((await (await f.fetcher('https://happy.test/v2/sessions',{headers:{'X-Happy-Pii-Protection':'1'}})).json()) as {sessions:Record<string,unknown>[]}).sessions[0];
+    const spawn={...f.spawn,fork:{kind:'copy'}}, {signature:_sig,...parentIntent}=f.intent;
+    const intent=f.sign({...parentIntent,intentId:'fork-intent',operationId:'fork-operation',creationRequestId:'fork-creation',parentHubSessionId:'session',spawnDigest:await ownershipDigest(spawn)});
+    let childRaw: Record<string,unknown>|undefined, childTracked:TrackedSession|undefined;
+    const start=vi.fn<OwnedSpawnRuntimeDependencies['start']>(async()=>{childTracked={pid:124,happySessionId:'child',startedBy:'daemon',directory:'/project'};return {type:'success',sessionId:'child'}});
+    const runtime=f.build({start,tracked:id=>id==='child'?childTracked:undefined,fetch:async(url,options)=>{
+        if(String(url).endsWith('/v1/account/profile'))return Response.json({id:'account'});
+        if(String(url).includes('/v2/sessions'))return Response.json({sessions:[parentRaw,...(childRaw?[childRaw]:[])],hasNext:false,nextCursor:null});
+        const {ownershipProof,...body}=JSON.parse(String(options?.body));
+        childRaw={...parentRaw,...body,id:'child'};
+        return Response.json({session:childRaw,ownership:{sessionId:'child',ownershipBindingId:'child-binding',registrationState:'pending',createDigest:await sessionCreateBodyHash(body)}});
+    }});
+    await expect(runtime.prepare({spawn:{...spawn,fork:{kind:'copy',sourceNativeId:native}},intent})).rejects.toThrow();
+    const prepared=await runtime.prepare({spawn,intent});
+    const {signature:_is,...intentBody}=intent;
+    const proof=f.sign({...intentBody,type:'saycode-session-ownership',nonce:Buffer.alloc(32,2).toString('base64url'),createBodyHash:prepared.sessionCreateBodyHash,tagHash:prepared.sessionTagHash});
+    await runtime.commit({creationRequestId:'fork-creation',preparationId:prepared.preparationId,ownershipProof:proof});
+    const {signature:_rs,...receipt}=f.receipt(prepared,{requestId:'fork-creation',operationId:'fork-operation',creationRequestId:'fork-creation',sessionId:'child',bindingId:'child-binding',parentHubSessionId:'session',spawnDigest:intent.spawnDigest});
+    await runtime.start({creationRequestId:'fork-creation',preparationId:prepared.preparationId,sessionId:'child',confirmedReceipt:f.sign(receipt)});
+    expect(start).toHaveBeenCalledOnce();
+    expect(start.mock.calls[0][2]).toMatchObject({sessionId:'child',providerId:'codex:child',state:'fork',fork:{sourceSessionId:'session',sourceProviderId:'codex:session',sourceNativeId:native}});
+    expect(start.mock.calls[0][0]).not.toHaveProperty('resumeCodexThreadId');
 });

@@ -71,7 +71,7 @@ it('routes Responses through durable masking and never forwards after storage fa
     }
 });
 
-it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-read', 'host-app-server', 'host-oauth', 'host-oauth-resume'])('accepts official Codex %s content through the gateway', async mode => {
+it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-read', 'host-app-server', 'host-oauth', 'host-oauth-resume', 'host-fork'])('accepts official Codex %s content through the gateway', async mode => {
     const { createServer } = await import('node:http');
     const { startPiiGateway } = await import('./gateway');
     const { spawn } = await import('node:child_process');
@@ -137,7 +137,7 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
         let output = '', code: number | null = 0;
         const statuses: unknown[] = [];
         const record = (event: any) => { output += JSON.stringify(event); if (event.type === 'task_complete') statuses.push(event.status); };
-        if (mode === 'host-app-server' || mode.startsWith('host-oauth')) {
+        if (mode === 'host-app-server' || mode === 'host-fork' || mode.startsWith('host-oauth')) {
             const { CodexAppServerClient } = await import('../codex/codexAppServerClient');
             client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, execution!);
             client.setEventHandler(record);
@@ -146,6 +146,23 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
             expect(await client.sendTurnAndWait('Read fixture.txt and repeat its contents.', { turnTimeoutMs: 15000 })).toEqual({ aborted: false });
             const threadId = client.threadId!;
             await client.disconnect();
+            if (mode === 'host-fork') {
+                expect(await execution!.close()).toBe(true);
+                const { forkProtectedThread } = await import('../codex/forkProtectedThread');
+                const child = { threadId: await forkProtectedThread({ store, sourceSessionId: 's', sourceProviderId: 'p', sourceNativeId: threadId, environment, cwd: root }) };
+                expect(child.threadId).not.toBe(threadId);
+                expect(seen).toHaveLength(2); // Copying native history does not call the model.
+                execution = await startCodexHostExecution({ store, sessionId: 'child', providerId: 'c',
+                    state: { kind: 'fork', sourceProviderId: 'p' }, environment, gateway: { upstream } });
+                await execution.close(); await store.release('p', 's');
+                // Resume only the independently encrypted child after deleting the parent's key/table.
+                execution = await startCodexHostExecution({ store, sessionId: 'child', providerId: 'c', state: { kind: 'resume' }, environment, gateway: { upstream } });
+                client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, execution);
+                client.setEventHandler(record); await client.connect();
+                await client.resumeThread({ threadId: child.threadId, cwd: root, model: 'gpt-5.1-codex-mini', approvalPolicy: 'never', sandbox: 'danger-full-access' });
+                expect(await client.sendTurnAndWait('Repeat the same fixture contents.', { turnTimeoutMs: 15000 })).toEqual({ aborted: false });
+                expect(client.threadId).toBe(child.threadId); await client.disconnect();
+            }
             if (mode === 'host-oauth-resume') {
                 expect(await execution!.close()).toBe(true);
                 execution = await startCodexHostExecution({ store, sessionId: 's', providerId: 'p',
@@ -172,8 +189,8 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
             try { code = await new Promise<number | null>((resolve, reject) => { child.once('exit', resolve); child.once('error', reject); }); }
             finally { clearTimeout(timer); }
         }
-        expect(errors).toEqual([]); expect(code).toBe(0); expect(seen.length).toBe(mode === 'host-oauth-resume' ? 3 : mode !== 'prompt' ? 2 : 1); if (!execution) expect(saves).toBe(seen.length);
-        else expect(JSON.stringify((await store.load('p')).snapshot())).toContain('alice@example.com');
+        expect(errors).toEqual([]); expect(code).toBe(0); expect(seen.length).toBe(['host-oauth-resume', 'host-fork'].includes(mode) ? 3 : mode !== 'prompt' ? 2 : 1); if (!execution) expect(saves).toBe(seen.length);
+        else expect(JSON.stringify((await store.load(mode === 'host-fork' ? 'c' : 'p')).snapshot())).toContain('alice@example.com');
         expect(seen.join('')).not.toContain('alice@example.com'); expect(output).toContain('alice@example.com');
     } finally { await client?.disconnect(); await execution?.close(); await gateway?.close(); await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); await rm(root, { recursive: true, force: true }); }
 }, 30000);

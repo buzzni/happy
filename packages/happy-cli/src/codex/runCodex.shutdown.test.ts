@@ -683,3 +683,17 @@ describe('Codex runtime producer bookkeeping', () => {
         expect(blockers).toEqual(['producer-busy', 'input-undelivered']);
     });
 });
+
+it('refuses mandatory isolation before any protected native copy or gateway creation', async () => {
+    vi.stubEnv('OPENAI_BASE_URL', undefined);
+    const bootstrap = await import('@/daemon/piiChildBootstrap');
+    vi.spyOn(bootstrap, 'consumePiiChildBootstrap').mockResolvedValue({ version: 1, mode: 'host-masking', agent: 'codex',
+        sessionId: 'child', projectId: 'project', providerId: 'codex:child', directory: process.cwd(), stateRoot: process.cwd(), state: 'fork',
+        fork: { sourceSessionId: 'parent', sourceProviderId: 'codex:parent', sourceNativeId: '11111111-1111-4111-8111-111111111111' } });
+    vi.spyOn(await import('@/sandbox/sandboxPolicy'), 'resolveSessionSandboxPolicyMode').mockReturnValue('mandatory');
+    const copy = vi.spyOn(await import('./forkProtectedThread'), 'forkProtectedThread').mockRejectedValue(new Error('native copy started'));
+    const gateway = vi.spyOn(await import('@/piiGateway/codexHostExecution'), 'startCodexHostExecution').mockRejectedValue(new Error('gateway started'));
+    const { runCodex } = await import('./runCodex');
+    await expect(runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never }, startedBy: 'daemon' })).rejects.toThrow('pii-execution-unavailable');
+    expect(copy).not.toHaveBeenCalled(); expect(gateway).not.toHaveBeenCalled();
+});

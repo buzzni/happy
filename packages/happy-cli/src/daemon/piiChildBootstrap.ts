@@ -9,10 +9,15 @@ const id = z.string().min(1).max(256);
 const path = z.string().min(1).max(4096).refine(isAbsolute);
 const schema = z.object({ version: z.literal(1), mode: z.literal('host-masking'),
     sessionId: id, projectId: id, providerId: id, agent: z.enum(['claude', 'codex']), directory: path,
-    stateRoot: path, state: z.enum(['create', 'resume']),
+    stateRoot: path, state: z.enum(['create', 'resume', 'fork']),
+    fork: z.object({ sourceSessionId: id, sourceProviderId: id, sourceNativeId: z.string().uuid() }).strict().optional(),
     oauth: z.object({ route: z.literal('codex-chatgpt'), subject: z.string().regex(/^[\x21-\x7e]{1,256}$/), accessToken: z.string().regex(/^[\x21-\x7e]{1,8192}$/),
         accountId: z.string().regex(/^[\x21-\x7e]{1,256}$/), expiresAt: z.number().int().positive() }).strict().optional(),
-}).strict().refine(value => !value.oauth || value.agent === 'codex');
+}).strict().refine(value => !value.oauth || value.agent === 'codex')
+    .refine(value => (value.state === 'fork') === !!value.fork)
+    .refine(value => !value.fork || value.fork.sourceSessionId !== value.sessionId
+        && value.fork.sourceProviderId === `${value.agent}:${value.fork.sourceSessionId}`
+        && value.providerId === `${value.agent}:${value.sessionId}`);
 export type PiiChildLaunch = z.infer<typeof schema>;
 const limit = 16384;
 

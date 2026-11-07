@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { startPiiSession } from './session';
 
 type Options = Parameters<typeof startPiiSession>[0] & { environment: NodeJS.ProcessEnv;
+    nativeForkSource?: string;
     oauth?: { route?: 'codex-chatgpt'; subject?: string; accessToken: string; accountId: string; expiresAt: number } };
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -29,12 +30,17 @@ export async function startCodexHostExecution(options: Options) {
         ...(options.oauth?.route === 'codex-chatgpt' ? { upstream: 'https://chatgpt.com/backend-api/codex' } : {}), protocol: 'responses', responsesAuth: options.oauth, transportEnvironment: original } });
     // Codex validates the saved provider before applying thread/resume overrides.
     // Keep its private namespace stable across process restarts and token renewal.
-    let provider: string;
+    let provider: string, sourceProviders: string[];
+    const providerName = (namespace: string) => `saycode_pii_${options.oauth ? createHmac('sha256', Buffer.from(namespace, 'hex'))
+        .update(JSON.stringify(['oauth-provider-v1', options.oauth.route ?? 'responses-api', options.oauth.accountId, options.oauth.subject ?? ''])).digest('hex') : namespace}`;
     try {
         const namespace = await options.store.providerNamespace(options.providerId, options.sessionId);
         // Token renewal preserves the identity; another account/route cannot resume its provider.
-        provider = `saycode_pii_${options.oauth ? createHmac('sha256', Buffer.from(namespace, 'hex'))
-            .update(JSON.stringify(['oauth-provider-v1', options.oauth.route ?? 'responses-api', options.oauth.accountId, options.oauth.subject ?? ''])).digest('hex') : namespace}`;
+        const inherited = await options.store.inheritedProviderNamespaces(options.providerId, options.sessionId);
+        // The official binary requires the saved provider name at resume, even when
+        // overrides are supplied. Encrypted lineage binds that name to this child's route.
+        provider = providerName(inherited.at(-1) ?? namespace);
+        sourceProviders = inherited.map(providerName).filter(name => name !== provider);
     }
     catch { await gateway.close(); throw new Error('pii-protection-unavailable'); }
     const config: Readonly<Record<string, string | boolean | number>> = Object.freeze({
@@ -47,12 +53,21 @@ export async function startCodexHostExecution(options: Options) {
         [`model_providers.${provider}.supports_websockets`]: false,
         [`model_providers.${provider}.request_max_retries`]: 0,
         [`model_providers.${provider}.stream_max_retries`]: 0,
+        ...Object.fromEntries(sourceProviders.flatMap(sourceProvider => [
+            [`model_providers.${sourceProvider}.name`, 'Saycode inherited host masking'],
+            [`model_providers.${sourceProvider}.base_url`, gateway.baseUrl],
+            [`model_providers.${sourceProvider}.env_key`, 'OPENAI_API_KEY'],
+            [`model_providers.${sourceProvider}.requires_openai_auth`, false],
+            [`model_providers.${sourceProvider}.wire_api`, 'responses'],
+            [`model_providers.${sourceProvider}.supports_websockets`, false],
+        ])),
         'otel.exporter': 'none', 'otel.trace_exporter': 'none',
     });
     const bypass = [original.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
     const environment: Readonly<NodeJS.ProcessEnv> = Object.freeze({ ...original, NO_PROXY: bypass, no_proxy: bypass });
     const args = Object.freeze(Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]));
     const children = new Set<ChildProcess>();
+    let nativeForkIssued = false;
     let closed = false, closing: Promise<boolean> | undefined;
     const assertOpen = () => { if (closed) throw new Error('pii-execution-unavailable'); };
     return {
@@ -73,6 +88,10 @@ export async function startCodexHostExecution(options: Options) {
             const supplied = object(params.config) ? params.config : {};
             for (const key of Object.keys(supplied)) {
                 if (/^(model_provider|model_providers|profile|profiles|otel)(\.|$)/.test(key)) throw new Error('pii-provider-route');
+            }
+            if (method === 'thread/fork') {
+                if (!options.nativeForkSource || params.threadId !== options.nativeForkSource || nativeForkIssued) throw new Error('pii-provider-route');
+                nativeForkIssued = true;
             }
             return { ...params, modelProvider: provider, profile: null, config: { ...supplied, ...config } };
         },

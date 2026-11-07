@@ -5,7 +5,7 @@ import { PiiKeyCustody, type PiiKeyBackend } from './keyCustody';
 import { PiiRequestMasker } from './request';
 import type { ReadProofResolver } from './readContext';
 
-interface State { version: 1; generation: number; refs: string[]; forkSource?: string; snapshot: ReturnType<PiiRequestMasker['snapshot']> }
+interface State { version: 1; generation: number; refs: string[]; forkSource?: string; inheritedProviderNamespaces?: string[]; snapshot: ReturnType<PiiRequestMasker['snapshot']> }
 interface Envelope { version: 1; backend: PiiKeyBackend; iv: string; tag: string; data: string }
 const unavailable = () => new Error('pii-protection-unavailable');
 const validId = (value: string) => typeof value === 'string' && value.length > 0 && value.length <= 4096;
@@ -40,6 +40,9 @@ export class PiiProtectionStore {
             const state: State = JSON.parse(Buffer.concat([decipher.update(Buffer.from(envelope.data, 'base64')), decipher.final()]).toString());
             if (state.version !== 1 || !Number.isSafeInteger(state.generation) || state.generation < 0 || !Array.isArray(state.refs)
                 || state.forkSource !== undefined && !validId(state.forkSource)
+                || state.inheritedProviderNamespaces !== undefined && (!Array.isArray(state.inheritedProviderNamespaces)
+                    || state.inheritedProviderNamespaces.length > 32 || !state.inheritedProviderNamespaces.every(value => /^[a-f0-9]{64}$/.test(value))
+                    || new Set(state.inheritedProviderNamespaces).size !== state.inheritedProviderNamespaces.length)
                 || state.refs.length > 100_000 || !state.refs.every(validId) || new Set(state.refs).size !== state.refs.length) throw unavailable();
             PiiRequestMasker.restore(state.snapshot);
             return { state, backend: envelope.backend, key };
@@ -53,12 +56,12 @@ export class PiiProtectionStore {
         const envelope: Envelope = { version: 1, backend, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
         await this.files.write(this.recordKey(id) + '.json', Buffer.from(JSON.stringify(envelope)));
     }
-    private async createLocked(id: string, session: string, masker: PiiRequestMasker, forkSource?: string): Promise<void> {
+    private async createLocked(id: string, session: string, masker: PiiRequestMasker, forkSource?: string, inheritedProviderNamespaces?: string[]): Promise<void> {
         if (!validId(session)) throw unavailable();
         // Marker precedes key creation: an interrupted create must never become an unprotected resume.
         await this.files.write(this.recordKey(id) + '.protected', Buffer.from('pii-v1'), true);
         const { key, backend } = await this.custody.create(this.keyId(id));
-        try { await this.write(id, { version: 1, generation: 0, refs: [session], ...(forkSource === undefined ? {} : { forkSource }), snapshot: masker.snapshot() }, backend, key); }
+        try { await this.write(id, { version: 1, generation: 0, refs: [session], ...(forkSource === undefined ? {} : { forkSource, inheritedProviderNamespaces }), snapshot: masker.snapshot() }, backend, key); }
         finally { key.fill(0); }
         this.loaded.set(masker, { id, generation: 0 });
     }
@@ -73,6 +76,14 @@ export class PiiProtectionStore {
                 if (!state.refs.includes(session)) throw unavailable();
                 return createHmac('sha256', key).update(JSON.stringify(['pii-provider-namespace-v1', id])).digest('hex');
             } finally { key.fill(0); }
+        });
+    }
+    /** Saved provider headers remain resolvable after the source conversation/key is removed. */
+    async inheritedProviderNamespaces(id: string, session: string): Promise<string[]> {
+        return this.locked(async () => {
+            const { state, key } = await this.read(id); key.fill(0);
+            if (!state.refs.includes(session)) throw unavailable();
+            return [...(state.inheritedProviderNamespaces ?? [])];
         });
     }
     async load(id: string, readProof: ReadProofResolver | undefined = this.readProof): Promise<PiiRequestMasker> {
@@ -125,8 +136,14 @@ export class PiiProtectionStore {
                 // A repeated handoff resumes the independent child, even after source deletion.
                 return;
             }
-            const { state, key } = await this.read(source); key.fill(0); if (!state.refs.length) throw unavailable();
-            await this.createLocked(target, session, PiiRequestMasker.restore(state.snapshot, this.readProof), source);
+            const { state, key } = await this.read(source);
+            let namespace: string;
+            try { namespace = createHmac('sha256', key).update(JSON.stringify(['pii-provider-namespace-v1', source])).digest('hex'); }
+            finally { key.fill(0); }
+            if (!state.refs.length) throw unavailable();
+            const inherited = [...new Set([namespace, ...(state.inheritedProviderNamespaces ?? [])])];
+            if (inherited.length > 32) throw unavailable();
+            await this.createLocked(target, session, PiiRequestMasker.restore(state.snapshot, this.readProof), source, inherited);
         });
     }
 }

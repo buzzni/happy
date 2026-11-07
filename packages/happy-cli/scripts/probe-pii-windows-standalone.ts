@@ -14,6 +14,8 @@ import { consumePiiChildBootstrap } from '../src/daemon/piiChildBootstrap';
 import { SessionLaunchControl } from '../src/sessionDrain/sessionLaunchControl';
 import { startCodexHostExecution } from '../src/piiGateway/codexHostExecution';
 import { PiiProtectionStore } from '../src/pii/protectionStore';
+import { encrypt, encodeBase64 } from '../src/api/encryption';
+import { RuntimeProducerGate } from '../src/sessionDrain/runtimeProducerGate';
 import { PiiKeyCustody } from '../src/pii/keyCustody';
 
 async function childMain() {
@@ -29,6 +31,8 @@ async function childMain() {
     const evidence = { platform: process.platform, upstreamRequests: 0, originalForwarded: false,
         restored: false, completed: false, childExit: null as number | null, storeReloaded: false,
         custodyBackend: '', originalAtRest: false, keysRemoved: false };
+    let storageDrain: Promise<void> | undefined;
+    let storageHold: ReturnType<typeof setInterval> | undefined;
     let execution: Awaited<ReturnType<typeof startCodexHostExecution>> | undefined;
     const store = new PiiProtectionStore(join(stateRoot, 'records'), new PiiKeyCustody(join(stateRoot, 'keys')));
     const server = createServer(async (request, response) => {
@@ -94,7 +98,40 @@ async function childMain() {
             evidence.keysRemoved = true;
         } } finally {
             await writeFile(join(stateRoot, 'probe-result.json'), JSON.stringify(evidence));
-            control.close();
+            const fixturePath = process.env.HAPPY_PII_STORAGE_FIXTURE;
+            if (fixturePath && evidence.completed && evidence.restored) {
+                const cfg = JSON.parse(await readFile(fixturePath, 'utf8'));
+                if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(cfg.baseUrl) || !/^[a-z0-9-]+$/.test(cfg.marker)) throw new Error('local-fixture-required');
+                const content = encodeBase64(encrypt(Buffer.from(cfg.secret, 'base64'), 'legacy', { role: 'user', content: { type: 'text', text: 'Windows installed storage ' + cfg.marker } }));
+                let freeze!: () => void; const frozen = new Promise<void>(resolve => { freeze = resolve; });
+                const gate = new RuntimeProducerGate({ hasUndeliveredInput: () => false, canFreezeInbound: () => true,
+                    freezeInbound: () => true, stopLoop: () => { gate.loopExited(); freeze(); } });
+                let revision = 0;
+                // A real runner owns its input loop; this idle fixture needs a ref while waiting for drain.
+                storageHold = setInterval(() => {}, 1000);
+                control.bind({ freezeInputForShutdown: () => true, interruptTurn: async () => {},
+                    endInputAndAwaitExit: async () => ({ exited: evidence.childExit === 0, code: evidence.childExit, signal: null }),
+                    waitForOutputDrain: async () => {}, cancelOutputDrain() {}, finishShutdownObservation() {} }, {
+                    tracksShutdownStorage: true,
+                    async flushForShutdown() {
+                        const headers = { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json', 'X-Happy-Pii-Protection': '1' };
+                        const url = cfg.baseUrl + '/v3/sessions/' + cfg.sessionId + '/messages';
+                        const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ messages: [{ content, localId: 'pii-windows-' + cfg.marker }] }), signal: AbortSignal.timeout(10000) });
+                        if (!response.ok) throw new Error('actual-storage-ack-failed');
+                        const body = await response.json() as { messages: Array<{ seq: number }> };
+                        const seq = body.messages[0]?.seq; if (!Number.isSafeInteger(seq) || seq < 1) throw new Error('actual-storage-ack-failed');
+                        const readback = await fetch(url + '?after_seq=' + (seq - 1) + '&limit=10', { headers, signal: AbortSignal.timeout(10000) });
+                        const saved = await readback.json() as { messages: Array<{ seq: number; content: { c?: string } }> };
+                        if (!readback.ok || !saved.messages.some(message => message.seq === seq && message.content.c === content)) throw new Error('actual-storage-readback-failed');
+                        revision = seq; return { stored: true, revision };
+                    },
+                    isStorageConfirmationCurrent: proof => proof.stored && proof.revision === revision && revision > 0,
+                }, gate);
+                storageDrain = (async () => { await frozen; if (await gate.waitForShutdownDecision() !== 'confirmed') throw new Error('actual-storage-not-confirmed'); })();
+            }
+            await writeFile(join(stateRoot, 'probe-ready.json'), '{}');
+            try { if (storageDrain) await storageDrain; }
+            finally { if (storageHold) clearInterval(storageHold); control.close(); }
         }
     }
     if (evidence.childExit !== 0 || evidence.upstreamRequests !== 2 || evidence.originalForwarded || evidence.originalAtRest
@@ -132,14 +169,26 @@ async function parentMain() {
                 return { pid: await native.ready, childProcess: native.child, resume: native.resume,
                     terminate: native.terminate, cancelBeforeResume: native.cancelBeforeResume, exit: native.exit };
             } });
-        const env = Object.fromEntries(['PATH', 'Path', 'SystemRoot', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'HAPPY_PII_CODEX_BINARY'].flatMap(name => process.env[name] ? [[name, process.env[name]!]] : []));
+        const env = Object.fromEntries(['PATH', 'Path', 'SystemRoot', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'HAPPY_PII_CODEX_BINARY', 'HAPPY_PII_STORAGE_FIXTURE'].flatMap(name => process.env[name] ? [[name, process.env[name]!]] : []));
         prepared = await owner.prepare({ args: ['codex'], cwd: work, env,
             piiLaunch: { version: 1, mode: 'host-masking', sessionId: 'synthetic-session', projectId: 'synthetic-project',
                 providerId: 'synthetic-provider', agent: 'codex', directory: work, stateRoot, state: 'create' } });
         await prepared.resume();
         const timer = setTimeout(() => { void prepared?.terminate?.(); }, 90000);
         let receipt: WindowsSessionReceipt;
-        try { receipt = await final!; } finally { clearTimeout(timer); }
+        try {
+            if (process.env.HAPPY_PII_STORAGE_FIXTURE) {
+                const deadline = Date.now() + 65000;
+                while (true) {
+                    try { await readFile(join(stateRoot, 'probe-ready.json')); break; }
+                    catch { if (Date.now() > deadline) throw new Error('child-readiness-timeout'); await new Promise(resolve => setTimeout(resolve, 100)); }
+                }
+                const stored = await owner.stopRoot(prepared.pid);
+                result.serverDrainStored = stored.stored && stored.runtimeExited && stored.jobEmpty;
+                if (!result.serverDrainStored) throw new Error('actual-server-drain-incomplete');
+            }
+            receipt = await final!;
+        } finally { clearTimeout(timer); }
         exited = receipt.jobEmpty;
         result.jobEmpty = receipt.jobEmpty; result.rootExit = receipt.rootExit;
         result.resumed = receipt.resumed; result.forced = receipt.forced; result.nativeError = receipt.nativeError;

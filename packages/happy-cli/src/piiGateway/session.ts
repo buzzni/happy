@@ -6,6 +6,8 @@ import { startPiiGateway, type PiiGatewayOptions } from './gateway';
 interface Options {
     store: PiiProtectionStore;
     readProof?: ReadProofResolver;
+    /** Private native-only phases may reject all model requests before any persistence or network. */
+    beforeModelRequest?: () => void | Promise<void>;
     providerId: string;
     sessionId: string;
     state: { kind: 'create' } | { kind: 'resume' } | { kind: 'fork'; sourceProviderId: string };
@@ -26,7 +28,7 @@ export async function startPiiSession(options: Options): Promise<Awaited<ReturnT
             masker = await store.load(providerId, options.readProof);
         }
         return await startPiiGateway({ ...options.gateway, masker,
-            persistBeforeForward: () => store.save(providerId, sessionId, masker) });
+            persistBeforeForward: async () => { await options.beforeModelRequest?.(); await store.save(providerId, sessionId, masker); } });
     } catch {
         // Never recreate missing state or delete a partially initialized protection marker.
         throw new Error('pii-protection-unavailable');

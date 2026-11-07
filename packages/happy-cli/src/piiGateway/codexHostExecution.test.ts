@@ -2,13 +2,13 @@ import { expect, it, vi } from 'vitest';
 import { startCodexHostExecution } from './codexHostExecution';
 
 vi.mock('./session', () => ({ startPiiSession: vi.fn(async () => ({ baseUrl: 'http://127.0.0.1:1234/private', close: vi.fn() })) }));
-const options = () => ({ store: { providerNamespace: vi.fn(async () => 'a'.repeat(64)) } as never, providerId: 'p', sessionId: 's', state: { kind: 'create' as const },
+const options = () => ({ store: { providerNamespace: vi.fn(async () => 'a'.repeat(64)), inheritedProviderNamespaces: vi.fn(async () => []) } as never, providerId: 'p', sessionId: 's', state: { kind: 'create' as const },
     gateway: { upstream: 'https://api.openai.com/v1' }, environment: { OPENAI_API_KEY: 'fixture', PATH: '/bin' } });
-it('pins Responses transport across new, resumed and forked app-server threads', async () => {
+it('pins Responses transport across new and resumed app-server threads', async () => {
     const execution = await startCodexHostExecution(options());
     expect(execution.args.join(' ')).toContain('supports_websockets=false');
     expect(execution.environment.OPENAI_API_KEY).toBe('fixture');
-    for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
+    for (const method of ['thread/start', 'thread/resume']) {
         const original = { modelProvider: null, profile: null, config: { 'mcp_servers.test.enabled': true } };
         const result = execution.request(method, original) as typeof original;
         expect(result.modelProvider).toMatch(/^saycode_pii_[a-f0-9]{64}$/);
@@ -81,4 +81,17 @@ it('pins native ChatGPT routing and keeps refreshed tokens bound to the same acc
     expect(JSON.stringify(first.environment)).not.toContain('synthetic-a');
     expect(first.args.join(' ')).not.toContain('synthetic-a');
     await Promise.all([first.close(), renewed.close(), other.close(), anotherUser.close()]);
+});
+
+it('admits one exact private native fork and binds the saved source provider to the child gateway', async () => {
+ const execution=await startCodexHostExecution({...options(),nativeForkSource:'source-thread'});
+ expect(()=>execution.request('thread/fork',{threadId:'other'})).toThrow('pii-provider-route');
+ expect(execution.request('thread/fork',{threadId:'source-thread'})).toMatchObject({threadId:'source-thread'});
+ expect(()=>execution.request('thread/fork',{threadId:'source-thread'})).toThrow('pii-provider-route');
+ const store={providerNamespace:vi.fn(async()=> 'a'.repeat(64)),inheritedProviderNamespaces:vi.fn(async()=>['b'.repeat(64)])} as never;
+ const fork=await startCodexHostExecution({...options(),store,state:{kind:'fork',sourceProviderId:'source'}});
+ expect(fork.args.join(' ')).toContain('model_providers.saycode_pii_'+ 'b'.repeat(64)+'.base_url');
+ expect(fork.request('thread/resume',{threadId:'child'})).toMatchObject({modelProvider:'saycode_pii_'+ 'b'.repeat(64)});
+ expect(()=>fork.request('thread/fork',{threadId:'untrusted'})).toThrow('pii-provider-route');
+ await execution.close();await fork.close();
 });

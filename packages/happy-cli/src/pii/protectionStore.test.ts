@@ -104,6 +104,7 @@ it('recovers an exact fork without replacing child mappings or requiring the del
     const {root,keys,store}=await setup();
     const source=new PiiRequestMasker();source.mask({messages:[{content:'password=syntheticParent'}]}).commitExposure();
     await store.create('parent','parent-session',source);
+    const sourceNamespace=await store.providerNamespace('parent','parent-session');
     await store.fork('parent','child','child-session');
     const child=await store.load('child');child.mask({messages:[{content:'password=syntheticChild'}]}).commitExposure();
     await store.save('child','child-session',child);
@@ -114,6 +115,7 @@ it('recovers an exact fork without replacing child mappings or requiring the del
     const restarted=new PiiProtectionStore(join(root,'records'),keys);
     await restarted.fork('parent','child','child-session');
     expect(await restarted.providerNamespace('child','child-session')).toBe(namespace);
+    expect(await restarted.inheritedProviderNamespaces('child','child-session')).toEqual([sourceNamespace]);
     expect((await restarted.load('child')).table.restore('⟦SECRET_1⟧')).toBe('syntheticParent');
     await expect(restarted.fork('other','child','child-session')).rejects.toThrow('pii-protection-unavailable');
     await expect(restarted.fork('parent','child','different-session')).rejects.toThrow('pii-protection-unavailable');

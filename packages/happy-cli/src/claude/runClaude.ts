@@ -79,6 +79,7 @@ import { mergeAplusMcpServers } from '@/aplus/mergeAplusMcpServers';
 import { encodeBase64 } from '@/api/encryption';
 import type { Session as ApiSession, UserMessage } from '@/api/types';
 import { getProjectPath } from './utils/path';
+import { forkSession } from './utils/claudeSessionFork';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -376,6 +377,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const reconnectSession = consumeReconnectSessionEnvironment(process.env);
     const reconnectSessionId = reconnectSession?.id;
     const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'claude', directory: workingDirectory }, launchControl?.takePiiLaunch?.());
+    let piiForkNativeId: string | undefined;
     if (piiLaunch) {
         if (managedStartup || scopeLaunch || options.startedBy !== 'daemon' || options.startingMode !== 'remote'
             || options.claudeArgs?.length || options.claudeEnvVars && Object.keys(options.claudeEnvVars).length
@@ -383,9 +385,15 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         if (process.env.ANTHROPIC_BASE_URL && process.env.ANTHROPIC_BASE_URL !== 'https://api.anthropic.com') throw new Error('pii-provider-route');
         // An absent selected credential must never fall back to native disk auth.
         if (!['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'].some(key => process.env[key])) throw new Error('pii-provider-auth');
+        if (piiLaunch.fork) {
+            piiForkNativeId = await forkSession(getProjectPath(workingDirectory), piiLaunch.fork.sourceNativeId, { validate: true });
+            options.claudeArgs = ['--resume', piiForkNativeId];
+            freshMetadata.claudeSessionId = piiForkNativeId;
+            freshMetadata.parentSessionId = piiLaunch.fork.sourceSessionId;
+        }
         const store = new PiiProtectionStore(join(piiLaunch.stateRoot, 'records'), new PiiKeyCustody(join(piiLaunch.stateRoot, 'keys')));
         piiExecution = await startPiiHostExecution({ store, sessionId: piiLaunch.sessionId, providerId: piiLaunch.providerId,
-            state: { kind: piiLaunch.state }, environment: { ...process.env }, gateway: { upstream: 'https://api.anthropic.com' } });
+            state: piiLaunch.fork ? { kind: 'fork', sourceProviderId: piiLaunch.fork.sourceProviderId } : { kind: piiLaunch.state as 'create' | 'resume' }, environment: { ...process.env }, gateway: { upstream: 'https://api.anthropic.com' } });
     }
     const inputEvidenceEnabled = resolveInputEvidenceOption(inputEvidenceOption, reconnectSession?.metadata);
     const metadata = inputEvidenceMetadata(mergeReconnectSessionMetadata(reconnectSession?.metadata, freshMetadata), inputEvidenceEnabled);
@@ -607,8 +615,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // Skipped on reconnect (HAPPY_RECONNECT_*) — that path reattaches
     // to the existing Happy session, where the server already has every
     // message it needs.
-    const forkClaudeSessionId = process.env.HAPPY_FORK_CLAUDE_SESSION_ID;
-    if (!reconnectSessionId && forkClaudeSessionId) {
+    const forkClaudeSessionId = piiForkNativeId ?? process.env.HAPPY_FORK_CLAUDE_SESSION_ID;
+    if (forkClaudeSessionId && (!reconnectSessionId || piiForkNativeId)) {
         const jsonlPath = join(getProjectPath(workingDirectory), `${forkClaudeSessionId}.jsonl`);
         try {
             const file = await readFile(jsonlPath, 'utf-8');
@@ -630,6 +638,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             // fires.
             session.updateMetadata((meta) => ({ ...meta, claudeSessionId: forkClaudeSessionId }));
         } catch (error) {
+            if (piiForkNativeId) throw new Error('pii-fork-unavailable');
             logger.debug(`[FORK BACKFILL] Failed to read ${jsonlPath}:`, error);
         }
     }
