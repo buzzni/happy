@@ -24,12 +24,42 @@ async function main() {
     const root = await mkdtemp(join(tmpdir(), 'pii-live-codex-'));
     let relay: Server | undefined;
     let execution: Awaited<ReturnType<typeof startCodexHostExecution>> | undefined;
+    let store: PiiProtectionStore | undefined;
     const nativeChatgpt = process.argv.includes('--native-chatgpt');
     const transportOnly = process.argv.includes('--transport-only');
-    const result = { requestShape: null as unknown, productionCustodyVerified: false, custody: transportOnly ? 'memory-fixture' : 'os-service', model, upstream: nativeChatgpt ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1', storageBarriers: 0, masked: 0, blocked: 0,
+    const result = { requestShape: null as unknown, productionCustodyVerified: false, custody: transportOnly ? 'memory-fixture' : 'unverified', model, upstream: nativeChatgpt ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1', storageBarriers: 0, masked: 0, blocked: 0,
         originalInMaskedContent: false, aliasInMaskedContent: false, childExit: null as number | null,
         responseCompleted: false, failureStatus: null as number | null, restoredSyntheticEmail: false,
-        agentMessages: 0, agentTextCharacters: 0, aliasInAgentOutput: false, childError: false, cleanup: false };
+        agentMessages: 0, agentTextCharacters: 0, aliasInAgentOutput: false, childError: false, cleanup: false, custodyReleased: false,
+        sseTypes: {} as Record<string, number>, sseTextCharacters: 0, sseDeltaRestored: false, sseFinalRestored: false, sseAliasPresent: false };
+    let sseText = '', ssePending = '';
+    const observeSse = (chunk: string) => {
+        ssePending += chunk;
+        const frames = ssePending.split(/\r?\n\r?\n/); ssePending = frames.pop()!;
+        if (ssePending.length > 256_000) throw new Error('live-observation-capacity');
+        for (const frame of frames) {
+            const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+            if (!data || data === '[DONE]') continue;
+            const event = JSON.parse(data);
+            if (typeof event.type !== 'string' || !/^[a-zA-Z_.]+$/.test(event.type)) continue;
+            if (Object.keys(result.sseTypes).length < 32) result.sseTypes[event.type] = (result.sseTypes[event.type] ?? 0) + 1;
+            const text = (value: unknown) => {
+                if (typeof value !== 'string') return;
+                result.sseTextCharacters += value.length;
+                result.sseFinalRestored ||= value.includes('pii-live-001@example.com');
+                result.sseAliasPresent ||= /⟦EMAIL_\d+(?:_\d+)?⟧/.test(value);
+            };
+            if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') {
+                if (sseText.length + event.delta.length > 256_000) throw new Error('live-observation-capacity');
+                sseText += event.delta;
+                result.sseDeltaRestored ||= sseText.includes('pii-live-001@example.com');
+                result.sseAliasPresent ||= /⟦EMAIL_\d+(?:_\d+)?⟧/.test(sseText);
+                result.sseTextCharacters += event.delta.length;
+            } else if (event.type === 'response.output_text.done') text(event.text);
+            const items = event.type === 'response.output_item.done' ? [event.item] : event.type === 'response.completed' ? event.response?.output : [];
+            for (const item of items ?? []) for (const block of item?.content ?? []) if (block.type === 'output_text') text(block.text);
+        }
+    };
     const ephemeralKeys = new Map<string, Uint8Array>();
     try {
         await mkdir(join(root, 'home')); await mkdir(join(root, 'codex'));
@@ -43,7 +73,7 @@ async function main() {
                 async deleteCredential() { ephemeralKeys.get(this.id)?.fill(0); return ephemeralKeys.delete(this.id); }
             },
         }) } : {});
-        const store = new PiiProtectionStore(join(root, 'records'), custody);
+        store = new PiiProtectionStore(join(root, 'records'), custody);
         const save = store.save.bind(store);
         store.save = async (...args) => {
             // Codex retries/tool followups cannot consume a second real request.
@@ -69,7 +99,9 @@ async function main() {
                 if (event.code === 'masked') result.masked++;
                 if (event.code === 'blocked') result.blocked++;
             } } });
-        result.productionCustodyVerified = !transportOnly;
+        const envelope = JSON.parse(await readFile(join(root, 'records', store.recordKey('live-codex') + '.json'), 'utf8'));
+        if (!['dpapi', 'keychain', 'secret-service', 'file'].includes(envelope.backend)) throw new Error('live-custody-backend');
+        if (!transportOnly) { result.custody = envelope.backend; result.productionCustodyVerified = true; }
         relay = createServer(async (request, response) => {
             try {
                 let body = ''; for await (const chunk of request) { body += chunk; if (body.length > 2_000_000) throw new Error(); }
@@ -79,7 +111,9 @@ async function main() {
                 const upstream = await fetch(execution!.environment ? String(execution!.args[execution!.args.findIndex(value => value.includes('.base_url='))]).split('=')[1].replace(/^"|"$/g, '') + '/responses' : '',
                     { method: 'POST', body, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + execution!.environment.OPENAI_API_KEY } });
                 response.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json' });
-                if (upstream.body) for await (const chunk of upstream.body) response.write(chunk);
+                const decoder = new TextDecoder();
+                if (upstream.body) for await (const chunk of upstream.body) { observeSse(decoder.decode(chunk, { stream: true })); response.write(chunk); }
+                observeSse(decoder.decode());
                 response.end();
             } catch { response.writeHead(502); response.end(); }
         });
@@ -110,16 +144,25 @@ async function main() {
                 }
             } catch { /* Raw output is deliberately withheld. */ }
         }
-        output = ''; stderr = '';
+        output = ''; stderr = ''; sseText = ''; ssePending = '';
     } finally {
-        if (relay) { relay.closeAllConnections(); await new Promise<void>(resolve => relay!.close(() => resolve())); }
-        const closed = !execution || await execution.close();
-        for (const key of ephemeralKeys.values()) key.fill(0);
-        ephemeralKeys.clear();
-        if (closed) { await rm(root, { recursive: true, force: true }); result.cleanup = true; }
-        console.log(JSON.stringify(result));
+        try {
+            if (relay) { relay.closeAllConnections(); await new Promise<void>(resolve => relay!.close(() => resolve())); }
+            const closed = !execution || await execution.close();
+            if (closed && execution && store) {
+                await store.release('live-codex', 'live-session'); result.custodyReleased = true;
+            }
+            // Retain a partially initialized marker/key rather than discard its recovery reference.
+            if (closed && (!store || result.custodyReleased)) {
+                await rm(root, { recursive: true, force: true }); result.cleanup = true;
+            }
+        } finally {
+            for (const key of ephemeralKeys.values()) key.fill(0);
+            ephemeralKeys.clear();
+            console.log(JSON.stringify(result));
+        }
     }
     if (result.childExit !== 0 || !result.responseCompleted || !result.restoredSyntheticEmail
-        || result.originalInMaskedContent || !result.aliasInMaskedContent || !result.cleanup) process.exitCode = 1;
+        || result.originalInMaskedContent || !result.aliasInMaskedContent || !result.cleanup || !result.custodyReleased) process.exitCode = 1;
 }
 main().catch(() => { console.error('pii-live-probe-failed'); process.exitCode = 1; });
