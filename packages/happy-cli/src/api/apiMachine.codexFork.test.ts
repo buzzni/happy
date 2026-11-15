@@ -172,10 +172,37 @@ describe('ApiMachineClient Codex fork RPCs', () => {
     });
 });
 
+it('binds protected one-shot generation to the encrypted customer method/scope/nonce and strips private output', async () => {
+    const { ApiMachineClient } = await import('./apiMachine');
+    const { createPiiOneShotRpc } = await import('@/daemon/piiOneShotRpc');
+    const { bindRpcRequest, readBoundRpcResponse } = await import('@slopus/happy-wire');
+    const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
+    const execute = vi.fn(async () => ({ ok: true as const, text: 'restored fixture', snapshot: 'private-only' }));
+    const rpc = createPiiOneShotRpc({ admit: async (_scope, work) => work(), execute });
+    const machine = machineClient(), client = new ApiMachineClient('token', machine);
+    client.setRPCHandlers(rpcHandlers({ piiOneShot: rpc }));
+    const manager = (client as any).rpcHandlerManager, method = 'pii:generate-text';
+    const params = { projectId: 'protected', cwd: '/fixture', prompt: 'synthetic-only', runId: 'run1' };
+    const invoke = async (value: unknown) => {
+        const encrypted = await manager.handleRequest({ method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', value)) });
+        return decrypt(machine.encryptionKey, 'legacy', decodeBase64(encrypted));
+    };
+    expect(await invoke(params)).toMatchObject({ code: 'RPC_UNBOUND_REQUEST' });
+    expect(execute).not.toHaveBeenCalled();
+    const nonce = Buffer.alloc(16, 47).toString('base64');
+    const bound = bindRpcRequest({ method, scope: 'machine-1', params, issuedAt: Date.now(), nonce });
+    const answer = await invoke(bound);
+    expect(readBoundRpcResponse(answer, nonce)).toEqual({ ok: true, result: { ok: true, text: 'restored fixture' } });
+    expect(JSON.stringify(answer)).not.toContain('private-only');
+    expect(execute).toHaveBeenCalledOnce();
+    await invoke(bound);
+    expect(execute).toHaveBeenCalledOnce();
+});
+
 describe('standalone Windows machine admission', () => {
     it.each(['bash', 'start-server', 'browser-setup:launch', 'browser-viewer:start-bound', 'gui-display:ensure',
         'difficulty-routing:classify', 'ai-credential:rotation', 'autonomous-quality-gate:start',
-        'codex-fork-thread', 'codex-thread-transfer', 'lesson-host-v1', 'ripgrep', 'difftastic', 'unreviewed-late-method'])
+        'codex-fork-thread', 'codex-thread-transfer', 'lesson-host-v1', 'ripgrep', 'difftastic', 'pii:generate-text', 'pii:cancel-text', 'unreviewed-late-method'])
     ('refuses %s before its handler can spawn outside a session Job', async method => {
         const { ApiMachineClient } = await import('./apiMachine');
         const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
@@ -186,6 +213,16 @@ describe('standalone Windows machine admission', () => {
         const encrypted = await manager.handleRequest({ method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', {})) });
         expect(decrypt(machine.encryptionKey, 'legacy', decodeBase64(encrypted))).toMatchObject({ code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED' });
         expect(handler).not.toHaveBeenCalled();
+    });
+    it('answers protected one-shot capability false through encrypted RPC without admitting execution', async () => {
+        const { ApiMachineClient } = await import('./apiMachine');
+        const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
+        const machine = machineClient(), client = new ApiMachineClient('token', machine);
+        client.setWindowsStandaloneTrial(); client.setRPCHandlers(rpcHandlers());
+        const manager = (client as any).rpcHandlerManager;
+        const encrypted = await manager.handleRequest({ method: 'machine-1:pii:one-shot-capabilities',
+            params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', { projectId: 'protected', cwd: '/fixture' })) });
+        expect(decrypt(machine.encryptionKey, 'legacy', decodeBase64(encrypted))).toEqual({ piiOneShotV1: false });
     });
     // aplus-dev-studio#5176: the link-safe digest write must not be refused where writeFile is admitted.
     it('admits the link-safe workspace write, which spawns nothing', async () => {

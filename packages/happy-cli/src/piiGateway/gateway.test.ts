@@ -31,6 +31,20 @@ async function upstream(stream = false) {
 const body = { model: 'test', max_tokens: 128, messages: [{ role: 'user', content: '010-1234-5678' }] };
 
 describe('session loopback PII gateway', () => {
+    it('revokes forwarding before releasing its listening port', async () => {
+        const target = await upstream();
+        const gateway = await startPiiGateway({ upstream: target.url }); cleanup.push(gateway.close);
+        gateway.revoke(); gateway.revoke();
+        const response = await fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', body: JSON.stringify(body) });
+        expect(response.status).toBe(400);
+        expect(target.requests).toHaveLength(0);
+        const contender = createServer();
+        const error = await new Promise<NodeJS.ErrnoException>(resolve => {
+            contender.once('error', resolve);
+            contender.listen(Number(new URL(gateway.baseUrl).port), '127.0.0.1');
+        });
+        expect(error.code).toBe('EADDRINUSE');
+    });
     it('waits for durable state before forwarding and latches a failed save', async () => {
         const target = await upstream();
         let release!: () => void;

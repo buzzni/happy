@@ -68,6 +68,11 @@ export class PiiRequestMasker {
     private readContexts = new PiiReadContexts();
     constructor(readonly table = new PiiTable(), private readonly readProof?: ReadProofResolver) {}
 
+    /** Ephemeral owners call only after revoking gateway admission. Durable sessions retain their state. */
+    clear(): void {
+        this.table.clear(); this.history.clear(); this.readContexts = new PiiReadContexts(); this.exposureRevision = -1;
+    }
+
     snapshot() {
         return { version: 2, table: this.table.snapshot(), history: [...this.history.values()].map(value => ({ ...value, context: value.context && { ...value.context } })),
             exposureRevision: this.exposureRevision, readContexts: this.readContexts.snapshot() };

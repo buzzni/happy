@@ -38,6 +38,7 @@ export async function startPiiHostExecution(options: Options) {
     const close = (): Promise<boolean> => {
         if (closing) return closing;
         lifetime.abort();
+        session.revoke(); // Refuse new model traffic even if a child cannot be proven stopped.
         closing = (async () => {
             const stopped = await Promise.all([...children].map(child => new Promise<boolean>(resolve => {
                 if (child.exitCode !== null || child.signalCode !== null) { resolve(true); return; }

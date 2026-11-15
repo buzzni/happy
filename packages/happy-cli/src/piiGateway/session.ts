@@ -4,7 +4,7 @@ import type { PiiRequestMasker } from '../pii/request';
 import { startPiiGateway, type PiiGatewayOptions } from './gateway';
 
 interface Options {
-    store: PiiProtectionStore;
+    store: Pick<PiiProtectionStore, 'create' | 'load' | 'save' | 'attach' | 'fork'>;
     readProof?: ReadProofResolver;
     /** Private native-only phases may reject all model requests before any persistence or network. */
     beforeModelRequest?: () => void | Promise<void>;

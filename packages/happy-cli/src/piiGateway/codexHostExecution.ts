@@ -1,8 +1,10 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { startPiiSession } from './session';
+import type { PiiProtectionStore } from '../pii/protectionStore';
 
 type Options = Parameters<typeof startPiiSession>[0] & { environment: NodeJS.ProcessEnv;
+    store: PiiProtectionStore;
     nativeForkSource?: string;
     oauth?: { route?: 'codex-chatgpt'; subject?: string; accessToken: string; accountId: string; expiresAt: number } };
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);

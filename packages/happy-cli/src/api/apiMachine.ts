@@ -1,4 +1,5 @@
 import { registerOwnedSpawnRpc, type OwnedSpawnRpc } from '@/daemon/ownedSpawnRpc';
+import { registerPiiOneShotRpc, type PiiOneShotRpc } from '@/daemon/piiOneShotRpc';
 import { z } from 'zod';
 import type { createDeviceEnrollment } from '@/daemon/deviceEnrollment';
 import type { DeviceKeys } from '@/daemon/deviceKeys';
@@ -570,6 +571,7 @@ type MachineRpcHandlers = {
     refreshPiiProject?: (request: unknown) => Promise<{ synchronized: true; projectId: string; machineId: string; directory: string; changeId: string; revision: string; executionReady: false }>;
     recordPiiAdoptions?: (request: unknown) => Promise<{ recorded: true; finalized: false }>;
     ownedSpawn?: OwnedSpawnRpc;
+    piiOneShot?: PiiOneShotRpc;
     daemonSessionState?: (request: unknown) => Promise<DaemonSessionStateResponse>;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     resumeSession?: (sessionId: string, options?: {
@@ -1084,7 +1086,7 @@ export class ApiMachineClient {
             'renameFile', 'deleteFile', 'copyFile', 'ensureDirectory', 'getDirectoryTree', 'writeWorkspaceFile',
             'allocate-port', 'get-port', 'release-port', 'owned-spawn-capabilities', 'prepare-owned-spawn',
             'commit-owned-spawn', 'start-created-session', 'start-owned-spawn', 'create-session-status',
-            'owned-spawn-status', 'agent-caller-binding', 'pii:refresh-project', 'pii:record-adoptions']);
+            'owned-spawn-status', 'agent-caller-binding', 'pii:refresh-project', 'pii:record-adoptions', 'pii:one-shot-capabilities']);
         this.rpcHandlerManager.setMethodPolicy(method => allowed.has(method) ? null : {
             error: 'Method unavailable in the standalone Windows Codex trial', code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED',
         });
@@ -1129,8 +1131,10 @@ export class ApiMachineClient {
         browserSessionWaiting,
         channelHostCall,
         ownedSpawn,
+        piiOneShot,
     }: MachineRpcHandlers) {
         registerOwnedSpawnRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), ownedSpawn);
+        if (!this.managedHandlers) registerPiiOneShotRpc((method, handler, policy) => this.rpcHandlerManager.registerHandler(method, handler, policy), piiOneShot);
         if (refreshPiiProject && !this.managedHandlers) this.rpcHandlerManager.registerHandler('pii:refresh-project', refreshPiiProject);
         if (recordPiiAdoptions && !this.managedHandlers) {
             this.rpcHandlerManager.registerHandler('pii:record-adoptions', recordPiiAdoptions);

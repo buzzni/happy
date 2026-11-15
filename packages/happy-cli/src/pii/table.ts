@@ -34,6 +34,14 @@ export class PiiTable {
     get revision(): number { return this.originals.size - 2; }
     get counts(): Partial<Record<PiiKind, number>> { return Object.fromEntries(this.counters); }
 
+    /** Drop original/alias references at the end of an ephemeral call; not physical memory erasure. */
+    clear(): void {
+        this.entries.clear(); this.counters.clear(); this.originals.clear();
+        this.originals.set('⟦ESC_L⟧', '⟦'); this.originals.set('⟦ESC_R⟧', '⟧');
+        this.root.children.clear(); delete this.root.match;
+        this.secretRoot.children.clear(); delete this.secretRoot.match;
+    }
+
     private assign(kind: PiiKind, value: string): string {
         const key = kind + ':' + canonical(kind, value);
         let entry = this.entries.get(key);

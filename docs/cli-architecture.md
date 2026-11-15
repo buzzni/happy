@@ -2,6 +2,27 @@
 
 The standalone Windows native owner admits the existing signed ownership coordinator and protection synchronization RPCs. It still refuses direct native fork RPCs and host command helpers. A trusted private host-masking launch for Claude or Codex goes through the same fresh canonical folder fence on Windows and POSIX; Windows forwards the descriptor through its authenticated suspended-child control channel. Missing signatures, trust configuration or folder acknowledgement cannot fall back to an ordinary launch. Public protected creation remains closed. Revisit when the standalone provider or RPC surface changes.
 
+## Protected one-shot foundations
+
+`piiGateway/oneShot` composes the existing verified host-masking query with an invocation-local
+memory table. It disables tools, MCP, file settings and native session persistence; only restored
+result text can cross the encrypted RPC. The table is cleared after gateway revocation and provider
+cleanup. Clearing drops JavaScript references, not physical memory. Durable conversation stores,
+including Codex provider namespaces, retain their existing persistence contract.
+
+`daemon/piiOneShotRpc` owns strict request/result parsing, per-project cancellation, bounded concurrent
+admission and deadlines. Generation/cancellation require customer-bound method/scope/nonces and never
+accept the server lane; replay cannot start another execution. Cancellation cannot release capacity before the underlying work settles.
+Unknown cleanup closes further admission. Gateway revocation refuses forwarding while retaining the
+listening port until the child can be proven stopped.
+
+No production executor/admission is wired yet: `pii:one-shot-capabilities` returns false and generation
+and cancellation handlers are absent by default. Standalone Windows allows only this negative capability
+probe; its native Job policy continues refusing generation/cancellation. Before activation, bind fresh
+canonical project/folder authority, selected credentials, runtime shutdown and native process ownership;
+mandatory isolation and Desktop's three consumers require their own acceptance. Revisit this boundary
+when those paths are implemented; loopback-model/native-CLI tests do not establish production admission.
+
 ## Protected host forks
 
 The owned-spawn journal validates a confirmed parent's signed scope and receipt before

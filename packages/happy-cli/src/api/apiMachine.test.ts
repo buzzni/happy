@@ -707,6 +707,17 @@ describe('ApiMachineClient socket reconnection', () => {
         );
     });
 
+    it('keeps protected one-shot generation unregistered until the daemon provides a verified executor', async () => {
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        client.setRPCHandlers({ spawnSession: vi.fn(), stopSession: vi.fn(() => ({ stopped: true as const })),
+            requestShutdown: vi.fn(), portRegistry: {} as any, aiCredentialRuntime: {} as any });
+        const calls = (client as any).rpcHandlerManager.registerHandler.mock.calls as [string, (raw: unknown) => Promise<unknown>][];
+        const capabilities = calls.find(([name]) => name === 'pii:one-shot-capabilities')?.[1];
+        expect(capabilities).toBeTypeOf('function');
+        expect(await capabilities!({ projectId: 'protected', cwd: '/fixture' })).toEqual({ piiOneShotV1: false });
+        expect(calls.some(([name]) => name === 'pii:generate-text' || name === 'pii:cancel-text')).toBe(false);
+    });
+
     it('answers whether a browser task of a session waits for the user, only on a machine with the browser runtime', async () => {
         const client = new ApiMachineClient('fake-token', makeMachine());
         const manager = (client as any).rpcHandlerManager;

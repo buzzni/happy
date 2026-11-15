@@ -111,7 +111,7 @@ export interface PiiGatewayOptions {
     onEvent?: (event: { code: 'masked' | 'blocked' | 'upstream-failed'; newValues?: number; previouslyExposed?: boolean; blockedMedia?: number; counts?: Record<string, number> }) => void;
 }
 
-export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ baseUrl: string; revoke: () => void; close: () => Promise<void> }> {
     const upstream = new URL(options.upstream);
     const responses = options.protocol === 'responses';
     const responsesAuth = options.responsesAuth ? { ...options.responsesAuth } : undefined;
@@ -236,9 +236,12 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); }); });
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('pii-listen-failed');
-    return { baseUrl: `http://127.0.0.1:${address.port}/${token}`, close: () => new Promise<void>(resolve => {
+    const revoke = () => {
         stateUnavailable = true;
         for (const controller of pending) controller.abort();
+    };
+    return { baseUrl: `http://127.0.0.1:${address.port}/${token}`, revoke, close: () => new Promise<void>(resolve => {
+        revoke();
         server.close(() => resolve()); server.closeAllConnections();
     }) };
 }
