@@ -66,7 +66,7 @@ export function createOwnedStartGuard() {
 }
 export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): OwnedSpawnRpc & {
     /** Daemon-internal resolver. Never registered as a caller-supplied launch descriptor RPC. */
-    preparePiiResume(sessionId: string, receipt?: unknown): Promise<{ launch: PiiChildLaunch; personalSelected: boolean } | undefined>;
+    preparePiiResume(sessionId: string, receipt?: unknown): Promise<{ launch: PiiChildLaunch; personalSelected: boolean; authSelection?: 'machine-personal' | 'org-bundle'; oneShotPolicyCompatible?: boolean } | undefined>;
 } {
     const journal = createOwnedSpawnJournal(deps.home), fetcher = deps.fetch ?? fetch;
     let local: { machineId: string; happyAccountId: string; epoch: string } | null = null;
@@ -361,7 +361,8 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             const actual = session(record.snapshot, raw), opts = options(record);
             if (actual.metadata.path !== opts.directory || actual.metadata.flavor && actual.metadata.flavor !== opts.agent) throw new Error('pii-resume-unavailable');
             if (opts.fork) z.string().uuid().parse(opts.agent === 'claude' ? actual.metadata.claudeSessionId : actual.metadata.codexThreadId);
-            return { personalSelected: opts.aiAuthSelection?.kind === 'machine-personal', launch: {
+            return { personalSelected: opts.aiAuthSelection?.kind === 'machine-personal', ...(opts.aiAuthSelection ? { authSelection: opts.aiAuthSelection.kind as 'machine-personal' | 'org-bundle' } : {}),
+                oneShotPolicyCompatible: !Object.keys(opts.environmentVariables ?? {}).length && !(opts.additionalDirectories?.length), launch: {
                 version: 1, mode: 'host-masking', projectId: intent.projectId, sessionId,
                 providerId: `${opts.agent}:${sessionId}`, agent: opts.agent as 'claude' | 'codex', directory: opts.directory,
                 stateRoot: join(deps.home, 'pii-protection'), state: 'resume',

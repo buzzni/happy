@@ -1,4 +1,5 @@
 import { resolvePiiCodexLaunch } from './piiCodexAuth';
+import { createDaemonPiiOneShotRuntime } from './piiOneShotRuntime';
 import { preparePiiChildBootstrap, type PiiChildLaunch } from './piiChildBootstrap';
 import { signPiiReceipt, type PiiReceiptSigner } from './piiReceiptProof';
 import { synchronizePiiProtection, recordAndAcknowledgePiiAdoptions, refreshPiiProject } from './piiProtectionSync';
@@ -708,9 +709,12 @@ export async function startDaemon(): Promise<void> {
   // shut down. We will force exit the process with code 1.
   let startupShutdownFallback: ReturnType<typeof setTimeout> | undefined;
   let shutdownCleanupStarted = false;
+  let shutdownRequested = false;
+  let piiOneShot: ReturnType<typeof createDaemonPiiOneShotRuntime> | undefined;
   let requestShutdown: (source: 'happy-app' | 'happy-cli' | 'os-signal' | 'exception', errorMessage?: string) => void;
   let resolvesWhenShutdownRequested = new Promise<({ source: 'happy-app' | 'happy-cli' | 'os-signal' | 'exception', errorMessage?: string })>((resolve) => {
     requestShutdown = (source, errorMessage) => {
+      shutdownRequested = true; piiOneShot?.pause();
       logger.debug(`[DAEMON RUN] Requesting shutdown (source: ${source}, errorMessage: ${errorMessage})`);
 
       // Fallback - in case startup malfunctions - we will force exit the process with code 1
@@ -5395,8 +5399,14 @@ export async function startDaemon(): Promise<void> {
           savedAt: Date.now(), lastProcessedSeq: 0 });
       },
     });
+    piiOneShot = createDaemonPiiOneShotRuntime({ environment: process.env, managed: managedIdentity.status === 'active',
+      ready: () => !!piiStudioConfigUrl && !!piiReceiptSigner && !shutdownRequested && !shutdownCleanupStarted && launchReadiness.isReady(), fence: piiLaunchFence,
+      resolve: (sessionId, receipt) => ownedSpawn?.preparePiiResume(sessionId, receipt) ?? Promise.resolve(undefined),
+      credentials: { sessionEnvironment: () => aiCredentialRuntime.sessionEnvironment('claude'), launchSession: aiCredentialRuntime.launchSession },
+    });
     // Set RPC handlers
     apiMachine.setRPCHandlers({
+      piiOneShot,
       refreshPiiProject: async request => {
         if (!piiStudioConfigUrl || !piiReceiptSigner) throw new Error('pii-protection-sync-required');
         return refreshPiiProject({ configUrl: piiStudioConfigUrl, token: credentials.token,
@@ -5498,7 +5508,7 @@ export async function startDaemon(): Promise<void> {
           getCurrentChildren().filter(session => !standaloneWindows?.owner.ownsRoot(session.pid) && isPidAlive(session.pid)),
           // A session first seen under a minute ago with no report yet counts as in a turn (R11).
           { now, knownSince: (pid) => Math.max(daemonStartedAt, pidToAdoptedAt.get(pid) ?? 0, sessionStartTimes.get(pid) ?? 0) },
-        ) + admittedLaunches.count(),
+        ) + admittedLaunches.count() + (piiOneShot?.activeCount() ?? 0),
         automationCount: getRuntimeActivity().activeAutomationCount,
         busyTerminalCount: getBusyDaemonTerminalCount(now),
         openTerminalCount: getDaemonTerminalSessionCount(),
@@ -5512,6 +5522,7 @@ export async function startDaemon(): Promise<void> {
       const handoffResult = await handoffToReplacedBundle({
         preflightReplacement: async () => true,
         teardownCurrentDaemon: async () => {
+          if (piiOneShot && !await piiOneShot.close()) throw new Error('pii-one-shot-cleanup-unconfirmed');
           await drainWorktreeOperations();
           clearInterval(restartOnStaleVersionAndHeartbeat);
           await checkpointRetentionSchedule.stop();
@@ -5573,6 +5584,7 @@ export async function startDaemon(): Promise<void> {
       instanceId: restartDrainControlPort.instanceId,
       activity: getRestartDrainActivity,
       closeAdmission: (deadlineAt) => {
+        piiOneShot?.pause();
         launchReadiness.closeForRestart(deadlineAt);
         automationTickRunner.pause();
         serverAutomationTickRunner.pause();
@@ -5581,6 +5593,7 @@ export async function startDaemon(): Promise<void> {
       },
       reopenAdmission: () => {
         launchReadiness.reopenAfterRestartDrain();
+        piiOneShot?.reopen();
         resumeAutomationRunnersAfterFailedHandoff({
           legacyAutomationEnabled: apiMachine.shouldRunLegacyAutomationScheduler(),
           legacyRunner: automationTickRunner,
@@ -5852,6 +5865,10 @@ export async function startDaemon(): Promise<void> {
       shutdownCleanupStarted = true;
       clearTimeout(startupShutdownFallback);
       startupShutdownFallback = undefined;
+      if (piiOneShot && !await piiOneShot.close()) {
+        logger.warn('[DAEMON RUN] pii-one-shot-cleanup-unconfirmed; retaining daemon ownership and revoked gateways');
+        return;
+      }
       // A ready drain closes its terminals (socket still up, so each says why) and writes its outcome line.
       await restartDrainRuntime?.finalizeReady();
       restartDrainRuntime?.dispose();
@@ -5945,6 +5962,11 @@ export async function startDaemon(): Promise<void> {
     const shutdownRequest = await resolvesWhenShutdownRequested;
     await cleanupAndShutdown(shutdownRequest.source, shutdownRequest.errorMessage);
   } catch (error) {
+    shutdownRequested = true; shutdownCleanupStarted = true;
+    clearTimeout(startupShutdownFallback); startupShutdownFallback = undefined;
+    if (piiOneShot && !await piiOneShot.close()) {
+      logger.warn('[DAEMON RUN] pii-one-shot-cleanup-unconfirmed; refusing teardown'); return;
+    }
     await stopBrowserAttention();
     await standaloneWindows?.owner.close().catch(() => {});
     stopLogHousekeeping();

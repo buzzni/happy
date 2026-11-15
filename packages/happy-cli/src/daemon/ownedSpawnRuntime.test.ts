@@ -1,10 +1,18 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import nacl from 'tweetnacl';
-import { signOwnership, ownershipDigest, sessionCreateBodyHash, rotationSha256, sharedMachineRotationFixture } from '@slopus/happy-wire';
-import type { Metadata } from '@/api/types';
+import { signOwnership, ownershipDigest, sessionCreateBodyHash, rotationSha256, sharedMachineRotationFixture, bindRpcRequest, readBoundRpcResponse } from '@slopus/happy-wire';
+import type { Metadata, Machine } from '@/api/types';
+import { PiiLaunchFence } from './piiLaunchFence';
+import { createDaemonPiiOneShotRuntime } from './piiOneShotRuntime';
+import { runPiiHostOneShot } from '../piiGateway/oneShot';
+import { ApiMachineClient } from '../api/apiMachine';
+import { encodeBase64, decodeBase64, encrypt, decrypt } from '../api/encryption';
+import { createPortRegistry } from './portRegistry';
+import type { AiCredentialRuntime } from './aiCredentialRuntime';
 import type { TrackedSession } from './types';
 import { createOwnedSpawnRuntime, createOwnedStartGuard, type OwnedSpawnRuntimeDependencies } from './ownedSpawnRuntime';
 import { registerOwnedSpawnRpc } from './ownedSpawnRpc';
@@ -38,15 +46,15 @@ async function fixture(piiMode?: 'host-masking', extras: Record<string, unknown>
     const build = (overrides: Partial<OwnedSpawnRuntimeDependencies> = {}) => createOwnedSpawnRuntime({ home, happyOrigin: signed.audience, env: { HAPPY_SESSION_OWNERSHIP_ENABLED: '1', HAPPY_SESSION_OWNERSHIP_ISSUER: signed.issuer,
         HAPPY_SESSION_OWNERSHIP_AUDIENCE: signed.audience, HAPPY_SESSION_OWNERSHIP_PUBLIC_KEYS: JSON.stringify({ [signed.keyId]: Buffer.from(keys.publicKey).toString('base64url') }) },
         registration: async () => { if (!current) throw new Error('identity-changed'); return { machineId: 'machine', epoch: 'registration', credentials: { token: 'synthetic-machine-bearer', encryption: { type: 'legacy', secret: new Uint8Array(32) } } }; },
-        metadata: () => ({ path: '/project', host: 'box', machineId: 'machine', flavor: 'codex' }) as Metadata,
+        metadata: () => ({ path: spawn.directory, host: 'box', machineId: 'machine', flavor: spawn.agent }) as Metadata,
         rotation: async () => null, fetch: fetcher, persist,
         tracked: () => tracked, live: s => s.pid > 0,
         start: async (options, _launch, pii) => {
-            if (piiMode) expect(pii).toEqual({ version: 1, mode: 'host-masking', projectId: 'project', sessionId: 'session', providerId: 'codex:session', agent: 'codex', directory: '/project', stateRoot: join(home, 'pii-protection'), state: 'create' });
+            if (piiMode) expect(pii).toEqual({ version: 1, mode: 'host-masking', projectId: 'project', sessionId: 'session', providerId: `${spawn.agent}:session`, agent: spawn.agent, directory: spawn.directory, stateRoot: join(home, 'pii-protection'), state: 'create' });
             else expect(pii).toBeUndefined();
             starts++; expect(options.reconnectEnvironment?.HAPPY_RECONNECT_SESSION_ID).toBe('session');
             expect(JSON.stringify(options)).not.toContain('signature'); expect(JSON.stringify(options)).not.toContain('synthetic-machine-bearer');
-            tracked = { pid: 123, happySessionId: 'session', startedBy: 'daemon', directory: '/project' };
+            tracked = { pid: 123, happySessionId: 'session', startedBy: 'daemon', directory: spawn.directory };
             return { type: 'success', sessionId: 'session' };
         }, ...overrides,
     });
@@ -68,6 +76,70 @@ it('derives resume state only from the confirmed journal and a fresh matching re
     expect(JSON.stringify(resumed)).not.toContain('signature');
     expect(f.counts()).toEqual({ posts: 1, starts: 1 });
 });
+it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs an ephemeral native one-shot only after the actual signed journal, fresh receipt and folder fence agree', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'owned-one-shot-')); homes.push(directory);
+    const f = await fixture('host-masking', { directory, agent: 'claude' }), owned = f.build();
+    const prepared = await owned.prepare({ spawn: f.spawn, intent: f.intent });
+    await owned.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
+    await owned.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: f.receipt(prepared) });
+    const fence = new PiiLaunchFence(join(directory, 'fence'));
+    await fence.record({ projectId: 'project', directory, piiMode: 'host-masking', changeId: '1', sessionIds: ['session'] });
+    const synchronize = vi.fn(async () => {}); fence.setSynchronizer(synchronize);
+    const seen: string[] = [];
+    const upstream = createServer(async (req, res) => {
+        let raw = ''; for await (const chunk of req) raw += chunk; seen.push(raw);
+        const body = JSON.parse(raw), alias = JSON.stringify(body.messages).match(/⟦EMAIL_\d+⟧/)?.[0];
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const event of [
+            { type: 'message_start', message: { id: 'msg_fixture', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: alias ?? 'fixture-no-alias' } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } },
+            { type: 'message_stop' },
+        ]) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        res.end();
+    });
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    const home = join(directory, 'home'), config = join(directory, 'config'); await mkdir(home); await mkdir(config);
+    const selected = { ANTHROPIC_API_KEY: 'synthetic-fixture-only' };
+    const runtime = createDaemonPiiOneShotRuntime({ platform: 'linux', ready: () => true,
+        environment: { HOME: home, CLAUDE_CONFIG_DIR: config, PATH: process.env.PATH }, fence, resolve: owned.preparePiiResume,
+        credentials: { sessionEnvironment: async () => selected, launchSession: async (_selected, work) => work() },
+        execute: input => runPiiHostOneShot({ ...input, timeoutMs: 15_000,
+            executablePath: process.env.HAPPY_PII_CLAUDE_BINARY,
+            upstream: `http://127.0.0.1:${(upstream.address() as { port: number }).port}` }),
+    });
+    try {
+        const scope = { projectId: 'project', cwd: directory, sessionId: 'session', confirmedReceipt: f.receipt(prepared) };
+        const request = { ...scope, runId: 'native1', prompt: 'Repeat owned-pii@example.com', model: 'claude-sonnet-4-6', timeoutSeconds: 20 };
+        expect(await runtime.capabilities(scope)).toEqual({ piiOneShotV1: true });
+        expect(await runtime.generate({ ...request, confirmedReceipt: { ...scope.confirmedReceipt, signature: 'invalid' } })).toEqual({ ok: false, code: 'unavailable' });
+        expect(seen).toEqual([]);
+        const machine = { id: 'machine', encryptionKey: new Uint8Array(32), encryptionVariant: 'legacy' as const };
+        const client = new ApiMachineClient('synthetic-machine-token', machine as Machine);
+        client.setRPCHandlers({ piiOneShot: runtime, spawnSession: vi.fn(), stopSession: vi.fn(), requestShutdown: vi.fn(),
+            portRegistry: createPortRegistry({ filePath: join(directory, 'ports.json') }), aiCredentialRuntime: {} as AiCredentialRuntime });
+        const manager = (client as unknown as { rpcHandlerManager: { handleRequest(raw: unknown): Promise<string> } }).rpcHandlerManager;
+        const nonce = Buffer.alloc(16, 91).toString('base64');
+        const bound = bindRpcRequest({ method: 'pii:generate-text', scope: 'machine', issuedAt: Date.now(), nonce, params: request });
+        const sealed = { method: 'machine:pii:generate-text', params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', bound)) };
+        const response = decrypt(machine.encryptionKey, 'legacy', decodeBase64(await manager.handleRequest(sealed)));
+        expect(readBoundRpcResponse(response, nonce)).toEqual({ ok: true, result: { ok: true, text: 'owned-pii@example.com' } });
+        expect(seen.length).toBeGreaterThan(0);
+        expect(seen.join('')).not.toContain('owned-pii@example.com');
+        expect(seen.join('')).toMatch(/⟦EMAIL_\d+⟧/);
+        expect(runtime.activeCount()).toBe(0);
+        const forwarded = seen.length;
+        await manager.handleRequest(sealed); expect(seen).toHaveLength(forwarded);
+        expect((await readdir(config, { recursive: true })).filter(name => name.endsWith('.jsonl'))).toEqual([]);
+        expect(f.counts()).toEqual({ posts: 1, starts: 1 });
+        expect(synchronize).toHaveBeenCalled();
+    } finally {
+        await runtime.close();
+        await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections(); });
+    }
+}, 30_000);
 it('rejects a receipt that expires while reading the current protected session', async () => {
     const f = await fixture('host-masking'), runtime = f.build();
     const prepared = await runtime.prepare({ spawn: f.spawn, intent: f.intent });
@@ -227,7 +299,7 @@ it('preserves requester metadata and explicit personal auth in the signed journa
     await runtime.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
     await runtime.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: f.receipt(prepared) });
     expect((await f.journal.read('creation'))?.spawn).toEqual(f.spawn);
-    expect(await f.build().preparePiiResume('session', f.receipt(prepared))).toMatchObject({ personalSelected: true });
+    expect(await f.build().preparePiiResume('session', f.receipt(prepared))).toMatchObject({ personalSelected: true, authSelection: 'machine-personal' });
 });
 it('does not advertise grant-bearing or unknown credential selections for durable owned preparation', async () => {
     for (const aiAuthSelection of [{ kind: 'claude-setup-token', bindingGrant: 'opaque.not-persistable' }, { kind: 'machine-personal', accessToken: 'must-not-be-journaled' }]) {

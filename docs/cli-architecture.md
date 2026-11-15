@@ -16,12 +16,26 @@ accept the server lane; replay cannot start another execution. Cancellation cann
 Unknown cleanup closes further admission. Gateway revocation refuses forwarding while retaining the
 listening port until the child can be proven stopped.
 
-No production executor/admission is wired yet: `pii:one-shot-capabilities` returns false and generation
-and cancellation handlers are absent by default. Standalone Windows allows only this negative capability
-probe; its native Job policy continues refusing generation/cancellation. Before activation, bind fresh
-canonical project/folder authority, selected credentials, runtime shutdown and native process ownership;
-mandatory isolation and Desktop's three consumers require their own acceptance. Revisit this boundary
-when those paths are implemented; loopback-model/native-CLI tests do not establish production admission.
+`daemon/piiOneShotRuntime` wires POSIX host masking only after the existing owned-spawn journal and a
+fresh confirmed receipt identify the same Claude session/project/canonical directory. The RPC scope adds
+`sessionId` and `confirmedReceipt`; neither a descriptor nor credentials are accepted from the caller.
+The existing folder fence refreshes server state and holds its reader barrier through cleanup. The signed
+authority is checked again under the selected credential launch lock and before each model request.
+Only a positively resolved daemon default credential is eligible; explicit personal/org selections,
+project environment overrides/additional roots, managed runtimes, Windows and mandatory/project sandbox
+policy remain unsupported. Inherited authentication cannot become the selected credential or override routing.
+
+Startup, shutdown and restart drain close admission. Active one-shots count as restart activity; shutdown
+and bundle handoff abort and await cleanup before releasing daemon ownership. Unknown cleanup refuses
+teardown; it cannot be presented as a completed stop. A failed drain can reopen only after work settled,
+and a permanently closed or unhealthy executor cannot reopen.
+
+An unconfigured runtime and requests without signed authority still report capability false. Windows
+allows only the capability probe and keeps native Job generation/cancellation refusal. Desktop's three
+consumers, Windows native ownership, other credential selections and mandatory isolation need separate
+acceptance before use. Signed-journal/encrypted-RPC/native-CLI tests use synthetic credentials and a
+loopback model; they do not establish live server/account or Windows acceptance. Public creation/receive
+rollout stays closed. Revisit when those remaining execution paths are implemented.
 
 ## Protected host forks
 

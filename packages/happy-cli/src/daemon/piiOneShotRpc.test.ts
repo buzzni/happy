@@ -3,6 +3,52 @@ import { createPiiOneShotRpc, registerPiiOneShotRpc } from './piiOneShotRpc';
 const request = { projectId: 'protected', cwd: '/fixture', runId: 'run1', prompt: 'fixture-pii@example.com', model: 'haiku', timeoutSeconds: 80 };
 
 describe('protected one-shot encrypted RPC boundary', () => {
+    it('stops admission, aborts work and waits for actual completion before closing', async () => {
+        let release!: () => void, signal!: AbortSignal;
+        const rpc = createPiiOneShotRpc({ admit: async (_scope, work) => work(), execute: async input => {
+            signal = input.signal; await new Promise<void>(resolve => { release = resolve; }); return { ok: false, code: 'cancelled' };
+        } });
+        const pending = rpc.generate(request);
+        await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+        expect(rpc.activeCount()).toBe(1);
+        let closed = false; const closing = rpc.close().then(value => { closed = true; return value; });
+        expect(signal.aborted).toBe(true);
+        expect(await rpc.generate({ ...request, runId: 'late' })).toEqual({ ok: false, code: 'unavailable' });
+        expect(await rpc.capabilities({ projectId: 'protected', cwd: '/fixture' })).toEqual({ piiOneShotV1: false });
+        expect(closed).toBe(false);
+        release(); expect(await closing).toBe(true); await pending;
+        expect(rpc.activeCount()).toBe(0);
+    });
+    it('pauses and reopens only after actual work settles', async () => {
+        let release!: () => void;
+        const rpc = createPiiOneShotRpc({ admit: async (_scope, work) => work(), execute: async () => {
+            await new Promise<void>(resolve => { release = resolve; }); return { ok: false, code: 'cancelled' };
+        } });
+        const pending = rpc.generate(request);
+        await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+        rpc.pause(); expect(rpc.reopen()).toBe(false);
+        release(); await pending;
+        await vi.waitFor(() => expect(rpc.activeCount()).toBe(0));
+        expect(rpc.reopen()).toBe(true);
+        expect(await rpc.capabilities({ projectId: 'protected', cwd: '/fixture' })).toEqual({ piiOneShotV1: true });
+        expect(await rpc.close()).toBe(true); expect(rpc.reopen()).toBe(false);
+    });
+    it('reports failed cleanup after its shutdown deadline without releasing the occupied slot', async () => {
+        let release!: () => void;
+        const rpc = createPiiOneShotRpc({ admit: async (_scope, work) => work(), execute: async () => {
+            await new Promise<void>(resolve => { release = resolve; }); return { ok: false, code: 'cleanup-unconfirmed' };
+        } });
+        const pending = rpc.generate(request);
+        await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+        vi.useFakeTimers();
+        try {
+            const closing = rpc.close();
+            await vi.advanceTimersByTimeAsync(6000);
+            expect(await closing).toBe(false); expect(rpc.activeCount()).toBe(1);
+            expect(rpc.reopen()).toBe(false);
+            release(); await pending;
+        } finally { vi.useRealTimers(); }
+    });
     it('advertises false and registers no generation entry without a verified implementation', async () => {
         const methods = new Map<string, (raw: unknown) => Promise<unknown>>();
         registerPiiOneShotRpc((name, handler) => methods.set(name, handler));
@@ -57,7 +103,7 @@ describe('protected one-shot encrypted RPC boundary', () => {
     it('bounds authorization time and never executes a late admission after cancellation', async () => {
         let release!: () => void;
         const execute = vi.fn();
-        const rpc = createPiiOneShotRpc({ maxConcurrent: 1, admit: async (_scope, work) => { await new Promise<void>(resolve => { release = resolve; }); return work(); }, execute });
+        const rpc = createPiiOneShotRpc<void>({ maxConcurrent: 1, admit: async (_scope, work) => { await new Promise<void>(resolve => { release = resolve; }); return work(); }, execute });
         const pending = rpc.generate(request);
         await vi.waitFor(() => expect(release).toBeTypeOf('function'));
         await rpc.cancel({ projectId: 'protected', runId: 'run1' });

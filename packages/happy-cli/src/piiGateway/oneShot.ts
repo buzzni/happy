@@ -17,6 +17,8 @@ interface Input {
     executablePath?: string;
     timeoutMs?: number;
     signal?: AbortSignal;
+    /** Daemon-owned fresh authority check; never supplied by the encrypted request. */
+    beforeModelRequest?: () => Promise<void>;
 }
 type ExecutionInput = Parameters<typeof startPiiHostExecution>[0];
 interface Dependencies { query?: typeof query; start?: typeof startPiiHostExecution }
@@ -71,7 +73,7 @@ export async function runPiiHostOneShot(input: Input, dependencies: Dependencies
         const id = 'one-shot:' + randomUUID();
         execution = await (dependencies.start ?? startPiiHostExecution)({
             store: ephemeral.store, providerId: id, sessionId: id, state: { kind: 'create' },
-            environment: sanitizeChildEnv(input.environment), beforeModelRequest: assertLive,
+            environment: sanitizeChildEnv(input.environment), beforeModelRequest: async () => { assertLive(); await input.beforeModelRequest?.(); assertLive(); },
             gateway: { upstream: input.upstream ?? 'https://api.anthropic.com', timeoutMs: timeout },
         });
         assertLive();

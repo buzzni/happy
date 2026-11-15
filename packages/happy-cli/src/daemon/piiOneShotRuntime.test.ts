@@ -1,0 +1,114 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, mkdir, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PiiLaunchFence } from './piiLaunchFence';
+import { createDaemonPiiOneShotRuntime, type DaemonPiiOneShotOptions } from './piiOneShotRuntime';
+const roots: string[] = [];
+afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
+
+async function fixture() {
+    const root = await mkdtemp(join(tmpdir(), 'pii-one-shot-runtime-')); roots.push(root);
+    const directory = join(root, 'work'); await mkdir(directory);
+    const fence = new PiiLaunchFence(join(root, 'fence'));
+    await fence.record({ projectId: 'protected', directory, changeId: '1', piiMode: 'host-masking', sessionIds: ['owned'] });
+    const synchronize = vi.fn(async () => {}); fence.setSynchronizer(synchronize);
+    const authority = { personalSelected: false, oneShotPolicyCompatible: true, launch: { version: 1 as const, mode: 'host-masking' as const,
+        projectId: 'protected', sessionId: 'owned', providerId: 'claude:owned', agent: 'claude' as const,
+        directory, stateRoot: join(root, 'pii'), state: 'resume' as const } };
+    const resolve = vi.fn(async () => authority);
+    const selected = { CLAUDE_CODE_OAUTH_TOKEN: 'selected-fixture-only' };
+    const sessionEnvironment = vi.fn(async () => selected);
+    const launchSession = vi.fn(async (_env, work: () => Promise<unknown>) => work());
+    const execute = vi.fn(async (_input: Parameters<NonNullable<DaemonPiiOneShotOptions['execute']>>[0]) => ({ ok: true as const, text: 'restored result' }));
+    let ready = true;
+    const input: DaemonPiiOneShotOptions = { platform: 'linux', environment: { PATH: '/fixture', ANTHROPIC_API_KEY: 'inherited-must-not-spend' },
+        ready: () => ready, resolve, fence, credentials: { sessionEnvironment, launchSession: launchSession as DaemonPiiOneShotOptions['credentials']['launchSession'] }, execute };
+    const scope = { projectId: 'protected', cwd: directory, sessionId: 'owned', confirmedReceipt: { opaque: 'fixture-proof' } };
+    const request = { ...scope, runId: 'run1', prompt: 'synthetic-fixture', model: 'haiku' };
+    return { root, directory, fence, synchronize, authority, resolve, selected, sessionEnvironment, launchSession,
+        execute, input, scope, request, stop: () => { ready = false; } };
+}
+describe('daemon protected one-shot authority and credentials', () => {
+    it('requires a fresh owned scope, synchronizes folders, and launches under the selected credential lock', async () => {
+        const f = await fixture(), runtime = createDaemonPiiOneShotRuntime(f.input);
+        expect(await runtime.generate(f.request)).toEqual({ ok: true, text: 'restored result' });
+        expect(f.resolve).toHaveBeenCalledWith('owned', f.scope.confirmedReceipt);
+        expect(f.synchronize).toHaveBeenCalledOnce();
+        expect(f.launchSession).toHaveBeenCalledWith(f.selected, expect.any(Function));
+        expect(f.execute).toHaveBeenCalledWith(expect.objectContaining({ cwd: f.directory, prompt: 'synthetic-fixture',
+            environment: expect.objectContaining({ CLAUDE_CODE_OAUTH_TOKEN: 'selected-fixture-only' }) }));
+        expect(f.execute.mock.calls[0][0].environment.ANTHROPIC_API_KEY).toBeUndefined();
+    });
+    it('never accepts a project-only claim or descriptor supplied by an RPC caller', async () => {
+        const f = await fixture(), runtime = createDaemonPiiOneShotRuntime(f.input);
+        expect(await runtime.capabilities({ projectId: 'protected', cwd: f.directory })).toEqual({ piiOneShotV1: false });
+        expect(await runtime.generate({ ...f.request, launch: f.authority.launch })).toEqual({ ok: false, code: 'invalid-request' });
+        expect(f.resolve).not.toHaveBeenCalled(); expect(f.execute).not.toHaveBeenCalled();
+    });
+    it.each(['wrong-project', 'wrong-session', 'wrong-folder', 'personal', 'org-bundle', 'codex', 'missing-auth', 'policy-mismatch', 'not-ready', 'windows', 'mandatory', 'project-policy', 'alternate-provider', 'managed', 'sync-failed'])('refuses %s without a model invocation', async reason => {
+        const f = await fixture();
+        let request = f.request;
+        const input = { ...f.input };
+        if (reason === 'wrong-project') request = { ...request, projectId: 'other' };
+        if (reason === 'wrong-session') f.resolve.mockResolvedValue({ ...f.authority, launch: { ...f.authority.launch, sessionId: 'other' } });
+        if (reason === 'wrong-folder') request = { ...request, cwd: f.root };
+        if (reason === 'personal') f.resolve.mockResolvedValue({ ...f.authority, personalSelected: true });
+        if (reason === 'org-bundle') f.resolve.mockResolvedValue({ ...f.authority, authSelection: 'org-bundle' } as typeof f.authority);
+        if (reason === 'codex') f.resolve.mockResolvedValue({ ...f.authority, launch: { ...f.authority.launch, agent: 'codex' } } as unknown as typeof f.authority);
+        if (reason === 'missing-auth') f.sessionEnvironment.mockResolvedValue({} as typeof f.selected);
+        if (reason === 'policy-mismatch') f.resolve.mockResolvedValue({ ...f.authority, oneShotPolicyCompatible: false });
+        if (reason === 'not-ready') f.stop();
+        if (reason === 'windows') input.platform = 'win32';
+        if (reason === 'mandatory') input.environment = { ...input.environment, HAPPY_SANDBOX_POLICY_MODE: 'mandatory' } as typeof input.environment;
+        if (reason === 'project-policy') input.environment = { ...input.environment, HAPPY_PROJECT_SANDBOX_CONFIG: '{"policyMode":"mandatory"}' };
+        if (reason === 'alternate-provider') input.environment = { ...input.environment, CLAUDE_CODE_USE_BEDROCK: '1' };
+        if (reason === 'managed') input.managed = true;
+        if (reason === 'sync-failed') f.synchronize.mockRejectedValue(new Error('private sync error'));
+        const runtime = createDaemonPiiOneShotRuntime(input);
+        const { projectId, cwd, sessionId, confirmedReceipt } = request;
+        expect(await runtime.capabilities({ projectId, cwd, sessionId, confirmedReceipt })).toEqual({ piiOneShotV1: false });
+        expect((await runtime.generate(request)).ok).toBe(false);
+        expect(f.execute).not.toHaveBeenCalled();
+    });
+    it('does not start generation after the selected credential changes while waiting for its launch lock', async () => {
+        const f = await fixture(); f.launchSession.mockRejectedValue(new Error('CLAUDE_SETUP_TOKEN_BINDING_STALE'));
+        const runtime = createDaemonPiiOneShotRuntime(f.input);
+        expect((await runtime.generate(f.request)).ok).toBe(false);
+        expect(f.execute).not.toHaveBeenCalled();
+    });
+    it('rechecks signed authority immediately before the model request and refuses a stale receipt', async () => {
+        const f = await fixture();
+        f.execute.mockImplementation(async input => {
+            f.resolve.mockRejectedValue(new Error('expired signed receipt'));
+            await input.beforeModelRequest!();
+            return { ok: true, text: 'must-not-return' };
+        });
+        const runtime = createDaemonPiiOneShotRuntime(f.input);
+        expect(await runtime.generate(f.request)).toEqual({ ok: false, code: 'cleanup-unconfirmed' });
+        expect(await runtime.capabilities(f.scope)).toEqual({ piiOneShotV1: false });
+    });
+    it('rechecks readiness after waiting for the selected credential launch lock', async () => {
+        const f = await fixture(); f.launchSession.mockImplementation(async (_env, work) => { f.stop(); return work(); });
+        const runtime = createDaemonPiiOneShotRuntime(f.input);
+        expect((await runtime.generate(f.request)).ok).toBe(false);
+        expect(f.execute).not.toHaveBeenCalled();
+    });
+    it('holds the folder writer barrier until generation is fully cleaned up', async () => {
+        const f = await fixture(); let release!: () => void;
+        f.execute.mockImplementation(async () => { await new Promise<void>(resolve => { release = resolve; }); return { ok: true, text: 'done' }; });
+        const runtime = createDaemonPiiOneShotRuntime(f.input), generation = runtime.generate(f.request);
+        await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+        let saved = false;
+        const writer = f.fence.record({ projectId: 'other', directory: f.root, piiMode: 'host-masking', changeId: '1', sessionIds: [] }).then(() => { saved = true; });
+        await new Promise(resolve => setTimeout(resolve, 10)); expect(saved).toBe(false);
+        release(); await generation; await writer;
+        expect(saved).toBe(true);
+    });
+    it.skipIf(process.platform === 'win32')('canonicalizes same-folder aliases but refuses retargeting', async () => {
+        const f = await fixture(), alias = join(f.root, 'alias'); await symlink(f.directory, alias);
+        const runtime = createDaemonPiiOneShotRuntime(f.input);
+        expect(await runtime.generate({ ...f.request, cwd: alias })).toEqual({ ok: true, text: 'restored result' });
+        expect(f.execute).toHaveBeenCalledWith(expect.objectContaining({ cwd: f.directory }));
+    });
+});
