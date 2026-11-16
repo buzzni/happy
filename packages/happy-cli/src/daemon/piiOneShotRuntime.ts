@@ -3,6 +3,7 @@ import { createPiiOneShotRpc } from './piiOneShotRpc';
 import { runPiiHostOneShot } from '../piiGateway/oneShot';
 import { PII_PROVIDER_AUTH_KEYS } from '../piiGateway/providerQuery';
 import { sanitizeChildEnv } from '../utils/childEnv';
+import { verifyAiAuthSelection } from './sessionEnv';
 import type { PiiLaunchFence } from './piiLaunchFence';
 import type { createOwnedSpawnRuntime } from './ownedSpawnRuntime';
 import type { PiiOneShotResult } from '../piiGateway/oneShot';
@@ -16,7 +17,7 @@ export interface DaemonPiiOneShotOptions {
     resolve: ReturnType<typeof createOwnedSpawnRuntime>['preparePiiResume'];
     fence: Pick<PiiLaunchFence, 'runOwnedHost'>;
     credentials: {
-        sessionEnvironment(agent: 'claude'): Promise<Record<string, string>>;
+        sessionEnvironment(agent: 'claude', selection?: { kind: 'org-bundle' }): Promise<Record<string, string>>;
         launchSession<T>(environment: Record<string, string>, work: () => Promise<T>): Promise<T>;
     };
     execute?: (input: ExecutionInput) => Promise<PiiOneShotResult>;
@@ -32,13 +33,20 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
         && (!inherited.ANTHROPIC_BASE_URL || inherited.ANTHROPIC_BASE_URL === 'https://api.anthropic.com')
         && !Object.entries(inherited).some(([key, value]) => value && routes.has(key.toUpperCase() as typeof PII_PROVIDER_AUTH_KEYS[number])) && options.ready();
     const assertReady = () => { if (!allowed()) throw new Error('pii-one-shot-unavailable'); };
+    // Only the Anthropic upstream is supported: a credential for another endpoint must never reach the gateway's upstream.
+    const anthropicCredential = (selected: Record<string, string>) => [...auth].some(key => selected[key]?.trim())
+        && (!selected.ANTHROPIC_BASE_URL || selected.ANTHROPIC_BASE_URL === 'https://api.anthropic.com')
+        && !Object.entries(selected).some(([key, value]) => value && key.toUpperCase() !== 'ANTHROPIC_BASE_URL'
+            && !auth.has(key.toUpperCase()) && (PII_PROVIDER_AUTH_KEYS as readonly string[]).includes(key.toUpperCase()));
     return createPiiOneShotRpc<{ cwd: string; selected: Record<string, string>; verify(): Promise<void> }>({
         admit: async (scope, work) => {
             assertReady();
             if (!scope.sessionId || !scope.confirmedReceipt) throw new Error('pii-one-shot-unavailable');
             const owned = await options.resolve(scope.sessionId, scope.confirmedReceipt);
             assertReady();
-            if (!owned || owned.personalSelected || owned.authSelection || owned.oneShotPolicyCompatible !== true || owned.launch.agent !== 'claude'
+            // A personal Claude selection has no proven daemon path (the same as a normal spawn), so it is never substituted.
+            if (!owned || owned.personalSelected || (owned.authSelection && owned.authSelection !== 'org-bundle')
+                || owned.oneShotPolicyCompatible !== true || owned.launch.agent !== 'claude'
                 || owned.launch.projectId !== scope.projectId || owned.launch.sessionId !== scope.sessionId
                 || owned.launch.mode !== 'host-masking') throw new Error('pii-one-shot-unavailable');
             const [cwd, expected] = await Promise.all([realpath(scope.cwd), realpath(owned.launch.directory)]);
@@ -47,15 +55,18 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
             return options.fence.runOwnedHost({ ...owned.launch, directory: expected }, async () => {
                 assertReady();
                 if (await realpath(scope.cwd) !== expected) throw new Error('pii-one-shot-unavailable');
-                const selected = await options.credentials.sessionEnvironment('claude');
+                const selection = owned.authSelection === 'org-bundle' ? { kind: 'org-bundle' as const } : undefined;
+                const selected = await (selection ? options.credentials.sessionEnvironment('claude', selection)
+                    : options.credentials.sessionEnvironment('claude'));
                 assertReady();
-                if (!['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'].some(key => selected[key]?.trim())) {
-                    throw new Error('pii-one-shot-unavailable'); // Never fall back to daemon env or disk login.
+                // Never fall back to daemon env or disk login; an explicit selection needs the same positive proof as a spawn.
+                if (!anthropicCredential(selected) || verifyAiAuthSelection(selection, selected).rejection) {
+                    throw new Error('pii-one-shot-unavailable');
                 }
                 const verify = async () => {
                     assertReady();
                     const current = await options.resolve(scope.sessionId!, scope.confirmedReceipt);
-                    if (!current || current.personalSelected || current.authSelection || current.oneShotPolicyCompatible !== true
+                    if (!current || current.personalSelected || current.authSelection !== owned.authSelection || current.oneShotPolicyCompatible !== true
                         || JSON.stringify(current.launch) !== JSON.stringify(owned.launch)
                         || await realpath(scope.cwd) !== expected) throw new Error('pii-one-shot-unavailable');
                     assertReady();

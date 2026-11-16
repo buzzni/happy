@@ -46,7 +46,7 @@ describe('daemon protected one-shot authority and credentials', () => {
         expect(await runtime.generate({ ...f.request, launch: f.authority.launch })).toEqual({ ok: false, code: 'invalid-request' });
         expect(f.resolve).not.toHaveBeenCalled(); expect(f.execute).not.toHaveBeenCalled();
     });
-    it.each(['wrong-project', 'wrong-session', 'wrong-folder', 'personal', 'org-bundle', 'codex', 'missing-auth', 'policy-mismatch', 'not-ready', 'windows', 'mandatory', 'project-policy', 'alternate-provider', 'managed', 'sync-failed'])('refuses %s without a model invocation', async reason => {
+    it.each(['wrong-project', 'wrong-session', 'wrong-folder', 'personal', 'org-bundle-unproven', 'zai-default', 'custom-headers', 'codex', 'missing-auth', 'policy-mismatch', 'not-ready', 'windows', 'mandatory', 'project-policy', 'alternate-provider', 'managed', 'sync-failed'])('refuses %s without a model invocation', async reason => {
         const f = await fixture();
         let request = f.request;
         const input = { ...f.input };
@@ -54,7 +54,11 @@ describe('daemon protected one-shot authority and credentials', () => {
         if (reason === 'wrong-session') f.resolve.mockResolvedValue({ ...f.authority, launch: { ...f.authority.launch, sessionId: 'other' } });
         if (reason === 'wrong-folder') request = { ...request, cwd: f.root };
         if (reason === 'personal') f.resolve.mockResolvedValue({ ...f.authority, personalSelected: true });
-        if (reason === 'org-bundle') f.resolve.mockResolvedValue({ ...f.authority, authSelection: 'org-bundle' } as typeof f.authority);
+        if (reason === 'org-bundle-unproven') f.resolve.mockResolvedValue({ ...f.authority, authSelection: 'org-bundle' } as typeof f.authority);
+        // A trial Z.AI lease is the daemon default too, but its token must never be sent to the Anthropic upstream.
+        if (reason === 'zai-default') f.sessionEnvironment.mockResolvedValue({ ANTHROPIC_BASE_URL: 'https://api.z.ai/api/anthropic',
+            ANTHROPIC_AUTH_TOKEN: 'zai-fixture-only' } as unknown as typeof f.selected);
+        if (reason === 'custom-headers') f.sessionEnvironment.mockResolvedValue({ ...f.selected, ANTHROPIC_CUSTOM_HEADERS: 'x: y' } as unknown as typeof f.selected);
         if (reason === 'codex') f.resolve.mockResolvedValue({ ...f.authority, launch: { ...f.authority.launch, agent: 'codex' } } as unknown as typeof f.authority);
         if (reason === 'missing-auth') f.sessionEnvironment.mockResolvedValue({} as typeof f.selected);
         if (reason === 'policy-mismatch') f.resolve.mockResolvedValue({ ...f.authority, oneShotPolicyCompatible: false });
@@ -70,6 +74,35 @@ describe('daemon protected one-shot authority and credentials', () => {
         expect(await runtime.capabilities({ projectId, cwd, sessionId, confirmedReceipt })).toEqual({ piiOneShotV1: false });
         expect((await runtime.generate(request)).ok).toBe(false);
         expect(f.execute).not.toHaveBeenCalled();
+    });
+    it('spends an explicit organisation selection only with the daemon\'s positive applied-source proof', async () => {
+        const f = await fixture(), authority = { ...f.authority, authSelection: 'org-bundle' as const };
+        f.resolve.mockResolvedValue(authority);
+        const organisation = { CLAUDE_CODE_OAUTH_TOKEN: 'org-fixture-only', HAPPY_AI_AUTH_SOURCE: 'org-bundle' };
+        f.sessionEnvironment.mockResolvedValue(organisation as unknown as typeof f.selected);
+        const runtime = createDaemonPiiOneShotRuntime(f.input);
+        expect(await runtime.generate(f.request)).toEqual({ ok: true, text: 'restored result' });
+        expect(f.sessionEnvironment).toHaveBeenCalledWith('claude', { kind: 'org-bundle' });
+        expect(f.launchSession).toHaveBeenCalledWith(organisation, expect.any(Function));
+        expect(f.execute.mock.calls[0][0].environment.CLAUDE_CODE_OAUTH_TOKEN).toBe('org-fixture-only');
+    });
+    it('refuses a later organisation selection change before the model request', async () => {
+        const f = await fixture(), authority = { ...f.authority, authSelection: 'org-bundle' as const };
+        f.resolve.mockResolvedValue(authority);
+        f.sessionEnvironment.mockResolvedValue({ CLAUDE_CODE_OAUTH_TOKEN: 'org-fixture-only', HAPPY_AI_AUTH_SOURCE: 'org-bundle' } as unknown as typeof f.selected);
+        f.execute.mockImplementation(async input => {
+            f.resolve.mockResolvedValue(f.authority); // Selection no longer matches the one that chose the credential.
+            await input.beforeModelRequest!();
+            return { ok: true, text: 'must-not-return' };
+        });
+        const runtime = createDaemonPiiOneShotRuntime(f.input);
+        expect((await runtime.generate(f.request)).ok).toBe(false);
+    });
+    it('never looks up a substitute for an explicit personal Claude selection', async () => {
+        const f = await fixture(); f.resolve.mockResolvedValue({ ...f.authority, personalSelected: true, authSelection: 'machine-personal' } as typeof f.authority);
+        const runtime = createDaemonPiiOneShotRuntime(f.input);
+        expect((await runtime.generate(f.request)).ok).toBe(false);
+        expect(f.sessionEnvironment).not.toHaveBeenCalled(); expect(f.execute).not.toHaveBeenCalled();
     });
     it('does not start generation after the selected credential changes while waiting for its launch lock', async () => {
         const f = await fixture(); f.launchSession.mockRejectedValue(new Error('CLAUDE_SETUP_TOKEN_BINDING_STALE'));

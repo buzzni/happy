@@ -53,7 +53,7 @@ describe('restart drain admission wiring', () => {
         expect(runtime).toContain('!shutdownRequested && !shutdownCleanupStarted && launchReadiness.isReady()')
         expect(runtime).toContain("managed: managedIdentity.status === 'active'")
         expect(runtime).toContain('ownedSpawn?.preparePiiResume(sessionId, receipt)')
-        expect(runtime).toContain("sessionEnvironment: () => aiCredentialRuntime.sessionEnvironment('claude')")
+        expect(runtime).toContain('sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection)')
         expect(runtime).toContain('launchSession: aiCredentialRuntime.launchSession')
         expect(body(source, 'apiMachine.setRPCHandlers({', 'daemonSessionState: createDaemonSessionStateHandler')).toContain('piiOneShot,')
     })

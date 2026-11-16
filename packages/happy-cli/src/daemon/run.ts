@@ -5402,7 +5402,7 @@ export async function startDaemon(): Promise<void> {
     piiOneShot = createDaemonPiiOneShotRuntime({ environment: process.env, managed: managedIdentity.status === 'active',
       ready: () => !!piiStudioConfigUrl && !!piiReceiptSigner && !shutdownRequested && !shutdownCleanupStarted && launchReadiness.isReady(), fence: piiLaunchFence,
       resolve: (sessionId, receipt) => ownedSpawn?.preparePiiResume(sessionId, receipt) ?? Promise.resolve(undefined),
-      credentials: { sessionEnvironment: () => aiCredentialRuntime.sessionEnvironment('claude'), launchSession: aiCredentialRuntime.launchSession },
+      credentials: { sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection), launchSession: aiCredentialRuntime.launchSession },
     });
     // Set RPC handlers
     apiMachine.setRPCHandlers({

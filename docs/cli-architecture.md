@@ -21,9 +21,14 @@ fresh confirmed receipt identify the same Claude session/project/canonical direc
 `sessionId` and `confirmedReceipt`; neither a descriptor nor credentials are accepted from the caller.
 The existing folder fence refreshes server state and holds its reader barrier through cleanup. The signed
 authority is checked again under the selected credential launch lock and before each model request.
-Only a positively resolved daemon default credential is eligible; explicit personal/org selections,
-project environment overrides/additional roots, managed runtimes, Windows and mandatory/project sandbox
-policy remain unsupported. Inherited authentication cannot become the selected credential or override routing.
+Only a positively resolved Anthropic credential is eligible: the daemon default, or a journaled explicit
+`org-bundle` selection that carries the same applied-source proof a normal spawn requires and is rechecked
+by the existing launch custody lock. A selected credential for another endpoint (a Z.AI trial lease, a
+non-Anthropic base URL or extra provider switches) is refused rather than sent to the Anthropic upstream.
+An explicit personal Claude selection has no proven daemon path, as for a normal spawn, and is never
+substituted. Project environment overrides/additional roots, managed runtimes, Windows and
+mandatory/project sandbox policy remain unsupported. Inherited authentication cannot become the selected
+credential or override routing.
 
 Startup, shutdown and restart drain close admission. Active one-shots count as restart activity; shutdown
 and bundle handoff abort and await cleanup before releasing daemon ownership. Unknown cleanup refuses
@@ -32,7 +37,7 @@ and a permanently closed or unhealthy executor cannot reopen.
 
 An unconfigured runtime and requests without signed authority still report capability false. Windows
 allows only the capability probe and keeps native Job generation/cancellation refusal. Desktop's three
-consumers, Windows native ownership, other credential selections and mandatory isolation need separate
+consumers, Windows native ownership, a personal Claude credential path and mandatory isolation need separate
 acceptance before use. Signed-journal/encrypted-RPC/native-CLI tests use synthetic credentials and a
 loopback model; they do not establish live server/account or Windows acceptance. Public creation/receive
 rollout stays closed. Revisit when those remaining execution paths are implemented.
