@@ -3,12 +3,17 @@ import { WebSocket } from 'ws';
 import type { Socket } from 'node:net';
 import { SessionDrain, type DrainReceipt, type DrainProvider } from './sessionDrain';
 import type { RuntimeProducerGate } from './runtimeProducerGate';
-import { launchAuthProof, launchPiiProof, equalLaunchProof, launchAuthenticationSchema, launchBootstrapSchema, launchCommandSchema, type StandaloneLaunchBootstrap } from '../daemon/standaloneLaunchProtocol';
+import { launchAuthProof, launchPiiOneShotProof, launchPiiProof, equalLaunchProof, launchAuthenticationSchema, launchBootstrapSchema, launchCommandSchema,
+  piiOneShotRequestSchema, piiOneShotResultSchema, type PiiOneShotRequest, type StandaloneLaunchBootstrap } from '../daemon/standaloneLaunchProtocol';
+import type { z } from 'zod';
 import { parsePiiChildLaunch, type PiiChildLaunch } from '../daemon/piiChildBootstrap';
 
 /** One child dials its reserving daemon. This channel never supplies OS/Job evidence. */
 export class SessionLaunchControl {
   private piiLaunch?: PiiChildLaunch;
+  private piiOneShot?: PiiOneShotRequest;
+  private oneShotCheck: { nonce: string; resolve(ok: boolean): void } | null = null;
+  private oneShotReceived: (() => void) | null = null;
   private readonly socket: WebSocket;
   private drain: SessionDrain | undefined;
   private runtime: RuntimeProducerGate | undefined;
@@ -17,13 +22,13 @@ export class SessionLaunchControl {
   private current: { nonce: string; receipt?: DrainReceipt; controller: AbortController; intent: boolean } | null = null;
     private closed = false;
     private transport: Socket | undefined;
-  static async connect(bootstrap: StandaloneLaunchBootstrap): Promise<SessionLaunchControl> {
-    const control = new SessionLaunchControl(bootstrap);
+  static async connect(bootstrap: StandaloneLaunchBootstrap, options: { oneShot?: boolean } = {}): Promise<SessionLaunchControl> {
+    const control = new SessionLaunchControl(bootstrap, undefined, undefined, undefined, options);
     try { await control.ready(); return control; }
     catch (error) { control.close(); throw error; }
   }
   constructor(bootstrap: StandaloneLaunchBootstrap, provider?: DrainProvider,
-    storage?: ConstructorParameters<typeof SessionDrain>[2], runtime?: RuntimeProducerGate) {
+    storage?: ConstructorParameters<typeof SessionDrain>[2], runtime?: RuntimeProducerGate, options: { oneShot?: boolean } = {}) {
     const config = launchBootstrapSchema.parse(bootstrap);
     this.launchId = config.launchId;
     if (provider || storage || runtime) {
@@ -35,7 +40,8 @@ export class SessionLaunchControl {
     let authenticated = false;
     let readyResolve!: () => void;
     let readyReject!: (error: Error) => void;
-    this.socket = new WebSocket(`ws://127.0.0.1:${config.port}/launch-control/v1`, { maxPayload: 20 * 1024,
+    // A one-shot child receives its prompt here (512 KiB, JSON-escaped); a session child never does.
+    this.socket = new WebSocket(`ws://127.0.0.1:${config.port}/launch-control/v1`, { maxPayload: options.oneShot ? 4 * 1024 * 1024 : 20 * 1024,
       handshakeTimeout: 5000, followRedirects: false, headers: { 'x-launch-proof': launchAuthProof(config, 'client', clientNonce), 'x-launch-nonce': clientNonce,
         'x-launch-id': config.launchId, 'x-instance-id': config.instanceId } });
     // Keep authentication/binding alive; otherwise a new parent can exit before readiness.
@@ -66,6 +72,12 @@ export class SessionLaunchControl {
             if (!equalLaunchProof(answer.piiProof, launchPiiProof(config, clientNonce, payload))) throw new Error();
             this.piiLaunch = payload;
           }
+          if ((answer.piiOneShot !== undefined) !== (options.oneShot === true)) throw new Error();
+          if (answer.piiOneShot !== undefined) {
+            const payload = piiOneShotRequestSchema.parse(answer.piiOneShot);
+            if (!equalLaunchProof(answer.piiOneShotProof, launchPiiOneShotProof(config, clientNonce, payload))) throw new Error();
+            this.piiOneShot = payload;
+          }
           authenticated = true; clearTimeout(authenticationTimer);
           this.socket.send(JSON.stringify({ type: 'ready', instanceId: config.instanceId, launchId: config.launchId }), error => {
             if (error) readyReject(new Error('Standalone launch control unavailable')); else readyResolve();
@@ -73,6 +85,18 @@ export class SessionLaunchControl {
           return;
         }
         const command = launchCommandSchema.parse(JSON.parse(raw.toString()));
+        if (command.type === 'pii-one-shot-received') {
+          const received = this.oneShotReceived;
+          if (!received) throw new Error();
+          this.oneShotReceived = null; received();
+          return;
+        }
+        if (command.type === 'pii-one-shot-verified') {
+          const check = this.oneShotCheck;
+          if (!check || check.nonce !== command.nonce) throw new Error();
+          this.oneShotCheck = null; check.resolve(command.ok);
+          return;
+        }
         if (command.type === 'drain') {
           if (!this.drain) {
             this.send({ type: 'receipt', nonce: command.nonce, launchId: config.launchId,
@@ -118,6 +142,43 @@ export class SessionLaunchControl {
   takePiiLaunch(): PiiChildLaunch | undefined {
     const payload = this.piiLaunch; this.piiLaunch = undefined; return payload;
   }
+  /** One-shot child only: consumed once before the provider starts. */
+  takePiiOneShot(): PiiOneShotRequest | undefined {
+    const payload = this.piiOneShot; this.piiOneShot = undefined; return payload;
+  }
+  /** Asks the daemon, which alone holds the signed authority, for a fresh check. Loss or refusal is a refusal. */
+  verifyPiiOneShot(): Promise<void> {
+    if (this.closed || this.oneShotCheck || this.socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('pii-one-shot-authority'));
+    const nonce = randomBytes(32).toString('hex');
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => finish(false), 30_000); timer.unref?.();
+      const closed = () => finish(false);
+      const finish = (ok: boolean) => {
+        clearTimeout(timer); this.socket.removeListener('close', closed);
+        if (this.oneShotCheck?.nonce === nonce) this.oneShotCheck = null;
+        if (ok) resolve(); else reject(new Error('pii-one-shot-authority'));
+      };
+      this.oneShotCheck = { nonce, resolve: finish };
+      this.socket.once('close', closed);
+      this.socket.send(JSON.stringify({ type: 'pii-one-shot-verify', nonce, launchId: this.launchId }), error => { if (error) finish(false); });
+    });
+  }
+  /** Resolves only when the daemon acknowledged the result, so exiting afterwards cannot outrun it. */
+  sendPiiOneShotResult(result: z.infer<typeof piiOneShotResultSchema>): Promise<void> {
+    const frame = JSON.stringify({ type: 'pii-one-shot-result', launchId: this.launchId, result: piiOneShotResultSchema.parse(result) });
+    return new Promise((resolve, reject) => {
+      if (this.oneShotReceived || this.socket.readyState !== WebSocket.OPEN) { reject(new Error('Standalone launch control unavailable')); return; }
+      const finish = (error?: Error) => {
+        clearTimeout(timer); this.socket.removeListener('close', closed); this.oneShotReceived = null;
+        if (error) reject(error); else resolve();
+      };
+      const closed = () => finish(new Error('Standalone launch control closed'));
+      const timer = setTimeout(() => finish(new Error('Standalone launch control timed out')), 10_000); timer.unref?.();
+      this.oneShotReceived = () => finish();
+      this.socket.once('close', closed);
+      this.socket.send(frame, error => { if (error) finish(error); });
+    });
+  }
   private async begin(current: NonNullable<SessionLaunchControl['current']>, budgetMs: number, releaseBudgetMs: number) {
     const drain = this.drain!;
     try {
@@ -146,7 +207,7 @@ export class SessionLaunchControl {
     }
   }
   close(): void {
-    this.piiLaunch = undefined;
+    this.piiLaunch = undefined; this.piiOneShot = undefined;
     if (this.closed) return;
     this.closed = true;
     this.lost();

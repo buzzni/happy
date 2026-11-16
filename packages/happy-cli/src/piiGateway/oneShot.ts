@@ -7,7 +7,7 @@ import { startPiiHostExecution } from './hostExecution';
 
 export type PiiOneShotResult = { ok: true; text: string } | { ok: false; code:
     'invalid-request' | 'generation-failed' | 'cancelled' | 'timeout' | 'cleanup-unconfirmed' };
-interface Input {
+export interface PiiOneShotInput {
     prompt: string;
     cwd: string;
     model: string;
@@ -47,7 +47,7 @@ function ephemeralStore(): { store: ExecutionInput['store']; dispose(): void } {
 }
 
 /** Internal host-masking executor, not an admission/capability proof. The daemon must wrap it in R2 checks. */
-export async function runPiiHostOneShot(input: Input, dependencies: Dependencies = {}): Promise<PiiOneShotResult> {
+export async function runPiiHostOneShot(input: PiiOneShotInput, dependencies: Dependencies = {}): Promise<PiiOneShotResult> {
     const timeout = input.timeoutMs ?? 80_000;
     if (typeof input.prompt !== 'string' || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 512 * 1024
         || typeof input.cwd !== 'string' || !isAbsolute(input.cwd) || input.cwd.includes('\0')

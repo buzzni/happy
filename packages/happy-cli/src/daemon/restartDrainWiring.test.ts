@@ -55,6 +55,7 @@ describe('restart drain admission wiring', () => {
         expect(runtime).toContain('ownedSpawn?.preparePiiResume(sessionId, receipt)')
         expect(runtime).toContain('sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection)')
         expect(runtime).toContain('launchSession: aiCredentialRuntime.launchSession')
+        expect(runtime).toContain('windowsExecute: standaloneWindows?.piiOneShot')
         expect(body(source, 'apiMachine.setRPCHandlers({', 'daemonSessionState: createDaemonSessionStateHandler')).toContain('piiOneShot,')
     })
 

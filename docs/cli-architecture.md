@@ -35,10 +35,18 @@ and bundle handoff abort and await cleanup before releasing daemon ownership. Un
 teardown; it cannot be presented as a completed stop. A failed drain can reopen only after work settled,
 and a permanently closed or unhealthy executor cannot reopen.
 
-An unconfigured runtime and requests without signed authority still report capability false. Windows
-allows only the capability probe and keeps native Job generation/cancellation refusal. Desktop's three
-consumers, Windows native ownership, a personal Claude credential path and mandatory isolation need separate
-acceptance before use. Signed-journal/encrypted-RPC/native-CLI tests use synthetic credentials and a
+On Windows the daemon never starts the provider itself: `daemon/piiOneShotWindows` asks the standalone
+native owner for a dedicated `pii-one-shot` Job root (same journal, receipts and termination) and the
+gateway and SDK provider run inside that child. The prompt, each pre-request authority check and the
+single result cross the authenticated launch channel under a separate HMAC domain; the selected credential
+reaches the child environment as for a session launch. The child exits successfully only after the daemon
+acknowledges its result, so the result is settled before the Job can be empty; only a classified receipt
+with an empty Job returns it. Cancellation and the deadline terminate the Job, and a missing or
+inconsistent receipt is unknown cleanup. Session launches keep their 4 KiB reply frame limit.
+
+An unconfigured runtime and requests without signed authority still report capability false. A Windows
+runtime without the native owner keeps refusing generation. Real Windows acceptance of the Job path, a
+personal Claude credential path and mandatory isolation need separate acceptance before use. Signed-journal/encrypted-RPC/native-CLI tests use synthetic credentials and a
 loopback model; they do not establish live server/account or Windows acceptance. Public creation/receive
 rollout stays closed. Revisit when those remaining execution paths are implemented.
 

@@ -5403,6 +5403,7 @@ export async function startDaemon(): Promise<void> {
       ready: () => !!piiStudioConfigUrl && !!piiReceiptSigner && !shutdownRequested && !shutdownCleanupStarted && launchReadiness.isReady(), fence: piiLaunchFence,
       resolve: (sessionId, receipt) => ownedSpawn?.preparePiiResume(sessionId, receipt) ?? Promise.resolve(undefined),
       credentials: { sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection), launchSession: aiCredentialRuntime.launchSession },
+      windowsExecute: standaloneWindows?.piiOneShot,
     });
     // Set RPC handlers
     apiMachine.setRPCHandlers({

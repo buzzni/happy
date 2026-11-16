@@ -8,6 +8,7 @@ import { StandaloneLaunchJournal, protectStandaloneObservationDirectory } from '
 import { StandaloneLaunchFailure, StandaloneSessionOwner } from './standaloneSessionOwner';
 import { launchWindowsSession, probeWindowsProcessIdentity, readWindowsSessionReceipt, verifyWindowsSessionLauncher, WindowsSessionLaunchError } from './windowsSessionLauncher';
 import { resolveHappyCliSpawnCommand } from '../utils/spawnHappyCLI';
+import { createWindowsPiiOneShotExecutor } from './piiOneShotWindows';
 import { terminateAllDaemonTerminalSessions } from './daemonTerminalSessions';
 import type { TerminateOutcome, WindowsTerminalHost } from './remoteTerminal';
 
@@ -155,7 +156,10 @@ export async function createStandaloneWindowsRuntime(options: {
     });
     const terminalHost: WindowsTerminalHost = { launcher: helperPath, receiptDirectory: terminalDirectory,
       acceptingTerminals: () => owner.acceptingLaunches };
-    return { owner, windowsProcessIdentity, candidateId, terminalHost, drain: new StandaloneDrain({ instanceId,
+    // Protected one-shots run their provider in a Job root of their own, under the same journal and receipts.
+    const piiOneShot = createWindowsPiiOneShotExecutor({ owner: { accepting: () => owner.acceptingLaunches, prepare: input => owner.prepare(input) },
+      noProcess: error => error instanceof WindowsSessionLaunchError });
+    return { owner, windowsProcessIdentity, candidateId, terminalHost, piiOneShot, drain: new StandaloneDrain({ instanceId,
       targets: STANDALONE_WINDOWS_TARGETS,
       canTerminate: id => owner.canTerminate(id),
       terminate: id => owner.resolveTermination(id),

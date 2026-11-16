@@ -1086,7 +1086,9 @@ export class ApiMachineClient {
             'renameFile', 'deleteFile', 'copyFile', 'ensureDirectory', 'getDirectoryTree', 'writeWorkspaceFile',
             'allocate-port', 'get-port', 'release-port', 'owned-spawn-capabilities', 'prepare-owned-spawn',
             'commit-owned-spawn', 'start-created-session', 'start-owned-spawn', 'create-session-status',
-            'owned-spawn-status', 'agent-caller-binding', 'pii:refresh-project', 'pii:record-adoptions', 'pii:one-shot-capabilities']);
+            'owned-spawn-status', 'agent-caller-binding', 'pii:refresh-project', 'pii:record-adoptions', 'pii:one-shot-capabilities',
+            // Protected one-shots launch their provider only through the native owner's own Job root.
+            'pii:generate-text', 'pii:cancel-text']);
         this.rpcHandlerManager.setMethodPolicy(method => allowed.has(method) ? null : {
             error: 'Method unavailable in the standalone Windows Codex trial', code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED',
         });

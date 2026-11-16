@@ -104,6 +104,20 @@ describe('daemon protected one-shot authority and credentials', () => {
         expect((await runtime.generate(f.request)).ok).toBe(false);
         expect(f.sessionEnvironment).not.toHaveBeenCalled(); expect(f.execute).not.toHaveBeenCalled();
     });
+    it('runs a Windows one-shot only through the native Job executor, under the same authority and credential lock', async () => {
+        const f = await fixture();
+        const windowsExecute = vi.fn(async (input: Parameters<NonNullable<DaemonPiiOneShotOptions['execute']>>[0]) => {
+            await input.beforeModelRequest!();
+            return { ok: true as const, text: 'job result' };
+        });
+        const runtime = createDaemonPiiOneShotRuntime({ ...f.input, platform: 'win32', windowsExecute });
+        expect(await runtime.capabilities(f.scope)).toEqual({ piiOneShotV1: true });
+        expect(await runtime.generate(f.request)).toEqual({ ok: true, text: 'job result' });
+        expect(f.execute).not.toHaveBeenCalled();
+        expect(f.launchSession).toHaveBeenCalledWith(f.selected, expect.any(Function));
+        expect(windowsExecute.mock.calls[0][0].environment).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: 'selected-fixture-only' });
+        expect(f.resolve).toHaveBeenCalledTimes(4); // capability, admission, launch-lock recheck, model request
+    });
     it('does not start generation after the selected credential changes while waiting for its launch lock', async () => {
         const f = await fixture(); f.launchSession.mockRejectedValue(new Error('CLAUDE_SETUP_TOKEN_BINDING_STALE'));
         const runtime = createDaemonPiiOneShotRuntime(f.input);

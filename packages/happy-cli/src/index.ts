@@ -24,6 +24,11 @@ if (args[0] === 'browser-client') {
     console.error('Error:', error instanceof Error ? error.message : 'Unknown error')
     process.exit(1)
   }
+} else if (args[0] === 'pii-one-shot') {
+  // Only the Windows daemon's native owner starts this, with an authenticated launch bootstrap.
+  void import('./daemon/piiOneShotWindows').then(async ({ runPiiOneShotChildProcess }) => {
+    process.exitCode = await runPiiOneShotChildProcess()
+  }).catch(() => { process.exitCode = 2 })
 } else if (args[0] === 'difficulty-routing-worker') {
   void import('./daemon/difficultyRoutingWorkerProcess')
 } else {

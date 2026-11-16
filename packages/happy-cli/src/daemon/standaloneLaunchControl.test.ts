@@ -1,10 +1,10 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { AddressInfo } from 'node:net';
 import { StandaloneLaunchControl } from './standaloneLaunchControl';
 import { SessionLaunchControl } from '../sessionDrain/sessionLaunchControl';
 import { RuntimeProducerGate } from '../sessionDrain/runtimeProducerGate';
-import { consumeStandaloneLaunchBootstrap, launchAuthProof, launchPiiProof, type StandaloneLaunchBootstrap } from './standaloneLaunchProtocol';
+import { consumeStandaloneLaunchBootstrap, launchAuthProof, launchPiiOneShotProof, launchPiiProof, type StandaloneLaunchBootstrap } from './standaloneLaunchProtocol';
 
 const cleanup: Array<() => Promise<void> | void> = [];
 it.each(['proof', 'payload', 'missing-proof', 'oversized', 'extra-field'])('refuses private launch %s even after valid channel authentication', async variant => {
@@ -215,4 +215,67 @@ it('refuses pre-bind drain without mutation and accepts a retry after binding th
   expect(await f.parent.drain('launch-1', new AbortController().signal, { remainingMs: () => 30000 }))
     .toEqual({ stored: true, releaseAcknowledged: true });
   expect(await f.gate.waitForShutdownDecision()).toBe('confirmed');
+});
+
+describe('protected one-shot launch channel', () => {
+  const request = (cwd = process.cwd()) => ({ version: 1 as const, cwd, prompt: 'synthetic owner@example.com '.repeat(2000), model: 'claude-sonnet-4-6', timeoutMs: 30000 });
+  it('delivers one bound request, relays each fresh daemon check and settles exactly one result', async () => {
+    const parent = await StandaloneLaunchControl.open('one-shot-instance'); cleanup.push(() => parent.close());
+    let allowed = true;
+    const verify = vi.fn(async () => { if (!allowed) throw new Error('private stale authority'); });
+    const settle = vi.fn();
+    const bootstrap = parent.reserve('one-shot-launch', undefined, { request: request(), verify, settle });
+    expect(JSON.stringify(bootstrap)).not.toContain('owner@example.com');
+    const child = await SessionLaunchControl.connect(bootstrap, { oneShot: true }); cleanup.push(() => child.close());
+    expect(child.takePiiOneShot()).toEqual(request());
+    expect(child.takePiiOneShot()).toBeUndefined();
+    await expect(child.verifyPiiOneShot()).resolves.toBeUndefined();
+    allowed = false;
+    await expect(child.verifyPiiOneShot()).rejects.toThrow('pii-one-shot-authority');
+    expect(verify).toHaveBeenCalledTimes(2);
+    const text = 'restored '.repeat(20000);
+    await child.sendPiiOneShotResult({ ok: true, text });
+    // Acknowledged means already settled: the child may exit without racing its own result.
+    expect(settle).toHaveBeenCalledWith({ ok: true, text });
+    await expect(child.sendPiiOneShotResult({ ok: false, code: 'generation-failed' })).rejects.toThrow();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(settle).toHaveBeenCalledOnce();
+  });
+  it('requires a one-shot child to receive a request and keeps session launches on their small frame limit', async () => {
+    const parent = await StandaloneLaunchControl.open('one-shot-instance-2'); cleanup.push(() => parent.close());
+    await expect(SessionLaunchControl.connect(parent.reserve('session-launch'), { oneShot: true })).rejects.toThrow('Standalone launch control');
+    const session = await SessionLaunchControl.connect(parent.reserve('session-launch-2')); cleanup.push(() => session.close());
+    expect(session.takePiiOneShot()).toBeUndefined();
+    await expect(session.verifyPiiOneShot()).rejects.toThrow();
+    expect(() => parent.reserve('both', { version: 1, mode: 'host-masking', sessionId: 's', projectId: 'p', providerId: 'p', agent: 'claude',
+      directory: process.cwd(), stateRoot: process.cwd(), state: 'create' }, { request: request(), verify: async () => {}, settle: () => {} })).toThrow();
+  });
+  it('closes a session launch that sends a frame above the session limit', async () => {
+    const parent = await StandaloneLaunchControl.open('frame-instance'); cleanup.push(() => parent.close());
+    const bootstrap = parent.reserve('frame-launch'), nonce = 'b'.repeat(64);
+    const socket = new WebSocket(`ws://127.0.0.1:${bootstrap.port}/launch-control/v1`, { headers: { 'x-launch-proof': launchAuthProof(bootstrap, 'client', nonce),
+      'x-launch-nonce': nonce, 'x-launch-id': bootstrap.launchId, 'x-instance-id': bootstrap.instanceId } });
+    cleanup.push(() => socket.terminate());
+    await new Promise(resolve => socket.once('message', resolve));
+    const closed = new Promise<number>(resolve => socket.once('close', resolve));
+    // Valid JSON for a session reply, only padded beyond the session limit.
+    socket.send(JSON.stringify({ type: 'ready', instanceId: bootstrap.instanceId, launchId: 'frame-launch' }) + ' '.repeat(5000));
+    expect(await closed).toBe(1008);
+  });
+  it.each(['proof', 'payload', 'session-client'])('refuses a one-shot request with a mismatched %s', async variant => {
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    cleanup.push(() => new Promise<void>(resolve => { for (const socket of server.clients) socket.terminate(); server.close(() => resolve()); }));
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const bootstrap = { version: 1 as const, instanceId: 'instance', launchId: 'launch', port: (server.address() as AddressInfo).port, secret: 'a'.repeat(64) };
+    let ready = false;
+    server.on('connection', (socket, incoming) => {
+      socket.on('message', () => { ready = true; });
+      const nonce = incoming.headers['x-launch-nonce'] as string, signed = request();
+      socket.send(JSON.stringify({ type: 'authenticated', nonce, proof: launchAuthProof(bootstrap, 'server', nonce),
+        piiOneShot: variant === 'payload' ? { ...signed, prompt: 'substituted' } : signed,
+        piiOneShotProof: variant === 'proof' ? '0'.repeat(64) : launchPiiOneShotProof(bootstrap, nonce, signed) }));
+    });
+    await expect(SessionLaunchControl.connect(bootstrap, variant === 'session-client' ? undefined : { oneShot: true })).rejects.toThrow('Standalone launch control');
+    expect(ready).toBe(false);
+  });
 });

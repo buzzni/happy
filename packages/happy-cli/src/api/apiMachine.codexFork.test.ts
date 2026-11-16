@@ -202,7 +202,7 @@ it('binds protected one-shot generation to the encrypted customer method/scope/n
 describe('standalone Windows machine admission', () => {
     it.each(['bash', 'start-server', 'browser-setup:launch', 'browser-viewer:start-bound', 'gui-display:ensure',
         'difficulty-routing:classify', 'ai-credential:rotation', 'autonomous-quality-gate:start',
-        'codex-fork-thread', 'codex-thread-transfer', 'lesson-host-v1', 'ripgrep', 'difftastic', 'pii:generate-text', 'pii:cancel-text', 'unreviewed-late-method'])
+        'codex-fork-thread', 'codex-thread-transfer', 'lesson-host-v1', 'ripgrep', 'difftastic', 'unreviewed-late-method'])
     ('refuses %s before its handler can spawn outside a session Job', async method => {
         const { ApiMachineClient } = await import('./apiMachine');
         const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
@@ -223,6 +223,16 @@ describe('standalone Windows machine admission', () => {
         const encrypted = await manager.handleRequest({ method: 'machine-1:pii:one-shot-capabilities',
             params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', { projectId: 'protected', cwd: '/fixture' })) });
         expect(decrypt(machine.encryptionKey, 'legacy', decodeBase64(encrypted))).toEqual({ piiOneShotV1: false });
+    });
+    it.each(['pii:generate-text', 'pii:cancel-text'])('admits %s to the runtime, which launches only through the native Job owner', async method => {
+        const { ApiMachineClient } = await import('./apiMachine');
+        const { encodeBase64, encrypt } = await import('./encryption');
+        const machine = machineClient(), client = new ApiMachineClient('token', machine);
+        client.setWindowsStandaloneTrial(); client.setRPCHandlers(rpcHandlers());
+        const manager = (client as any).rpcHandlerManager;
+        const handler = vi.fn(async () => ({ ok: false, code: 'unavailable' })); manager.registerHandler(method, handler);
+        await manager.handleRequest({ method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', {})) });
+        expect(handler).toHaveBeenCalledOnce();
     });
     // aplus-dev-studio#5176: the link-safe digest write must not be refused where writeFile is admitted.
     it('admits the link-safe workspace write, which spawns nothing', async () => {

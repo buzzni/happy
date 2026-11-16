@@ -21,6 +21,8 @@ export interface DaemonPiiOneShotOptions {
         launchSession<T>(environment: Record<string, string>, work: () => Promise<T>): Promise<T>;
     };
     execute?: (input: ExecutionInput) => Promise<PiiOneShotResult>;
+    /** Windows has no supported in-process provider; only the native Job executor may run it. */
+    windowsExecute?: (input: ExecutionInput) => Promise<PiiOneShotResult>;
 }
 
 /** No native-session resume occurs. Only its verified descriptor authorizes this separate ephemeral call. */
@@ -28,7 +30,8 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
     const inherited = { ...options.environment };
     const auth = new Set(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
     const routes = new Set(PII_PROVIDER_AUTH_KEYS.filter(key => !auth.has(key) && key !== 'ANTHROPIC_BASE_URL'));
-    const allowed = () => (options.platform ?? process.platform) !== 'win32' && !options.managed
+    const windows = (options.platform ?? process.platform) === 'win32';
+    const allowed = () => (!windows || !!options.windowsExecute) && !options.managed
         && inherited.HAPPY_SANDBOX_POLICY_MODE !== 'mandatory' && !inherited.HAPPY_PROJECT_SANDBOX_CONFIG
         && (!inherited.ANTHROPIC_BASE_URL || inherited.ANTHROPIC_BASE_URL === 'https://api.anthropic.com')
         && !Object.entries(inherited).some(([key, value]) => value && routes.has(key.toUpperCase() as typeof PII_PROVIDER_AUTH_KEYS[number])) && options.ready();
@@ -82,7 +85,7 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
             const reserved = new Set(PII_PROVIDER_AUTH_KEYS.map(key => key.toUpperCase()));
             for (const key of Object.keys(environment)) if (reserved.has(key.toUpperCase())) delete environment[key];
             Object.assign(environment, binding.selected);
-            return (options.execute ?? runPiiHostOneShot)({ cwd: binding.cwd, prompt: input.prompt, model: input.model,
+            return ((windows ? options.windowsExecute : options.execute) ?? runPiiHostOneShot)({ cwd: binding.cwd, prompt: input.prompt, model: input.model,
                 timeoutMs: input.timeoutSeconds * 1000, signal: input.signal, environment, beforeModelRequest: binding.verify });
         }),
     });
