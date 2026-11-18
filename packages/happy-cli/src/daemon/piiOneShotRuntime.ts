@@ -4,6 +4,7 @@ import { runPiiHostOneShot } from '../piiGateway/oneShot';
 import { PII_PROVIDER_AUTH_KEYS } from '../piiGateway/providerQuery';
 import { sanitizeChildEnv } from '../utils/childEnv';
 import { verifyAiAuthSelection } from './sessionEnv';
+import { resolveSessionSandboxPolicyMode, type SandboxPolicyMode } from '../sandbox/sandboxPolicy';
 import type { PiiLaunchFence } from './piiLaunchFence';
 import type { createOwnedSpawnRuntime } from './ownedSpawnRuntime';
 import type { PiiOneShotResult } from '../piiGateway/oneShot';
@@ -23,16 +24,24 @@ export interface DaemonPiiOneShotOptions {
     execute?: (input: ExecutionInput) => Promise<PiiOneShotResult>;
     /** Windows has no supported in-process provider; only the native Job executor may run it. */
     windowsExecute?: (input: ExecutionInput) => Promise<PiiOneShotResult>;
+    /** Root-owned machine policy raised by the environment; read again at every authority check. */
+    policyMode?: () => SandboxPolicyMode;
+    /** Linux mandatory policy: the provider runs only inside the installed UID launcher. Disabled tools do not waive it.
+     * Only a positive `available` check of the installation, policy and canonical folder admits the call. */
+    mandatoryIsolation?: { available(cwd: string): Promise<boolean>; prepare: NonNullable<ExecutionInput['isolation']> };
 }
+// The installation proxy keeps the mandatory egress policy for the gateway's own upstream connection.
+const INSTALLATION_PROXY = 'http://127.0.0.1:3128';
 
 /** No native-session resume occurs. Only its verified descriptor authorizes this separate ephemeral call. */
 export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) {
     const inherited = { ...options.environment };
     const auth = new Set(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
     const routes = new Set(PII_PROVIDER_AUTH_KEYS.filter(key => !auth.has(key) && key !== 'ANTHROPIC_BASE_URL'));
-    const windows = (options.platform ?? process.platform) === 'win32';
-    const allowed = () => (!windows || !!options.windowsExecute) && !options.managed
-        && inherited.HAPPY_SANDBOX_POLICY_MODE !== 'mandatory' && !inherited.HAPPY_PROJECT_SANDBOX_CONFIG
+    const platform = options.platform ?? process.platform, windows = platform === 'win32';
+    const policy = options.policyMode ?? (() => resolveSessionSandboxPolicyMode(inherited));
+    const allowed = (mode = policy()) => (!windows || !!options.windowsExecute) && !options.managed
+        && (mode !== 'mandatory' || (platform === 'linux' && !!options.mandatoryIsolation)) && !inherited.HAPPY_PROJECT_SANDBOX_CONFIG
         && (!inherited.ANTHROPIC_BASE_URL || inherited.ANTHROPIC_BASE_URL === 'https://api.anthropic.com')
         && !Object.entries(inherited).some(([key, value]) => value && routes.has(key.toUpperCase() as typeof PII_PROVIDER_AUTH_KEYS[number])) && options.ready();
     const assertReady = () => { if (!allowed()) throw new Error('pii-one-shot-unavailable'); };
@@ -41,9 +50,10 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
         && (!selected.ANTHROPIC_BASE_URL || selected.ANTHROPIC_BASE_URL === 'https://api.anthropic.com')
         && !Object.entries(selected).some(([key, value]) => value && key.toUpperCase() !== 'ANTHROPIC_BASE_URL'
             && !auth.has(key.toUpperCase()) && (PII_PROVIDER_AUTH_KEYS as readonly string[]).includes(key.toUpperCase()));
-    return createPiiOneShotRpc<{ cwd: string; selected: Record<string, string>; verify(): Promise<void> }>({
+    return createPiiOneShotRpc<{ cwd: string; selected: Record<string, string>; mandatory: boolean; verify(): Promise<void> }>({
         admit: async (scope, work) => {
-            assertReady();
+            const mode = policy();
+            if (!allowed(mode)) throw new Error('pii-one-shot-unavailable');
             if (!scope.sessionId || !scope.confirmedReceipt) throw new Error('pii-one-shot-unavailable');
             const owned = await options.resolve(scope.sessionId, scope.confirmedReceipt);
             assertReady();
@@ -54,6 +64,7 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
                 || owned.launch.mode !== 'host-masking') throw new Error('pii-one-shot-unavailable');
             const [cwd, expected] = await Promise.all([realpath(scope.cwd), realpath(owned.launch.directory)]);
             if (cwd !== expected || !(await stat(cwd)).isDirectory()) throw new Error('pii-one-shot-unavailable');
+            if (mode === 'mandatory' && !await options.mandatoryIsolation!.available(expected)) throw new Error('pii-one-shot-unavailable');
             // The folder fence refreshes authoritative state and holds its reader barrier through cleanup.
             return options.fence.runOwnedHost({ ...owned.launch, directory: expected }, async () => {
                 assertReady();
@@ -67,6 +78,8 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
                     throw new Error('pii-one-shot-unavailable');
                 }
                 const verify = async () => {
+                    // A policy change during the call is not silently absorbed by either execution path.
+                    if (policy() !== mode) throw new Error('pii-one-shot-unavailable');
                     assertReady();
                     const current = await options.resolve(scope.sessionId!, scope.confirmedReceipt);
                     if (!current || current.personalSelected || current.authSelection !== owned.authSelection || current.oneShotPolicyCompatible !== true
@@ -74,7 +87,7 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
                         || await realpath(scope.cwd) !== expected) throw new Error('pii-one-shot-unavailable');
                     assertReady();
                 };
-                return work({ cwd: expected, selected, verify });
+                return work({ cwd: expected, selected, mandatory: mode === 'mandatory', verify });
             });
         },
         execute: async (input, binding) => options.credentials.launchSession(binding.selected, async () => {
@@ -85,8 +98,13 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
             const reserved = new Set(PII_PROVIDER_AUTH_KEYS.map(key => key.toUpperCase()));
             for (const key of Object.keys(environment)) if (reserved.has(key.toUpperCase())) delete environment[key];
             Object.assign(environment, binding.selected);
+            if (binding.mandatory) {
+                for (const key of Object.keys(environment)) if (/^(?:HTTP|HTTPS|ALL|NO)_PROXY$/i.test(key)) delete environment[key];
+                Object.assign(environment, { HTTPS_PROXY: INSTALLATION_PROXY, HTTP_PROXY: INSTALLATION_PROXY, https_proxy: INSTALLATION_PROXY, http_proxy: INSTALLATION_PROXY });
+            }
             return ((windows ? options.windowsExecute : options.execute) ?? runPiiHostOneShot)({ cwd: binding.cwd, prompt: input.prompt, model: input.model,
-                timeoutMs: input.timeoutSeconds * 1000, signal: input.signal, environment, beforeModelRequest: binding.verify });
+                timeoutMs: input.timeoutSeconds * 1000, signal: input.signal, environment, beforeModelRequest: binding.verify,
+                ...(binding.mandatory ? { isolation: options.mandatoryIsolation!.prepare } : {}) });
         }),
     });
 }

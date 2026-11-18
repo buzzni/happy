@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import { query, type Query } from '@anthropic-ai/claude-agent-sdk';
+import { query, type Query, type SpawnOptions, type SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import { PiiRequestMasker } from '../pii/request';
 import { sanitizeChildEnv } from '../utils/childEnv';
 import { startPiiHostExecution } from './hostExecution';
@@ -19,7 +19,10 @@ export interface PiiOneShotInput {
     signal?: AbortSignal;
     /** Daemon-owned fresh authority check; never supplied by the encrypted request. */
     beforeModelRequest?: () => Promise<void>;
+    /** Daemon-selected OS isolation (mandatory policy). Prepared once the gateway route exists; the provider spawns only through it. */
+    isolation?: (route: { gatewayUrl: string; cwd: string }) => Promise<PiiProviderIsolation>;
 }
+export interface PiiProviderIsolation { spawn(options: SpawnOptions): SpawnedProcess; close(): Promise<void> }
 type ExecutionInput = Parameters<typeof startPiiHostExecution>[0];
 interface Dependencies { query?: typeof query; start?: typeof startPiiHostExecution }
 
@@ -62,6 +65,7 @@ export async function runPiiHostOneShot(input: PiiOneShotInput, dependencies: De
     const timer = setTimeout(() => { timedOut = true; lifetime.abort(); }, timeout);
     let execution: Awaited<ReturnType<typeof startPiiHostExecution>> | undefined;
     let response: Query | undefined;
+    let isolating: Promise<PiiProviderIsolation> | undefined;
     let result: PiiOneShotResult = { ok: false, code: 'generation-failed' };
     let cleanupKnown = true;
     const assertLive = () => { if (lifetime.signal.aborted) throw new Error('pii-one-shot-closed'); };
@@ -77,11 +81,15 @@ export async function runPiiHostOneShot(input: PiiOneShotInput, dependencies: De
             gateway: { upstream: input.upstream ?? 'https://api.anthropic.com', timeoutMs: timeout },
         });
         assertLive();
+        if (input.isolation) isolating = input.isolation({ gatewayUrl: execution.providerEnvironment.ANTHROPIC_BASE_URL!, cwd: input.cwd });
+        const isolated = isolating && await Promise.race([isolating, stopped]);
+        assertLive();
         response = execution.query(dependencies.query ?? query, { prompt: input.prompt, options: {
             cwd: input.cwd, model: input.model, env: execution.providerEnvironment, abortController: lifetime,
             persistSession: false, maxTurns: 1, tools: [], allowedTools: [], mcpServers: {}, strictMcpConfig: true,
             settingSources: [], canUseTool: async () => ({ behavior: 'deny', message: 'pii-one-shot-tools-disabled' }),
             ...(input.executablePath ? { pathToClaudeCodeExecutable: input.executablePath } : {}),
+            ...(isolated ? { spawnClaudeCodeProcess: isolated.spawn } : {}),
             stderr: () => {},
         } });
         const read = async (): Promise<PiiOneShotResult> => {
@@ -101,6 +109,11 @@ export async function runPiiHostOneShot(input: PiiOneShotInput, dependencies: De
         lifetime.abort();
         try { response?.close(); } catch { cleanupKnown = false; }
         try { if (execution && !await execution.close()) cleanupKnown = false; } catch { cleanupKnown = false; }
+        // The isolation's relay outlives the provider; a preparation still running is closed when it settles.
+        if (isolating) {
+            const prepared = await isolating.catch(() => undefined); // A failed preparation owns nothing.
+            try { await prepared?.close(); } catch { cleanupKnown = false; }
+        }
         ephemeral.dispose();
         clearTimeout(timer); input.signal?.removeEventListener('abort', cancelled);
     }

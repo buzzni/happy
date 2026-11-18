@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { query, type SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
+import { query, type SpawnedProcess, type SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { runPiiHostOneShot } from './oneShot';
 import { startPiiHostExecution } from './hostExecution';
 
@@ -164,6 +164,42 @@ describe('protected host one-shot lifetime (R4)', () => {
         expect(await runPiiHostOneShot({ ...f.input, signal: controller.signal }, { query: f.create, start: f.start })).toEqual({ ok: false, code: 'cancelled' });
         expect(await runPiiHostOneShot({ ...f.input, timeoutMs: Infinity }, { query: f.create, start: f.start })).toEqual({ ok: false, code: 'invalid-request' });
         expect(f.start).not.toHaveBeenCalled();
+    });
+    it('spawns the provider only through the daemon-selected isolation, prepared for this route and closed after the provider', async () => {
+        const f = await fixture(), order: string[] = [];
+        const child = { exitCode: 0, signalCode: null, once: vi.fn(), kill: vi.fn() };
+        const spawn = vi.fn((_options: SpawnOptions) => child as unknown as SpawnedProcess);
+        const isolation = vi.fn(async (_route: { gatewayUrl: string; cwd: string }) => ({ spawn, close: async () => { order.push('isolation'); } }));
+        const create = vi.fn((parameters: Parameters<typeof query>[0]) => {
+            parameters.options!.spawnClaudeCodeProcess!({ command: '/fixture/claude', args: [], cwd: '/tmp', env: parameters.options!.env!, signal: new AbortController().signal });
+            return Object.assign((async function* () { yield { type: 'result', subtype: 'success', result: 'isolated' }; })(), { close: f.close });
+        }) as unknown as typeof query;
+        const result = await runPiiHostOneShot({ ...f.input, isolation }, { query: create, start: async options => {
+            const execution = await f.start(options);
+            return { ...execution, close: async () => { order.push('execution'); return execution.close(); } };
+        } });
+        expect(result).toEqual({ ok: true, text: 'isolated' });
+        expect(isolation).toHaveBeenCalledWith({ gatewayUrl: f.routes[0], cwd: '/tmp' });
+        expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ command: '/fixture/claude', env: expect.objectContaining({ ANTHROPIC_BASE_URL: f.routes[0] }) }));
+        expect(order).toEqual(['execution', 'isolation']);
+    });
+    it('does not query when isolation cannot be prepared and fences an unconfirmed isolation close', async () => {
+        const f = await fixture();
+        const failed = vi.fn(async () => { throw new Error('launcher preflight failed'); });
+        expect(await runPiiHostOneShot({ ...f.input, isolation: failed }, { query: f.create, start: f.start })).toEqual({ ok: false, code: 'generation-failed' });
+        expect(f.create).not.toHaveBeenCalled(); expect(f.seen).toEqual([]);
+        const stuck = vi.fn(async () => ({ spawn: vi.fn(), close: async () => { throw new Error('child still alive'); } }));
+        expect(await runPiiHostOneShot({ ...f.input, isolation: stuck }, { query: f.create, start: f.start })).toEqual({ ok: false, code: 'cleanup-unconfirmed' });
+    });
+    it('closes a late isolation after cancellation during its preparation without querying', async () => {
+        const f = await fixture(), controller = new AbortController(), close = vi.fn(async () => {});
+        let release!: () => void;
+        const isolation = vi.fn(async () => { await new Promise<void>(resolve => { release = resolve; }); return { spawn: vi.fn(), close }; });
+        const pending = runPiiHostOneShot({ ...f.input, isolation, signal: controller.signal }, { query: f.create, start: f.start });
+        await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+        controller.abort(); release();
+        expect(await pending).toEqual({ ok: false, code: 'cancelled' });
+        expect(close).toHaveBeenCalledOnce(); expect(f.create).not.toHaveBeenCalled();
     });
     it('never returns generated text if child cleanup is unconfirmed', async () => {
         const f = await fixture();

@@ -56,6 +56,9 @@ describe('restart drain admission wiring', () => {
         expect(runtime).toContain('sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection)')
         expect(runtime).toContain('launchSession: aiCredentialRuntime.launchSession')
         expect(runtime).toContain('windowsExecute: standaloneWindows?.piiOneShot')
+        // Mandatory policy isolates the provider with the installed launcher and the daemon's own sandbox policy.
+        expect(runtime).toContain('mandatoryIsolation: createPiiProviderIsolation({')
+        expect(runtime).toContain("noSandbox: false, env: process.env, settings: await readSettings(), policyMode: 'mandatory'")
         expect(body(source, 'apiMachine.setRPCHandlers({', 'daemonSessionState: createDaemonSessionStateHandler')).toContain('piiOneShot,')
     })
 

@@ -1,5 +1,7 @@
 import { resolvePiiCodexLaunch } from './piiCodexAuth';
 import { createDaemonPiiOneShotRuntime } from './piiOneShotRuntime';
+import { createPiiProviderIsolation } from '@/piiGateway/sandboxProcess';
+import { resolveSessionSandboxConfig } from '@/sandbox/resolveSessionSandboxConfig';
 import { preparePiiChildBootstrap, type PiiChildLaunch } from './piiChildBootstrap';
 import { signPiiReceipt, type PiiReceiptSigner } from './piiReceiptProof';
 import { synchronizePiiProtection, recordAndAcknowledgePiiAdoptions, refreshPiiProject } from './piiProtectionSync';
@@ -5404,6 +5406,9 @@ export async function startDaemon(): Promise<void> {
       resolve: (sessionId, receipt) => ownedSpawn?.preparePiiResume(sessionId, receipt) ?? Promise.resolve(undefined),
       credentials: { sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection), launchSession: aiCredentialRuntime.launchSession },
       windowsExecute: standaloneWindows?.piiOneShot,
+      // Only consulted under mandatory policy; its positive installation check is the capability evidence.
+      mandatoryIsolation: createPiiProviderIsolation({ sandboxConfig: async () => resolveSessionSandboxConfig({
+        noSandbox: false, env: process.env, settings: await readSettings(), policyMode: 'mandatory' }) }),
     });
     // Set RPC handlers
     apiMachine.setRPCHandlers({

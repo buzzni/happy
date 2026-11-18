@@ -118,6 +118,51 @@ describe('daemon protected one-shot authority and credentials', () => {
         expect(windowsExecute.mock.calls[0][0].environment).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: 'selected-fixture-only' });
         expect(f.resolve).toHaveBeenCalledTimes(4); // capability, admission, launch-lock recheck, model request
     });
+    it('refuses when the root-owned machine policy is mandatory even without the environment marker', async () => {
+        const f = await fixture(), runtime = createDaemonPiiOneShotRuntime({ ...f.input, policyMode: () => 'mandatory' });
+        expect(await runtime.capabilities(f.scope)).toEqual({ piiOneShotV1: false });
+        expect((await runtime.generate(f.request)).ok).toBe(false);
+        expect(f.execute).not.toHaveBeenCalled();
+    });
+    it('runs a Linux mandatory one-shot only inside the UID launcher, with the gateway upstream on the installation proxy', async () => {
+        const f = await fixture(), mandatoryIsolation = { available: vi.fn(async () => true), prepare: vi.fn() };
+        const runtime = createDaemonPiiOneShotRuntime({ ...f.input, policyMode: () => 'mandatory', mandatoryIsolation,
+            environment: { ...f.input.environment, HTTPS_PROXY: 'http://corporate.invalid:8080', all_proxy: 'socks5://corporate.invalid', NO_PROXY: 'api.anthropic.com' } });
+        expect(await runtime.capabilities(f.scope)).toEqual({ piiOneShotV1: true });
+        expect(await runtime.generate(f.request)).toEqual({ ok: true, text: 'restored result' });
+        const call = f.execute.mock.calls[0][0];
+        expect(call.isolation).toBe(mandatoryIsolation.prepare);
+        expect(mandatoryIsolation.available).toHaveBeenCalledWith(f.directory);
+        expect(call.environment).toMatchObject({ HTTPS_PROXY: 'http://127.0.0.1:3128', HTTP_PROXY: 'http://127.0.0.1:3128',
+            https_proxy: 'http://127.0.0.1:3128', http_proxy: 'http://127.0.0.1:3128', CLAUDE_CODE_OAUTH_TOKEN: 'selected-fixture-only' });
+        expect(Object.keys(call.environment).filter(key => /^(?:all|no)_proxy$/i.test(key))).toEqual([]);
+    });
+    it('never advertises mandatory support from an injected factory alone: the installation must be positively verified', async () => {
+        const f = await fixture(), mandatoryIsolation = { available: vi.fn(async () => false), prepare: vi.fn() };
+        const runtime = createDaemonPiiOneShotRuntime({ ...f.input, policyMode: () => 'mandatory', mandatoryIsolation });
+        expect(await runtime.capabilities(f.scope)).toEqual({ piiOneShotV1: false });
+        expect((await runtime.generate(f.request)).ok).toBe(false);
+        expect(f.execute).not.toHaveBeenCalled(); expect(mandatoryIsolation.prepare).not.toHaveBeenCalled();
+    });
+    it('keeps an owner-choice one-shot on the host path even when an isolation factory exists', async () => {
+        const f = await fixture(), mandatoryIsolation = { available: vi.fn(async () => true), prepare: vi.fn() };
+        const runtime = createDaemonPiiOneShotRuntime({ ...f.input, policyMode: () => 'owner-choice', mandatoryIsolation });
+        expect(await runtime.generate(f.request)).toEqual({ ok: true, text: 'restored result' });
+        expect(f.execute.mock.calls[0][0].isolation).toBeUndefined(); expect(mandatoryIsolation.available).not.toHaveBeenCalled();
+    });
+    it.each(['darwin', 'win32'] as const)('keeps mandatory refused on %s even with an isolation factory', async platform => {
+        const f = await fixture();
+        const runtime = createDaemonPiiOneShotRuntime({ ...f.input, platform, policyMode: () => 'mandatory', mandatoryIsolation: { available: vi.fn(async () => true), prepare: vi.fn() },
+            windowsExecute: vi.fn(async () => ({ ok: true as const, text: 'must-not-run' })) });
+        expect(await runtime.capabilities(f.scope)).toEqual({ piiOneShotV1: false });
+        expect((await runtime.generate(f.request)).ok).toBe(false);
+    });
+    it('refuses when the machine policy changes before the model request', async () => {
+        const f = await fixture(); let mode: 'owner-choice' | 'mandatory' = 'owner-choice';
+        f.execute.mockImplementation(async input => { mode = 'mandatory'; await input.beforeModelRequest!(); return { ok: true, text: 'must-not-return' }; });
+        const runtime = createDaemonPiiOneShotRuntime({ ...f.input, policyMode: () => mode, mandatoryIsolation: { available: vi.fn(async () => true), prepare: vi.fn() } });
+        expect((await runtime.generate(f.request)).ok).toBe(false);
+    });
     it('does not start generation after the selected credential changes while waiting for its launch lock', async () => {
         const f = await fixture(); f.launchSession.mockRejectedValue(new Error('CLAUDE_SETUP_TOKEN_BINDING_STALE'));
         const runtime = createDaemonPiiOneShotRuntime(f.input);

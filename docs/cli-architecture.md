@@ -26,9 +26,20 @@ Only a positively resolved Anthropic credential is eligible: the daemon default,
 by the existing launch custody lock. A selected credential for another endpoint (a Z.AI trial lease, a
 non-Anthropic base URL or extra provider switches) is refused rather than sent to the Anthropic upstream.
 An explicit personal Claude selection has no proven daemon path, as for a normal spawn, and is never
-substituted. Project environment overrides/additional roots, managed runtimes, Windows and
-mandatory/project sandbox policy remain unsupported. Inherited authentication cannot become the selected
-credential or override routing.
+substituted. Project environment overrides/additional roots, managed runtimes and project sandbox
+policy remain unsupported. Inherited authentication cannot become the selected credential or override routing.
+
+The sandbox policy is the root-owned machine policy raised by the environment, read again at every authority
+check; a change during the call refuses it. Under mandatory policy disabled tools do not waive isolation: on
+Linux the provider runs inside the installed `agent-sbx` UID launcher (`piiGateway/sandboxProcess`
+`createPiiProviderIsolation`), in a blocked network namespace whose only route is a relay to the masked
+gateway port. The gateway's own upstream uses the installation proxy, keeping the mandatory egress policy.
+Capability is positive only after the installed launcher, live firewall, proxy, a relay-compatible daemon
+sandbox config and a `/work` folder are positively checked; a supplied factory alone advertises nothing.
+The launcher reports exit when its outer bwrap does, before its PID namespace finishes dying, so
+`sandbox/namespaceExit` observes the namespace init (bound to the launcher's start time) from the host
+`/proc`; the kernel lets it exit only after every member is reaped. An unobserved, unreadable or still-live
+namespace is unknown cleanup. macOS and Windows mandatory policy stay refused.
 
 Startup, shutdown and restart drain close admission. Active one-shots count as restart activity; shutdown
 and bundle handoff abort and await cleanup before releasing daemon ownership. Unknown cleanup refuses
@@ -45,8 +56,10 @@ with an empty Job returns it. Cancellation and the deadline terminate the Job, a
 inconsistent receipt is unknown cleanup. Session launches keep their 4 KiB reply frame limit.
 
 An unconfigured runtime and requests without signed authority still report capability false. A Windows
-runtime without the native owner keeps refusing generation. Real Windows acceptance of the Job path, a
-personal Claude credential path and mandatory isolation need separate acceptance before use. Signed-journal/encrypted-RPC/native-CLI tests use synthetic credentials and a
+runtime without the native owner keeps refusing generation. Real Windows acceptance of the Job path and a
+personal Claude credential path need separate acceptance before use. The Linux mandatory path was accepted
+only in a disposable container with the installed launcher fixture (`scripts/probe-pii-one-shot-sandbox.cjs`),
+not on a provisioned shared host. Signed-journal/encrypted-RPC/native-CLI tests use synthetic credentials and a
 loopback model; they do not establish live server/account or Windows acceptance. Public creation/receive
 rollout stays closed. Revisit when those remaining execution paths are implemented.
 
