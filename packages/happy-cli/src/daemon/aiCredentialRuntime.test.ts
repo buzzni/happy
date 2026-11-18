@@ -1,4 +1,4 @@
-import { mkdtemp, readFile as readTestFile, rm as removeTestDirectory, writeFile as writeTestFile } from 'node:fs/promises'
+import { mkdir as fsMkdir, mkdtemp, readFile as readTestFile, rm as removeTestDirectory, writeFile as writeTestFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import type { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
@@ -3923,6 +3923,32 @@ describe('explicit machine-personal Claude selection', () => {
     await expect(runtime.proveDefaultPersonal(explicit)).resolves.toBeUndefined()
     const unproven = setup({ personalClaudeLogin: vi.fn(async () => null) })
     await expect(unproven.runtime.proveDefaultPersonal(await unproven.runtime.sessionEnvironment('claude'))).resolves.toBeUndefined()
+  })
+  it('runs the macOS cswap proof with the same profile environment the proof reads, not the daemon process env', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'personal-mac-')), profile = join(home, 'profile'), secure = join(home, 'secure')
+    await fsMkdir(profile, { recursive: true })
+    await writeTestFile(join(profile, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'person@example.com', organizationUuid: 'personal-org' } }), { mode: 0o600 })
+    const seen: Array<{ args: string[]; environment?: NodeJS.ProcessEnv }> = []
+    let answer = (nonce: string) => JSON.stringify({ version: 1, nonce, source: 'keychain', degraded: false, email: 'person@example.com', organizationUuid: 'personal-org',
+      accessToken: 'sk-ant-oat01-keychain', expiresAt: Date.now() + 3_600_000, scopes: ['user:inference', 'user:profile'] })
+    const execFile = vi.fn(async (_command: string, args: string[], options?: { environment?: NodeJS.ProcessEnv }) => {
+      seen.push({ args, environment: options?.environment })
+      return { stdout: answer(args[args.indexOf('--nonce') + 1]), stderr: '' }
+    })
+    vi.stubEnv('CLAUDE_CONFIG_DIR', '/stale/daemon/process/profile')
+    try {
+      const { runtime } = setup({ homeDir: home, platform: 'darwin', env: { CLAUDE_CONFIG_DIR: profile, CLAUDE_SECURESTORAGE_CONFIG_DIR: secure }, execFile })
+      const environment = await runtime.sessionEnvironment('claude', { kind: 'machine-personal' })
+      expect(environment.CLAUDE_CODE_OAUTH_TOKEN).toBe('sk-ant-oat01-keychain')
+      expect(seen[0].args.slice(0, 2)).toEqual(['active-credential', '--nonce'])
+      expect(seen[0].environment).toMatchObject({ CLAUDE_CONFIG_DIR: profile, CLAUDE_SECURESTORAGE_CONFIG_DIR: secure })
+      // Nonce, identity and the Keychain source are each enforced by the consumer.
+      for (const forged of [(_n: string) => answer('x'.repeat(43)), (n: string) => answer(n).replace('person@example.com', 'other@example.com'),
+        (n: string) => answer(n).replace('"keychain"', '"file"')]) {
+        answer = forged
+        expect(await runtime.sessionEnvironment('claude', { kind: 'machine-personal' })).toEqual({})
+      }
+    } finally { vi.unstubAllEnvs(); await removeTestDirectory(home, { recursive: true, force: true }) }
   })
   it('never exposes a credential for an environment it did not prove', async () => {
     const { runtime } = setup({ personalClaudeLogin: vi.fn(async () => login) })

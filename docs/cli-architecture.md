@@ -28,8 +28,10 @@ non-Anthropic base URL or extra provider switches) is refused rather than sent t
 A personal Claude login is spent only on a positive proof (`daemon/claudePersonalLogin`): the daemon owner's
 native `.credentials.json` read no-follow/0600/single-link with bounded reads, an interactive token (both
 `user:inference` and `user:profile`), not near expiry, and an identity that no finished credential-group journal
-entry or active-generation provenance owns (an unfinished or unknown record is not evidence). Linux only; macOS
-Keychain and Windows custody are separate. An explicit `machine-personal` selection resolves through the credential
+entry or active-generation provenance owns (an unfinished or unknown record is not evidence). On macOS the token comes
+only from the optional `cswap active-credential` contract (a fresh read of the active profile's Keychain item bound to
+a request nonce and the same identity; never the plaintext fallback, a degraded read or a backup); a cswap without it
+leaves the login unproven. Windows custody is separate. An explicit `machine-personal` selection resolves through the credential
 runtime, which pins the proven token like an organisation bundle (request/inherited credentials and routes are
 stripped, `verifyAiAuthSelection` requires the token and nothing else that authenticates or reroutes) and rechecks
 the same login under the launch queue; the child pins it with `queryWithPinnedCredential`. A resumed personal

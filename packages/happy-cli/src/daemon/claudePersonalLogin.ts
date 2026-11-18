@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
@@ -80,30 +80,47 @@ async function organisationOwned(homeDir: string, email: string, organization: s
 }
 
 /** Positive proof for an explicit `machine-personal` Claude selection: the native login of the daemon owner, which no
- * organisation apply owns. Linux only (macOS Keychain and Windows custody are separate). No capture, switch, write or
- * refresh. `null` means unproven; callers must refuse rather than substitute another credential.
+ * organisation apply owns. Linux reads the native credential file; macOS asks the optional `cswap active-credential`
+ * contract for a fresh read of the active profile's Keychain item (never its plaintext fallback, a degraded read or a
+ * backup), bound to a request nonce and the profile identity. No capture, switch, write or refresh. `null` means
+ * unproven; callers must refuse rather than substitute another credential.
  */
-export async function readClaudePersonalLogin(input: { homeDir: string; env: Record<string, string | undefined>; platform?: NodeJS.Platform; now?: () => number }): Promise<ClaudePersonalLogin | null> {
+export async function readClaudePersonalLogin(input: { homeDir: string; env: Record<string, string | undefined>; platform?: NodeJS.Platform; now?: () => number;
+    /** Runs `cswap <args>` and returns stdout; required for the macOS proof. */
+    cswap?: (args: string[]) => Promise<string> }): Promise<ClaudePersonalLogin | null> {
     const owned: Buffer[] = [];
     try {
-        if ((input.platform ?? process.platform) !== 'linux' || !isAbsolute(input.homeDir)) return null;
+        const platform = input.platform ?? process.platform;
+        if ((platform !== 'linux' && platform !== 'darwin') || !isAbsolute(input.homeDir)) return null;
         const configDir = input.env.CLAUDE_CONFIG_DIR || undefined;
         const credentialDir = input.env.CLAUDE_SECURESTORAGE_CONFIG_DIR || configDir || join(input.homeDir, '.claude');
         if (!isAbsolute(credentialDir) || (configDir && !isAbsolute(configDir))) return null;
-        const credentials = await readOwned(join(credentialDir, '.credentials.json'), true, 65536, owned);
         const config = await readOwned(configDir ? join(configDir, '.claude.json') : join(input.homeDir, '.claude.json'), false, 16 * 1024 * 1024, owned);
-        if (credentials === 'missing' || config === 'missing') return null;
-        const stored: unknown = JSON.parse(credentials.toString('utf8')), settings: unknown = JSON.parse(config.toString('utf8'));
-        const oauth = object(stored) && object(stored.claudeAiOauth) ? stored.claudeAiOauth : null;
+        if (config === 'missing') return null;
+        const settings: unknown = JSON.parse(config.toString('utf8'));
         const account = object(settings) && object(settings.oauthAccount) ? settings.oauthAccount : null;
+        const email = account?.emailAddress, organization = account?.organizationUuid;
+        if (typeof email !== 'string' || !email.includes('@') || /@setup-token\.local$/i.test(email) || managedSetupTokenId(email) !== null
+            || typeof organization !== 'string' || !organization) return null;
+        let oauth: Record<string, unknown> | null;
+        if (platform === 'darwin') {
+            if (!input.cswap) return null;
+            const nonce = randomBytes(32).toString('base64url');
+            const answer: unknown = JSON.parse(await input.cswap(['active-credential', '--nonce', nonce]));
+            if (!object(answer) || answer.version !== 1 || answer.nonce !== nonce || answer.source !== 'keychain' || answer.degraded !== false
+                || answer.email !== email || answer.organizationUuid !== organization) return null;
+            oauth = { accessToken: answer.accessToken, expiresAt: answer.expiresAt, scopes: answer.scopes };
+        } else {
+            const credentials = await readOwned(join(credentialDir, '.credentials.json'), true, 65536, owned);
+            if (credentials === 'missing') return null;
+            const stored: unknown = JSON.parse(credentials.toString('utf8'));
+            oauth = object(stored) && object(stored.claudeAiOauth) ? stored.claudeAiOauth : null;
+        }
         const now = (input.now ?? Date.now)();
         if (!oauth || typeof oauth.accessToken !== 'string' || !/^[\x21-\x7e]{1,16384}$/.test(oauth.accessToken)
             || typeof oauth.expiresAt !== 'number' || !Number.isFinite(oauth.expiresAt) || oauth.expiresAt <= now + 60_000
             || !Array.isArray(oauth.scopes) || oauth.scopes.some(scope => typeof scope !== 'string' || !/^[a-z][a-z0-9_:.-]{0,127}$/.test(scope))
             || !INTERACTIVE_SCOPES.every(scope => (oauth.scopes as string[]).includes(scope))) return null;
-        const email = account?.emailAddress, organization = account?.organizationUuid;
-        if (typeof email !== 'string' || !email.includes('@') || /@setup-token\.local$/i.test(email) || managedSetupTokenId(email) !== null
-            || typeof organization !== 'string' || !organization) return null;
         if (await organisationOwned(input.homeDir, email, organization, owned)) return null;
         return { accountRef: createHash('sha256').update(JSON.stringify(['claude-personal', email.toLowerCase(), organization])).digest('hex'),
             accessToken: oauth.accessToken, expiresAt: oauth.expiresAt };

@@ -2135,7 +2135,12 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   const personalLaunches = new WeakMap<Record<string, string>, ClaudePersonalLogin>()
   // Proofs requested for an unselected default environment; its own launch path and contents stay unchanged.
   const defaultPersonalProofs = new WeakMap<Record<string, string>, ClaudePersonalLogin>()
-  const personalClaudeLogin = deps.personalClaudeLogin ?? (() => readClaudePersonalLogin({ homeDir: deps.homeDir, env: deps.env, platform: deps.platform }))
+  const personalClaudeLogin = deps.personalClaudeLogin ?? (() => readClaudePersonalLogin({ homeDir: deps.homeDir, env: deps.env, platform: deps.platform,
+    // macOS only: the optional fresh-Keychain contract; an older cswap without it fails, so the login stays unproven.
+    // The same environment the proof read (CLAUDE_CONFIG_DIR / CLAUDE_SECURESTORAGE_CONFIG_DIR select the profile), never
+    // the daemon process env that execFile otherwise falls back to.
+    cswap: async args => (await deps.execFile('cswap', args, { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS, maxOutputBytes: 64 * 1024,
+      environment: deps.env as NodeJS.ProcessEnv })).stdout }))
   const sessionLaunches = new WeakMap<Record<string, string>, {
     agent: string | undefined; selection: Extract<AiAuthSelection, { kind: 'claude-setup-token' }>
     binding: SetupTokenBinding; expiresAt: number | null; started: boolean

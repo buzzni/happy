@@ -47,7 +47,7 @@ describe("positive proof of the machine owner's own Claude login", () => {
         expect((await f.read({ CLAUDE_SECURESTORAGE_CONFIG_DIR: secure }))?.accessToken).toBe('sk-ant-oat01-secure-dir');
         expect(await f.read({ CLAUDE_SECURESTORAGE_CONFIG_DIR: 'relative' })).toBeNull();
     });
-    it.each(['darwin', 'win32'] as const)('has no proof on %s (Keychain / Windows custody are separate)', async platform => {
+    it.each(['win32'] as const)('has no proof on %s (Windows custody is separate)', async platform => {
         const f = await fixture(); expect(await f.read({}, platform)).toBeNull();
     });
     it.each([
@@ -115,5 +115,46 @@ describe("positive proof of the machine owner's own Claude login", () => {
         await f.writeCredentials(); await rm(f.credentials, { force: true });
         await writeFile(elsewhere, '{}', { mode: 0o600 }); await symlink(elsewhere, f.credentials); expect(await f.read()).toBeNull();
         await rm(f.credentials); await f.writeCredentials(); await chmod(f.config, 0o666); expect(await f.read()).toBeNull();
+    });
+});
+
+describe('macOS: a fresh Keychain read through the optional cswap active-credential contract', () => {
+    const answer = (nonce: string, patch: Record<string, unknown> = {}) => JSON.stringify({ version: 1, nonce, source: 'keychain', degraded: false,
+        email: 'person@example.com', organizationUuid: 'personal-org', accessToken: 'sk-ant-oat01-keychain-personal', expiresAt: now + 3_600_000,
+        scopes: ['user:inference', 'user:profile'], ...patch });
+    async function mac(respond: (nonce: string) => string | Promise<string>) {
+        const f = await fixture(); await rm(f.credentials); // macOS never reads the plaintext credential file
+        const calls: string[][] = [];
+        const cswap = async (args: string[]) => { calls.push(args); return respond(args[args.indexOf('--nonce') + 1]); };
+        return { ...f, calls, read: () => readClaudePersonalLogin({ homeDir: f.home, env: {}, platform: 'darwin', now: () => now, cswap }) };
+    }
+    it('accepts only a fresh Keychain read bound to the request nonce and the profile identity', async () => {
+        const f = await mac(nonce => answer(nonce)), login = await f.read();
+        expect(login).toMatchObject({ accessToken: 'sk-ant-oat01-keychain-personal', expiresAt: now + 3_600_000 });
+        expect(f.calls).toHaveLength(1);
+        expect(f.calls[0].slice(0, 2)).toEqual(['active-credential', '--nonce']);
+        expect(f.calls[0][2]).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    });
+    it.each([
+        ['a replayed answer', () => answer('x'.repeat(43))],
+        ['a plaintext-file source', (nonce: string) => answer(nonce, { source: 'file' })],
+        ['a degraded read', (nonce: string) => answer(nonce, { degraded: true })],
+        ['another identity than the profile', (nonce: string) => answer(nonce, { email: 'other@example.com' })],
+        ['a setup-token shaped credential', (nonce: string) => answer(nonce, { scopes: ['user:inference'] })],
+        ['an expiring credential', (nonce: string) => answer(nonce, { expiresAt: now + 1000 })],
+        ['a refusal code', () => JSON.stringify({ version: 1, error: 'active_credential_keychain_unavailable' })],
+        ['an older cswap without the command', () => { throw new Error('unrecognized arguments'); }],
+        ['non-JSON output', () => 'not json'],
+    ])('refuses %s', async (_name, respond) => {
+        expect(await (await mac(respond)).read()).toBeNull();
+    });
+    it('still refuses an organisation-owned identity after a fresh read', async () => {
+        const f = await mac(nonce => answer(nonce));
+        await f.provenance(5, 5, ['person@example.com', 'personal-org', 'Org']);
+        expect(await f.read()).toBeNull();
+    });
+    it('has no macOS proof without the cswap executor', async () => {
+        const f = await fixture();
+        expect(await readClaudePersonalLogin({ homeDir: f.home, env: {}, platform: 'darwin', now: () => now })).toBeNull();
     });
 });
