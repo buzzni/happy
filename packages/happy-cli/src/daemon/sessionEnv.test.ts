@@ -17,6 +17,8 @@ import {
     readSetupTokenResumeSelection,
     personalSandboxSeedRefusal,
     readPersonalResumeSelection,
+    protectedDefaultPersonalEligible,
+    pinProvenPersonal,
 } from './sessionEnv'
 import { injectMcpCallerGrant } from './mcpCallerGrantEnvelope'
 import { readAiAuthConnectionVersion } from '../usage/aiAuthSource'
@@ -939,5 +941,34 @@ describe('personal selection across resume', () => {
         expect(captureSaycodeAgentEnvironment({ HAPPY_AI_AUTH_SOURCE: 'personal-subscription' })).toBeUndefined() // unpinned claim
         expect(readPersonalResumeSelection(undefined)).toBeUndefined()
         expect(() => readPersonalResumeSelection({ HAPPY_AI_AUTH_SELECTION: 'org-bundle' })).toThrow()
+    })
+})
+
+describe('protected default (unselected) personal launch', () => {
+    const base = { protectedLaunch: true, selection: undefined, agent: 'claude', managed: {}, env: { PATH: '/bin' } }
+    it('is eligible only for a protected Claude launch with a credential-free default and no other credential', () => {
+        expect(protectedDefaultPersonalEligible(base)).toBe(true)
+        expect(protectedDefaultPersonalEligible({ ...base, protectedLaunch: false })).toBe(false) // ordinary defaults are unchanged
+        expect(protectedDefaultPersonalEligible({ ...base, selection: { kind: 'org-bundle' } })).toBe(false)
+        expect(protectedDefaultPersonalEligible({ ...base, agent: 'codex' })).toBe(false)
+        expect(protectedDefaultPersonalEligible({ ...base, managed: { CLAUDE_CODE_OAUTH_TOKEN: 'shared' } })).toBe(false)
+        for (const extra of [{ ANTHROPIC_API_KEY: 'inherited-or-project' }, { ANTHROPIC_CUSTOM_HEADERS: 'x: y' }, { ANTHROPIC_BASE_URL: 'https://proxy.invalid' }, { CLAUDE_CODE_USE_VERTEX: '1' }, { ANTHROPIC_PROFILE: 'p' }]) {
+            expect(protectedDefaultPersonalEligible({ ...base, env: { ...base.env, ...extra } })).toBe(false)
+        }
+    })
+    it('pins the proven login for the trusted wrapper exactly like an explicit personal selection', () => {
+        const env = pinProvenPersonal({ PATH: '/bin' }, { accessToken: 'sk-ant-oat01-p', expiresAt: 1_800_000_000_000 })
+        expect(env).toEqual({ PATH: '/bin', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-p', HAPPY_AI_AUTH_SOURCE: 'personal-subscription', HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: '1800000000000' })
+        expect(captureSaycodeAgentEnvironment(env)).toEqual({ HAPPY_AI_AUTH_SELECTION: 'machine-personal' }) // a resume is proven again
+    })
+})
+
+describe('ordinary unselected default spawn with producer credentials', () => {
+    it('keeps the project API key, header and route and is not eligible for any personal pin', () => {
+        const env = applyAppliedAiAuthSourceEnv(buildManagedSessionSpawnEnvironment({ PATH: '/bin' },
+            buildSpawnRequestEnvironment({}, { ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_CUSTOM_HEADERS: 'x: y', ANTHROPIC_BASE_URL: 'https://proxy.invalid' }), {}))
+        expect(env).toMatchObject({ ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_CUSTOM_HEADERS: 'x: y', ANTHROPIC_BASE_URL: 'https://proxy.invalid' })
+        expect(protectedDefaultPersonalEligible({ protectedLaunch: true, selection: undefined, agent: 'claude', managed: {}, env })).toBe(false)
+        expect(protectedDefaultPersonalEligible({ protectedLaunch: false, selection: undefined, agent: 'claude', managed: {}, env: { PATH: '/bin' } })).toBe(false)
     })
 })

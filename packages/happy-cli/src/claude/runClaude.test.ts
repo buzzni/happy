@@ -476,6 +476,8 @@ describe('runClaude remote JSONL scanner', () => {
         try {
             expect(mockPiiHostExecution).toHaveBeenCalledWith(expect.objectContaining({
                 selectedOAuth: { accessToken: 'sk-ant-oat01-synthetic-personal', expiresAt: 1_800_000_000_000 } }));
+            // The env the daemon pins for an unselected protected launch passes the initial auth guard and creates the session.
+            expect(harness.api.getOrCreateSession).toHaveBeenCalled();
         } finally { await harness.finish(); }
     });
 

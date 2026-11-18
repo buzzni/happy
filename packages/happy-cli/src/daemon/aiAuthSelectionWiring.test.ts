@@ -67,6 +67,17 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
     }
   })
 
+  it('선택 없는 보호 시작은 credential 없는 기본 env 에서만 private 개인 증명을 wrapper 에 고정한다', async () => {
+    const text = await runSource()
+    const check = text.indexOf('const spawnSeedRefusal = personalSandboxSeedRefusal(')
+    const pin = text.indexOf('protectedDefaultPersonalEligible({ protectedLaunch: !!ownedPiiLaunches.get(options)', check)
+    expect(pin).toBeGreaterThan(check)
+    expect(text.slice(pin, pin + 700)).toContain('await proveDefaultPersonalLogin(managedAiCredentialEnvironment)')
+    expect(text.slice(pin, pin + 700)).toContain('Object.assign(spawnEnvironment, pinProvenPersonal({}, proof))')
+    expect(pin).toBeLessThan(text.indexOf('return finishSpawn(spawnTrackedHappyProcess({', pin))
+    expect(text).toContain('proveDefaultPersonalLogin = aiCredentialRuntime.proveDefaultPersonal;')
+  })
+
   it('개인 선택 세션의 resume 은 개인 증명을 다시 받고, 최종 env 검증 뒤에만 시작한다', async () => {
     const text = await runSource()
     expect(text).toContain('const personalResume = readPersonalResumeSelection(tracked.agentEnvironment);')

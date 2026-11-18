@@ -2527,6 +2527,12 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       })
       if (defaultSessionLaunches.has(environment)) return serializeLaunch('launch', async () => {
         await refuseUnboundManagedDefault()
+        // Only a default a protected launch asked to prove is pinned to that login; an ordinary default is not.
+        const proven = defaultPersonalProofs.get(environment)
+        if (proven) {
+          const current = await personalClaudeLogin()
+          if (!current || current.accountRef !== proven.accountRef || current.accessToken !== proven.accessToken) throw new AiCredentialRuntimeError('CLAUDE_PERSONAL_LOGIN_STALE')
+        }
         return await start()
       })
       return start()

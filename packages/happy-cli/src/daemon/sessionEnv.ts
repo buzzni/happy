@@ -644,6 +644,22 @@ export function personalSandboxSeedRefusal(selection: AiAuthSelection | undefine
         : undefined
 }
 
+/**
+ * A protected launch that names no credential may spend this machine's own login only when the default resolver
+ * produced a credential-free environment and nothing inherited or requested would authenticate or reroute the child.
+ * Ordinary (unprotected) defaults are never changed.
+ */
+export function protectedDefaultPersonalEligible(input: { protectedLaunch: boolean; selection: AiAuthSelection | undefined; agent: string | undefined;
+    managed: Record<string, string>; env: Record<string, string | undefined> }): boolean {
+    return input.protectedLaunch && input.selection === undefined && (input.agent === undefined || input.agent === 'claude')
+        && !Object.keys(input.managed).length && ![...CLAUDE_AUTH_OVERRIDE_ENV_KEYS, ...PERSONAL_ROUTE_KEYS].some(key => input.env[key]?.trim())
+}
+
+/** The proven login pinned for the trusted wrapper, in the same shape as an explicit personal selection. */
+export function pinProvenPersonal(env: Record<string, string>, proof: { accessToken: string; expiresAt: number }): Record<string, string> {
+    return { ...env, CLAUDE_CODE_OAUTH_TOKEN: proof.accessToken, [HAPPY_AI_AUTH_SOURCE_ENV]: 'personal-subscription', HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: String(proof.expiresAt) }
+}
+
 const PERSONAL_ROUTE_KEYS = ['ANTHROPIC_PROFILE', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'CLAUDE_CODE_USE_MANTLE']
 
 /** The applied source that would prove a selection was honoured. */

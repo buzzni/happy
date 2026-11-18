@@ -14,7 +14,7 @@ import { encodeBase64, decodeBase64, encrypt, decrypt } from '../api/encryption'
 import { createPortRegistry } from './portRegistry';
 import { createAiCredentialRuntime, type AiCredentialRuntime } from './aiCredentialRuntime';
 import * as fsPromises from 'node:fs/promises';
-import { applyAppliedAiAuthSourceEnv, buildManagedSessionSpawnEnvironment, buildSpawnRequestEnvironment, verifyAiAuthSelection } from './sessionEnv';
+import { applyAppliedAiAuthSourceEnv, buildManagedSessionSpawnEnvironment, buildSpawnRequestEnvironment, pinProvenPersonal, protectedDefaultPersonalEligible, verifyAiAuthSelection } from './sessionEnv';
 import type { TrackedSession } from './types';
 import { createOwnedSpawnRuntime, createOwnedStartGuard, type OwnedSpawnRuntimeDependencies } from './ownedSpawnRuntime';
 import { registerOwnedSpawnRpc } from './ownedSpawnRpc';
@@ -364,11 +364,16 @@ async function personalReachability(native: boolean, variant: 'explicit' | 'defa
     const credentials = syntheticCredentialRuntime(home);
     const spawned: Record<string, string>[] = [];
     const f = await fixture('host-masking', { directory, agent: 'claude', ...(variant === 'explicit' ? { aiAuthSelection: { kind: 'machine-personal' } } : {}) });
-    const owned = f.build({ start: async options => {
+    const owned = f.build({ start: async (options, _launch, pii) => {
         // The same steps run.ts takes for a new spawn: runtime resolution, request env stripping, final verification, launch lock.
         const managed = await credentials.sessionEnvironment('claude', options.aiAuthSelection);
-        const env = applyAppliedAiAuthSourceEnv(buildManagedSessionSpawnEnvironment({ ANTHROPIC_API_KEY: 'inherited-daemon-key', PATH: '/bin' },
-            buildSpawnRequestEnvironment({}, { ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_CUSTOM_HEADERS: 'x-canary: 1' }), managed));
+        // Producer shapes: an explicit selection with request/inherited credentials, or the app's unselected default without any.
+        const env = applyAppliedAiAuthSourceEnv(buildManagedSessionSpawnEnvironment(variant === 'explicit' ? { ANTHROPIC_API_KEY: 'inherited-daemon-key', PATH: '/bin' } : { PATH: '/bin' },
+            buildSpawnRequestEnvironment({}, variant === 'explicit' ? { ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_CUSTOM_HEADERS: 'x-canary: 1' } : {}), managed));
+        if (protectedDefaultPersonalEligible({ protectedLaunch: !!pii, selection: options.aiAuthSelection, agent: options.agent, managed, env })) {
+            const proof = await credentials.proveDefaultPersonal(managed);
+            if (proof) Object.assign(env, pinProvenPersonal({}, proof));
+        }
         // The producer's request env is not part of the signed spawn here; the one-shot never sees it.
         if (verifyAiAuthSelection(options.aiAuthSelection, env).rejection) return { type: 'error', errorMessage: 'selection refused' };
         await credentials.launchSession(managed, async () => { spawned.push(env); });
@@ -382,9 +387,8 @@ async function personalReachability(native: boolean, variant: 'explicit' | 'defa
         expect(spawned[0]).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: token, HAPPY_AI_AUTH_SOURCE: 'personal-subscription' });
         expect(spawned[0].ANTHROPIC_API_KEY).toBeUndefined(); expect(spawned[0].ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
     } else {
-        // An ordinary default spawn is unchanged: no personal token is injected and existing credentials keep precedence.
-        expect(spawned[0].CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
-        expect(spawned[0]).toMatchObject({ ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_CUSTOM_HEADERS: 'x-canary: 1' });
+        // The protected default launch pins the private proof for the trusted wrapper (gateway custody in runClaude).
+        expect(spawned[0]).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: token, HAPPY_AI_AUTH_SOURCE: 'personal-subscription' });
     }
     expect((await f.journal.read('creation'))?.state).toBe('started');
     const fence = new PiiLaunchFence(join(directory, 'fence'));
@@ -453,7 +457,7 @@ async function personalReachability(native: boolean, variant: 'explicit' | 'defa
 }
 it('reaches a personal one-shot only through the regular spawn proof, a confirmed journal and the runtime custody', () => personalReachability(false), 30_000);
 it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs the personal one-shot on the official native CLI with the token only in gateway custody', () => personalReachability(true), 30_000);
-it('reaches a default (unselected) personal one-shot through an unchanged default spawn and an on-demand private proof', () => personalReachability(false, 'default'), 30_000);
+it('reaches a default (unselected) personal one-shot through a protected launch pinned by the private proof', () => personalReachability(false, 'default'), 30_000);
 it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs the default personal one-shot on the official native CLI with the token only in gateway custody', () => personalReachability(true, 'default'), 30_000);
 it('refuses a default one-shot whose signed spawn carried project credentials, since the session spends those', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'owned-default-env-')); homes.push(directory);

@@ -125,6 +125,8 @@ import {
   honorsManagedAiCredentials,
   personalSandboxSeedRefusal,
   readPersonalResumeSelection,
+  protectedDefaultPersonalEligible,
+  pinProvenPersonal,
   overlayManagedCredentialEnvironment,
   stripManagedCredentialConflicts,
   verifyAiAuthSelection,
@@ -1837,6 +1839,7 @@ export async function startDaemon(): Promise<void> {
     ): Promise<Record<string, string>> => ({});
 
     let launchManagedAiCredentialSession = async <T>(_env: Record<string, string>, start: () => T | Promise<T>): Promise<T> => start();
+    let proveDefaultPersonalLogin = async (_env: Record<string, string>): Promise<{ accessToken: string; expiresAt: number } | undefined> => undefined;
     /** Set once the AI credential runtime exists: a bound session's end retries a group-sync removal deferred for it. */
     let releaseSetupTokenAccounts = (_managedAccountIds: string[]): void => {};
 
@@ -2555,6 +2558,13 @@ export async function startDaemon(): Promise<void> {
           }
           const spawnSeedRefusal = personalSandboxSeedRefusal(options.aiAuthSelection, resolveSessionSandboxPolicyMode(process.env));
           if (spawnSeedRefusal) return finishSpawn(Promise.resolve({ type: 'error', errorMessage: spawnSeedRefusal }));
+          // The app sends no selection for an ordinary personal login. A verified protected launch then spends the
+          // machine's own login only on its private proof; the trusted wrapper keeps the token in gateway custody.
+          if (protectedDefaultPersonalEligible({ protectedLaunch: !!ownedPiiLaunches.get(options), selection: options.aiAuthSelection,
+            agent: options.agent, managed: managedAiCredentialEnvironment, env: spawnEnvironment })) {
+            const proof = await proveDefaultPersonalLogin(managedAiCredentialEnvironment);
+            if (proof) Object.assign(spawnEnvironment, pinProvenPersonal({}, proof));
+          }
 
           if (writeScopeRuntime && isSessionWriteScopeLaunch({ provider: agentCommand, userHomeDir: stagedUserHomeDir,
             sandboxConfig: spawnEnvironment.HAPPY_PROJECT_SANDBOX_CONFIG })) {
@@ -4831,6 +4841,7 @@ export async function startDaemon(): Promise<void> {
       },
     });
     launchManagedAiCredentialSession = aiCredentialRuntime.launchSession;
+    proveDefaultPersonalLogin = aiCredentialRuntime.proveDefaultPersonal;
     releaseSetupTokenAccounts = (managedAccountIds) => {
       void aiCredentialRuntime.releaseSetupTokenAccounts(managedAccountIds).catch((error: unknown) => {
         // Codes only; the next group sync retries the removal.

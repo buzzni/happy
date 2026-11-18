@@ -3912,8 +3912,11 @@ describe('explicit machine-personal Claude selection', () => {
     await expect(runtime.proveDefaultPersonal(environment)).resolves.toEqual(login)
     expect(runtime.personalCredential(environment)).toEqual(login)
     current = { ...login, accessToken: 'sk-ant-oat01-refreshed-by-cli' }
-    await expect(runtime.launchSession(environment, async () => 'default-start')).resolves.toBe('default-start') // never STALE
-    await expect(runtime.launchSession(environment, async () => runtime.recheckPersonal(environment))).resolves.toBe(false)
+    // A proven (protected) default rechecks the same login at launch; an ordinary default never does.
+    await expect(runtime.launchSession(environment, async () => 'must-not-start')).rejects.toThrow('CLAUDE_PERSONAL_LOGIN_STALE')
+    const ordinary = await runtime.sessionEnvironment('claude')
+    await expect(runtime.launchSession(ordinary, async () => 'default-start')).resolves.toBe('default-start')
+    await expect(runtime.launchSession(ordinary, async () => runtime.recheckPersonal(ordinary))).resolves.toBe(false)
     // Only an environment the default resolver produced, and only while it carries no credential.
     await expect(runtime.proveDefaultPersonal({})).resolves.toBeUndefined()
     const explicit = await runtime.sessionEnvironment('claude', { kind: 'machine-personal' })

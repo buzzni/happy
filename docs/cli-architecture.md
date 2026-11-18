@@ -35,9 +35,11 @@ stripped, `verifyAiAuthSelection` requires the token and nothing else that authe
 the same login under the launch queue; the child pins it with `queryWithPinnedCredential`. A resumed personal
 session is proven again or refused. On a mandatory machine a regular personal spawn is refused, since the sandbox
 user is never seeded from the agent user's login (sandbox/DEPLOYMENT.md S6). No refresh: expiry is refused.
-An unselected default session is unchanged; only a confirmed protected one-shot asks the runtime to prove that its
-credential-free default environment spends the personal login, and refuses when the daemon carries an inherited
-credential. Protected sessions and one-shots keep the token in the gateway (`messagesAuth`, expiry per request) and
+An ordinary unselected default session is unchanged. The app sends no selection for an ordinary personal login, so a
+verified protected launch (owned host-masking spawn) with a credential-free default and no inherited/request credential,
+header or route asks the runtime for the same private proof and pins it for the trusted wrapper; that default then
+rechecks the login at launch, and a resume is proven again. A confirmed protected one-shot does the same for its
+default environment and refuses when the daemon carries an inherited credential. Protected sessions and one-shots keep the token in the gateway (`messagesAuth`, expiry per request) and
 give the provider a local placeholder, including inside a mandatory launcher; each model request rechecks the same
 login inside the launch lock. Errors carry stable codes (`CLAUDE_PERSONAL_LOGIN_UNPROVEN|STALE|SANDBOX_REFUSED`).
 Project environment overrides/additional roots, managed runtimes and project sandbox policy remain unsupported. Inherited authentication cannot become the selected credential or override routing.
