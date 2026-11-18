@@ -332,3 +332,32 @@ describe('session loopback PII gateway', () => {
     });
 
 });
+
+describe('selected Claude OAuth custody (personal one-shot / protected session)', () => {
+    it('sends only the selected bearer upstream, ignores the provider placeholder and refuses after expiry without forwarding', async () => {
+        const seen: Array<{ authorization?: string; apiKey?: string | string[]; body: string }> = [];
+        const server = createServer(async (req, res) => {
+            let body = ''; for await (const chunk of req) body += chunk;
+            seen.push({ authorization: req.headers.authorization, apiKey: req.headers['x-api-key'], body });
+            res.setHeader('content-type', 'application/json'); res.end('{"content":[]}');
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        const auth = { accessToken: 'sk-ant-oat01-synthetic-selected', expiresAt: Date.now() + 60_000 };
+        const gateway = await startPiiGateway({ upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}`, messagesAuth: auth });
+        const expiresAt = auth.expiresAt; auth.accessToken = 'mutated';
+        const send = () => fetch(gateway.baseUrl + '/v1/messages', { method: 'POST', headers: { authorization: 'Bearer local-placeholder', 'x-api-key': 'local-placeholder' },
+            body: JSON.stringify({ model: 'test', max_tokens: 1, messages: [{ role: 'user', content: 'alice@example.com' }] }) });
+        try {
+            expect((await send()).status).toBe(200);
+            expect(seen).toEqual([{ authorization: 'Bearer sk-ant-oat01-synthetic-selected', apiKey: undefined, body: expect.not.stringContaining('alice@example.com') }]);
+            const clock = vi.spyOn(Date, 'now').mockReturnValue(expiresAt);
+            try { expect((await send()).status).toBeGreaterThanOrEqual(400); expect(seen).toHaveLength(1); }
+            finally { clock.mockRestore(); }
+        } finally { await gateway.close(); await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); }
+    });
+    it('refuses an expired or malformed selection and a responses-protocol mix-up at start', async () => {
+        await expect(startPiiGateway({ upstream: 'http://127.0.0.1:9', messagesAuth: { accessToken: 'x', expiresAt: Date.now() - 1 } })).rejects.toThrow('pii-provider-auth');
+        await expect(startPiiGateway({ upstream: 'http://127.0.0.1:9', messagesAuth: { accessToken: 'bad token', expiresAt: Date.now() + 60_000 } })).rejects.toThrow('pii-provider-auth');
+        await expect(startPiiGateway({ upstream: 'http://127.0.0.1:9', protocol: 'responses', messagesAuth: { accessToken: 'x', expiresAt: Date.now() + 60_000 } })).rejects.toThrow('pii-provider-auth');
+    });
+});

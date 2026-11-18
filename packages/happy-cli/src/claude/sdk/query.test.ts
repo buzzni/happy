@@ -61,7 +61,15 @@ describe('query adapter', () => {
         expect(sdkQuery).not.toHaveBeenCalled();
     });
 
-    it.each(['personal-subscription', 'org-bundle-observed', undefined])('keeps ordinary token source %s on the existing route', source => {
+    it('pins a daemon-proven personal token so settings or a later disk login cannot replace it', () => {
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', 'personal-subscription');
+        vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-personal-token');
+        query({ prompt: 'hello', options: { settingSources: ['user', 'project'] } });
+        expect(pinnedQuery).toHaveBeenLastCalledWith(sdkQuery, expect.anything(), 'fixture-personal-token', 'personal');
+        expect(sdkQuery).not.toHaveBeenCalled();
+    });
+
+    it.each(['org-bundle-observed', undefined])('keeps ordinary token source %s on the existing route', source => {
         vi.stubEnv('HAPPY_AI_AUTH_SOURCE', source);
         vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-token');
         query({ prompt: 'hello' });

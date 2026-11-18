@@ -11,7 +11,7 @@ import { MachineMetadataSchema } from '@/api/types'
 import { AI_AUTH_SELECTION_CAPABILITY } from './sessionEnv'
 import { initialMachineMetadata } from './run'
 
-async function runSource(file: 'run.ts' | 'ownedSpawnRuntime.ts' = 'run.ts'): Promise<string> {
+async function runSource(file: 'run.ts' | 'ownedSpawnRuntime.ts' | 'aiCredentialRuntime.ts' = 'run.ts'): Promise<string> {
   const { readFile } = await import('node:fs/promises')
   const { fileURLToPath } = await import('node:url')
   return readFile(fileURLToPath(new URL(file, import.meta.url)), 'utf8')
@@ -45,12 +45,36 @@ describe('capability 발행', () => {
 })
 
 describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () => {
-  it('machine-personal 이 관리 자격 해석 자체를 막는다', async () => {
+  it('machine-personal 은 관리 자격이 아니라 runtime 의 개인 로그인 증명으로만 해석된다', async () => {
     const text = await runSource()
-    // 해석 결과를 버리는 것이 아니라 아예 해석하지 않아야 빈 객체가 overlay 된다.
-    expect(text).toMatch(
-      /honorsManagedAiCredentials\(options\.aiAuthSelection\)\s*\n?\s*\?\s*await resolveManagedAiCredentialEnvironment\(/,
-    )
+    expect(text).toMatch(/preparedMachineLaunch\?\.environment\s*\n?\s*\?\? await resolveManagedAiCredentialEnvironment\(options\.agent, options\.aiAuthSelection\)/)
+    // The personal branch returns before any default/shared/organisation resolution.
+    const runtime = await runSource('aiCredentialRuntime.ts')
+    const personal = runtime.indexOf("if (selection?.kind === 'machine-personal') return serializeLaunch('prepare'")
+    expect(personal).toBeGreaterThan(0)
+    expect(personal).toBeLessThan(runtime.indexOf('const studio = await sharedStudioChoice()'))
+  })
+
+  it('필수 격리 머신에서는 두 spawn 경로 모두 개인 로그인 token 을 sandbox 사용자에게 넘기지 않는다 (DEPLOYMENT S6)', async () => {
+    const text = await runSource()
+    for (const [selection, env] of [['tmuxSelection', 'tmuxEnv'], ['spawnSelection', 'spawnEnvironment']]) {
+      const check = text.indexOf(`const ${selection} = verifyAiAuthSelection(options.aiAuthSelection, ${env});`)
+      const refusal = text.indexOf('personalSandboxSeedRefusal(options.aiAuthSelection, resolveSessionSandboxPolicyMode(process.env))', check)
+      expect(check).toBeGreaterThan(0)
+      // Before the next launch of that path (tmux spawn or the tracked spawn).
+      expect(refusal).toBeLessThan(text.indexOf(selection === 'tmuxSelection' ? 'await tmux.spawnInTmux(' : 'return finishSpawn(spawnTrackedHappyProcess({', check))
+      expect(refusal).toBeGreaterThan(check)
+    }
+  })
+
+  it('개인 선택 세션의 resume 은 개인 증명을 다시 받고, 최종 env 검증 뒤에만 시작한다', async () => {
+    const text = await runSource()
+    expect(text).toContain('const personalResume = readPersonalResumeSelection(tracked.agentEnvironment);')
+    expect(text).toMatch(/resolveManagedAiCredentialEnvironment\(resumeAgent, resumeBinding\?\.selection \?\? personalResume, resumeBinding\?\.binding\)/)
+    const verify = text.indexOf('const personalResumeRefusal = personalResume')
+    expect(verify).toBeGreaterThan(text.indexOf('if (!mcpEnvironment.ok) {'))
+    expect(text.slice(verify, verify + 400)).toContain('verifyAiAuthSelection(personalResume, mcpEnvironment.environmentVariables).rejection')
+    expect(text.slice(verify, verify + 400)).toContain('personalSandboxSeedRefusal(personalResume, resolveSessionSandboxPolicyMode(process.env))')
   })
 
   it('새 spawn 은 요청 선택을, resume 은 기록된 setup-token 결합을 관리 자격 해석에 넘긴다', async () => {
@@ -58,7 +82,7 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
     // Resume re-binds exactly the session's own recorded setup-token, never the machine default.
     expect(text).toMatch(/const resumeBinding = readSetupTokenResumeSelection\(tracked\.agentEnvironment\);/)
     // Resolved inside resumeSetupTokenEnvironment, which may move only an account that left this PC (specs/managed-account-session-continuation).
-    expect(text).toMatch(/resolveManagedAiCredentialEnvironment\(\s*resumeAgent,\s*resumeBinding\?\.selection,\s*resumeBinding\?\.binding,?\s*\)/)
+    expect(text).toMatch(/resolveManagedAiCredentialEnvironment\(\s*resumeAgent,\s*resumeBinding\?\.selection \?\? personalResume,\s*resumeBinding\?\.binding,?\s*\)/)
     // A new spawn carries only the selection; the caller comes from the signed grant inside it.
     expect(text).toMatch(/await resolveManagedAiCredentialEnvironment\(options\.agent, options\.aiAuthSelection\)/)
     expect(text).toMatch(/aiCredentialRuntime\.sessionEnvironment\(agent, selection, recorded\)/)
@@ -88,7 +112,7 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
     // a second selection/precreate; ordinary/channel launches must still use machineRotationFor.
     expect(text).toMatch(/let preparedMachineLaunch = ownedMachineLaunches\.get\(options\);\s*const machineRotationRuntime = preparedMachineLaunch \? null : await machineRotationFor\(options\);/);
     expect(text).toMatch(/if \(preparedMachineLaunch\) \{\s*preparedMachineSessionId = preparedMachineLaunch\.session\.id;\s*pendingMachineStarts\.add\(preparedMachineSessionId\);/);
-    expect(text).toContain('preparedMachineLaunch?.environment ?? (honorsManagedAiCredentials(options.aiAuthSelection)');
+    expect(text).toMatch(/preparedMachineLaunch\?\.environment\s*\?\? await resolveManagedAiCredentialEnvironment\(options\.agent, options\.aiAuthSelection\)/);
     expect(text).toContain('if (preparedMachineLaunch) Object.assign(extraEnv, preparedMachineLaunch.reconnectEnvironment);');
     // Review #896 — a channel launch decides once; spawnSession must not decide again and drop the channel data key.
     expect(text).toContain('channelRotationRuntimes.set(options, runtime);');
@@ -100,7 +124,7 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
     const owned = await runSource('ownedSpawnRuntime.ts');
     // A company-bound recovery must use its original runtime; new launches use the same selector.
     expect(text).toContain('rotation: (options, companyId) => companyId ? machineRuntimeFor(companyId) : machineRotationFor(options),');
-    expect(text).toContain('start: (options, launch) => { if (launch) ownedMachineLaunches.set(options, launch); return ownedStartGuard.start(options, () => spawnSessionAdmitted(options)); },');
+    expect(text).toContain('start: (options, launch, pii) => { if (pii) ownedPiiLaunches.set(options, pii); if (launch) ownedMachineLaunches.set(options, launch); return ownedStartGuard.start(options, () => spawnSessionAdmitted(options)); },');
     expect(owned).toMatch(/rotation\.prepareLaunch\(\{ metadata, ownerAccountId: record\.intent\.sessionAccountId,\s*machineOwnerAccountId: record\.intent\.machineAccountId, ownershipPreparation:/);
     expect(owned).toContain('snapshot.executionProof = await input.executionProof(snapshot.body, { encryptionKey: decodeBase64(snapshot.encryptionKey), encryptionVariant: snapshot.encryptionVariant });');
     expect(owned).toContain('...(snapshot.executionProof ? { executionProof: snapshot.executionProof } : {})');
@@ -113,8 +137,8 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
     expect(owned).toContain('const environment = await runtime.resume(tracked, binding);');
     expect(owned).toContain('const launch = await recoverLaunch(record, created);');
     expect(owned).toContain('buildReconnectSessionEnvironment({ sessionId: created.id, encryption: created, serverSnapshot: created, baselineSeq: 0 })');
-    expect(owned).toContain('startPrepared.set(record.preparationId, { options: { ...opts, reconnectEnvironment }, launch });');
-    expect(owned).toContain('const result = await deps.start(prepared.options, prepared.launch);');
+    expect(owned).toContain('startPrepared.set(record.preparationId, { options: { ...opts, reconnectEnvironment }, launch, pii });');
+    expect(owned).toContain('const result = await deps.start(prepared.options, prepared.launch, prepared.pii);');
     // Dispatch evidence is set at both process-launch boundaries, after validation. Without it
     // a lost webhook could be misclassified as a retryable refusal and spawn a duplicate.
     expect(text).toContain('onProcessSubmission: () => ownedStartGuard.submitted(options),');

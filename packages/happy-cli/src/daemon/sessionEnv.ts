@@ -50,7 +50,7 @@ type SaycodeAgentEnvironmentKey = typeof SAYCODE_AGENT_ENV_KEYS[number]
 const CHECKPOINT_CONTEXT_KEY = CHECKPOINT_SPAWN_CONTEXT_ENV_KEY
 /** Set from the spawn option `browserContinuation` only (request environment cannot carry HAPPY_AUTOMATION_*). */
 export const BROWSER_CONTINUATION_ENV = 'HAPPY_AUTOMATION_BROWSER_CONTINUATION'
-type SessionScopedEnvironmentKey = SaycodeAgentEnvironmentKey | typeof OUTPUT_FORMAT_ENV | typeof CHECKPOINT_CONTEXT_KEY | typeof SETUP_TOKEN_BINDING_ENV | 'HAPPY_WRITE_SCOPE_SESSION' | 'HAPPY_SANDBOX_POLICY_MODE' | 'HAPPY_PROJECT_SANDBOX_CONFIG' | typeof ADDITIONAL_DIRECTORIES_ENV | typeof BROWSER_CONTINUATION_ENV | typeof INPUT_EVIDENCE_ENV
+type SessionScopedEnvironmentKey = SaycodeAgentEnvironmentKey | typeof OUTPUT_FORMAT_ENV | typeof CHECKPOINT_CONTEXT_KEY | typeof SETUP_TOKEN_BINDING_ENV | 'HAPPY_WRITE_SCOPE_SESSION' | 'HAPPY_SANDBOX_POLICY_MODE' | 'HAPPY_PROJECT_SANDBOX_CONFIG' | typeof ADDITIONAL_DIRECTORIES_ENV | typeof BROWSER_CONTINUATION_ENV | typeof INPUT_EVIDENCE_ENV | 'HAPPY_AI_AUTH_SELECTION'
 
 export type SaycodeAgentEnvironment = Partial<Record<SessionScopedEnvironmentKey, string>>
 
@@ -259,6 +259,8 @@ export function captureSaycodeAgentEnvironment(
     if (outputFormat !== undefined && isValidOutputFormatSeed(outputFormat)) captured[OUTPUT_FORMAT_ENV] = outputFormat
     // A Studio Chat(beta) session keeps being parked across the resumes an Agent Browser attention causes.
     if (env[BROWSER_CONTINUATION_ENV] === '1') captured[BROWSER_CONTINUATION_ENV] = '1'
+    // A resumed personal session must be proven again, never fall to the default credential: keep only the selection.
+    if (env[HAPPY_AI_AUTH_SOURCE_ENV] === 'personal-subscription' && env.CLAUDE_CODE_OAUTH_TOKEN) captured[PERSONAL_SELECTION_ENV] = 'machine-personal'
     const binding = env[SETUP_TOKEN_BINDING_ENV]
     // A malformed record must stay bound-but-invalid through every capture/persistence
     // path. Keep no corrupt bytes; the resume guard rejects this bounded marker.
@@ -352,6 +354,15 @@ function parseSetupTokenBinding(value: string): SetupTokenBinding | null {
  */
 /** Set by the daemon on a resumed session it moved onto another organization account (Saycode specs/managed-account-session-continuation). */
 export const SETUP_TOKEN_RESUME_REBOUND_ENV = 'HAPPY_SETUP_TOKEN_RESUME_REBOUND'
+
+const PERSONAL_SELECTION_ENV = 'HAPPY_AI_AUTH_SELECTION'
+/** The recorded explicit personal selection of a session being resumed; anything else recorded there is refused. */
+export function readPersonalResumeSelection(agentEnvironment: SaycodeAgentEnvironment | undefined): { kind: 'machine-personal' } | undefined {
+    const raw = agentEnvironment?.[PERSONAL_SELECTION_ENV]
+    if (raw === undefined) return undefined
+    if (raw !== 'machine-personal') throw new Error('Recorded personal selection is invalid; the session is not resumed with another credential')
+    return { kind: 'machine-personal' }
+}
 
 export function readSetupTokenResumeSelection(agentEnvironment: SaycodeAgentEnvironment | undefined):
     { selection: AiAuthSelection; binding: SetupTokenBinding } | undefined {
@@ -610,14 +621,30 @@ export function verifyAiAuthSelection(
 ): AiAuthSelectionVerdict {
     const appliedSource = normalizeAiAuthSource(env[HAPPY_AI_AUTH_SOURCE_ENV])
     if (selection === undefined) return { appliedSource }
-    if (appliedSource === selectionAppliedSource(selection.kind)) return { appliedSource }
+    // A personal source pins the proven token only when nothing else can authenticate or reroute the child.
+    const pinnedPersonal = selection.kind !== 'machine-personal' || (!!env.CLAUDE_CODE_OAUTH_TOKEN?.trim()
+        && ![...CLAUDE_AUTH_OVERRIDE_ENV_KEYS, ...PERSONAL_ROUTE_KEYS].some(key => key !== 'CLAUDE_CODE_OAUTH_TOKEN' && env[key]?.trim()))
+    if (appliedSource === selectionAppliedSource(selection.kind) && pinnedPersonal) return { appliedSource }
     return {
         appliedSource,
-        rejection: `AI auth selection '${selection.kind}' was requested but this daemon could not`
+        // A stable code lets clients explain the personal-login case; the remaining text is unchanged.
+        rejection: (selection.kind === 'machine-personal' ? 'CLAUDE_PERSONAL_LOGIN_UNPROVEN: ' : '') + `AI auth selection '${selection.kind}' was requested but this daemon could not`
             + ` confirm that credential for the spawn (applied source: '${appliedSource}').`
             + ` The session is not started with a substitute credential.`,
     }
 }
+
+/**
+ * A mandatory session authenticates as the sandbox user, and Happy never seeds it from the agent user's own login
+ * (sandbox/DEPLOYMENT.md S6). A spawn that would pin the agent's personal token into the launcher env is refused.
+ */
+export function personalSandboxSeedRefusal(selection: AiAuthSelection | undefined, policyMode: 'mandatory' | 'owner-choice'): string | undefined {
+    return selection?.kind === 'machine-personal' && policyMode === 'mandatory'
+        ? 'CLAUDE_PERSONAL_LOGIN_SANDBOX_REFUSED: A personal Claude login is not handed to the mandatory sandbox user on this machine. The session is not started with a substitute credential.'
+        : undefined
+}
+
+const PERSONAL_ROUTE_KEYS = ['ANTHROPIC_PROFILE', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'CLAUDE_CODE_USE_MANTLE']
 
 /** The applied source that would prove a selection was honoured. */
 function selectionAppliedSource(kind: AiAuthSelectionKind): AiAuthSource {

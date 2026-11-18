@@ -25,9 +25,22 @@ Only a positively resolved Anthropic credential is eligible: the daemon default,
 `org-bundle` selection that carries the same applied-source proof a normal spawn requires and is rechecked
 by the existing launch custody lock. A selected credential for another endpoint (a Z.AI trial lease, a
 non-Anthropic base URL or extra provider switches) is refused rather than sent to the Anthropic upstream.
-An explicit personal Claude selection has no proven daemon path, as for a normal spawn, and is never
-substituted. Project environment overrides/additional roots, managed runtimes and project sandbox
-policy remain unsupported. Inherited authentication cannot become the selected credential or override routing.
+A personal Claude login is spent only on a positive proof (`daemon/claudePersonalLogin`): the daemon owner's
+native `.credentials.json` read no-follow/0600/single-link with bounded reads, an interactive token (both
+`user:inference` and `user:profile`), not near expiry, and an identity that no finished credential-group journal
+entry or active-generation provenance owns (an unfinished or unknown record is not evidence). Linux only; macOS
+Keychain and Windows custody are separate. An explicit `machine-personal` selection resolves through the credential
+runtime, which pins the proven token like an organisation bundle (request/inherited credentials and routes are
+stripped, `verifyAiAuthSelection` requires the token and nothing else that authenticates or reroutes) and rechecks
+the same login under the launch queue; the child pins it with `queryWithPinnedCredential`. A resumed personal
+session is proven again or refused. On a mandatory machine a regular personal spawn is refused, since the sandbox
+user is never seeded from the agent user's login (sandbox/DEPLOYMENT.md S6). No refresh: expiry is refused.
+An unselected default session is unchanged; only a confirmed protected one-shot asks the runtime to prove that its
+credential-free default environment spends the personal login, and refuses when the daemon carries an inherited
+credential. Protected sessions and one-shots keep the token in the gateway (`messagesAuth`, expiry per request) and
+give the provider a local placeholder, including inside a mandatory launcher; each model request rechecks the same
+login inside the launch lock. Errors carry stable codes (`CLAUDE_PERSONAL_LOGIN_UNPROVEN|STALE|SANDBOX_REFUSED`).
+Project environment overrides/additional roots, managed runtimes and project sandbox policy remain unsupported. Inherited authentication cannot become the selected credential or override routing.
 
 The sandbox policy is the root-owned machine policy raised by the environment, read again at every authority
 check; a change during the call refuses it. Under mandatory policy disabled tools do not waive isolation: on
@@ -56,8 +69,8 @@ with an empty Job returns it. Cancellation and the deadline terminate the Job, a
 inconsistent receipt is unknown cleanup. Session launches keep their 4 KiB reply frame limit.
 
 An unconfigured runtime and requests without signed authority still report capability false. A Windows
-runtime without the native owner keeps refusing generation. Real Windows acceptance of the Job path and a
-personal Claude credential path need separate acceptance before use. The Linux mandatory path was accepted
+runtime without the native owner keeps refusing generation. Real Windows acceptance of the Job path and live
+personal-account acceptance remain separate; personal paths were verified with synthetic login files only. The Linux mandatory path was accepted
 only in a disposable container with the installed launcher fixture (`scripts/probe-pii-one-shot-sandbox.cjs`),
 not on a provisioned shared host. Signed-journal/encrypted-RPC/native-CLI tests use synthetic credentials and a
 loopback model; they do not establish live server/account or Windows acceptance. Public creation/receive

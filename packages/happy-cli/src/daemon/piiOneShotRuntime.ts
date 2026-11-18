@@ -18,8 +18,14 @@ export interface DaemonPiiOneShotOptions {
     resolve: ReturnType<typeof createOwnedSpawnRuntime>['preparePiiResume'];
     fence: Pick<PiiLaunchFence, 'runOwnedHost'>;
     credentials: {
-        sessionEnvironment(agent: 'claude', selection?: { kind: 'org-bundle' }): Promise<Record<string, string>>;
+        sessionEnvironment(agent: 'claude', selection?: { kind: 'org-bundle' | 'machine-personal' }): Promise<Record<string, string>>;
         launchSession<T>(environment: Record<string, string>, work: () => Promise<T>): Promise<T>;
+        /** The proven personal login behind an environment the credential runtime prepared; kept in gateway custody only. */
+        personalCredential?(environment: Record<string, string>): { accountRef: string; accessToken: string; expiresAt: number } | undefined;
+        /** Same login still current; valid only inside that environment's `launchSession`. */
+        recheckPersonal?(environment: Record<string, string>): Promise<boolean>;
+        /** Proof that an unselected, credential-free default environment spends this machine's own personal login. */
+        proveDefaultPersonal?(environment: Record<string, string>): Promise<{ accountRef: string; accessToken: string; expiresAt: number } | undefined>;
     };
     execute?: (input: ExecutionInput) => Promise<PiiOneShotResult>;
     /** Windows has no supported in-process provider; only the native Job executor may run it. */
@@ -50,15 +56,19 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
         && (!selected.ANTHROPIC_BASE_URL || selected.ANTHROPIC_BASE_URL === 'https://api.anthropic.com')
         && !Object.entries(selected).some(([key, value]) => value && key.toUpperCase() !== 'ANTHROPIC_BASE_URL'
             && !auth.has(key.toUpperCase()) && (PII_PROVIDER_AUTH_KEYS as readonly string[]).includes(key.toUpperCase()));
-    return createPiiOneShotRpc<{ cwd: string; selected: Record<string, string>; mandatory: boolean; verify(): Promise<void> }>({
+    type Personal = { accountRef: string; accessToken: string; expiresAt: number };
+    return createPiiOneShotRpc<{ cwd: string; selected: Record<string, string>; mandatory: boolean; personal?: Personal; verify(): Promise<void> }>({
         admit: async (scope, work) => {
             const mode = policy();
             if (!allowed(mode)) throw new Error('pii-one-shot-unavailable');
             if (!scope.sessionId || !scope.confirmedReceipt) throw new Error('pii-one-shot-unavailable');
             const owned = await options.resolve(scope.sessionId, scope.confirmedReceipt);
             assertReady();
-            // A personal Claude selection has no proven daemon path (the same as a normal spawn), so it is never substituted.
-            if (!owned || owned.personalSelected || (owned.authSelection && owned.authSelection !== 'org-bundle')
+            // A personal selection needs the runtime's proof and gateway custody (the host gateway keeps the token; a mandatory
+            // launcher receives only a placeholder). It never crosses the Windows Job channel; nothing is substituted for it.
+            const personal = !!owned && (owned.personalSelected || owned.authSelection === 'machine-personal');
+            if (personal && (platform !== 'linux' || !options.credentials.personalCredential || !options.credentials.recheckPersonal)) throw new Error('pii-one-shot-unavailable');
+            if (!owned || (owned.authSelection && owned.authSelection !== 'org-bundle' && owned.authSelection !== 'machine-personal')
                 || owned.oneShotPolicyCompatible !== true || owned.launch.agent !== 'claude'
                 || owned.launch.projectId !== scope.projectId || owned.launch.sessionId !== scope.sessionId
                 || owned.launch.mode !== 'host-masking') throw new Error('pii-one-shot-unavailable');
@@ -69,12 +79,21 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
             return options.fence.runOwnedHost({ ...owned.launch, directory: expected }, async () => {
                 assertReady();
                 if (await realpath(scope.cwd) !== expected) throw new Error('pii-one-shot-unavailable');
-                const selection = owned.authSelection === 'org-bundle' ? { kind: 'org-bundle' as const } : undefined;
+                const selection = personal ? { kind: 'machine-personal' as const } : owned.authSelection === 'org-bundle' ? { kind: 'org-bundle' as const } : undefined;
                 const selected = await (selection ? options.credentials.sessionEnvironment('claude', selection)
                     : options.credentials.sessionEnvironment('claude'));
                 assertReady();
                 // Never fall back to daemon env or disk login; an explicit selection needs the same positive proof as a spawn.
-                if (!anthropicCredential(selected) || verifyAiAuthSelection(selection, selected).rejection) {
+                // The app sends no selection for an ordinary personal login: a credential-free default environment is
+                // spent only when the machine's own login is positively proven and the daemon carries no inherited
+                // credential of its own (the session would then be spending that, not the personal login).
+                const defaultPersonal = !selection && !Object.keys(selected).length && !!options.credentials.recheckPersonal
+                    && ![...auth].some(key => inherited[key]?.trim());
+                const login = personal ? options.credentials.personalCredential!(selected)
+                    : defaultPersonal ? await options.credentials.proveDefaultPersonal?.(selected) : undefined;
+                assertReady();
+                if ((personal || defaultPersonal) && !login) throw new Error('pii-one-shot-unavailable');
+                if ((!login && !anthropicCredential(selected)) || verifyAiAuthSelection(selection, selected).rejection) {
                     throw new Error('pii-one-shot-unavailable');
                 }
                 const verify = async () => {
@@ -82,12 +101,14 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
                     if (policy() !== mode) throw new Error('pii-one-shot-unavailable');
                     assertReady();
                     const current = await options.resolve(scope.sessionId!, scope.confirmedReceipt);
-                    if (!current || current.personalSelected || current.authSelection !== owned.authSelection || current.oneShotPolicyCompatible !== true
+                    if (!current || current.personalSelected !== owned.personalSelected || current.authSelection !== owned.authSelection || current.oneShotPolicyCompatible !== true
                         || JSON.stringify(current.launch) !== JSON.stringify(owned.launch)
                         || await realpath(scope.cwd) !== expected) throw new Error('pii-one-shot-unavailable');
+                    // A fresh proof of the same login and token before each model request (inside the launch lock); a swap is refused.
+                    if (login && !await options.credentials.recheckPersonal!(selected)) throw new Error('pii-one-shot-unavailable');
                     assertReady();
                 };
-                return work({ cwd: expected, selected, mandatory: mode === 'mandatory', verify });
+                return work({ cwd: expected, selected, mandatory: mode === 'mandatory', ...(login ? { personal: login } : {}), verify });
             });
         },
         execute: async (input, binding) => options.credentials.launchSession(binding.selected, async () => {
@@ -97,14 +118,16 @@ export function createDaemonPiiOneShotRuntime(options: DaemonPiiOneShotOptions) 
             const environment = sanitizeChildEnv(inherited);
             const reserved = new Set(PII_PROVIDER_AUTH_KEYS.map(key => key.toUpperCase()));
             for (const key of Object.keys(environment)) if (reserved.has(key.toUpperCase())) delete environment[key];
-            Object.assign(environment, binding.selected);
+            // A personal token stays in gateway custody: the provider environment receives only a placeholder.
+            if (!binding.personal) Object.assign(environment, binding.selected);
             if (binding.mandatory) {
                 for (const key of Object.keys(environment)) if (/^(?:HTTP|HTTPS|ALL|NO)_PROXY$/i.test(key)) delete environment[key];
                 Object.assign(environment, { HTTPS_PROXY: INSTALLATION_PROXY, HTTP_PROXY: INSTALLATION_PROXY, https_proxy: INSTALLATION_PROXY, http_proxy: INSTALLATION_PROXY });
             }
             return ((windows ? options.windowsExecute : options.execute) ?? runPiiHostOneShot)({ cwd: binding.cwd, prompt: input.prompt, model: input.model,
                 timeoutMs: input.timeoutSeconds * 1000, signal: input.signal, environment, beforeModelRequest: binding.verify,
-                ...(binding.mandatory ? { isolation: options.mandatoryIsolation!.prepare } : {}) });
+                ...(binding.mandatory ? { isolation: options.mandatoryIsolation!.prepare } : {}),
+                ...(binding.personal ? { selectedOAuth: { accessToken: binding.personal.accessToken, expiresAt: binding.personal.expiresAt } } : {}) });
         }),
     });
 }

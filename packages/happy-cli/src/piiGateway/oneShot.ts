@@ -19,6 +19,8 @@ export interface PiiOneShotInput {
     signal?: AbortSignal;
     /** Daemon-owned fresh authority check; never supplied by the encrypted request. */
     beforeModelRequest?: () => Promise<void>;
+    /** Daemon-proven personal OAuth: kept in gateway custody, the provider gets a local placeholder. */
+    selectedOAuth?: { accessToken: string; expiresAt: number };
     /** Daemon-selected OS isolation (mandatory policy). Prepared once the gateway route exists; the provider spawns only through it. */
     isolation?: (route: { gatewayUrl: string; cwd: string }) => Promise<PiiProviderIsolation>;
 }
@@ -79,6 +81,7 @@ export async function runPiiHostOneShot(input: PiiOneShotInput, dependencies: De
             store: ephemeral.store, providerId: id, sessionId: id, state: { kind: 'create' },
             environment: sanitizeChildEnv(input.environment), beforeModelRequest: async () => { assertLive(); await input.beforeModelRequest?.(); assertLive(); },
             gateway: { upstream: input.upstream ?? 'https://api.anthropic.com', timeoutMs: timeout },
+            ...(input.selectedOAuth ? { selectedOAuth: input.selectedOAuth } : {}),
         });
         assertLive();
         if (input.isolation) isolating = input.isolation({ gatewayUrl: execution.providerEnvironment.ANTHROPIC_BASE_URL!, cwd: input.cwd });

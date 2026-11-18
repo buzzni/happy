@@ -55,6 +55,9 @@ describe('restart drain admission wiring', () => {
         expect(runtime).toContain('ownedSpawn?.preparePiiResume(sessionId, receipt)')
         expect(runtime).toContain('sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection)')
         expect(runtime).toContain('launchSession: aiCredentialRuntime.launchSession')
+        // A personal selection is spent only through the runtime's proof and its in-lock recheck.
+        expect(runtime).toContain('personalCredential: environment => aiCredentialRuntime.personalCredential(environment), recheckPersonal: environment => aiCredentialRuntime.recheckPersonal(environment)')
+        expect(runtime).toContain('proveDefaultPersonal: environment => aiCredentialRuntime.proveDefaultPersonal(environment)')
         expect(runtime).toContain('windowsExecute: standaloneWindows?.piiOneShot')
         // Mandatory policy isolates the provider with the installed launcher and the daemon's own sandbox policy.
         expect(runtime).toContain('mandatoryIsolation: createPiiProviderIsolation({')

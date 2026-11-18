@@ -7,7 +7,7 @@ import { createLessonProposalTurn } from '@/utils/lessonProposalTurn';
 import { createTurnCardSwitch } from './utils/turnCardTools';
 import { randomUUID } from 'node:crypto';
 import { consumePiiChildBootstrap } from '@/daemon/piiChildBootstrap';
-import { startPiiHostExecution } from '@/piiGateway/hostExecution';
+import { piiPersonalCredential, startPiiHostExecution } from '@/piiGateway/hostExecution';
 import { PiiProtectionStore } from '@/pii/protectionStore';
 import { PiiKeyCustody } from '@/pii/keyCustody';
 
@@ -385,6 +385,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         if (process.env.ANTHROPIC_BASE_URL && process.env.ANTHROPIC_BASE_URL !== 'https://api.anthropic.com') throw new Error('pii-provider-route');
         // An absent selected credential must never fall back to native disk auth.
         if (!['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'].some(key => process.env[key])) throw new Error('pii-provider-auth');
+        // A proven personal login stays in this wrapper's gateway; the provider only holds a local placeholder.
+        const selectedOAuth = piiPersonalCredential(process.env);
         if (piiLaunch.fork) {
             piiForkNativeId = await forkSession(getProjectPath(workingDirectory), piiLaunch.fork.sourceNativeId, { validate: true });
             options.claudeArgs = ['--resume', piiForkNativeId];
@@ -393,7 +395,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         }
         const store = new PiiProtectionStore(join(piiLaunch.stateRoot, 'records'), new PiiKeyCustody(join(piiLaunch.stateRoot, 'keys')));
         piiExecution = await startPiiHostExecution({ store, sessionId: piiLaunch.sessionId, providerId: piiLaunch.providerId,
-            state: piiLaunch.fork ? { kind: 'fork', sourceProviderId: piiLaunch.fork.sourceProviderId } : { kind: piiLaunch.state as 'create' | 'resume' }, environment: { ...process.env }, gateway: { upstream: 'https://api.anthropic.com' } });
+            state: piiLaunch.fork ? { kind: 'fork', sourceProviderId: piiLaunch.fork.sourceProviderId } : { kind: piiLaunch.state as 'create' | 'resume' }, environment: { ...process.env }, gateway: { upstream: 'https://api.anthropic.com' },
+            ...(selectedOAuth ? { selectedOAuth } : {}) });
     }
     const inputEvidenceEnabled = resolveInputEvidenceOption(inputEvidenceOption, reconnectSession?.metadata);
     const metadata = inputEvidenceMetadata(mergeReconnectSessionMetadata(reconnectSession?.metadata, freshMetadata), inputEvidenceEnabled);

@@ -104,6 +104,98 @@ describe('daemon protected one-shot authority and credentials', () => {
         expect((await runtime.generate(f.request)).ok).toBe(false);
         expect(f.sessionEnvironment).not.toHaveBeenCalled(); expect(f.execute).not.toHaveBeenCalled();
     });
+    describe('explicit personal Claude selection', () => {
+        const login = { accountRef: 'a'.repeat(64), accessToken: 'sk-ant-oat01-synthetic-personal', expiresAt: Date.now() + 3_600_000 };
+        const personal = { CLAUDE_CODE_OAUTH_TOKEN: login.accessToken, HAPPY_AI_AUTH_SOURCE: 'personal-subscription', HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: String(login.expiresAt) };
+        async function personalFixture() {
+            const f = await fixture();
+            f.resolve.mockResolvedValue({ ...f.authority, personalSelected: true, authSelection: 'machine-personal' } as typeof f.authority);
+            let current = login;
+            const environments = new WeakSet<object>();
+            f.sessionEnvironment.mockImplementation((async () => { const environment = { ...personal, CLAUDE_CODE_OAUTH_TOKEN: current.accessToken };
+                environments.add(environment); return environment; }) as never);
+            const proven = new WeakMap<object, typeof login>();
+            const personalCredential = vi.fn((environment: Record<string, string>) => {
+                if (!environments.has(environment)) return undefined;
+                if (!proven.has(environment)) proven.set(environment, { ...current });
+                return { ...proven.get(environment)! };
+            });
+            const recheckPersonal = vi.fn(async (environment: Record<string, string>) => {
+                const bound = proven.get(environment); return !!bound && bound.accessToken === current.accessToken && bound.accountRef === current.accountRef;
+            });
+            return { ...f, personalCredential, recheckPersonal, replace: (next: typeof login) => { current = next; },
+                input: { ...f.input, credentials: { ...f.input.credentials, personalCredential, recheckPersonal } } };
+        }
+        it('spends it only with the runtime proof and keeps the token in gateway custody, never in the provider environment', async () => {
+            const f = await personalFixture(), runtime = createDaemonPiiOneShotRuntime(f.input);
+            expect(await runtime.capabilities(f.scope)).toEqual({ piiOneShotV1: true });
+            expect(await runtime.generate(f.request)).toEqual({ ok: true, text: 'restored result' });
+            expect(f.sessionEnvironment).toHaveBeenCalledWith('claude', { kind: 'machine-personal' });
+            expect(f.sessionEnvironment).not.toHaveBeenCalledWith('claude');
+            const call = f.execute.mock.calls[0][0];
+            expect(call.selectedOAuth).toEqual({ accessToken: login.accessToken, expiresAt: login.expiresAt });
+            expect(JSON.stringify(call.environment)).not.toContain(login.accessToken);
+        });
+        it('refuses when the proven login changes before the model request', async () => {
+            const f = await personalFixture();
+            f.execute.mockImplementation(async input => { f.replace({ ...login, accessToken: 'sk-ant-oat01-replaced' }); await input.beforeModelRequest!(); return { ok: true, text: 'must-not-return' }; });
+            expect((await createDaemonPiiOneShotRuntime(f.input).generate(f.request)).ok).toBe(false);
+        });
+        it('runs under Linux mandatory policy inside the UID launcher with only a placeholder crossing the boundary', async () => {
+            const f = await personalFixture(), mandatoryIsolation = { available: vi.fn(async () => true), prepare: vi.fn() };
+            const runtime = createDaemonPiiOneShotRuntime({ ...f.input, policyMode: () => 'mandatory', mandatoryIsolation });
+            expect(await runtime.generate(f.request)).toEqual({ ok: true, text: 'restored result' });
+            const call = f.execute.mock.calls[0][0];
+            expect(call.isolation).toBe(mandatoryIsolation.prepare);
+            expect(call.selectedOAuth).toEqual({ accessToken: login.accessToken, expiresAt: login.expiresAt });
+            expect(JSON.stringify(call.environment)).not.toContain(login.accessToken);
+            expect(call.environment.HTTPS_PROXY).toBe('http://127.0.0.1:3128');
+        });
+        it.each(['unproven', 'no-custody', 'windows'])('refuses a %s personal selection without substituting another credential', async reason => {
+            const f = await personalFixture();
+            let input: DaemonPiiOneShotOptions = f.input;
+            if (reason === 'unproven') f.sessionEnvironment.mockResolvedValue({} as typeof f.selected);
+            if (reason === 'no-custody') input = { ...input, credentials: { ...f.input.credentials, personalCredential: undefined, recheckPersonal: undefined } };
+            if (reason === 'windows') input = { ...input, platform: 'win32', windowsExecute: vi.fn(async () => ({ ok: true as const, text: 'must-not-run' })) };
+            const runtime = createDaemonPiiOneShotRuntime(input);
+            expect((await runtime.generate(f.request)).ok).toBe(false);
+            expect(f.execute).not.toHaveBeenCalled();
+            expect(f.sessionEnvironment).not.toHaveBeenCalledWith('claude');
+        });
+    });
+    describe('unselected default login (the app does not send a selection for an ordinary personal login)', () => {
+        const login = { accountRef: 'b'.repeat(64), accessToken: 'sk-ant-oat01-synthetic-default', expiresAt: Date.now() + 3_600_000 };
+        async function defaultFixture() {
+            const f = await fixture(); let current = login;
+            const environments = new WeakSet<object>(), proven = new WeakMap<object, typeof login>();
+            f.sessionEnvironment.mockImplementation((async () => { const environment = {}; environments.add(environment); return environment; }) as never);
+            const proveDefaultPersonal = vi.fn(async (environment: Record<string, string>) => {
+                if (!environments.has(environment)) return undefined; proven.set(environment, { ...current }); return { ...current };
+            });
+            const personalCredential = vi.fn((environment: Record<string, string>) => proven.has(environment) ? { ...proven.get(environment)! } : undefined);
+            const recheckPersonal = vi.fn(async (environment: Record<string, string>) => proven.get(environment)?.accessToken === current.accessToken);
+            return { ...f, replace: (next: typeof login) => { current = next; },
+                input: { ...f.input, environment: { PATH: '/fixture' }, credentials: { ...f.input.credentials, personalCredential, recheckPersonal, proveDefaultPersonal } } };
+        }
+        it('spends the privately proven default login only in gateway custody', async () => {
+            const f = await defaultFixture(), runtime = createDaemonPiiOneShotRuntime(f.input);
+            expect(await runtime.generate(f.request)).toEqual({ ok: true, text: 'restored result' });
+            expect(f.sessionEnvironment).toHaveBeenCalledWith('claude');
+            const call = f.execute.mock.calls[0][0];
+            expect(call.selectedOAuth).toEqual({ accessToken: login.accessToken, expiresAt: login.expiresAt });
+            expect(JSON.stringify(call.environment)).not.toContain(login.accessToken);
+        });
+        it.each(['inherited-credential', 'unproven', 'swapped'])('refuses a default login that is %s', async reason => {
+            const f = await defaultFixture(); let input: DaemonPiiOneShotOptions = f.input;
+            // The session then spends the daemon's inherited key, not the personal login.
+            if (reason === 'inherited-credential') input = { ...input, environment: { PATH: '/fixture', ANTHROPIC_API_KEY: 'inherited' } };
+            if (reason === 'unproven') input = { ...input, credentials: { ...input.credentials, proveDefaultPersonal: vi.fn(async () => undefined) } };
+            if (reason === 'swapped') f.execute.mockImplementation(async exec => { f.replace({ ...login, accessToken: 'sk-ant-oat01-other' }); await exec.beforeModelRequest!(); return { ok: true, text: 'must-not-return' }; });
+            const result = await createDaemonPiiOneShotRuntime(input).generate(f.request);
+            expect(result.ok).toBe(false);
+            if (reason !== 'swapped') expect(f.execute).not.toHaveBeenCalled();
+        });
+    });
     it('runs a Windows one-shot only through the native Job executor, under the same authority and credential lock', async () => {
         const f = await fixture();
         const windowsExecute = vi.fn(async (input: Parameters<NonNullable<DaemonPiiOneShotOptions['execute']>>[0]) => {

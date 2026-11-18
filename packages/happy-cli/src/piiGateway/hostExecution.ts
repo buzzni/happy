@@ -1,11 +1,25 @@
 import type { ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import type { Options as SdkOptions, SDKUserMessage, SpawnOptions, query } from '@anthropic-ai/claude-agent-sdk';
 import { createProtectedQuery, PII_PROVIDER_AUTH_KEYS, PII_PROVIDER_TELEMETRY_ENV } from './providerQuery';
 import { startPiiSession } from './session';
 
-type Options = Parameters<typeof startPiiSession>[0] & { environment: NodeJS.ProcessEnv };
+type SelectedOAuth = { accessToken: string; expiresAt: number };
+type Options = Parameters<typeof startPiiSession>[0] & { environment: NodeJS.ProcessEnv;
+    /** Selected OAuth kept in gateway custody; the provider receives only a local placeholder. */
+    selectedOAuth?: SelectedOAuth };
 const credentials = new Set(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
 const reserved = new Set<string>(PII_PROVIDER_AUTH_KEYS);
+
+/** A daemon-proven personal login carried to a protected child: the trusted wrapper keeps it in gateway custody.
+ * Only the daemon writes the personal source and its expiry (`HAPPY_AI_AUTH_*` never comes from a request).
+ */
+export function piiPersonalCredential(env: NodeJS.ProcessEnv): SelectedOAuth | undefined {
+    if (env.HAPPY_AI_AUTH_SOURCE !== 'personal-subscription') return undefined;
+    const accessToken = env.CLAUDE_CODE_OAUTH_TOKEN, expiry = env.HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT;
+    if (!accessToken || !expiry || !/^\d{1,16}$/.test(expiry)) throw new Error('pii-provider-auth');
+    return { accessToken, expiresAt: Number(expiry) };
+}
 
 /** Explicit masking-only composition. No OS isolation or daemon admission proof.
  * Native tools keep their normal host permissions and can make direct network requests.
@@ -22,11 +36,14 @@ export async function startPiiHostExecution(options: Options) {
         for (const [key] of matches) delete original[key];
         if (matches.length) original[name] = original[name.toLowerCase()] = matches[0][1];
     }
-    const session = await startPiiSession({ ...options, gateway: { ...options.gateway, transportEnvironment: original } });
+    if (options.selectedOAuth) for (const key of credentials) delete original[key];
+    const session = await startPiiSession({ ...options, gateway: { ...options.gateway, transportEnvironment: original,
+        ...(options.selectedOAuth ? { messagesAuth: options.selectedOAuth } : {}) } });
     const source = { ...original };
     for (const key of Object.keys(source)) if (reserved.has(key.toUpperCase()) || key.toUpperCase() in PII_PROVIDER_TELEMETRY_ENV) delete source[key];
     const bypass = [original.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
     const selected = Object.fromEntries([...credentials].map(key => [key, original[key] ?? '']));
+    if (options.selectedOAuth) selected.CLAUDE_CODE_OAUTH_TOKEN = 'pii-local-' + randomBytes(24).toString('hex');
     const providerEnvironment: Readonly<NodeJS.ProcessEnv> = Object.freeze({ ...source, ...selected, ...PII_PROVIDER_TELEMETRY_ENV,
         NO_PROXY: bypass, no_proxy: bypass, ANTHROPIC_BASE_URL: session.baseUrl, CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1' });

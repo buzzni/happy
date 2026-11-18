@@ -110,10 +110,14 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
 
     // The daemon already selected this session's organization OAuth token. Pin it after
     // filesystem settings load too: settings.env can otherwise replace the spawn's token.
-    // API-key/gateway and ordinary personal sessions keep their existing authentication.
+    // API-key/gateway sessions keep their existing authentication.
     if (env.HAPPY_AI_AUTH_SOURCE === 'org-bundle' && env.CLAUDE_CODE_OAUTH_TOKEN) return queryWithPinnedCredential(sdkQuery, {
         prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
     }, env.CLAUDE_CODE_OAUTH_TOKEN, 'organization')
+    // A daemon-proven personal login is pinned the same way: a later native login swap cannot change the account.
+    if (env.HAPPY_AI_AUTH_SOURCE === 'personal-subscription' && env.CLAUDE_CODE_OAUTH_TOKEN) return queryWithPinnedCredential(sdkQuery, {
+        prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
+    }, env.CLAUDE_CODE_OAUTH_TOKEN, 'personal')
 
     return sdkQuery({
         prompt: params.prompt as string | AsyncIterable<SDKUserMessage>,

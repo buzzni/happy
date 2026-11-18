@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PiiProtectionStore } from '../pii/protectionStore';
 import { PiiKeyCustody } from '../pii/keyCustody';
-import { startPiiHostExecution } from './hostExecution';
+import { piiPersonalCredential, startPiiHostExecution } from './hostExecution';
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 it('masks on the host, retains native tools and permissions, and stops without direct fallback', async () => {
@@ -122,3 +122,38 @@ it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs native Read on the host an
     expect(requests[1]).toMatch(/password=⟦SECRET_\d+⟧/);
     expect(JSON.stringify(messages)).toContain('done syntheticRoundTripValue');
 }, 40_000);
+
+it('keeps a selected personal OAuth token in gateway custody and gives the provider only a local placeholder', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pii-host-oauth-'));
+    cleanup.push(() => rm(root, { recursive: true, force: true }));
+    const store = new PiiProtectionStore(join(root, 'records'), new PiiKeyCustody(join(root, 'keys'), { platform: 'linux', headlessServiceAbsent: () => true }));
+    const seen: Array<string | undefined> = [];
+    const server = createServer(async (req, res) => {
+        for await (const _chunk of req) { /* drain */ }
+        seen.push(req.headers.authorization); res.setHeader('content-type', 'application/json'); res.end('{"content":[]}');
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    cleanup.push(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+    const real = 'sk-ant-oat01-synthetic-real-personal';
+    const execution = await startPiiHostExecution({ store, providerId: 'host', sessionId: 's', state: { kind: 'create' },
+        gateway: { upstream: `http://127.0.0.1:${(server.address() as { port: number }).port}` },
+        environment: { CLAUDE_CODE_OAUTH_TOKEN: real, PATH: process.env.PATH }, selectedOAuth: { accessToken: real, expiresAt: Date.now() + 60_000 } });
+    cleanup.push(execution.close);
+    const placeholder = execution.providerEnvironment.CLAUDE_CODE_OAUTH_TOKEN!;
+    expect(placeholder).toMatch(/^pii-local-[a-f0-9]{48}$/);
+    expect(JSON.stringify(execution.providerEnvironment)).not.toContain(real);
+    expect(execution.providerEnvironment.ANTHROPIC_API_KEY).toBe('');
+    await fetch(execution.providerEnvironment.ANTHROPIC_BASE_URL + '/v1/messages', { method: 'POST', headers: { authorization: 'Bearer ' + placeholder },
+        body: JSON.stringify({ model: 'fixture', max_tokens: 1, messages: [{ role: 'user', content: 'hello' }] }) });
+    expect(seen).toEqual(['Bearer ' + real]);
+});
+it('derives a protected child personal credential only from the daemon-written personal source and expiry', () => {
+    expect(piiPersonalCredential({ CLAUDE_CODE_OAUTH_TOKEN: 'org-token', HAPPY_AI_AUTH_SOURCE: 'org-bundle' })).toBeUndefined();
+    expect(piiPersonalCredential({ HAPPY_AI_AUTH_SOURCE: 'personal-subscription', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-p', HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: '1800000000000' }))
+        .toEqual({ accessToken: 'sk-ant-oat01-p', expiresAt: 1_800_000_000_000 });
+    for (const env of [{ HAPPY_AI_AUTH_SOURCE: 'personal-subscription', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-p' },
+        { HAPPY_AI_AUTH_SOURCE: 'personal-subscription', HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: '1800000000000' },
+        { HAPPY_AI_AUTH_SOURCE: 'personal-subscription', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-p', HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: 'soon' }]) {
+        expect(() => piiPersonalCredential(env)).toThrow('pii-provider-auth');
+    }
+});

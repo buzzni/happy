@@ -40,6 +40,7 @@ import { readTrustedStudioOrigin, setupTokenCredentialMatches, type SetupTokenBi
 import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from '@/claude/utils/claudeAuthOverrideEnv'
 import { openSetupTokenAssignment, type SetupTokenAssignmentRecipient } from './setupTokenAssignmentWire'
 import { HAPPY_AI_AUTH_SOURCE_ENV } from '@/usage/aiAuthSource'
+import { readClaudePersonalLogin, type ClaudePersonalLogin } from './claudePersonalLogin'
 import type { SetupTokenUsageObservation } from './setupTokenAccountSwitch'
 import {
   cswapAtLeastPinned, isManagedSetupTokenAccount, managedSetupTokenEmail, managedSetupTokenId, parseCswapVersion, sameManagedSetupToken,
@@ -158,6 +159,8 @@ export type AiCredentialRuntimeDependencies = {
   machineSetupTokenAuthority?(binding: MachineSetupTokenBindingRecord): Promise<void>
   /** Managed account IDs the daemon's running sessions are bound to; a group sync leaves their slots for a later sync. */
   setupTokenAccountsInUse?(): string[]
+  /** Positive proof of this machine's own Claude login for an explicit `machine-personal` selection; null when unproven. */
+  personalClaudeLogin?(): Promise<ClaudePersonalLogin | null>
 }
 
 export class AiCredentialRuntimeError extends Error {
@@ -2129,6 +2132,10 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   // Only the exact daemon-created object can authorize a spawn; never an RPC DTO.
   const defaultSessionLaunches = new WeakSet<Record<string, string>>()
   const sharedMachineLaunches = new WeakSet<Record<string, string>>()
+  const personalLaunches = new WeakMap<Record<string, string>, ClaudePersonalLogin>()
+  // Proofs requested for an unselected default environment; its own launch path and contents stay unchanged.
+  const defaultPersonalProofs = new WeakMap<Record<string, string>, ClaudePersonalLogin>()
+  const personalClaudeLogin = deps.personalClaudeLogin ?? (() => readClaudePersonalLogin({ homeDir: deps.homeDir, env: deps.env, platform: deps.platform }))
   const sessionLaunches = new WeakMap<Record<string, string>, {
     agent: string | undefined; selection: Extract<AiAuthSelection, { kind: 'claude-setup-token' }>
     binding: SetupTokenBinding; expiresAt: number | null; started: boolean
@@ -2470,6 +2477,18 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     if (selection?.kind === 'claude-setup-token') return serializeLaunch('prepare', () => withSafeErrors('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE',
       () => setupTokenSessionEnvironment(agent, selection, recorded)))
     if (agent !== undefined && agent !== 'claude') return {}
+    // Only a positive proof of the machine's own login names the source; otherwise the selection stays unproven
+    // (refused by the spawn), never replaced by the default or an organisation credential.
+    if (selection?.kind === 'machine-personal') return serializeLaunch('prepare', async () => {
+      try { if ((await readTrialMarker()).leases.zai) return {} } catch { return {} }
+      const login = await personalClaudeLogin()
+      if (!login) return {}
+      // Pinned like an organisation token so request/inherited credentials are stripped and the child never re-reads disk.
+      const environment: Record<string, string> = { CLAUDE_CODE_OAUTH_TOKEN: login.accessToken, [HAPPY_AI_AUTH_SOURCE_ENV]: 'personal-subscription',
+        HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: String(login.expiresAt) }
+      personalLaunches.set(environment, login)
+      return environment
+    })
     const studio = await sharedStudioChoice()
     return serializeLaunch('prepare', async () => {
       const marker = await readTrialMarker()
@@ -2488,6 +2507,13 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
 
   // The caller invokes this around the actual child creation, after preparation.
   async function launchSession<T>(environment: Record<string, string>, start: () => T | Promise<T>): Promise<T> {
+    const personal = personalLaunches.get(environment)
+    // Under the same queue as group-sync: an apply that replaced the login since preparation refuses the start.
+    if (personal) return serializeLaunch('launch', async () => {
+      const current = await personalClaudeLogin()
+      if (!current || current.accountRef !== personal.accountRef || current.accessToken !== personal.accessToken) throw new AiCredentialRuntimeError('CLAUDE_PERSONAL_LOGIN_STALE')
+      return await start()
+    })
     const launch = sessionLaunches.get(environment)
     if (!launch) {
       if (SETUP_TOKEN_BINDING_ENV in environment) throw new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE')
@@ -2610,7 +2636,29 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     if (entries.length !== 1 || entries[0].pending) throw new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_ASSIGNMENT_UNRESOLVED')
     return entries[0].scope
   })
-  return { sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined)), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
+  return { sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined)), purge, status, verify, rotation, sessionEnvironment,
+    /** The proven login behind a personal environment this runtime prepared, for gateway custody only. */
+    personalCredential: (environment: Record<string, string>): ClaudePersonalLogin | undefined => {
+      const login = personalLaunches.get(environment) ?? defaultPersonalProofs.get(environment)
+      return login ? { ...login } : undefined
+    },
+    /** For a confirmed protected one-shot only: proves that an unselected default environment (credential-free, after the
+     * default resolver's trial/shared/unbound decisions) spends this machine's own personal login. Ordinary spawns never call it. */
+    proveDefaultPersonal: (environment: Record<string, string>): Promise<ClaudePersonalLogin | undefined> => serializeLaunch('prepare', async () => {
+      if (!defaultSessionLaunches.has(environment) || Object.keys(environment).length) return undefined
+      const login = await personalClaudeLogin()
+      if (!login) return undefined
+      defaultPersonalProofs.set(environment, login)
+      return { ...login }
+    }),
+    /** Fresh proof that the same login and token are still current. Call only while holding this environment's launch
+     * lock (inside `launchSession`), which already excludes group-sync; it does not re-queue. */
+    recheckPersonal: async (environment: Record<string, string>): Promise<boolean> => {
+      const bound = personalLaunches.get(environment) ?? defaultPersonalProofs.get(environment)
+      if (!bound) return false
+      const current = await personalClaudeLogin()
+      return !!current && current.accountRef === bound.accountRef && current.accessToken === bound.accessToken
+    }, capabilities: async (machineId?: string) => {
     // One fresh runtime observation per RPC: launching cswap repeatedly can block a secured Windows host.
     let stdout = ''
     try { stdout = (await deps.execFile('cswap', ['token-runtime', 'capabilities'], { maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })).stdout } catch {}

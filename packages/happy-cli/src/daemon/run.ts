@@ -2,6 +2,7 @@ import { resolvePiiCodexLaunch } from './piiCodexAuth';
 import { createDaemonPiiOneShotRuntime } from './piiOneShotRuntime';
 import { createPiiProviderIsolation } from '@/piiGateway/sandboxProcess';
 import { resolveSessionSandboxConfig } from '@/sandbox/resolveSessionSandboxConfig';
+import { resolveSessionSandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import { preparePiiChildBootstrap, type PiiChildLaunch } from './piiChildBootstrap';
 import { signPiiReceipt, type PiiReceiptSigner } from './piiReceiptProof';
 import { synchronizePiiProtection, recordAndAcknowledgePiiAdoptions, refreshPiiProject } from './piiProtectionSync';
@@ -122,6 +123,8 @@ import {
   BROWSER_CONTINUATION_ENV,
   captureSaycodeAgentEnvironment,
   honorsManagedAiCredentials,
+  personalSandboxSeedRefusal,
+  readPersonalResumeSelection,
   overlayManagedCredentialEnvironment,
   stripManagedCredentialConflicts,
   verifyAiAuthSelection,
@@ -2107,9 +2110,9 @@ export async function startDaemon(): Promise<void> {
           logger.debug(`[DAEMON RUN] User credentials staged at ${homeDir}/access.key`);
         }
 
-        // `machine-personal` 은 이 머신의 자기 로그인을 고른 것이다. 관리 자격을
-        // 해석해 두면 overlayManagedCredentialEnvironment 가 마지막에 덮어 항상
-        // 이긴다 — 그래서 해석 자체를 하지 않는다.
+        // `machine-personal` 은 이 머신의 자기 로그인을 고른 것이다. 관리 자격은
+        // 해석하지 않는다 — runtime 은 그 로그인의 양성 증명으로 고정한 token 만
+        // 돌려주고(조직·기본 자격 대체 없음), 증명이 없으면 빈 env 로 선택 검사에서 거절된다.
         // Who asked for the session, recorded once as metadata `source` (aplus-dev-studio
         // specs/session-source-metadata). Malformed values are dropped, never stored.
         const sessionSource = normalizeSessionSource(options.sessionSource);
@@ -2139,9 +2142,8 @@ export async function startDaemon(): Promise<void> {
           preparedMachineSessionId = preparedMachineLaunch.session.id;
           pendingMachineStarts.add(preparedMachineSessionId);
         }
-        const managedAiCredentialEnvironment = preparedMachineLaunch?.environment ?? (honorsManagedAiCredentials(options.aiAuthSelection)
-          ? await resolveManagedAiCredentialEnvironment(options.agent, options.aiAuthSelection)
-          : {});
+        const managedAiCredentialEnvironment = preparedMachineLaunch?.environment
+          ?? await resolveManagedAiCredentialEnvironment(options.agent, options.aiAuthSelection);
         logger.debug(`[timing] spawn managed-credential-environment ${Date.now() - credentialStartedAt}ms`);
         let extraEnv: Record<string, string> = injectMcpCallerGrant(
           stripManagedCredentialConflicts(
@@ -2438,6 +2440,8 @@ export async function startDaemon(): Promise<void> {
               errorMessage: tmuxSelection.rejection,
             }));
           }
+          const tmuxSeedRefusal = personalSandboxSeedRefusal(options.aiAuthSelection, resolveSessionSandboxPolicyMode(process.env));
+          if (tmuxSeedRefusal) return finishSpawn(Promise.resolve({ type: 'error', errorMessage: tmuxSeedRefusal }));
 
           const tmuxResult = await tmux.spawnInTmux([fullCommand], {
             sessionName: tmuxSessionName,
@@ -2549,6 +2553,8 @@ export async function startDaemon(): Promise<void> {
               errorMessage: spawnSelection.rejection,
             }));
           }
+          const spawnSeedRefusal = personalSandboxSeedRefusal(options.aiAuthSelection, resolveSessionSandboxPolicyMode(process.env));
+          if (spawnSeedRefusal) return finishSpawn(Promise.resolve({ type: 'error', errorMessage: spawnSeedRefusal }));
 
           if (writeScopeRuntime && isSessionWriteScopeLaunch({ provider: agentCommand, userHomeDir: stagedUserHomeDir,
             sandboxConfig: spawnEnvironment.HAPPY_PROJECT_SANDBOX_CONFIG })) {
@@ -3006,6 +3012,7 @@ export async function startDaemon(): Promise<void> {
         });
 
         const resumeBinding = readSetupTokenResumeSelection(tracked.agentEnvironment);
+        const personalResume = readPersonalResumeSelection(tracked.agentEnvironment);
         const resumeMachineRuntime = resumeBinding && isMachineSetupTokenBinding(resumeBinding.binding)
           ? await machineRuntimeFor(resumeBinding.binding.companyId) : undefined;
         const recoveredMachineEnvironment = resumeMachineRuntime && resumeBinding
@@ -3120,7 +3127,7 @@ export async function startDaemon(): Promise<void> {
           resumedCredentials = recoveredMachineEnvironment ? { environment: recoveredMachineEnvironment, rebound: false } : await resumeSetupTokenEnvironment({
             sessionId: happySessionId,
             recorded: tracked.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV],
-            resolve: () => resolveManagedAiCredentialEnvironment(resumeAgent, resumeBinding?.selection, resumeBinding?.binding),
+            resolve: () => resolveManagedAiCredentialEnvironment(resumeAgent, resumeBinding?.selection ?? personalResume, resumeBinding?.binding),
             rebind: (sessionId, running) => setupTokenAccountSwitch?.rebind(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
           });
         } finally {
@@ -3170,6 +3177,10 @@ export async function startDaemon(): Promise<void> {
             errorMessage: `MCP caller grant rejected (${mcpEnvironment.reason})`,
           };
         }
+        // A personal session resumes only on a freshly proven pin of the same selection, never the default credential.
+        const personalResumeRefusal = personalResume && (verifyAiAuthSelection(personalResume, mcpEnvironment.environmentVariables).rejection
+          ?? personalSandboxSeedRefusal(personalResume, resolveSessionSandboxPolicyMode(process.env)));
+        if (personalResumeRefusal) return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: personalResumeRefusal };
         const checkpointProjectId = options?.mcpConfigProjectId?.trim()
           || priorCheckpointContext?.projectId;
         if (
@@ -5404,7 +5415,9 @@ export async function startDaemon(): Promise<void> {
     piiOneShot = createDaemonPiiOneShotRuntime({ environment: process.env, managed: managedIdentity.status === 'active',
       ready: () => !!piiStudioConfigUrl && !!piiReceiptSigner && !shutdownRequested && !shutdownCleanupStarted && launchReadiness.isReady(), fence: piiLaunchFence,
       resolve: (sessionId, receipt) => ownedSpawn?.preparePiiResume(sessionId, receipt) ?? Promise.resolve(undefined),
-      credentials: { sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection), launchSession: aiCredentialRuntime.launchSession },
+      credentials: { sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection), launchSession: aiCredentialRuntime.launchSession,
+        personalCredential: environment => aiCredentialRuntime.personalCredential(environment), recheckPersonal: environment => aiCredentialRuntime.recheckPersonal(environment),
+        proveDefaultPersonal: environment => aiCredentialRuntime.proveDefaultPersonal(environment) },
       windowsExecute: standaloneWindows?.piiOneShot,
       // Only consulted under mandatory policy; its positive installation check is the capability evidence.
       mandatoryIsolation: createPiiProviderIsolation({ sandboxConfig: async () => resolveSessionSandboxConfig({

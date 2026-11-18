@@ -101,6 +101,8 @@ export interface PiiGatewayOptions {
     protocol?: 'messages' | 'responses';
     /** Selected runner identity; never populated from incoming HTTP headers. */
     responsesAuth?: { route?: 'codex-chatgpt'; accessToken: string; accountId: string; expiresAt: number };
+    /** Selected Claude OAuth for the messages protocol; the provider only holds a local placeholder. Never from HTTP headers. */
+    messagesAuth?: { accessToken: string; expiresAt: number };
     /** Capture the host route before provider-only proxy overrides. Never mutate process.env. */
     transportEnvironment?: NodeJS.ProcessEnv;
     masker?: PiiRequestMasker;
@@ -118,6 +120,9 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
     if (responsesAuth && (!responses || !/^[\x21-\x7e]{1,16384}$/.test(responsesAuth.accessToken)
         || !/^[\x21-\x7e]{1,256}$/.test(responsesAuth.accountId) || !Number.isFinite(responsesAuth.expiresAt)
         || responsesAuth.expiresAt <= Date.now())) throw new Error('pii-provider-auth');
+    const messagesAuth = options.messagesAuth ? { ...options.messagesAuth } : undefined;
+    if (messagesAuth && (responses || !/^[\x21-\x7e]{1,16384}$/.test(messagesAuth.accessToken)
+        || !Number.isFinite(messagesAuth.expiresAt) || messagesAuth.expiresAt <= Date.now())) throw new Error('pii-provider-auth');
     const endpoint = responses ? '/responses' : '/v1/messages';
     const transportEnvironment = { ...(options.transportEnvironment ?? process.env) };
     requireValue(['http:', 'https:'].includes(upstream.protocol) && !upstream.username && !upstream.password && !upstream.search && !upstream.hash);
@@ -170,6 +175,11 @@ export async function startPiiGateway(options: PiiGatewayOptions): Promise<{ bas
             const headers = new Headers({ 'content-type': 'application/json', 'accept-encoding': 'identity' });
             for (const [key, value] of Object.entries(request.headers)) {
                 if (typeof value === 'string' && (/^(?:authorization|x-api-key|anthropic-version|anthropic-beta|user-agent|accept)$/.test(key) || key.startsWith('x-stainless-'))) headers.set(key, value);
+            }
+            if (messagesAuth) {
+                requireValue(messagesAuth.expiresAt > Date.now()); // Expiry is refused, never refreshed.
+                headers.set('authorization', `Bearer ${messagesAuth.accessToken}`);
+                headers.delete('x-api-key');
             }
             if (responsesAuth) {
                 requireValue(responsesAuth.expiresAt > Date.now());

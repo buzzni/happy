@@ -8,7 +8,10 @@ const tls=require('https').createServer({key:fs.readFileSync('/tmp/fixture.key')
  // Synthetic model reachable only through the installation proxy (this server never listens on a port).
  if(req.method==='POST'&&req.url.startsWith('/v1/messages')&&req.headers.host==='api.anthropic.com'){let body='';for await(const c of req)body+=c;
   const held=body.includes('HOLD');
-  observed.push({body,held,viaInstallationProxy:anthropicConnects>0,processes:execFileSync('/usr/bin/ps',['-eo','user:20,args'],{encoding:'utf8'}).split('\n')});
+  // Synthetic-only values: the sandboxed provider's environment, to prove which credential crossed the UID boundary.
+  const sandboxEnviron=execFileSync('/usr/bin/ps',['-u','agent-sbx','-o','pid=,comm='],{encoding:'utf8'}).split('\n').filter(line=>/\bclaude\b/.test(line))
+   .map(line=>{try{return fs.readFileSync('/proc/'+line.trim().split(/\s+/)[0]+'/environ','utf8')}catch{return ''}});
+  observed.push({body,held,authorization:req.headers.authorization,sandboxEnviron,viaInstallationProxy:anthropicConnects>0,processes:execFileSync('/usr/bin/ps',['-eo','user:20,args'],{encoding:'utf8'}).split('\n')});
   fs.writeFileSync('/tmp/pii-one-shot-observed.json',JSON.stringify(observed),{mode:0o644});
   if(held)return; // Never answered: the caller must cancel and tear the provider tree down.
   const alias=body.match(/⟦EMAIL_\d+⟧/)?.[0]??'none',parsed=JSON.parse(body);

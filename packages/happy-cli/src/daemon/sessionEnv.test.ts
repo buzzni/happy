@@ -15,6 +15,8 @@ import {
     verifyAiAuthSelection,
     captureSaycodeAgentEnvironment as captureSetupTokenEnvironment,
     readSetupTokenResumeSelection,
+    personalSandboxSeedRefusal,
+    readPersonalResumeSelection,
 } from './sessionEnv'
 import { injectMcpCallerGrant } from './mcpCallerGrantEnvelope'
 import { readAiAuthConnectionVersion } from '../usage/aiAuthSource'
@@ -645,9 +647,13 @@ describe('verifyAiAuthSelection', () => {
     // 개인 자격의 증거라는 전제였는데, 상속 키·프로젝트 주입 키·cswap 이 갈아끼운
     // 머신 전역 자격이 전부 그 검사에 안 걸리는 것으로 반증됐다. 이제 daemon 이
     // 개인 구독을 적용했다고 **진술한 경우에만** 통과한다.
-    it('machine-personal 은 daemon 이 개인 구독 적용을 진술했을 때만 통과한다', () => {
-        expect(verifyAiAuthSelection({ kind: 'machine-personal' }, envWith('personal-subscription')).rejection)
+    it('machine-personal 은 daemon 이 증명한 개인 token 과 함께 개인 구독 적용을 진술했을 때만 통과한다', () => {
+        expect(verifyAiAuthSelection({ kind: 'machine-personal' }, { ...envWith('personal-subscription'), CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-proven' }).rejection)
             .toBeUndefined()
+        // The source string alone pins nothing: the child would read whatever login is on disk at the time.
+        expect(verifyAiAuthSelection({ kind: 'machine-personal' }, envWith('personal-subscription')).rejection).toMatch(/^CLAUDE_PERSONAL_LOGIN_UNPROVEN: /)
+        // Other selections keep their existing wording.
+        expect(verifyAiAuthSelection({ kind: 'org-bundle' }, envWith()).rejection).not.toMatch(/CLAUDE_PERSONAL_LOGIN/)
     })
 
     it.each([undefined, 'personal-api-key'])(
@@ -887,4 +893,51 @@ it('does not accept personal descriptors or ownership through request environmen
         SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: '/repo', SAYCODE_AGENT_PERSONAL: 'true',
         SAYCODE_AGENT_OWNER: 'someone', SAYCODE_AGENT_IDENTITY_DESCRIPTOR: 'forged',
     })).toEqual({ SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: '/repo' })
+})
+
+describe('machine-personal 선택 자격의 실제 소비자 경계', () => {
+    const personal = { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-proven', HAPPY_AI_AUTH_SOURCE: 'personal-subscription' }
+    it('상속·프로젝트 API 키, custom header, 다른 route, 공급자 전환을 걷어내고 증명된 token 만 남긴다', () => {
+        const child = applyAppliedAiAuthSourceEnv(buildManagedSessionSpawnEnvironment(
+            { ANTHROPIC_API_KEY: 'inherited-key', PATH: '/bin' },
+            buildSpawnRequestEnvironment({}, { ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_AUTH_TOKEN: 'project-token', ANTHROPIC_CUSTOM_HEADERS: 'x-canary: 1',
+                ANTHROPIC_BASE_URL: 'https://proxy.invalid', CLAUDE_CODE_USE_BEDROCK: '1', HAPPY_AI_AUTH_SOURCE: 'personal-subscription' }),
+            personal))
+        for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK']) expect(child[key]).toBeUndefined()
+        expect(child).toMatchObject(personal)
+        expect(verifyAiAuthSelection({ kind: 'machine-personal' }, child).rejection).toBeUndefined()
+    })
+    it.each([
+        ['an API key', { ANTHROPIC_API_KEY: 'other-key' }], ['an auth token', { ANTHROPIC_AUTH_TOKEN: 'other-token' }],
+        ['a custom header', { ANTHROPIC_CUSTOM_HEADERS: 'x: y' }], ['another route', { ANTHROPIC_BASE_URL: 'https://proxy.invalid' }],
+        ['a provider switch', { CLAUDE_CODE_USE_VERTEX: '1' }], ['a profile route', { ANTHROPIC_PROFILE: 'other' }],
+    ])('refuses a personal selection that still carries %s beside the proven token', (_name, extra) => {
+        expect(verifyAiAuthSelection({ kind: 'machine-personal' }, { ...personal, ...extra }).rejection).toBeDefined()
+    })
+    it('기존 request 출처 주장은 daemon 이 쓰지 않은 한 개인 선택의 증거가 되지 않는다', () => {
+        const child = applyAppliedAiAuthSourceEnv(buildManagedSessionSpawnEnvironment({},
+            buildSpawnRequestEnvironment({}, { HAPPY_AI_AUTH_SOURCE: 'personal-subscription', CLAUDE_CODE_OAUTH_TOKEN: 'project-supplied' }), {}))
+        expect(child.HAPPY_AI_AUTH_SOURCE).toBe('unknown')
+        expect(verifyAiAuthSelection({ kind: 'machine-personal' }, child).rejection).toBeDefined()
+    })
+})
+
+describe('personalSandboxSeedRefusal (sandbox/DEPLOYMENT.md S6)', () => {
+    it('refuses only an explicit personal selection on a mandatory machine', () => {
+        expect(personalSandboxSeedRefusal({ kind: 'machine-personal' }, 'mandatory')).toMatch(/^CLAUDE_PERSONAL_LOGIN_SANDBOX_REFUSED: .*mandatory sandbox/)
+        expect(personalSandboxSeedRefusal({ kind: 'machine-personal' }, 'owner-choice')).toBeUndefined()
+        expect(personalSandboxSeedRefusal({ kind: 'org-bundle' }, 'mandatory')).toBeUndefined()
+        expect(personalSandboxSeedRefusal(undefined, 'mandatory')).toBeUndefined()
+    })
+})
+
+describe('personal selection across resume', () => {
+    it('records only that the session was a proven personal selection, never its token or source', () => {
+        const captured = captureSaycodeAgentEnvironment({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-proven', HAPPY_AI_AUTH_SOURCE: 'personal-subscription', HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: '1' })
+        expect(captured).toEqual({ HAPPY_AI_AUTH_SELECTION: 'machine-personal' })
+        expect(readPersonalResumeSelection(captured)).toEqual({ kind: 'machine-personal' })
+        expect(captureSaycodeAgentEnvironment({ HAPPY_AI_AUTH_SOURCE: 'personal-subscription' })).toBeUndefined() // unpinned claim
+        expect(readPersonalResumeSelection(undefined)).toBeUndefined()
+        expect(() => readPersonalResumeSelection({ HAPPY_AI_AUTH_SELECTION: 'org-bundle' })).toThrow()
+    })
 })

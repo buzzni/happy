@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +12,9 @@ import { runPiiHostOneShot } from '../piiGateway/oneShot';
 import { ApiMachineClient } from '../api/apiMachine';
 import { encodeBase64, decodeBase64, encrypt, decrypt } from '../api/encryption';
 import { createPortRegistry } from './portRegistry';
-import type { AiCredentialRuntime } from './aiCredentialRuntime';
+import { createAiCredentialRuntime, type AiCredentialRuntime } from './aiCredentialRuntime';
+import * as fsPromises from 'node:fs/promises';
+import { applyAppliedAiAuthSourceEnv, buildManagedSessionSpawnEnvironment, buildSpawnRequestEnvironment, verifyAiAuthSelection } from './sessionEnv';
 import type { TrackedSession } from './types';
 import { createOwnedSpawnRuntime, createOwnedStartGuard, type OwnedSpawnRuntimeDependencies } from './ownedSpawnRuntime';
 import { registerOwnedSpawnRpc } from './ownedSpawnRpc';
@@ -338,4 +340,126 @@ it('derives a protected full fork from the parent journal rather than caller nat
     expect(start).toHaveBeenCalledOnce();
     expect(start.mock.calls[0][2]).toMatchObject({sessionId:'child',providerId:'codex:child',state:'fork',fork:{sourceSessionId:'session',sourceProviderId:'codex:session',sourceNativeId:native}});
     expect(start.mock.calls[0][0]).not.toHaveProperty('resumeCodexThreadId');
+});
+
+/** Signed owned creation → the regular spawn's credential steps → confirmed journal → personal one-shot, all real except the provider. */
+/** Real runtime on real files of a synthetic home; any external command (cswap) fails the test instead of touching real accounts. */
+function syntheticCredentialRuntime(home: string) {
+    return createAiCredentialRuntime({ homeDir: home, now: Date.now, env: { HOME: home }, platform: 'linux',
+        execFile: async command => { throw new Error(`unexpected external command in synthetic test: ${command}`); },
+        readFile: path => fsPromises.readFile(path, 'utf8'), readdir: path => fsPromises.readdir(path),
+        writeFile: async (path, content, options) => { await fsPromises.writeFile(path, content, options); },
+        mkdir: fsPromises.mkdir, rename: fsPromises.rename, chmod: fsPromises.chmod, rm: fsPromises.rm,
+        makeTempDir: () => fsPromises.mkdtemp(join(home, 'tmp-')), lockCredentialFile: (_path, work) => work(),
+        supervisor: { enable: async () => {}, stop: async () => {}, status: () => ({ state: 'stopped', lastErrorKind: null }) } as never });
+}
+async function personalReachability(native: boolean, variant: 'explicit' | 'default' = 'explicit') {
+    const directory = await mkdtemp(join(tmpdir(), 'owned-personal-')); homes.push(directory);
+    const home = join(directory, 'home'); await mkdir(join(home, '.claude'), { recursive: true });
+    const token = 'sk-ant-oat01-synthetic-personal-login';
+    await writeFile(join(home, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: token, refreshToken: 'never-read',
+        expiresAt: Date.now() + 3_600_000, scopes: ['user:inference', 'user:profile'] } }), { mode: 0o600 });
+    await chmod(join(home, '.claude', '.credentials.json'), 0o600);
+    await writeFile(join(home, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'person@example.com', organizationUuid: 'personal-org' } }), { mode: 0o600 });
+    const credentials = syntheticCredentialRuntime(home);
+    const spawned: Record<string, string>[] = [];
+    const f = await fixture('host-masking', { directory, agent: 'claude', ...(variant === 'explicit' ? { aiAuthSelection: { kind: 'machine-personal' } } : {}) });
+    const owned = f.build({ start: async options => {
+        // The same steps run.ts takes for a new spawn: runtime resolution, request env stripping, final verification, launch lock.
+        const managed = await credentials.sessionEnvironment('claude', options.aiAuthSelection);
+        const env = applyAppliedAiAuthSourceEnv(buildManagedSessionSpawnEnvironment({ ANTHROPIC_API_KEY: 'inherited-daemon-key', PATH: '/bin' },
+            buildSpawnRequestEnvironment({}, { ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_CUSTOM_HEADERS: 'x-canary: 1' }), managed));
+        // The producer's request env is not part of the signed spawn here; the one-shot never sees it.
+        if (verifyAiAuthSelection(options.aiAuthSelection, env).rejection) return { type: 'error', errorMessage: 'selection refused' };
+        await credentials.launchSession(managed, async () => { spawned.push(env); });
+        return { type: 'success', sessionId: 'session' };
+    }, tracked: () => spawned.length ? { pid: 123, happySessionId: 'session', startedBy: 'daemon', directory } as TrackedSession : undefined });
+    const prepared = await owned.prepare({ spawn: f.spawn, intent: f.intent });
+    await owned.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
+    await owned.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: f.receipt(prepared) });
+    expect(spawned).toHaveLength(1);
+    if (variant === 'explicit') {
+        expect(spawned[0]).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: token, HAPPY_AI_AUTH_SOURCE: 'personal-subscription' });
+        expect(spawned[0].ANTHROPIC_API_KEY).toBeUndefined(); expect(spawned[0].ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+    } else {
+        // An ordinary default spawn is unchanged: no personal token is injected and existing credentials keep precedence.
+        expect(spawned[0].CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+        expect(spawned[0]).toMatchObject({ ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_CUSTOM_HEADERS: 'x-canary: 1' });
+    }
+    expect((await f.journal.read('creation'))?.state).toBe('started');
+    const fence = new PiiLaunchFence(join(directory, 'fence'));
+    await fence.record({ projectId: 'project', directory, piiMode: 'host-masking', changeId: '1', sessionIds: ['session'] });
+    fence.setSynchronizer(async () => {});
+    const seen: Array<{ authorization?: string; body: string }> = [];
+    const upstream = createServer(async (req, res) => {
+        let raw = ''; for await (const chunk of req) raw += chunk; seen.push({ authorization: req.headers.authorization, body: raw });
+        // The native CLI also sends the OAuth account's email (masked too); echo the alias of the prompt's address.
+        const body = JSON.parse(raw), alias = JSON.stringify(body.messages).match(/Repeat (⟦EMAIL_\d+⟧)/)?.[1];
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const event of [
+            { type: 'message_start', message: { id: 'msg_fixture', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: alias ?? 'fixture-no-alias' } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } },
+            { type: 'message_stop' },
+        ]) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        res.end();
+    });
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    const route = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+    let executed: { selectedOAuth?: unknown; environment: NodeJS.ProcessEnv } | undefined;
+    const oneShotCredentials = { sessionEnvironment: (agent: 'claude', selection?: { kind: 'org-bundle' | 'machine-personal' }) => credentials.sessionEnvironment(agent, selection),
+        launchSession: credentials.launchSession, personalCredential: (environment: Record<string, string>) => credentials.personalCredential(environment),
+        recheckPersonal: (environment: Record<string, string>) => credentials.recheckPersonal(environment),
+        proveDefaultPersonal: (environment: Record<string, string>) => credentials.proveDefaultPersonal(environment) };
+    // An unselected default session spends the daemon's own credential when the daemon carries one; then it is not personal.
+    const daemonEnvironment = variant === 'explicit' ? { HOME: home, PATH: process.env.PATH, ANTHROPIC_API_KEY: 'inherited-daemon-key' } : { HOME: home, PATH: process.env.PATH };
+    const runtime = createDaemonPiiOneShotRuntime({ platform: 'linux', ready: () => true, policyMode: () => 'owner-choice',
+        environment: daemonEnvironment, fence, resolve: owned.preparePiiResume, credentials: oneShotCredentials,
+        execute: async input => {
+            executed = { selectedOAuth: input.selectedOAuth, environment: input.environment };
+            if (!native) { await input.beforeModelRequest!(); return { ok: true, text: 'owned-pii@example.com' }; }
+            return runPiiHostOneShot({ ...input, timeoutMs: 15_000, executablePath: process.env.HAPPY_PII_CLAUDE_BINARY, upstream: route });
+        },
+    });
+    try {
+        const scope = { projectId: 'project', cwd: directory, sessionId: 'session', confirmedReceipt: f.receipt(prepared) };
+        expect(await runtime.capabilities(scope)).toEqual({ piiOneShotV1: true });
+        expect(await runtime.generate({ ...scope, runId: 'personal1', prompt: 'Repeat owned-pii@example.com', model: 'claude-sonnet-4-6', timeoutSeconds: 20 }))
+            .toEqual({ ok: true, text: 'owned-pii@example.com' });
+        expect(executed?.selectedOAuth).toMatchObject({ accessToken: token });
+        expect(JSON.stringify(executed?.environment)).not.toContain(token);
+        expect(JSON.stringify(executed?.environment)).not.toContain('inherited-daemon-key');
+        if (native) {
+            expect(seen.length).toBeGreaterThan(0);
+            expect(seen.every(request => request.authorization === 'Bearer ' + token)).toBe(true); // placeholder replaced in gateway custody
+            expect(seen.map(request => request.body).join('')).not.toContain('owned-pii@example.com');
+            expect(seen.map(request => request.body).join('')).not.toContain('person@example.com');
+        }
+        // A login swapped on disk after launch is refused before the next model request.
+        await writeFile(join(home, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'sk-ant-oat01-other-account',
+            expiresAt: Date.now() + 3_600_000, scopes: ['user:inference', 'user:profile'] } }), { mode: 0o600 });
+        const swapped = createDaemonPiiOneShotRuntime({ platform: 'linux', ready: () => true, policyMode: () => 'owner-choice', environment: { HOME: home }, fence, resolve: owned.preparePiiResume,
+            credentials: oneShotCredentials,
+            execute: async input => { await writeFile(join(home, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'sk-ant-oat01-third',
+                expiresAt: Date.now() + 3_600_000, scopes: ['user:inference', 'user:profile'] } }), { mode: 0o600 }); await input.beforeModelRequest!(); return { ok: true, text: 'must-not-return' }; } });
+        expect((await swapped.generate({ ...scope, runId: 'personal2', prompt: 'x', model: 'claude-sonnet-4-6', timeoutSeconds: 20 })).ok).toBe(false);
+        await swapped.close();
+    } finally {
+        await runtime.close();
+        await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections(); });
+    }
+}
+it('reaches a personal one-shot only through the regular spawn proof, a confirmed journal and the runtime custody', () => personalReachability(false), 30_000);
+it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs the personal one-shot on the official native CLI with the token only in gateway custody', () => personalReachability(true), 30_000);
+it('reaches a default (unselected) personal one-shot through an unchanged default spawn and an on-demand private proof', () => personalReachability(false, 'default'), 30_000);
+it.skipIf(!process.env.HAPPY_PII_CLAUDE_BINARY)('runs the default personal one-shot on the official native CLI with the token only in gateway custody', () => personalReachability(true, 'default'), 30_000);
+it('refuses a default one-shot whose signed spawn carried project credentials, since the session spends those', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'owned-default-env-')); homes.push(directory);
+    const f = await fixture('host-masking', { directory, agent: 'claude', environmentVariables: { ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_BASE_URL: 'https://proxy.invalid' } }), owned = f.build();
+    const prepared = await owned.prepare({ spawn: f.spawn, intent: f.intent });
+    await owned.commit({ creationRequestId: 'creation', preparationId: prepared.preparationId, ownershipProof: f.proof(prepared) });
+    await owned.start({ creationRequestId: 'creation', preparationId: prepared.preparationId, sessionId: 'session', confirmedReceipt: f.receipt(prepared) });
+    expect(await owned.preparePiiResume('session', f.receipt(prepared))).toMatchObject({ oneShotPolicyCompatible: false });
 });

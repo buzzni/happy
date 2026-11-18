@@ -5,7 +5,7 @@ const root='/work/one-shot',directory=join(root,'project');
 for(const path of [root,directory]){fs.mkdirSync(path,{recursive:true});fs.chmodSync(path,0o2770)}
 fs.mkdirSync(join(root,'home'),{recursive:true,mode:0o700});
 Object.assign(process.env,{HAPPY_HOME_DIR:join(root,'home')});
-const {createDaemonPiiOneShotRuntime,createPiiProviderIsolation,runPiiHostOneShot,PiiLaunchFence}=require('./pii-runtime-bundle.cjs');
+const {createDaemonPiiOneShotRuntime,createPiiProviderIsolation,runPiiHostOneShot,PiiLaunchFence,createNodeAiCredentialRuntime}=require('./pii-runtime-bundle.cjs');
 const observed='/tmp/pii-one-shot-observed.json';
 const table=()=>{try{return execFileSync('/usr/bin/ps',['-u','agent-sbx','-o','pid=,stat=,etimes=,comm='],{encoding:'utf8'}).split('\n').map(line=>line.trim()).filter(Boolean).map(line=>{const [pid,stat,age,...comm]=line.split(/\s+/);return {pid,stat,age:Number(age),comm:comm.join(' ')}})}catch(error){if(error.status===1)return [];throw error}};
 (async()=>{
@@ -52,6 +52,32 @@ const table=()=>{try{return execFileSync('/usr/bin/ps',['-u','agent-sbx','-o','p
  const liveAfterCancel=ours().filter(row=>!row.stat.startsWith('Z'));
  assert.deepEqual(liveAfterCancel,[],'live after cancel close '+JSON.stringify(liveAfterCancel));
  assert.deepEqual(fs.readdirSync('/run/abp-mcp').filter(name=>!relaysBefore.has(name)),[],'relay socket after cancel close');
- console.log(JSON.stringify({platform:process.platform,machinePolicy:'mandatory',capability:true,installedLauncher:true,providerUid:'agent-sbx',maskedUpstream:true,restored:true,
+ // A proven personal login of the daemon user: the token stays in the host gateway; the sandbox gets a placeholder.
+ const agentHome='/home/agent',token='sk-ant-oat01-synthetic-container-personal';
+ fs.mkdirSync(join(agentHome,'.claude'),{recursive:true,mode:0o700});
+ fs.writeFileSync(join(agentHome,'.claude','.credentials.json'),JSON.stringify({claudeAiOauth:{accessToken:token,refreshToken:'never-read',expiresAt:Date.now()+3_600_000,scopes:['user:inference','user:profile']}}),{mode:0o600});
+ fs.writeFileSync(join(agentHome,'.claude.json'),JSON.stringify({oauthAccount:{emailAddress:'person@example.com',organizationUuid:'personal-org'}}),{mode:0o600});
+ const credentials=createNodeAiCredentialRuntime({enable:async()=>{},stop:async()=>{},status:()=>({state:'stopped',lastErrorKind:null})},{HOME:agentHome,PATH:process.env.PATH},agentHome);
+ const personalAuthority={...authority,personalSelected:true,authSelection:'machine-personal'},personalSeen=JSON.parse(fs.readFileSync(observed,'utf8')).length;
+ const personal=createDaemonPiiOneShotRuntime({platform:'linux',environment:{PATH:process.env.PATH},ready:()=>true,fence,resolve:async()=>personalAuthority,
+  credentials:{sessionEnvironment:(agent,selection)=>credentials.sessionEnvironment(agent,selection),launchSession:credentials.launchSession,
+   personalCredential:environment=>credentials.personalCredential(environment),recheckPersonal:environment=>credentials.recheckPersonal(environment)},
+  execute:input=>runPiiHostOneShot({...input,executablePath:'/usr/local/bin/claude'}),mandatoryIsolation:isolation});
+ assert.deepEqual(await personal.capabilities(scope),{piiOneShotV1:true});
+ assert.deepEqual(await personal.generate({...scope,runId:'run3',prompt:'Write one line for one-shot-pii@example.com',model:'claude-haiku-4-5'}),{ok:true,text:'Draft for one-shot-pii@example.com'});
+ const personalRequests=JSON.parse(fs.readFileSync(observed,'utf8')).slice(personalSeen);
+ assert(personalRequests.length>=1);
+ for(const request of personalRequests){
+  assert.equal(request.authorization,'Bearer '+token);
+  const summary=request.sandboxEnviron.map(environ=>({length:environ.length,realToken:environ.includes(token),
+   auth:environ.split('\0').filter(entry=>/^(?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN)=/.test(entry)).map(entry=>entry.replace(/=(.*)$/,(_m,value)=>'='+(!value?'':value.startsWith('pii-local-')?'pii-local-…':'other')))}));
+  // No sandboxed process holds the real token or any other credential; the provider holds only the local placeholder.
+  assert(summary.length>=1&&summary.every(row=>!row.realToken&&!row.auth.some(entry=>entry.endsWith('=other')))
+   &&summary.some(row=>row.auth.includes('CLAUDE_CODE_OAUTH_TOKEN=pii-local-…')),'sandbox environment '+JSON.stringify(summary));
+  assert(!request.body.includes('one-shot-pii@example.com')&&!request.body.includes('person@example.com'));
+ }
+ assert.equal(await personal.close(),true);
+ assert.deepEqual(ours().filter(row=>!row.stat.startsWith('Z')),[]);
+ console.log(JSON.stringify({platform:process.platform,machinePolicy:'mandatory',capability:true,personalMandatory:true,personalBearerOnlyUpstream:true,sandboxHeldPlaceholderOnly:true,installedLauncher:true,providerUid:'agent-sbx',maskedUpstream:true,restored:true,
   installationProxyUpstream:true,modelRequests:requests.length,authorityChecks:resolves,liveProcessesOfCallAtReturn:0,cancelledMidRequest:true,liveProcessesAfterCancelClose:0,newRelaySocketsAfter:0,priorProbeProcesses:before.size,realProviderCalls:false}));
 })().catch(e=>{console.error(e.name,e.message);process.exitCode=1});
