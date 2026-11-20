@@ -68,6 +68,20 @@ async function fixture(piiMode?: 'host-masking', extras: Record<string, unknown>
         proof: (p: { sessionCreateBodyHash: string; sessionTagHash: string }) => signOwnership({ ...signed, ...scope, type: 'saycode-session-ownership',
             nonce: Buffer.alloc(32, 1).toString('base64url'), createBodyHash: p.sessionCreateBodyHash, tagHash: p.sessionTagHash }, keys.secretKey) };
 }
+it.skipIf(process.platform !== 'win32')('creates a private ownership journal on first use and refuses an existing inherited ACL', async () => {
+    const first = await mkdtemp(join(tmpdir(), 'owned-first-'));
+    const existing = await mkdtemp(join(tmpdir(), 'owned-existing-'));
+    homes.push(first, existing);
+
+    await expect(createOwnedSpawnJournal(first).list()).resolves.toEqual([]);
+    await expect(createOwnedSpawnJournal(first).list()).resolves.toEqual([]);
+
+    const inherited = join(existing, 'owned-spawns');
+    await mkdir(inherited);
+    await expect(createOwnedSpawnJournal(existing).list()).rejects.toThrow('ACL protection failed');
+    await expect(readdir(inherited)).resolves.toEqual([]);
+}, 30_000);
+
 it('derives resume state only from the confirmed journal and a fresh matching receipt after restart', async () => {
     const f = await fixture('host-masking'), first = f.build();
     const prepared = await first.prepare({ spawn: f.spawn, intent: f.intent });
