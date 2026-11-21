@@ -60,7 +60,7 @@ async function fixture(piiMode?: 'host-masking', extras: Record<string, unknown>
             return { type: 'success', sessionId: 'session' };
         }, ...overrides,
     });
-    return { spawn, intent, build, persist, fetcher, sign: <T extends { type: string }>(body: T) => signOwnership(body, keys.secretKey),
+    return { home, spawn, intent, build, persist, fetcher, sign: <T extends { type: string }>(body: T) => signOwnership(body, keys.secretKey),
         receipt: (p: {preparationId: string; sessionCreateBodyHash: string}, changes: Record<string, unknown> = {}) => signOwnership({ ...signed,
             type: 'saycode-session-ownership-receipt', requestId: 'creation', operationId: 'operation', creationRequestId: 'creation', ownershipPolicy: 'prefer-owned',
             preparationId: p.preparationId, sessionId: 'session', bindingId: 'binding', subject: scope.subject, createDigest: p.sessionCreateBodyHash,
@@ -81,6 +81,22 @@ it.skipIf(process.platform !== 'win32')('creates a private ownership journal on 
     await expect(createOwnedSpawnJournal(existing).list()).rejects.toThrow('ACL protection failed');
     await expect(readdir(inherited)).resolves.toEqual([]);
 }, 30_000);
+
+it('removes an incomplete machine journal write after a sync failure', async () => {
+    const f = await fixture();
+    await f.build().prepare({ spawn: f.spawn, intent: f.intent });
+    const record = await f.journal.read('creation');
+    if (!record) throw new Error('missing prepared ownership record');
+    const directory = join(f.home, 'owned-spawns'), originalNames = await readdir(directory);
+    const handle = await fsPromises.open(join(directory, originalNames[0]), 'r');
+    await handle.close();
+    const failingSync = vi.spyOn(Object.getPrototypeOf(handle), 'sync').mockRejectedValueOnce(new Error('test sync failure'));
+    try {
+        await expect(f.journal.write(record)).rejects.toThrow('test sync failure');
+    } finally { failingSync.mockRestore(); }
+    expect(await readdir(directory)).toEqual(originalNames);
+    expect(await createOwnedSpawnJournal(f.home).read('creation')).toEqual(record);
+});
 
 it('derives resume state only from the confirmed journal and a fresh matching receipt after restart', async () => {
     const f = await fixture('host-masking'), first = f.build();

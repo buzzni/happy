@@ -73,9 +73,18 @@ export function createOwnedSpawnJournal(home: string): OwnedSpawnJournal {
             await prepare();
             const file = path(value.intent.creationRequestId), temporary = file + '.' + randomUUID() + '.tmp';
             const handle = await open(temporary, 'wx', 0o600);
-            try { await handle.writeFile(encoded); await handle.sync(); } finally { await handle.close(); }
-            try { await rename(temporary, file); await syncDirectory(); }
-            finally { await unlink(temporary).catch(() => undefined); }
+            try {
+                try {
+                    await handle.writeFile(encoded);
+                    await handle.sync();
+                } finally {
+                    await handle.close();
+                }
+                await rename(temporary, file);
+                await syncDirectory();
+            } finally {
+                await unlink(temporary).catch(() => undefined);
+            }
         },
     };
     return journal;
