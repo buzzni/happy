@@ -23,37 +23,45 @@ export function createWindowsPiiOneShotExecutor(deps: { owner: WindowsPiiOneShot
     return async (input: ExecutionInput): Promise<PiiOneShotResult> => {
         const timeoutMs = input.timeoutMs ?? 80_000;
         if (input.signal?.aborted || !deps.owner.accepting()) return { ok: false, code: input.signal?.aborted ? 'cancelled' : 'generation-failed' };
-        let child: PiiOneShotResult | undefined, timedOut = false, resumed = false;
+        let child: PiiOneShotResult | undefined, timedOut = false, resumed = false, closed = false, stopping = false;
         const request: PiiOneShotRequest = { version: 1, cwd: input.cwd, prompt: input.prompt, model: input.model, timeoutMs };
         let prepared: Prepared;
         try {
             prepared = await deps.owner.prepare({ args: [PII_ONE_SHOT_COMMAND], cwd: input.cwd, env: { ...input.environment }, piiOneShot: {
                 request, settle: result => { child ??= result; },
                 verify: async () => {
-                    if (input.signal?.aborted || timedOut) throw new Error('pii-one-shot-closed');
+                    if (closed || input.signal?.aborted || timedOut) throw new Error('pii-one-shot-closed');
                     await input.beforeModelRequest?.();
-                    if (input.signal?.aborted || timedOut) throw new Error('pii-one-shot-closed');
+                    if (closed || input.signal?.aborted || timedOut) throw new Error('pii-one-shot-closed');
                 },
             } });
         } catch (error) {
             // A rolled-back or never-created root is known; anything else may still own a process.
             return { ok: false, code: error instanceof StandaloneLaunchFailure || deps.noProcess(error) ? 'generation-failed' : 'cleanup-unconfirmed' };
         }
+        const exit = prepared.exit;
+        // The owner may lose the exit channel before resume acknowledges the Job.
+        void exit.catch(() => {});
         const stop = () => {
+            if (stopping) return;
+            stopping = true;
             if (!resumed) { prepared.cancelBeforeResume?.(); return; }
-            // An undeliverable stop leaves the receipt pending, which the exit wait reports as unknown cleanup.
-            void prepared.terminate?.().catch(() => {});
+            // An undeliverable stop leaves cleanup unproven.
+            void Promise.resolve().then(() => prepared.terminate?.()).catch(() => {});
         };
         const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs + (deps.graceMs ?? 15_000));
         input.signal?.addEventListener('abort', stop, { once: true });
         let receipt: NativeReceipt;
         try {
-            if (input.signal?.aborted) prepared.cancelBeforeResume?.();
+            if (input.signal?.aborted) stop();
             else { resumed = true; await prepared.resume(); }
-            receipt = await prepared.exit;
+            receipt = await exit;
         } catch {
+            closed = true;
+            stop();
             return { ok: false, code: 'cleanup-unconfirmed' };
         } finally {
+            closed = true;
             clearTimeout(timer); input.signal?.removeEventListener('abort', stop);
         }
         const outcome = classifyNativeReceipt(receipt);

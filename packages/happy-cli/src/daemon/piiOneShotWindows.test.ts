@@ -53,6 +53,46 @@ describe('Windows protected one-shot executor', () => {
         expect(await createWindowsPiiOneShotExecutor({ owner: f, noProcess: () => false, graceMs: 10 })(run)).toEqual({ ok: false, code: 'timeout' });
         expect(f.terminate).toHaveBeenCalledOnce();
     });
+    it.each(['resume', 'exit', 'abort-then-exit'] as const)('revokes provider authority and sends one stop after %s failure', async failure => {
+        let binding!: PiiOneShotLaunchBinding;
+        let rejectExit!: (reason: Error) => void;
+        const exit = new Promise<NativeReceipt>((_, reject) => { rejectExit = reject; });
+        const terminate = vi.fn(async () => {});
+        const cancelBeforeResume = vi.fn();
+        const abort = new AbortController();
+        const run = input(abort.signal);
+        let finishCheck!: () => void;
+        const check = new Promise<void>(resolve => { finishCheck = resolve; });
+        let verification!: Promise<void>;
+        run.beforeModelRequest.mockReturnValueOnce(check);
+        const execute = createWindowsPiiOneShotExecutor({
+            noProcess: () => false,
+            owner: {
+                accepting: () => true,
+                prepare: async launch => {
+                    binding = launch.piiOneShot;
+                    return {
+                        exit, terminate, cancelBeforeResume,
+                        resume: async () => {
+                            verification = binding.verify();
+                            void verification.catch(() => {});
+                            if (failure === 'resume') throw new Error('resume failed');
+                            if (failure === 'abort-then-exit') abort.abort();
+                            rejectExit(new Error('exit failed'));
+                        },
+                    };
+                },
+            },
+        });
+        const result = await execute(run);
+        finishCheck();
+        expect(result).toEqual({ ok: false, code: 'cleanup-unconfirmed' });
+        await expect(verification).rejects.toThrow('pii-one-shot-closed');
+        await expect(binding.verify()).rejects.toThrow('pii-one-shot-closed');
+        expect(run.beforeModelRequest).toHaveBeenCalledOnce();
+        expect(terminate).toHaveBeenCalledOnce();
+        expect(cancelBeforeResume).not.toHaveBeenCalled();
+    });
     it.each([
         ['Job not proven empty', receipt({ jobEmpty: false })],
         ['inconsistent native receipt', receipt({ ownerTerminated: true, forced: true })],
