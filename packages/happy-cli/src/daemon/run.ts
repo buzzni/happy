@@ -106,6 +106,8 @@ import { decideResumeCredentials, readStagedTokenFromHomeDir, tokensShareIdentit
 
 import { cleanupDaemonState, isDaemonRunningCurrentlyInstalledHappyVersion, stopDaemon } from './controlClient';
 import { preflightDaemonControlServer, startDaemonControlServer } from './controlServer';
+import { createLocalCodexSkillControl } from './localCodexSkills';
+import { approvedCodexSkillDirectory, createCodexSkillListHandler } from '@/codex/codexSkillCatalog';
 import { BrowserBridge } from './browserBridge';
 import { BrowserLocalSetup, shouldEnableBrowserLocalSetup } from './browserLocalSetup';
 import { fetchBrowserExtensionScope } from './browserExtensionScope';
@@ -4725,8 +4727,20 @@ export async function startDaemon(): Promise<void> {
       enabled: !standaloneWindows && terminalWorkersEnabled(),
       log: (message) => logger.debug(message),
     });
+    const localControlRoot = resolveDaemonAllowedRoot(process.env, os.homedir());
+    const localControlApprovedRoots = resolveDaemonApprovedRoots(process.env, configuration.happyHomeDir);
+    const localSkillMachineType = createMachineTypeMarker({ home: configuration.happyHomeDir, machineId });
+    const localCodexSkills = process.platform === 'darwin' && !managedRuntimeActive ? createLocalCodexSkillControl({
+      machineId,
+      permitsUse: async () => launchReadiness.isReady() && await localSkillMachineType.read() !== 'shared' && (await readSettings()).machineType !== 'shared',
+      sessionActive: id => getCurrentChildren().some(child => child.happySessionId === id && child.happySessionMetadataFromLocalWebhook?.flavor === 'codex'),
+      list: createCodexSkillListHandler({ machineId, allowedRoot: localControlRoot, approvedRoots: () => localControlApprovedRoots?.() ?? [],
+        isOrganizationMachine: async () => false, localLoginOnly: true, createClient: () => new CodexAppServerClient() }),
+      directory: cwd => approvedCodexSkillDirectory(cwd, localControlRoot, localControlApprovedRoots?.() ?? []).catch(() => null),
+    }) : undefined;
     const { port: controlPort, stop: stopControlServer, controlSecret, adoptTerminals } = await startDaemonControlServer({
       ...(managedRuntimeActive ? {} : { sessionRetention }),
+      localCodexSkills,
       terminalWorkers,
       restartDrain: restartDrainControlPort,
       canRefreshCodexRunner: () => {
@@ -4766,8 +4780,8 @@ export async function startDaemon(): Promise<void> {
         },
       } } : {}),
       // 제어 서버의 파일 접근도 같은 잠금 정책을 따른다(HAPPY_RPC_ALLOWED_ROOT).
-      allowedRoot: resolveDaemonAllowedRoot(process.env, os.homedir()),
-      approvedRoots: resolveDaemonApprovedRoots(process.env, configuration.happyHomeDir),
+      allowedRoot: localControlRoot,
+      approvedRoots: localControlApprovedRoots,
       standaloneDrain: standaloneWindows?.drain,
       writeScopeRuntime,
       managedRuntime: managedIdentity.status === 'active',

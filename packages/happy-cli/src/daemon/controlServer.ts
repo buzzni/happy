@@ -105,6 +105,7 @@ import { codexStartupHealth } from './codexStartupHealth';
 
 export function startDaemonControlServer({
   sessionRetention,
+  localCodexSkills,
   getChildren,
   stopSession,
   spawnSession,
@@ -137,6 +138,7 @@ export function startDaemonControlServer({
   terminalWorkers?: TerminalWorkerHost;
   reserveLegacyDispatch?: TerminalOpenAdmissionInput['reserveLegacyDispatch'];
   sessionRetention?: SessionRetention;
+  localCodexSkills?: (input: unknown) => Promise<Record<string, unknown>>;
   /** T1c-b2 H2 owner-contact launch bootstrap; null while the rollout switch is off. */
   getCallerLaunches?: () => { issue(raw: unknown): Promise<unknown>; current(raw: unknown): Promise<{ current: boolean }> } | null;
   getDeviceEnrollment?: () => ReturnType<typeof createDeviceEnrollment> | null;
@@ -262,6 +264,12 @@ export function startDaemonControlServer({
             code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED' });
         }
       }
+    });
+
+    app.post('/codex-skills/local-v1', async (request, reply) => {
+      if (!localCodexSkills) return reply.code(404).send();
+      if (request.headers.origin !== undefined) return reply.code(403).send();
+      return localCodexSkills(request.body);
     });
 
     let codexStartupProbe: ReturnType<typeof codexStartupHealth> | undefined;

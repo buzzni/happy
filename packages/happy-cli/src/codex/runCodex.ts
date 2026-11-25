@@ -47,7 +47,7 @@ import { CodexPermissionHandler } from './utils/permissionHandler';
 import { codexUpgradeRequired, createCodexSelfUpdater } from './codexSelfUpdate';
 import { ReasoningProcessor } from './utils/reasoningProcessor';
 import { DiffProcessor } from './utils/diffProcessor';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execSync } from 'node:child_process';
 import { logger } from '@/ui/logger';
 import { installBroadKillShims } from '@/utils/broadKillShims';
@@ -90,7 +90,7 @@ import { codexLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBes
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { CodexDisplay } from "@/ui/ink/CodexDisplay";
 import { trimIdent } from "@/utils/trimIdent";
-import { notifyDaemonSessionStarted } from "@/daemon/controlClient";
+import { consumeLocalCodexSkillPermit, notifyDaemonSessionStarted } from "@/daemon/controlClient";
 import { initializeScopeReportSigner, takeScopeLaunchBootstrap } from '@/daemon/sessionWriteScopeReports';
 import { encodeBase64 } from '@/api/encryption';
 import type { Session as ApiSession, UserMessage } from '@/api/types';
@@ -514,6 +514,8 @@ export async function runCodex(opts: {
     let session: ApiSessionClient;
     let runtimeGate: RuntimeProducerGate | undefined;
     const automationExecution = response !== null && isAutomationExecutionSessionId(response.id);
+    const localSkillInput = process.platform === 'darwin' && !!machineId && opts.startedBy === 'daemon'
+        && !managedStartup && !agentPlanLaunch && !automationExecution;
     const filesystemAdmission = workspaceControl ? createFilesystemWriteAdmission({ home: configuration.happyHomeDir }) : undefined;
     const subprocessAdmission = workspaceControl ? createSubprocessWriteAdmission({ home: configuration.happyHomeDir }) : undefined;
     const admitSubprocess = subprocessAdmission ? (roots: readonly string[]) => runtimeGate
@@ -529,6 +531,7 @@ export async function runCodex(opts: {
     // (assigned later at line ~385 after client setup)
     let permissionHandler: CodexPermissionHandler;
     let client!: CodexAppServerClient;
+    const canUseLocalCodexSkill = () => localSkillInput && client?.authRecoverySource === 'cli-login';
     let memoryIngestHost: CodexIngestHost | null = null;
     const pendingMemoryIngest = new Set<Promise<void>>();
     const waitingMemoryIngest = new Set<() => void>();
@@ -885,12 +888,16 @@ export async function runCodex(opts: {
 
         const rawSkillRef = message.meta?.codexSkillRef;
         const parsedSkillRef = codexSkillRefSchema.safeParse(rawSkillRef);
-        if (rawSkillRef !== undefined && (managedStartup || workMachine || !parsedSkillRef.success || !machineId)) {
+        const localPermit = message.meta?.codexSkillLocalPermit;
+        const validLocalPermit = canUseLocalCodexSkill() && typeof localPermit === 'string' && /^[A-Za-z0-9_-]{43}$/.test(localPermit)
+            ? { token: localPermit, turnHash: createHash('sha256').update(message.content.text).digest('hex') } : undefined;
+        if (rawSkillRef !== undefined && (managedStartup || !parsedSkillRef.success || !machineId
+            || (localPermit !== undefined ? !validLocalPermit : !!workMachine))) {
             for (const envelope of refusedTurnEnvelopes('선택한 Codex 스킬을 이 대화에서 사용할 수 없어요.', undefined)) session.sendSessionProtocolMessage(envelope);
             return;
         }
         const enhancedMode: EnhancedMode = {
-            ...(parsedSkillRef.success ? { skill: { ref: parsedSkillRef.data, messageId: randomUUID() } } : {}),
+            ...(parsedSkillRef.success ? { skill: { ref: parsedSkillRef.data, messageId: randomUUID(), localPermit: validLocalPermit } } : {}),
             permissionMode: messagePermissionMode || 'default',
             model: messageModel,
             appendSystemPrompt: messageAppendSystemPrompt,
@@ -1074,6 +1081,7 @@ export async function runCodex(opts: {
     const acceptsCodexSkills = async () => !!skillMachineType && await skillMachineType.read().then(type => type === null, () => false);
     if (!managedStartup) session.rpcHandlerManager.registerHandler('codex-skill:status', async () => ({
         version: await acceptsCodexSkills() ? 1 : 0,
+        ...(localSkillInput ? { localPermit: !client?.isConnected ? 'starting' : canUseLocalCodexSkill() } : {}),
     }));
     const initialPromptDelivered = await (runtimeGate ? runtimeGate.admit(deliverInitialPrompt) : deliverInitialPrompt());
     // A run-once marker is only valid together with the fresh prompt supplied by
@@ -2959,14 +2967,19 @@ export async function runCodex(opts: {
                     if (owningReviewSignal.aborted) { lessonProposalTurn.cancel(); reviewInstruction = ''; }
                     const skillInputs = [];
                     if (message.mode.skill) {
-                        const cwd = await acceptsCodexSkills()
+                        const selection = message.mode.skill;
+                        const cwd = (selection.localPermit ? canUseLocalCodexSkill() : await acceptsCodexSkills())
                             ? await Promise.resolve().then(() => realSkillDirectory(process.cwd())).catch(() => null) : null;
                         if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                         const catalog = cwd ? await client.listSkills(cwd).catch(() => null) : null;
                         if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                         if (owningReviewSignal.aborted) { lessonProposalTurn.cancel(); reviewInstruction = ''; }
-                        const skill = cwd && resolveCodexSkill(catalog, machineId ?? '', cwd, message.mode.skill.ref);
+                        const skill = cwd && resolveCodexSkill(catalog, machineId ?? '', cwd, selection.ref);
                         if (!skill) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
+                        if (selection.localPermit && (!machineId || !cwd || !await consumeLocalCodexSkillPermit({
+                            machineId, sessionId: session.sessionId, cwd, ref: selection.ref, permit: selection.localPermit.token, turnHash: selection.localPermit.turnHash,
+                        }))) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
+                        if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                         skillInputs.push(skill);
                     }
                     if (canApplyContinuation && literalTurnText) preparedContinuation = deferredContinuation.prepare(message.message, { literalText: true });

@@ -10,6 +10,7 @@
  * real acceptance and approval, the real gate. Only the things that would reach the network, a
  * process, or a provider are faked (Saycode specs/desktop-messenger-channels — R1/R5).
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,7 @@ import type { ExecSyncOptions } from 'node:child_process';
 import { logger } from '@/ui/logger';
 import { buildReconnectSessionEnvironment, RECONNECT_FRESH_LAUNCH_ENV } from '@/daemon/reconnectSessionEnv';
 import type { Metadata, UserMessage } from '@/api/types';
+import { consumeLocalCodexSkillPermit } from '@/daemon/controlClient';
 
 vi.mock('@/utils/broadKillShims', () => ({ installBroadKillShims: vi.fn() }));
 
@@ -36,7 +38,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 vi.mock('@/ui/logger', () => ({
     logger: { debug: vi.fn(), debugLargeJson: vi.fn(), info: vi.fn(), infoDeveloper: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock('@/daemon/controlClient', () => ({ notifyDaemonSessionStarted: vi.fn(async () => {}) }));
+vi.mock('@/daemon/controlClient', () => ({ notifyDaemonSessionStarted: vi.fn(async () => {}), consumeLocalCodexSkillPermit: vi.fn(async () => false) }));
 vi.mock('@/daemon/run', () => ({ initialMachineMetadata: {} }));
 vi.mock('@/memory/codexRecallHost', () => ({ prepareCodexRecallHost: vi.fn(async () => null) }));
 vi.mock('@/persistence', async (importOriginal) => ({
@@ -65,7 +67,7 @@ const clientLog: string[] = [];
 let threadId: string | null = 'thread-before';
 let onConnect: (() => Promise<void>) | null = null;
 let onListSkills: ((cwd: string) => Promise<unknown>) | null = null;
-let turnsSent: { text: string }[] = [];
+let turnsSent: { text: string; skillInputs?: unknown }[] = [];
 
 vi.mock('@/codex/codexAppServerClient', () => ({
     CodexAppServerClient: class {
@@ -73,6 +75,8 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         setEventHandler = vi.fn();
         setApprovalHandler = vi.fn();
         setUserInputHandler = vi.fn();
+        authRecoverySource = 'cli-login';
+        isConnected = true;
         supportsGoalActions = () => false;
         get threadId() { return threadId; }
         hasActiveThread = () => threadId !== null;
@@ -88,7 +92,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({
                 options?.onDispatched?.();
                 const text = typeof input === 'object' && input !== null && 'text' in input
                     ? String((input as { text: unknown }).text) : String(input);
-                turnsSent.push({ text });
+                turnsSent.push({ text, skillInputs: options && (options as { extraInputItems?: unknown }).extraInputItems });
                 clientLog.push('sendTurnAndWait');
                 return { ok: true };
             } finally { options?.onCompletionObservationSettled?.(); }
@@ -175,7 +179,7 @@ describe('the real Codex consumer loop', () => {
     });
     afterEach(() => { vi.unstubAllEnvs(); });
 
-    async function run(seed: () => Promise<void>, cwd = '/workspace/project') {
+    async function run(seed: () => Promise<void>, cwd = '/workspace/project', startedBy?: 'daemon') {
         const { runCodex } = await import('@/codex/runCodex');
         const { ApiClient } = await import('@/api/api');
         const stub = sessionStub();
@@ -194,7 +198,7 @@ describe('the real Codex consumer loop', () => {
         const signals = ['SIGTERM', 'SIGINT'] as const;
         const initialSignalListeners = signals.map(signal => new Set(process.listeners(signal)));
         try {
-            await runCodex({ principal: { kind: 'account', credentials: { token: 't', secret: new Uint8Array(32) } as never } });
+            await runCodex({ startedBy, principal: { kind: 'account', credentials: { token: 't', secret: new Uint8Array(32) } as never } });
         } finally {
             createSpy.mockRestore();
             cwdSpy.mockRestore();
@@ -308,6 +312,27 @@ describe('the real Codex consumer loop', () => {
         expect(turnsSent).toHaveLength(0);
         expect(sessionEvents).toContainEqual(expect.objectContaining({ type: 'message', isError: true }));
         expect(protocolMessages).toContainEqual(expect.objectContaining({ ev: { t: 'turn-end', status: 'failed' } }));
+    }, 60_000);
+
+    it.skipIf(process.platform !== 'darwin').each([true, false])('requires a local permit for the actual Codex turn (%s)', async permitted => {
+        const cwd = realpathSync(tmpdir());
+        const skill = { name: 'local-skill', path: join(cwd, '.agents/skills/local/SKILL.md'), scope: 'user', enabled: true };
+        const catalog = { data: [{ cwd, skills: [skill] }] };
+        const [{ ref }] = catalogCodexSkills(catalog, 'machine-test', cwd);
+        const permit = 'k'.repeat(43);
+        const text = 'local turn text';
+        onListSkills = async () => catalog;
+        vi.mocked(consumeLocalCodexSkillPermit).mockClear().mockResolvedValueOnce(permitted);
+        await run(async () => {
+            expect(await rpc.get('codex-skill:status')?.({})).toMatchObject({ localPermit: true });
+            receiveUserMessage!({ role: 'user', content: { type: 'text', text }, meta: { codexSkillRef: ref, codexSkillLocalPermit: permit } });
+            await vi.waitFor(() => expect(queues[0]?.size()).toBe(1));
+            queues[0]!.close();
+        }, cwd, 'daemon');
+        expect(consumeLocalCodexSkillPermit).toHaveBeenCalledWith({ machineId: 'machine-test', sessionId: 'sess-1', cwd, ref, permit,
+            turnHash: createHash('sha256').update(text).digest('hex') });
+        if (permitted) expect(turnsSent[0]?.skillInputs).toContainEqual({ type: 'skill', name: skill.name, path: skill.path });
+        else expect(turnsSent).toEqual([]);
     }, 60_000);
 
     it.each(['stale-then-skill', 'stale-then-plain', 'stale-then-goal', 'skill-then-plain', 'skill-then-channel'])(

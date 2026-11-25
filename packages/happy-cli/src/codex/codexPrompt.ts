@@ -13,7 +13,7 @@ import type { ReasoningEffort } from './codexAppServerTypes';
 import type { ModelOrigin } from '@/orgRequirements/resolve';
 
 export interface CodexEnhancedMode {
-    skill?: { ref: string; messageId: string };
+    skill?: { ref: string; messageId: string; localPermit?: { token: string; turnHash: string } };
     permissionMode: PermissionMode;
     model?: string;
     /** Happy app instructions appended to the first Codex prompt for option chips. */

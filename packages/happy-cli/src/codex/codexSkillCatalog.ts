@@ -75,12 +75,21 @@ export function resolveCodexSkill(response: unknown, machineId: string, cwd: str
     return skill ? { type: 'skill' as const, name: skill.name, path: skill.path } : null
 }
 
+export async function approvedCodexSkillDirectory(requested: string, allowedRoot: string, approved: readonly string[]) {
+    if (!isAbsolute(requested) || !validatePath(requested, allowedRoot, approved).valid) return null
+    const cwd = await realpath(requested)
+    const root = await realpath(allowedRoot)
+    const roots = (await Promise.all(approved.map(path => realpath(path).catch(() => null)))).filter(path => path !== null)
+    return validatePath(cwd, root, roots).valid && (await stat(cwd)).isDirectory() ? cwd : null
+}
+
 export function createCodexSkillListHandler(deps: {
     machineId: string
     allowedRoot: string
     approvedRoots: () => readonly string[]
     isOrganizationMachine: () => Promise<boolean>
-    createClient: () => Pick<CodexAppServerClient, 'connect' | 'disconnect' | 'listSkills'>
+    localLoginOnly?: boolean
+    createClient: () => Pick<CodexAppServerClient, 'connect' | 'disconnect' | 'listSkills'> & Partial<Pick<CodexAppServerClient, 'authRecoverySource'>>
 }) {
     let busy = false
     return async (payload: unknown) => {
@@ -89,16 +98,12 @@ export function createCodexSkillListHandler(deps: {
         if (busy) return { status: 'failed' }
         busy = true
         try {
-            const requested = input.data.cwd ?? deps.allowedRoot
-            const approved = deps.approvedRoots()
-            if (!isAbsolute(requested) || !validatePath(requested, deps.allowedRoot, approved).valid) return { status: 'unavailable' }
-            const cwd = await realpath(requested)
-            const root = await realpath(deps.allowedRoot)
-            const roots = (await Promise.all(approved.map(path => realpath(path).catch(() => null)))).filter(path => path !== null)
-            if (!validatePath(cwd, root, roots).valid || !(await stat(cwd)).isDirectory()) return { status: 'unavailable' }
+            const cwd = await approvedCodexSkillDirectory(input.data.cwd ?? deps.allowedRoot, deps.allowedRoot, deps.approvedRoots())
+            if (!cwd) return { status: 'unavailable' }
             const client = deps.createClient()
             try {
                 await client.connect()
+                if (deps.localLoginOnly && client.authRecoverySource !== 'cli-login') return { status: 'unavailable' }
                 const result = await client.listSkills(cwd)
                 const catalog = nativeCatalog.safeParse(result)
                 if (!catalog.success) return { status: 'unsupported' }
