@@ -1285,7 +1285,10 @@ export class ApiMachineClient {
             'commit-owned-spawn', 'start-created-session', 'start-owned-spawn', 'create-session-status',
             'owned-spawn-status', 'agent-caller-binding', 'pii:refresh-project', 'pii:record-adoptions', 'pii:one-shot-capabilities',
             // Protected one-shots launch their provider only through the native owner's own Job root.
-            'pii:generate-text', 'pii:cancel-text']);
+            'pii:generate-text', 'pii:cancel-text',
+            // Protected folder receipts need an organization-approved device key. These only read or store keys;
+            // capabilities answers from the keys here instead of launching the credential runtime.
+            'ai-credential:capabilities', 'device:enroll', 'device:approve', 'device:status']);
         this.rpcHandlerManager.setMethodPolicy(method => allowed.has(method) ? null : {
             error: 'Method unavailable in the standalone Windows Codex trial', code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED',
         });
@@ -1446,6 +1449,9 @@ export class ApiMachineClient {
         this.rpcHandlerManager.registerHandler('ai-credential:collector-probe', params => aiCredentialRuntime.collectorProbe(params, this.machine.id), { customerBound: true });
         this.rpcHandlerManager.registerHandler('ai-credential:personal-claude-accounts', async () => ({ version: 1, accounts: (await readPersonalClaudeCredentials()).map(({ accountRef, label, roster }) => ({ accountRef, label, roster })) }), { customerBound: true });
         this.rpcHandlerManager.registerHandler('ai-credential:capabilities', async () => {
+            if (this.windowsStandaloneTrial) return { version: 1, ...(this.deviceKeys && this.deviceEnrollment ? { deviceKeyVersion: 1,
+                deviceSigningPublicKey: Buffer.from(this.deviceKeys.signing.publicKey).toString('base64url'),
+                recipientPublicKey: Buffer.from(this.deviceKeys.recipient.publicKey).toString('base64url') } : {}) };
             const baseCapabilities = await aiCredentialRuntime.capabilities(this.machine.id);
             const capabilities = { ...baseCapabilities, ...(orgSubagent && !this.windowsStandaloneTrial ? { orgEndpointSubagentVersion: 1 } : this.machine.encryptionVariant !== 'dataKey' ? { orgEndpointSubagentReason: 'ORG_LLM_ENDPOINT_MACHINE_KEY_REQUIRED' } : {}), ...(setupTokenCapacityBarrier ? { setupTokenUserCapacityVersion: 1 } : {}), ...(baseCapabilities.newSessionProfileBinding ? { personalClaudeSelectionVersion: 1 } : {}) };
             if (!setupTokenAssignmentKillSwitchEnabled()

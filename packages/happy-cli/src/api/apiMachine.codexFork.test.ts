@@ -245,6 +245,27 @@ describe('standalone Windows machine admission', () => {
         expect(decrypt(machine.encryptionKey, 'legacy', decodeBase64(encrypted))).toMatchObject({ code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED' });
         expect(handler).not.toHaveBeenCalled();
     });
+    // A protected folder receipt is accepted only under an organization-approved device key, so the trial must take
+    // part in device enrollment. Those methods only read or store keys; capabilities must not launch cswap here.
+    it('admits device enrollment and answers device-key capabilities without launching the credential runtime', async () => {
+        const { ApiMachineClient } = await import('./apiMachine');
+        const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
+        const keys = { signing: { publicKey: new Uint8Array(32).fill(1) }, recipient: { publicKey: new Uint8Array(32).fill(2), secretKey: new Uint8Array(32).fill(3) } } as any;
+        const enrollment = { begin: vi.fn(async () => ({ transcript: 'fixture' })), approve: vi.fn(async () => {}), getStatus: vi.fn(async () => ({ state: 'none' })) } as any;
+        const machine = machineClient(), client = new ApiMachineClient('token', machine, keys, enrollment);
+        const capabilities = vi.fn(async () => ({ version: 1 }));
+        client.setWindowsStandaloneTrial(); client.setRPCHandlers(rpcHandlers({ aiCredentialRuntime: { capabilities } }));
+        const manager = (client as any).rpcHandlerManager;
+        const call = async (method: string, params: unknown) => decrypt(machine.encryptionKey, 'legacy', decodeBase64(
+            await manager.handleRequest({ method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', params)) })));
+        expect(await call('ai-credential:capabilities', {})).toEqual({ version: 1, deviceKeyVersion: 1,
+            deviceSigningPublicKey: Buffer.from(keys.signing.publicKey).toString('base64url'), recipientPublicKey: Buffer.from(keys.recipient.publicKey).toString('base64url') });
+        expect(capabilities).not.toHaveBeenCalled();
+        expect(await call('device:status', { companyId: 'company-1' })).toEqual({ state: 'none' });
+        expect(await call('device:enroll', { companyId: 'company-1' })).toEqual({ transcript: 'fixture' });
+        expect(enrollment.begin).toHaveBeenCalledOnce();
+        expect(await call('device:use-as-shared', {})).toMatchObject({ code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED' });
+    });
     it('answers protected one-shot capability false through encrypted RPC without admitting execution', async () => {
         const { ApiMachineClient } = await import('./apiMachine');
         const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
