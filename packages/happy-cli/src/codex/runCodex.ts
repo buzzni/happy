@@ -1081,7 +1081,8 @@ export async function runCodex(opts: {
     const acceptsCodexSkills = async () => !!skillMachineType && await skillMachineType.read().then(type => type === null, () => false);
     if (!managedStartup) session.rpcHandlerManager.registerHandler('codex-skill:status', async () => ({
         version: await acceptsCodexSkills() ? 1 : 0,
-        ...(localSkillInput ? { localPermit: !client?.isConnected ? 'starting' : canUseLocalCodexSkill() } : {}),
+        ...(localSkillInput ? { localPermit: !client?.isConnected ? 'starting'
+            : await Promise.resolve().then(() => client.hasPersonalSkillLogin(process.cwd())).catch(() => 'failed') } : {}),
     }));
     const initialPromptDelivered = await (runtimeGate ? runtimeGate.admit(deliverInitialPrompt) : deliverInitialPrompt());
     // A run-once marker is only valid together with the fresh prompt supplied by
@@ -2559,6 +2560,7 @@ export async function runCodex(opts: {
         // aplus specs/codex-cli-update-recovery: one update and one retry per input when Codex is too old.
         const codexSelfUpdate = createCodexSelfUpdater();
         let codexUpgradeRetryMessage: CollectedBatch<EnhancedMode> | null = null;
+        let codexUpgradeRetrySkillScope: string | null = null;
         while (!shouldExit) {
             logActiveHandles('loop-top');
             let message: CollectedBatch<EnhancedMode> | null = pending;
@@ -2966,19 +2968,26 @@ export async function runCodex(opts: {
                     if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                     if (owningReviewSignal.aborted) { lessonProposalTurn.cancel(); reviewInstruction = ''; }
                     const skillInputs = [];
+                    let localSkillScope: string | null = null;
                     if (message.mode.skill) {
                         const selection = message.mode.skill;
-                        const cwd = (selection.localPermit ? canUseLocalCodexSkill() : await acceptsCodexSkills())
+                        const cwd = (selection.localPermit ? localSkillInput : await acceptsCodexSkills())
                             ? await Promise.resolve().then(() => realSkillDirectory(process.cwd())).catch(() => null) : null;
+                        const allowed = cwd && (!selection.localPermit || await client.hasPersonalSkillLogin(cwd).catch(() => false));
                         if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
-                        const catalog = cwd ? await client.listSkills(cwd).catch(() => null) : null;
+                        const catalog = allowed && cwd ? await client.listSkills(cwd).catch(() => null) : null;
                         if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                         if (owningReviewSignal.aborted) { lessonProposalTurn.cancel(); reviewInstruction = ''; }
                         const skill = cwd && resolveCodexSkill(catalog, machineId ?? '', cwd, selection.ref);
-                        if (!skill) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
-                        if (selection.localPermit && (!machineId || !cwd || !await consumeLocalCodexSkillPermit({
-                            machineId, sessionId: session.sessionId, cwd, ref: selection.ref, permit: selection.localPermit.token, turnHash: selection.localPermit.turnHash,
-                        }))) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
+                        if (!skill || !cwd) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
+                        if (selection.localPermit) {
+                            const sessionId = session.sessionId;
+                            localSkillScope = JSON.stringify([sessionId, cwd]);
+                            const accepted = codexUpgradeRetryMessage === message ? codexUpgradeRetrySkillScope === localSkillScope
+                                : machineId && await consumeLocalCodexSkillPermit({ machineId, sessionId, cwd, ref: selection.ref,
+                                    permit: selection.localPermit.token, turnHash: selection.localPermit.turnHash });
+                            if (!accepted || session.sessionId !== sessionId) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
+                        }
                         if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                         skillInputs.push(skill);
                     }
@@ -3087,14 +3096,17 @@ export async function runCodex(opts: {
                     if (lessonFrame.pendingSteer) preemptLessonReview();
                     if (codexUpgradeRequired(latestCodexFailure) && codexUpgradeRetryMessage !== message) {
                         codexUpgradeRetryMessage = message;
+                        codexUpgradeRetrySkillScope = localSkillScope;
                         // Saycode Desktop's staging patch reads this tag as "self-update is built in" and leaves the bundle alone.
                         logger.debug('[codex-self-update] Codex CLI is too old for this turn; updating it and retrying once');
                         messageBuffer.addMessage('Updating Codex CLI and retrying...', 'status');
                         session.sendSessionEvent({ type: 'message', message: 'Codex CLI가 오래되어 자동 업데이트 중입니다. 완료 후 요청을 다시 시도합니다.' });
                         try {
                             const updatedVersion = await codexSelfUpdate.update();
+                            if (localSkillScope && owningForegroundSignal.aborted) continue;
                             await client.reconnectAndResumeThread();
                             codexSelfUpdate.markRunning(updatedVersion);
+                            if (localSkillScope && owningForegroundSignal.aborted) continue;
                             pending = message;
                             messageBuffer.addMessage('Codex CLI updated; retrying request', 'status');
                             session.sendSessionEvent({ type: 'message', message: 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.' });

@@ -6572,6 +6572,34 @@ describe('explicit authentication recovery', () => {
         mockPrepareCodexMultiAuthProxy.mockResolvedValue(null);
         mockExecSync.mockReturnValue('codex-cli 0.140.0');
     });
+    it.each([
+        { type: 'chatgpt', modelProvider: 'openai', requiresOpenaiAuth: true, expected: true },
+        { type: 'chatgpt', modelProvider: null, requiresOpenaiAuth: true, expected: true },
+        { type: 'apiKey', modelProvider: 'openai', requiresOpenaiAuth: true, expected: false },
+        { type: null, modelProvider: 'openai', requiresOpenaiAuth: true, expected: false },
+        { type: 'chatgpt', modelProvider: 'custom', requiresOpenaiAuth: true, expected: false },
+        { type: 'chatgpt', modelProvider: 'openai', requiresOpenaiAuth: false, expected: false },
+    ])('verifies the CLI skill login ($type, $modelProvider, $requiresOpenaiAuth)', async ({ type, modelProvider, requiresOpenaiAuth, expected }) => {
+        for (const key of ['CODEX_HOME', 'CODEX_ACCESS_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL']) vi.stubEnv(key, undefined);
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const requests: MockRpcMessage[] = [];
+        mockSpawn.mockReturnValueOnce(createMockProcess({ onRequest: (msg, stdout) => {
+            requests.push(msg);
+            if (msg.method === 'account/read') pushJsonLine(stdout, { id: msg.id, result: { account: type ? { type } : null, requiresOpenaiAuth } });
+            if (msg.method === 'config/read') pushJsonLine(stdout, { id: msg.id, result: { config: { model_provider: modelProvider } } });
+        } }));
+        const client = new CodexAppServerClient();
+        try {
+            await client.connect();
+            await expect(client.hasPersonalSkillLogin('/project')).resolves.toBe(expected);
+            expect(requests).toContainEqual(expect.objectContaining({ method: 'account/read', params: { refreshToken: false } }));
+            expect(requests).toContainEqual(expect.objectContaining({ method: 'config/read', params: { cwd: '/project', includeLayers: false } }));
+        } finally {
+            await client.disconnect();
+            vi.unstubAllEnvs();
+        }
+    });
+
     it('waits for the old process to exit and preserves the original thread after failed resume', async () => {
         const { CodexAppServerClient } = await import('./codexAppServerClient');
         let exited = false;

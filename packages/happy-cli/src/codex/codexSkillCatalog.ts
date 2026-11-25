@@ -89,7 +89,7 @@ export function createCodexSkillListHandler(deps: {
     approvedRoots: () => readonly string[]
     isOrganizationMachine: () => Promise<boolean>
     localLoginOnly?: boolean
-    createClient: () => Pick<CodexAppServerClient, 'connect' | 'disconnect' | 'listSkills'> & Partial<Pick<CodexAppServerClient, 'authRecoverySource'>>
+    createClient: () => Pick<CodexAppServerClient, 'connect' | 'disconnect' | 'listSkills'> & Partial<Pick<CodexAppServerClient, 'hasPersonalSkillLogin'>>
 }) {
     let busy = false
     return async (payload: unknown) => {
@@ -103,7 +103,7 @@ export function createCodexSkillListHandler(deps: {
             const client = deps.createClient()
             try {
                 await client.connect()
-                if (deps.localLoginOnly && client.authRecoverySource !== 'cli-login') return { status: 'unavailable' }
+                if (deps.localLoginOnly && !await client.hasPersonalSkillLogin?.(cwd)) return { status: 'unavailable' }
                 const result = await client.listSkills(cwd)
                 const catalog = nativeCatalog.safeParse(result)
                 if (!catalog.success) return { status: 'unsupported' }

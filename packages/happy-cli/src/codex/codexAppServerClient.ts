@@ -2525,6 +2525,27 @@ export class CodexAppServerClient {
         return process.env.CODEX_HOME ? 'custom-home' : 'cli-login';
     }
 
+    private async readLoginAccount(timeoutMs: number) {
+        return await this.request('account/read', { refreshToken: false }, timeoutMs) as {
+            account?: { type?: string } | null; requiresOpenaiAuth?: boolean;
+        };
+    }
+
+    async hasPersonalSkillLogin(cwd: string): Promise<boolean> {
+        if (!this.connected || this.authRecoverySource !== 'cli-login') return false;
+        const currentProcess = this.process;
+        const [login, effective] = await Promise.all([
+            this.readLoginAccount(3_000),
+            this.request('config/read', { cwd, includeLayers: false }, 3_000) as Promise<{
+                config?: { model_provider?: string | null; openai_base_url?: string | null };
+            }>,
+        ]);
+        const config = effective?.config;
+        return this.connected && this.process === currentProcess && login?.requiresOpenaiAuth === true
+            && login.account?.type === 'chatgpt' && !!config && !config.openai_base_url
+            && (config.model_provider == null || config.model_provider === 'openai');
+    }
+
     /**
      * The run login's ChatGPT plan (`chatgpt:plus`), read from the account notifications Codex
      * already sends — never an extra request. A rotation proxy or a managed/plan provider picks
@@ -2588,9 +2609,7 @@ export class CodexAppServerClient {
             // A rotation proxy owns authentication itself. account/read cannot verify its payer.
             let account: CodexAuthCheck = 'unverified';
             if (!this.multiAuthProxy) {
-                const result = await this.request('account/read', { refreshToken: false }, 8000) as {
-                    account?: { type?: string } | null; requiresOpenaiAuth?: boolean;
-                };
+                const result = await this.readLoginAccount(8000);
                 if (result?.requiresOpenaiAuth !== true) throw new CodexAuthRecoveryError('account-check-failed');
                 if (result?.account?.type === 'chatgpt') account = 'authenticated';
                 else if (result?.account?.type === 'apiKey') account = 'unverified';

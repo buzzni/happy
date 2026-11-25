@@ -40,6 +40,13 @@ vi.mock('@/ui/logger', () => ({
 }));
 vi.mock('@/daemon/controlClient', () => ({ notifyDaemonSessionStarted: vi.fn(async () => {}), consumeLocalCodexSkillPermit: vi.fn(async () => false) }));
 vi.mock('@/daemon/run', () => ({ initialMachineMetadata: {} }));
+vi.mock('./codexSelfUpdate', async (importOriginal) => ({
+    ...await importOriginal<typeof import('./codexSelfUpdate')>(),
+    createCodexSelfUpdater: () => ({ update: vi.fn(async () => {
+        if (stopDuringUpgrade) await rpc.get('abort')?.({});
+        return { text: '0.166.0' };
+    }), markRunning: vi.fn() }),
+}));
 vi.mock('@/memory/codexRecallHost', () => ({ prepareCodexRecallHost: vi.fn(async () => null) }));
 vi.mock('@/persistence', async (importOriginal) => ({
     ...await importOriginal<typeof import('@/persistence')>(),
@@ -67,15 +74,20 @@ const clientLog: string[] = [];
 let threadId: string | null = 'thread-before';
 let onConnect: (() => Promise<void>) | null = null;
 let onListSkills: ((cwd: string) => Promise<unknown>) | null = null;
+let personalSkillLogin = true;
+let firstTurnNeedsUpgrade = false;
+let stopDuringUpgrade = false;
 let turnsSent: { text: string; skillInputs?: unknown }[] = [];
 
 vi.mock('@/codex/codexAppServerClient', () => ({
     CodexAppServerClient: class {
         setCuaShadow = () => {};
-        setEventHandler = vi.fn();
+        private eventHandler?: (message: unknown) => void;
+        setEventHandler = (handler: (message: unknown) => void) => { this.eventHandler = handler; };
         setApprovalHandler = vi.fn();
         setUserInputHandler = vi.fn();
         authRecoverySource = 'cli-login';
+        hasPersonalSkillLogin = async () => personalSkillLogin;
         isConnected = true;
         supportsGoalActions = () => false;
         get threadId() { return threadId; }
@@ -94,6 +106,9 @@ vi.mock('@/codex/codexAppServerClient', () => ({
                     ? String((input as { text: unknown }).text) : String(input);
                 turnsSent.push({ text, skillInputs: options && (options as { extraInputItems?: unknown }).extraInputItems });
                 clientLog.push('sendTurnAndWait');
+                if (firstTurnNeedsUpgrade && turnsSent.length === 1) {
+                    this.eventHandler?.({ type: 'task_complete', status: 'failed', error: 'This model requires a newer version of Codex' });
+                }
                 return { ok: true };
             } finally { options?.onCompletionObservationSettled?.(); }
         }
@@ -170,6 +185,10 @@ describe('the real Codex consumer loop', () => {
     beforeEach(() => {
         queues.length = 0; clientLog.length = 0; protocolMessages.length = 0; sessionEvents.length = 0;
         turnsSent = []; rpc.clear(); threadId = 'thread-before'; onConnect = null; onListSkills = null;
+        personalSkillLogin = true;
+        firstTurnNeedsUpgrade = false;
+        stopDuringUpgrade = false;
+        vi.mocked(consumeLocalCodexSkillPermit).mockReset().mockResolvedValue(false);
         sessionMetadata = { path: '/workspace/project', codexThreadId: 'thread-before' };
         vi.mocked(logger.warn).mockClear();
         for (const key of Object.keys(process.env)) {
@@ -314,7 +333,13 @@ describe('the real Codex consumer loop', () => {
         expect(protocolMessages).toContainEqual(expect.objectContaining({ ev: { t: 'turn-end', status: 'failed' } }));
     }, 60_000);
 
-    it.skipIf(process.platform !== 'darwin').each([true, false])('requires a local permit for the actual Codex turn (%s)', async permitted => {
+    it.skipIf(process.platform !== 'darwin').each([
+        { permitted: true, losesLogin: false, upgrade: false, stop: false },
+        { permitted: false, losesLogin: false, upgrade: false, stop: false },
+        { permitted: true, losesLogin: true, upgrade: false, stop: false },
+        { permitted: true, losesLogin: false, upgrade: true, stop: false },
+        { permitted: true, losesLogin: false, upgrade: true, stop: true },
+    ])('checks the local skill at dispatch (permit=$permitted, login lost=$losesLogin, upgrade=$upgrade, stop=$stop)', async ({ permitted, losesLogin, upgrade, stop }) => {
         const cwd = realpathSync(tmpdir());
         const skill = { name: 'local-skill', path: join(cwd, '.agents/skills/local/SKILL.md'), scope: 'user', enabled: true };
         const catalog = { data: [{ cwd, skills: [skill] }] };
@@ -322,17 +347,22 @@ describe('the real Codex consumer loop', () => {
         const permit = 'k'.repeat(43);
         const text = 'local turn text';
         onListSkills = async () => catalog;
-        vi.mocked(consumeLocalCodexSkillPermit).mockClear().mockResolvedValueOnce(permitted);
+        firstTurnNeedsUpgrade = upgrade;
+        stopDuringUpgrade = stop;
+        vi.mocked(consumeLocalCodexSkillPermit).mockResolvedValueOnce(permitted);
         await run(async () => {
             expect(await rpc.get('codex-skill:status')?.({})).toMatchObject({ localPermit: true });
             receiveUserMessage!({ role: 'user', content: { type: 'text', text }, meta: { codexSkillRef: ref, codexSkillLocalPermit: permit } });
             await vi.waitFor(() => expect(queues[0]?.size()).toBe(1));
+            personalSkillLogin = !losesLogin;
+            if (losesLogin) expect(await rpc.get('codex-skill:status')?.({})).toMatchObject({ localPermit: false });
             queues[0]!.close();
         }, cwd, 'daemon');
-        expect(consumeLocalCodexSkillPermit).toHaveBeenCalledWith({ machineId: 'machine-test', sessionId: 'sess-1', cwd, ref, permit,
+        expect(consumeLocalCodexSkillPermit).toHaveBeenCalledTimes(losesLogin ? 0 : 1);
+        if (!losesLogin) expect(consumeLocalCodexSkillPermit).toHaveBeenCalledWith({ machineId: 'machine-test', sessionId: 'sess-1', cwd, ref, permit,
             turnHash: createHash('sha256').update(text).digest('hex') });
-        if (permitted) expect(turnsSent[0]?.skillInputs).toContainEqual({ type: 'skill', name: skill.name, path: skill.path });
-        else expect(turnsSent).toEqual([]);
+        expect(turnsSent).toHaveLength(permitted && !losesLogin ? (upgrade && !stop ? 2 : 1) : 0);
+        for (const turn of turnsSent) expect(turn.skillInputs).toContainEqual({ type: 'skill', name: skill.name, path: skill.path });
     }, 60_000);
 
     it.each(['stale-then-skill', 'stale-then-plain', 'stale-then-goal', 'skill-then-plain', 'skill-then-channel'])(

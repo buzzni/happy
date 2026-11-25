@@ -69,4 +69,18 @@ describe('Codex skill references', () => {
         expect(await personal({ cwd: '/unapproved' })).toEqual({ status: 'unavailable' })
         expect(createClient).not.toHaveBeenCalled()
     })
+
+    it('does not load the local catalog without a verified personal login', async () => {
+        const realCwd = await realpath(process.cwd())
+        const listSkills = vi.fn()
+        const hasPersonalSkillLogin = vi.fn(async () => false)
+        const handler = createCodexSkillListHandler({
+            machineId: 'pc', allowedRoot: realCwd, approvedRoots: () => [],
+            isOrganizationMachine: async () => false, localLoginOnly: true,
+            createClient: () => ({ connect: vi.fn(), disconnect: vi.fn(), listSkills, hasPersonalSkillLogin }),
+        })
+        await expect(handler({ cwd: realCwd })).resolves.toEqual({ status: 'unavailable' })
+        expect(hasPersonalSkillLogin).toHaveBeenCalledWith(realCwd)
+        expect(listSkills).not.toHaveBeenCalled()
+    })
 })
