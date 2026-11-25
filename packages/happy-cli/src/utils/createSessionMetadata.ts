@@ -1,3 +1,4 @@
+import { PERSONAL_ENDPOINT_BINDING_ENV, personalEndpointMarker } from '@/daemon/personalLlmEndpoint';
 /**
  * Session Metadata Factory
  *
@@ -17,6 +18,9 @@ import { projectPath } from '@/projectPath';
 import type { SandboxConfig } from '@/persistence';
 import packageJson from '../../package.json';
 import type { SessionSource } from '@/utils/sessionSource';
+import { readDelegatedFromEnv } from '@/utils/delegatedFrom';
+import { ORG_ENDPOINT_BINDING_ENV } from '@/utils/childEnv';
+import { orgEndpointMarker } from '@/daemon/orgEndpointSessionMarker';
 
 /**
  * Backend flavor identifier for session metadata.
@@ -47,6 +51,10 @@ export interface CreateSessionMetadataOptions {
     source?: SessionSource;
     /** The runner wires the unattended approval wait (codexcli-approval-session-binding R15). */
     approvalLifecycle?: boolean;
+    /** Permission-grant matching implemented by this runner, not by its parent daemon. */
+    permissionGrants?: NonNullable<Metadata['runtimeCapabilities']>['permissionGrants'];
+    /** This runner gives its agent the Happy MCP server's linked pull request tools (not under a mandatory sandbox). */
+    linkedPullRequestTools?: boolean;
 }
 
 /**
@@ -83,6 +91,8 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
     const state: AgentState = {
         controlledByUser: false,
     };
+    const delegatedFrom = readDelegatedFromEnv(process.env);
+    const orgLlmEndpoint = orgEndpointMarker(process.env[ORG_ENDPOINT_BINDING_ENV]);
 
     const metadata: Metadata = {
         path: process.cwd(),
@@ -91,6 +101,8 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
         runtimeCapabilities: {
             saycodeSystemPromptPreference: true,
             ...(opts.approvalLifecycle ? { approvalLifecycle: 1 as const } : {}),
+            ...(opts.permissionGrants ? { permissionGrants: opts.permissionGrants } : {}),
+            ...(opts.linkedPullRequestTools ? { linkedPullRequests: 1 as const } : {}),
         },
         rpcBinding: RPC_BINDING_CAPABILITY,
         os: os.platform(),
@@ -111,6 +123,11 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
         ...(opts.forkedFromMessageId ? { forkedFromMessageId: opts.forkedFromMessageId } : {}),
         ...(opts.createdBy ? { createdBy: opts.createdBy } : {}),
         ...(opts.source ? { source: opts.source } : {}),
+        // Read here rather than by each runner: every flavor a delegated spawn can start records it.
+        ...(delegatedFrom ? { delegatedFrom } : {}),
+        // The daemon wrote the binding into this process's environment; the metadata keeps its non-secret half (r3).
+        ...(orgLlmEndpoint ? { orgLlmEndpoint } : {}),
+        ...(process.env[PERSONAL_ENDPOINT_BINDING_ENV] ? { personalLlmEndpoint: personalEndpointMarker(process.env[PERSONAL_ENDPOINT_BINDING_ENV]) } : {}),
     };
 
     return { state, metadata };

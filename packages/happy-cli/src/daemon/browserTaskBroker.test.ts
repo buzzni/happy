@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MachineMetadataSchema } from '@/api/types'
-import { PendingRevocationQueueError, agentBrowserMachineCapability, agentBrowserMetadataUpdate, browserTaskLineage, createBrowserTaskSessionBroker, registerResumedBrowserSession, spawnResumedWithBrowserTaskRegistration } from './browserTaskBroker'
+import { PendingRevocationQueueError, agentBrowserMachineCapability, agentBrowserMetadataUpdate, browserTaskLineage, browserTaskSpawnSeed, createBrowserTaskSessionBroker, registerResumedBrowserSession, spawnResumedWithBrowserTaskRegistration } from './browserTaskBroker'
 
 const dirs: string[] = []
 afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))) })
@@ -103,9 +103,21 @@ describe('daemon browser task broker hook', () => {
         expect(calls.map((call) => call.path)).toEqual(['/v1/sessions/revoke'])
     })
 
+    it('on resume, keeps the native refusal that left the revocation unconfirmed so the agent still learns why', async () => {
+        const paths: string[] = []
+        const dir = await mkdtemp(join(tmpdir(), 'abp-daemon-queue-')); dirs.push(dir)
+        const broker = createBrowserTaskSessionBroker({ HAPPY_BROWSER_TASK_BROKER_SOCKET: '/run/abp/broker.sock', HAPPY_BROWSER_TASK_DAEMON_TOKEN_FILE: await tokenFile() },
+            async (_socket, _method, path) => { paths.push(path); throw new Error('NATIVE_DEVICE_APPROVAL_REQUIRED') },
+            { procRoot: await procRoot(), pendingRevocationsFile: join(dir, 'pending.json'), retryBaseMs: 3_600_000 })!
+        expect(await registerResumedBrowserSession(broker, 'session-1')).toEqual({ unavailableReason: 'NATIVE_DEVICE_APPROVAL_REQUIRED' })
+        // Still never registers while the revocation is unconfirmed.
+        expect(paths).toEqual(['/v1/sessions/revoke'])
+    })
+
     it('spawns without browser grants when registration fails, instead of failing the spawn', async () => {
         const broker = createBrowserTaskSessionBroker({ HAPPY_BROWSER_TASK_BROKER_SOCKET: '/run/abp/broker.sock', HAPPY_BROWSER_TASK_DAEMON_TOKEN_FILE: await tokenFile() },
             async () => { throw new Error('ECONNREFUSED') })!
+        // Only the native issuer's own refusal codes reach the agent; any other failure stays in the log.
         expect(await broker.register()).toBeUndefined()
         expect(await broker.bind('reg-1', 'session-1')).toBe(false)
         await expect(broker.revoke({ registrationId: 'reg-1' })).resolves.toBeUndefined()
@@ -186,6 +198,41 @@ describe('daemon pending revocation queue', () => {
         expect(statSync(file).isDirectory() ? 'dir' : readFileSync(file, 'utf8')).toBe(before)
     })
 
+    it('stops retrying once closed, so a replaced broker (re-activated personal runtime) leaves no retry loop behind', async () => {
+        const file = join(await queueDir(), 'pending.json')
+        writeFileSync(file, JSON.stringify({ schemaVersion: 1, pending: [{ agentSessionId: 'session-1' }] }))
+        let attempts = 0
+        const counted = async (): Promise<never> => { attempts++; throw new Error('connect ENOENT') }
+        const broker = createBrowserTaskSessionBroker(await env(), counted, { pendingRevocationsFile: file, retryBaseMs: 5 })!
+        await vi.waitFor(() => expect(attempts).toBeGreaterThan(0))
+        const successor = createBrowserTaskSessionBroker(await env(), unreachable, { pendingRevocationsFile: file, retryBaseMs: 3_600_000 })!
+        broker.close(successor)
+        const before = attempts
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        expect(attempts).toBe(before)
+        expect(JSON.parse(readFileSync(file, 'utf8')).pending).toEqual([{ agentSessionId: 'session-1' }])
+    })
+
+    it('hands a closed broker\'s revocations to its successor, including ones a caller still holding it makes later', async () => {
+        const file = join(await queueDir(), 'pending.json')
+        writeFileSync(file, JSON.stringify({ schemaVersion: 1, pending: [{ agentSessionId: 'session-1' }] }))
+        const options = { pendingRevocationsFile: file, retryBaseMs: 3_600_000 }
+        const replaced = createBrowserTaskSessionBroker(await env(), unreachable, options)!
+        const successor = createBrowserTaskSessionBroker(await env(), unreachable, options)!
+        // Queued by the replaced broker after the successor loaded the file: only the replaced one knows it.
+        await replaced.revoke({ agentSessionId: 'session-2' })
+        replaced.close(successor)
+        await vi.waitFor(() => expect(successor.isRevocationPending({ agentSessionId: 'session-2' })).toBe(true))
+        // A resumed spawn's release still holds the replaced broker.
+        await replaced.revoke({ registrationId: 'reg-3' })
+        expect(successor.isRevocationPending({ registrationId: 'reg-3' })).toBe(true)
+        expect(replaced.isRevocationPending({ registrationId: 'reg-3' })).toBe(true)
+        expect(JSON.parse(readFileSync(file, 'utf8')).pending).toEqual([
+            { agentSessionId: 'session-1' }, { agentSessionId: 'session-2' }, { registrationId: 'reg-3' },
+        ])
+        expect(await successor.retryPendingRevocations()).toBe(3)
+    })
+
     it('ignores a temp file a crash left before its rename and never overwrites it', async () => {
         const dir = await queueDir()
         const file = join(dir, 'pending.json')
@@ -258,6 +305,26 @@ describe('resumed session browser task registration', () => {
         expect(calls.map((call) => call.path)).toEqual(['/v1/sessions/revoke'])
     })
 
+    it('resumes with the refusal code instead of a secret when registration is refused with one', async () => {
+        const { request } = recorder({
+            '/v1/native/challenge': { status: 200, body: { ok: true, result: { schemaVersion: 1, machineId: 'm', workspaceId: 'w', generation: 'a'.repeat(43) } } },
+            '/v1/sessions/revoke': replies['/v1/sessions/revoke'],
+        })
+        // The earlier registration's revocation goes through; only signing a new registration is refused.
+        const issue = async (command: { path: string }) => {
+            if (command.path === '/v1/sessions/register') throw new Error('NATIVE_DEVICE_APPROVAL_REQUIRED')
+            return { token: 'one-use', expiresAtMs: Date.now() + 60_000 }
+        }
+        const broker = createBrowserTaskSessionBroker({}, request, { procRoot: await procRoot(), native: { socketPath: '/native/broker.sock', machineId: 'm', workspaceId: 'w', issue } })!
+        const spawned: Record<string, string>[] = []
+        await spawnResumedWithBrowserTaskRegistration({
+            broker, agentSessionId: 'session-1', env: { APLUS_SESSION_ID: 'session-1' },
+            spawn: async (env) => { spawned.push(env); return { type: 'success', sessionId: 'session-1' } },
+            ownerPid: () => undefined, onRevokeFailure: () => {},
+        })
+        expect(spawned).toEqual([{ APLUS_SESSION_ID: 'session-1', HAPPY_BROWSER_TASK_UNAVAILABLE_REASON: 'NATIVE_DEVICE_APPROVAL_REQUIRED' }])
+    })
+
     it('resumes without a secret when the machine has no broker', async () => {
         const spawned: Record<string, string>[] = []
         await spawnResumedWithBrowserTaskRegistration({
@@ -326,6 +393,18 @@ describe('bind while the Runtime holds admission (reassignment being verified)',
         expect(closed.paths().filter((path) => path === '/v1/sessions/bind')).toHaveLength(binds)
     })
 
+    it('stops a replaced broker\'s bind retry when the session ends through it, before handing the revocation over', async () => {
+        const h = await brokerWith([held])
+        const successor = createBrowserTaskSessionBroker({ HAPPY_BROWSER_TASK_BROKER_SOCKET: '/run/abp/broker.sock', HAPPY_BROWSER_TASK_DAEMON_TOKEN_FILE: await tokenFile() },
+            async () => revoked as never, { procRoot: await procRoot() })!
+        expect(await h.broker.bind('reg-4', 'session-4')).toBe(true)
+        h.broker.close(successor)
+        await h.broker.revoke({ agentSessionId: 'session-4' })
+        const binds = h.paths().filter((path) => path === '/v1/sessions/bind').length
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        expect(h.paths().filter((path) => path === '/v1/sessions/bind')).toHaveLength(binds)
+    })
+
     it('returns false at once for a denial (the caller revokes), and stops retrying when the session ends meanwhile', async () => {
         expect(await (await brokerWith([denied])).broker.bind('reg-1', 'session-1')).toBe(false)
 
@@ -377,9 +456,16 @@ describe('registration while the Runtime holds admission (start-up, reassignment
 
 describe('agent browser machine capability (Studio sends attestations only to daemons that report it)', () => {
     it('is reported on an execution machine only, with its tenancy', () => {
+        expect(agentBrowserMachineCapability({ HAPPY_BROWSER_TASK_RUNTIME_URL: 'http://127.0.0.1:38700', HAPPY_BROWSER_TASK_PROFILE_ID: 'personal' }))
+            .toEqual({ protocol: 2, tenancyMode: 'dedicated', hostMode: 'dedicated-host', profileId: 'personal' })
         expect(agentBrowserMachineCapability({})).toBeUndefined()
         expect(agentBrowserMachineCapability({ HAPPY_BROWSER_TASK_RUNTIME_URL: 'http://127.0.0.1:38700' })).toEqual({ protocol: 2, tenancyMode: 'dedicated', hostMode: 'dedicated-host' })
+        // Only the personal desktop runtime serves the remote page console (aplus-dev-studio-desktop ADR-085).
+        expect(agentBrowserMachineCapability({ HAPPY_BROWSER_TASK_RUNTIME_URL: 'http://127.0.0.1:38700', HAPPY_BROWSER_TASK_SEALED_CONSOLE: '1' })).toEqual({ protocol: 2, tenancyMode: 'dedicated', hostMode: 'dedicated-host', sealedConsole: 1 })
+        expect(agentBrowserMachineCapability({ HAPPY_BROWSER_TASK_RUNTIME_URL: 'http://127.0.0.1:38700', HAPPY_BROWSER_TASK_SEALED_CONSOLE: '1', HAPPY_BROWSER_TASK_TENANCY: 'shared' })).toEqual({ protocol: 2, tenancyMode: 'shared', hostMode: 'dedicated-host' })
         expect(agentBrowserMachineCapability({ HAPPY_BROWSER_TASK_RUNTIME_URL: 'http://127.0.0.1:38700', HAPPY_BROWSER_TASK_TENANCY: 'shared', HAPPY_BROWSER_TASK_HOST_MODE: 'browser-only' })).toEqual({ protocol: 2, tenancyMode: 'shared', hostMode: 'browser-only' })
+        const personal = agentBrowserMachineCapability({ HAPPY_BROWSER_TASK_RUNTIME_URL: 'http://127.0.0.1:38700', HAPPY_BROWSER_TASK_PROFILE_ID: 'personal', HAPPY_BROWSER_TASK_SEALED_CONSOLE: '1' })
+        expect(MachineMetadataSchema.parse({ host: 'h', platform: 'darwin', happyCliVersion: '1', homeDir: '/h', happyHomeDir: '/h/.happy', happyLibDir: '/l', agentBrowser: personal }).agentBrowser).toMatchObject({ profileId: 'personal', sealedConsole: 1 })
         const parsed = MachineMetadataSchema.safeParse({ host: 'h', platform: 'linux', happyCliVersion: '1', homeDir: '/h', happyHomeDir: '/h/.happy', happyLibDir: '/l', agentBrowser: { protocol: 2, tenancyMode: 'shared' } })
         expect(parsed.success && parsed.data.agentBrowser).toEqual({ protocol: 2, tenancyMode: 'shared' })
     })
@@ -396,5 +482,43 @@ describe('agent browser capability in stored machine metadata (an existing machi
         expect(agentBrowserMetadataUpdate({ ...stored, agentBrowser: { protocol: 2, tenancyMode: 'shared', hostMode: 'browser-only' } }, { protocol: 2, tenancyMode: 'shared', hostMode: 'browser-only' })).toBeUndefined()
         expect(agentBrowserMetadataUpdate(stored, undefined)).toBeUndefined()
         expect(agentBrowserMetadataUpdate(null, { protocol: 2, tenancyMode: 'shared', hostMode: 'browser-only' })).toBeUndefined()
+    })
+})
+
+it('native daemon registration uses the supplied scoped issuer without reading a legacy daemon token', async () => {
+    const { calls, request } = recorder({
+        '/v1/native/challenge': { status: 200, body: { ok: true, result: { schemaVersion: 1, machineId: 'm', workspaceId: 'w', generation: 'a'.repeat(43) } } },
+        '/v1/sessions/register': { status: 200, body: { ok: true, result: { registrationId: 'r', sessionSecret: 's' } } },
+    })
+    const issue = vi.fn(async () => ({ token: 'one-use', expiresAtMs: Date.now() + 60000 }))
+    const broker = createBrowserTaskSessionBroker({}, request, { procRoot: await procRoot(), native: { socketPath: '/native/broker.sock', machineId: 'm', workspaceId: 'w', issue } })!
+    expect(await broker.register()).toEqual({ registrationId: 'r', sessionSecret: 's' })
+    expect(issue).toHaveBeenCalledWith({ generation: 'a'.repeat(43), method: 'POST', path: '/v1/sessions/register', body: '{"schemaVersion":1,"bootId":"boot-fixture"}' }, undefined)
+    expect(calls[1].headers).toEqual({ 'x-abp-native-command': 'one-use' })
+})
+
+describe('why a session got no browser task grant', () => {
+    /** The Desktop-owned native broker answers the challenge, but this daemon's issuer refuses to sign. */
+    async function nativeBrokerThrowing(message: string) {
+        const { request } = recorder({ '/v1/native/challenge': { status: 200, body: { ok: true, result: { schemaVersion: 1, machineId: 'm', workspaceId: 'w', generation: 'a'.repeat(43) } } } })
+        const issue = async () => { throw new Error(message) }
+        return createBrowserTaskSessionBroker({}, request, { procRoot: await procRoot(), native: { socketPath: '/native/broker.sock', machineId: 'm', workspaceId: 'w', issue } })!
+    }
+
+    it('reports a refusal code from the native issuer (an organization PC without device approval)', async () => {
+        expect(await (await nativeBrokerThrowing('NATIVE_DEVICE_APPROVAL_REQUIRED')).register()).toEqual({ unavailableReason: 'NATIVE_DEVICE_APPROVAL_REQUIRED' })
+        expect(await (await nativeBrokerThrowing('NATIVE_AUTHORIZATION_DENIED')).register()).toEqual({ unavailableReason: 'NATIVE_AUTHORIZATION_DENIED' })
+    })
+
+    it('never reports free text as a reason', async () => {
+        expect(await (await nativeBrokerThrowing('connect ENOENT /native/broker.sock')).register()).toBeUndefined()
+        expect(await (await nativeBrokerThrowing('NATIVE_DEVICE_APPROVAL_REQUIRED for /Users/someone')).register()).toBeUndefined()
+    })
+
+    it('hands the session process its secret, or the refusal code, and nothing otherwise', () => {
+        const registration = { registrationId: 'reg-1', sessionSecret: 'secret-1' }
+        expect(browserTaskSpawnSeed(registration)).toEqual({ registration, environment: { HAPPY_BROWSER_TASK_SESSION_SECRET: 'secret-1' } })
+        expect(browserTaskSpawnSeed({ unavailableReason: 'NATIVE_DEVICE_APPROVAL_REQUIRED' })).toEqual({ environment: { HAPPY_BROWSER_TASK_UNAVAILABLE_REASON: 'NATIVE_DEVICE_APPROVAL_REQUIRED' } })
+        expect(browserTaskSpawnSeed(undefined)).toEqual({ environment: {} })
     })
 })

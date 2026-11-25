@@ -216,6 +216,19 @@ async function daemonPost(
   }
 }
 
+/** T1c-b2 H2 owner-contact bootstrap; only the host's runtime and public key leave this process. */
+export async function requestDaemonCallerBinding(report: { sessionId: string; runtimeId: string; hostPid: number; callerPublicKey: string; capability: string }): Promise<unknown> {
+  const result = await daemonPost('/caller-binding', report);
+  if (!result || typeof result !== 'object' || 'error' in result) throw new Error('owner-contact-unavailable');
+  return result;
+}
+
+/** Whether the daemon still vouches for this host's binding (H2-R-03); any failure is "no". */
+export async function isDaemonCallerBindingCurrent(binding: { sessionId: string; callerBindingId: string }): Promise<boolean> {
+  const result = await daemonPost('/caller-binding/current', { sessionId: binding.sessionId, callerBindingId: binding.callerBindingId });
+  return result?.current === true;
+}
+
 const SESSION_STARTED_RETRY_TIMEOUT_MS = 3000;
 async function scopeReportHeaders(kind: ManagedReportKind, body: unknown): Promise<Record<string, string>> {
   const signer = await initializeScopeReportSigner();
@@ -268,6 +281,9 @@ export async function notifyDaemonSessionRuntime(
     launchedBackgroundJob?: boolean;
     lastProcessedSeq?: number;
     mode?: 'local' | 'remote';
+    /** The provider conversation the session runs, for the daemon's resume record. */
+    claudeSessionId?: string;
+    codexThreadId?: string;
   }
 ): Promise<{ error?: string } | any> {
   // Announce our own PID on every report. `daemonPost` re-reads daemon.state.json
@@ -276,7 +292,15 @@ export async function notifyDaemonSessionRuntime(
   // session. hostPid is what lets that daemon adopt us instead of dropping the
   // report; taking the PID from a persisted record instead would risk acting on a
   // recycled PID.
-  return daemonPost('/session-runtime', { sessionId, ...runtime, hostPid: process.pid }, 'session-runtime');
+  const payload = { sessionId, ...runtime, hostPid: process.pid };
+  const result = await daemonPost('/session-runtime', payload, 'session-runtime');
+  // A concurrent lifecycle report may overtake this launch's signature sequence.
+  // Re-sign only a definitively refused status report, never an approval or unknown outcome.
+  if (process.env.HAPPY_WRITE_SCOPE_SESSION === '1' && result?.status === 403
+      && result.code === 'SCOPE_REPORT_AUTH_REQUIRED') {
+    return daemonPost('/session-runtime', payload, 'session-runtime');
+  }
+  return result;
 }
 
 /**
@@ -543,8 +567,8 @@ export async function reportSetupTokenUsage(sessionId: string, binding: string, 
 }
 /** Longer than the daemon's whole switch (Studio call, grant verification, token slot reads). */
 const SETUP_TOKEN_REBIND_TIMEOUT_MS = 90_000;
-export async function requestSetupTokenRebind(sessionId: string, binding: string, observation?: SetupTokenUsageObservation, signal?: AbortSignal): Promise<{ ok: true; environment: Record<string, string> } | { ok: false; reason: string; retryAfterMs?: number }> {
-  const result = await daemonPost('/setup-token/rebind', { sessionId, binding, ...(observation ? { observation } : {}) }, undefined, SETUP_TOKEN_REBIND_TIMEOUT_MS, signal);
+export async function requestSetupTokenRebind(sessionId: string, binding: string, observation?: SetupTokenUsageObservation, signal?: AbortSignal, options?: { startBudget: true } | { startExhausted: true } | { managedAccountId: string; excludeManagedAccountIds?: string[] }): Promise<{ ok: true; environment: Record<string, string> } | { ok: false; reason: string; retryAfterMs?: number }> {
+  const result = await daemonPost('/setup-token/rebind', { sessionId, binding, ...(observation ? { observation } : {}), ...(options && 'startBudget' in options ? { startBudget: true } : {}), ...(options && 'startExhausted' in options ? { startExhausted: true } : {}), ...(options && 'managedAccountId' in options ? { managedAccountId: options.managedAccountId, ...(options.excludeManagedAccountIds ? { excludeManagedAccountIds: options.excludeManagedAccountIds } : {}) } : {}) }, undefined, SETUP_TOKEN_REBIND_TIMEOUT_MS, signal);
   if (result?.ok === true && result.environment && typeof result.environment === 'object'
     && Object.values(result.environment).every((value) => typeof value === 'string')) return { ok: true, environment: result.environment };
   // A recovery later than the session's 30-minute background wait still holds the session off until that wait ends.
@@ -552,7 +576,7 @@ export async function requestSetupTokenRebind(sessionId: string, binding: string
 }
 
 /** Secret-free, authenticated quota evidence. An unanswered/old server never authorizes personal spending. */
-export async function requestSetupTokenAvailability(sessionId: string, binding: string, personalConsent?: { proof: string; accountRef: string; nonce: string }, organizationFailure?: { kind: 'authentication'; observedAt: number }): Promise<{ allLimited: boolean; availableAccountIds: string[]; consentApproved: boolean; fallbackReason?: 'quota-exhausted' | 'organization-authentication' | 'organization-lookup' }> {
+export async function requestSetupTokenAvailability(sessionId: string, binding: string, personalConsent?: { proof: string; accountRef: string; nonce: string; purpose?: 'manual'; commit?: true }, organizationFailure?: { kind: 'authentication'; observedAt: number }): Promise<{ allLimited: boolean; availableAccountIds: string[]; consentApproved: boolean; fallbackReason?: 'quota-exhausted' | 'organization-authentication' | 'organization-lookup' }> {
     const result = await daemonPost('/setup-token/availability', { sessionId, binding, ...(personalConsent ? { personalConsent } : {}), ...(organizationFailure ? { organizationFailure } : {}) }, undefined, 30_000)
     if (result?.fallbackReason !== undefined && !['quota-exhausted', 'organization-authentication', 'organization-lookup'].includes(result.fallbackReason)) throw new Error('CLAUDE_ORGANIZATION_AVAILABILITY_UNCONFIRMED')
     if (result?.ok !== true || typeof result.allLimited !== 'boolean' || !Array.isArray(result.availableAccountIds)
@@ -564,4 +588,31 @@ export async function returnFromPersonalClaude(sessionId: string, binding: strin
     if (result?.ok === true && result.environment && typeof result.environment === 'object' && Object.values(result.environment).every(value => typeof value === 'string'))
         return { ok: true, environment: result.environment }
     return { ok: false, reason: 'CLAUDE_ORGANIZATION_RETURN_UNCONFIRMED' }
+}
+
+/** Advisory organization turn load; never changes the binding. */
+export async function reportSetupTokenActivity(sessionId: string, binding: string, activity: import('@slopus/happy-wire').SetupTokenActivity): Promise<{ ok: boolean; reason?: string }> {
+  const result = await daemonPost('/setup-token/usage', { sessionId, binding, activity });
+  return result?.ok === true ? { ok: true } : { ok: false, reason: result?.reason ?? 'REQUEST_FAILED' };
+}
+
+/** Mandatory organization execution admission; an old/unreachable daemon cannot grant it. */
+export async function requestSetupTokenStart(sessionId: string, binding: string, requestId: string, signal: AbortSignal): Promise<import('../claude/setupTokenStartBudget').StartDecision> {
+  const result = await daemonPost('/setup-token/start', { sessionId, binding, requestId }, undefined, 15_000, signal);
+  if (result?.reason === 'CAPACITY_ACTOR_REQUIRED') throw new Error('CAPACITY_ACTOR_REQUIRED');
+  if (result?.ok !== true) throw new Error(result?.reason === 'START_ACCOUNT_EXHAUSTED' ? 'SETUP_TOKEN_START_ACCOUNT_EXHAUSTED' : 'SETUP_TOKEN_START_UNAVAILABLE');
+  const value = result.admission;
+  if (value?.state === 'allowed' && Number.isSafeInteger(value.validForMs) && value.validForMs > 0 && value.validForMs <= 15_000) return value;
+  if (value?.state === 'wait' && Number.isSafeInteger(value.retryAfterMs) && value.retryAfterMs > 0 && value.retryAfterMs <= 600_000 && Array.isArray(value.preferredAccountIds) && value.preferredAccountIds.every((id: unknown) => typeof id === 'string')) return value;
+  throw new Error('SETUP_TOKEN_START_INVALID_RESPONSE');
+}
+
+export async function requestSetupTokenCapacity(sessionId: string, binding: string, operation: string,
+  actor: import('../claude/setupTokenUserCapacity').SetupTokenCapacityActor, runtimeId: string, extra?: Record<string, unknown>, signal?: AbortSignal) {
+  // Outlasts the daemon's 15 s Studio timeout, which starts only once this request reaches it, so a silent Studio comes back as CAPACITY_STUDIO_TIMEOUT.
+  const result = await daemonPost('/setup-token/capacity', { sessionId, binding, operation, actor, runtimeId, extra }, undefined, 20_000, signal);
+  // daemonPost answers { error } when the daemon was never reached and { error, status } when it refused; neither carries a reason.
+  if (result?.ok !== true && result?.error) throw new Error(result.status ? `CAPACITY_DAEMON_HTTP_${result.status}` : 'CAPACITY_DAEMON_UNREACHABLE');
+  if (result?.ok !== true || typeof result.admission?.state !== 'string') throw new Error(result?.reason ?? 'CAPACITY_UNAVAILABLE');
+  return result.admission as { state: string; managedAccountId?: string; credentialGeneration?: number; epoch?: number; validForMs?: number; retryAfterMs?: number; requiresMove?: boolean; reason?: string };
 }

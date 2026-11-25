@@ -1,6 +1,6 @@
 import { mkdtemp,readFile,writeFile,mkdir,chmod,rename,rm,readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, delimiter, join } from 'node:path'
 import { execFile as exec,execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { describe,expect,it,vi } from 'vitest'
@@ -95,5 +95,14 @@ describe('provider group custody removal',()=>{
     const adapter=createGroupProviderAdapters({homeDir:'/unused',env:{},execFile,codexProxyStatus:()=>({activeRoutes:1})} as unknown as AiCredentialRuntimeDependencies)
     await expect(adapter.remove('codex',['a'.repeat(64)])).rejects.toThrow('AI_GROUP_REVOKE_BUSY')
     expect(execFile).not.toHaveBeenCalled()
+  })
+  it('switches off a removed live Codex login with the CLI beside the global package it just edited',async()=>{
+    // The adapter joins these with the platform separator, so the fixture does too (Windows: \h\.codex\auth.json).
+    const home=join('/h'),globalRoot=join('/global','lib','node_modules'),tools=join('/tools','bin'),usr=join('/usr','bin')
+    const files=new Map([[join(home,'.codex','auth.json'),JSON.stringify({tokens:{account_id:'gone'}})],[join(home,'.codex','multi-auth','openai-codex-accounts.json'),JSON.stringify({version:3,accounts:[{accountId:'kept'}],activeIndex:0})]])
+    const execFile=vi.fn(async(command:string,args:string[])=>({stdout:command==='npm'&&args[0]==='root'?`${globalRoot}\n`:'',stderr:''}))
+    const adapter=createGroupProviderAdapters({homeDir:home,env:{PATH:[tools,usr].join(delimiter)},platform:'darwin',execFile,readFile:async(path:string)=>files.get(path)??Promise.reject(Object.assign(new Error('missing'),{code:'ENOENT'}))} as unknown as AiCredentialRuntimeDependencies)
+    await adapter.remove('codex',[groupAccountIdentity('codex',{accountId:'gone'})])
+    expect(execFile).toHaveBeenCalledWith('codex-multi-auth',['switch','1'],expect.objectContaining({environment:expect.objectContaining({PATH:[join('/global','bin'),tools,usr].join(delimiter)})}))
   })
 })

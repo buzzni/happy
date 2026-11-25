@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { buildManagedSessionSpawnEnvironment } from '../daemon/sessionEnv'
-import { clearInheritedSessionLineage, NON_INHERITABLE_ENV, nonInheritableEnvEntry, sanitizeChildEnv } from './childEnv'
+import { ORG_ENDPOINT_OWNED_ENV_KEYS } from '../claude/utils/orgEndpointEnvKeys'
+import { buildManagedSessionSpawnEnvironment, buildSpawnRequestEnvironment } from '../daemon/sessionEnv'
+import { clearInheritedSessionLineage, PERSONAL_ENDPOINT_BINDING_ENV, NON_INHERITABLE_ENV, nonInheritableEnvEntry, sanitizeChildEnv } from './childEnv'
 
 describe('sanitizeChildEnv', () => {
     it.each(['valid-record', ''])('removes a bound child token before forgetting its lineage (%s)', (binding) => {
@@ -12,6 +13,18 @@ describe('sanitizeChildEnv', () => {
         expect(unrelated).toEqual({ SAFE: 'kept' })
         expect(child.CLAUDE_CODE_OAUTH_TOKEN).toBe('synthetic-bound')
     })
+
+    it.each([['normal', 'bound'], ['empty', ''], ['malformed', '{bad'], ['lowercase', 'bound']])(
+        'drops personal relay routing at a session boundary (%s), keeping it inside the session', (label, binding) => {
+            const key = label === 'lowercase' ? PERSONAL_ENDPOINT_BINDING_ENV.toLowerCase() : PERSONAL_ENDPOINT_BINDING_ENV
+            const env = { [key]: binding, HAPPY_AI_AUTH_SOURCE: 'personal-endpoint', HAPPY_AI_AUTH_PERSONAL_ENDPOINT_LEASE: 'lease',
+                ANTHROPIC_BASE_URL: 'http://127.0.0.1:1234/inference/lease', ANTHROPIC_AUTH_TOKEN: 'relay-secret',
+                ANTHROPIC_MODEL: 'local-model', CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1', HTTPS_PROXY: 'https://corp.proxy', SAFE: 'kept' }
+            expect(sanitizeChildEnv(env)).toEqual({ HTTPS_PROXY: 'https://corp.proxy', SAFE: 'kept' })
+            expect(sanitizeChildEnv(env, { boundary: 'in-session' })).toEqual(env)
+            expect(env.ANTHROPIC_AUTH_TOKEN).toBe('relay-secret')
+        },
+    )
 
     it('removes reconnect and fork lineage variables while keeping everything else', () => {
         // 2026-07-19 incident: a resumed child restarted the daemon, the daemon
@@ -139,6 +152,12 @@ describe('sanitizeChildEnv', () => {
         expect(sanitizeChildEnv(env, { boundary: 'in-session' })).toEqual({ PATH: '/usr/bin' })
     })
 
+    it('drops the browser task unavailable reason at every boundary, like the secret it stands in for', () => {
+        const env = { HAPPY_BROWSER_TASK_UNAVAILABLE_REASON: 'NATIVE_DEVICE_APPROVAL_REQUIRED', PATH: '/usr/bin' }
+        expect(sanitizeChildEnv(env)).toEqual({ PATH: '/usr/bin' })
+        expect(sanitizeChildEnv(env, { boundary: 'in-session' })).toEqual({ PATH: '/usr/bin' })
+    })
+
     it('keeps what child runtimes need to run', () => {
         const required = {
             HOME: '/Users/u', PATH: '/usr/bin', SHELL: '/bin/zsh', TMPDIR: '/tmp/x', LANG: 'ko_KR.UTF-8',
@@ -179,6 +198,14 @@ describe('sanitizeChildEnv', () => {
         expect(nonInheritableEnvEntry('HAPPY_HOME_DIR')).toBeUndefined()
     })
 
+    it('keeps the owner contact address inside its session only, never its launch descriptor, and passes the switch [H2-R-05]', () => {
+        const env = { SAYCODE_OWNER_CONTACT_SOCKET: '/parent/contact.sock', HAPPY_OWNER_CONTACT_FD: '4', HAPPY_OWNER_CONTACT_V1: '1', SAFE: 'kept' }
+        expect(sanitizeChildEnv(env)).toEqual({ HAPPY_OWNER_CONTACT_V1: '1', SAFE: 'kept' })
+        expect(sanitizeChildEnv(env, { boundary: 'in-session' })).toEqual({ SAYCODE_OWNER_CONTACT_SOCKET: '/parent/contact.sock', HAPPY_OWNER_CONTACT_V1: '1', SAFE: 'kept' })
+        expect(nonInheritableEnvEntry('SAYCODE_OWNER_CONTACT_SOCKET')?.kind).toBe('session-scope')
+        expect(nonInheritableEnvEntry('HAPPY_OWNER_CONTACT_FD')?.kind).toBe('spawn-seed')
+    })
+
     it('stays linear on a huge environment with long, prefix-like names', () => {
         const env: Record<string, string> = {}
         for (let index = 0; index < 20_000; index += 1) {
@@ -203,5 +230,116 @@ describe('clearInheritedSessionLineage', () => {
         }
         clearInheritedSessionLineage(env)
         expect(env).toEqual({ PATH: '/usr/bin', HAPPY_INITIAL_PROMPT: 'this run', APLUS_SESSION_ID: 'self' })
+    })
+})
+
+describe('organization agent plan seeds (aplus specs/org-agent-plan §6.3-2)', () => {
+    it('drop the descriptor and grant secret before the agent CLI and its shells', () => {
+        const env = {
+            PATH: '/usr/bin',
+            HAPPY_INITIAL_AGENT_PLAN_DESCRIPTOR: '{"version":1}',
+            HAPPY_INITIAL_AGENT_PLAN_SECRET: 'grant-secret',
+            HAPPY_AI_AUTH_SOURCE: 'unknown',
+        }
+        const inSession = sanitizeChildEnv(env, { boundary: 'in-session' })
+        expect(inSession).toEqual({ PATH: '/usr/bin', HAPPY_AI_AUTH_SOURCE: 'unknown' })
+        expect(Object.values(inSession)).not.toContain('grant-secret')
+        expect(sanitizeChildEnv(env)).toEqual({ PATH: '/usr/bin' })
+        expect(nonInheritableEnvEntry('HAPPY_INITIAL_AGENT_PLAN_SECRET')?.kind).toBe('spawn-seed')
+    })
+
+    it('are neither inherited from the daemon nor accepted from the spawn request environment', () => {
+        const inherited = buildManagedSessionSpawnEnvironment(
+            { PATH: '/usr/bin', HAPPY_INITIAL_AGENT_PLAN_SECRET: 'inherited-from-a-restarted-daemon' },
+            {},
+            {},
+        )
+        expect(inherited).not.toHaveProperty('HAPPY_INITIAL_AGENT_PLAN_SECRET')
+        const requested = buildSpawnRequestEnvironment({}, {
+            HAPPY_INITIAL_AGENT_PLAN_DESCRIPTOR: '{"version":1}',
+            HAPPY_INITIAL_AGENT_PLAN_SECRET: 'caller-made-up',
+        })
+        expect(requested).toEqual({})
+    })
+})
+
+describe('organization agent plan proxy key', () => {
+    it('reaches the agent CLI but not a process that hosts another session', () => {
+        const env = { PATH: '/usr/bin', HAPPY_AGENT_PLAN_PROXY_KEY: 'loopback-only' }
+        expect(sanitizeChildEnv(env, { boundary: 'in-session' })).toEqual(env)
+        expect(sanitizeChildEnv(env)).toEqual({ PATH: '/usr/bin' })
+    })
+})
+
+
+it('never inherits a private workspace control identity into another session or a native tool child', () => {
+    const env = { HAPPY_WORKSPACE_CONTEXT_CONTROL_V1: 'owned-root', SAFE: 'kept' }
+    expect(sanitizeChildEnv(env)).toEqual({ SAFE: 'kept' })
+    expect(sanitizeChildEnv(env, { boundary: 'in-session' })).toEqual({ SAFE: 'kept' })
+    expect(env.HAPPY_WORKSPACE_CONTEXT_CONTROL_V1).toBe('owned-root')
+})
+
+describe('upstream session-scoped keys (specs/cli-plugin-dir-and-env-scrub R5-b)', () => {
+    // upstream daemon/sessionEnvironment.ts scrubs these by exact name; here each one sits under a prefix entry.
+    const foreign = {
+        PATH: '/usr/bin',
+        HAPPY_FORK_CODEX_THREAD_ID: 'thread-of-a-fork-spawn',
+        HAPPY_SIDE_CHAT: '1',
+        CODEX_THREAD_ID: 'thread-of-the-codex-shell-that-started-the-daemon',
+    }
+
+    it('reach neither a process that hosts a session nor the agent CLI and its shells', () => {
+        expect(sanitizeChildEnv(foreign)).toEqual({ PATH: '/usr/bin' })
+        expect(sanitizeChildEnv(foreign, { boundary: 'in-session' })).toEqual({ PATH: '/usr/bin' })
+        expect(sanitizeChildEnv({ codex_thread_id: 't', Happy_Side_Chat: '1', PATH: '/usr/bin' })).toEqual({ PATH: '/usr/bin' })
+    })
+
+    it('are classified by what the value names', () => {
+        // Already covered before this change, by the HAPPY_FORK prefix.
+        expect(nonInheritableEnvEntry('HAPPY_FORK_CODEX_THREAD_ID')).toEqual({ prefix: 'HAPPY_FORK', kind: 'session-lineage' })
+        // Codex sets it in its own tool shells: seen by a happy process, it always names another session's thread.
+        expect(nonInheritableEnvEntry('CODEX_THREAD_ID')?.kind).toBe('session-lineage')
+        // upstream's daemon sets it for one side-chat spawn; the runner reads it once.
+        expect(nonInheritableEnvEntry('HAPPY_SIDE_CHAT')?.kind).toBe('spawn-seed')
+    })
+
+    it('are forgotten by a reused runtime, except the side-chat seed of this run', () => {
+        const env: NodeJS.ProcessEnv = { ...foreign }
+        clearInheritedSessionLineage(env)
+        expect(env).toEqual({ PATH: '/usr/bin', HAPPY_SIDE_CHAT: '1' })
+    })
+
+    it('leave the fork thread a spawn sets explicitly in place (R5-c)', () => {
+        // daemon/run.ts writes HAPPY_FORK_CODEX_THREAD_ID into the spawn's explicit env; codex/runCodex.ts reads it.
+        const spawned = buildManagedSessionSpawnEnvironment(foreign, { HAPPY_FORK_CODEX_THREAD_ID: 'thread-to-fork' }, {})
+        expect(spawned).toEqual({ PATH: '/usr/bin', HAPPY_FORK_CODEX_THREAD_ID: 'thread-to-fork' })
+    })
+
+    it('are not accepted from a spawn request environment', () => {
+        expect(buildSpawnRequestEnvironment({}, { HAPPY_SIDE_CHAT: '1', CODEX_THREAD_ID: 'made-up' })).not.toHaveProperty('HAPPY_SIDE_CHAT')
+        expect(buildSpawnRequestEnvironment({}, { HAPPY_SIDE_CHAT: '1', CODEX_THREAD_ID: 'made-up' })).not.toHaveProperty('CODEX_THREAD_ID')
+    })
+})
+
+describe('organization LLM endpoint session environment (aplus specs/org-llm-endpoints r2)', () => {
+    const endpointSession = (): NodeJS.ProcessEnv => {
+        const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', HAPPY_AI_AUTH_ORG_ENDPOINT_BINDING: 'b:e:t:1', HAPPY_AI_AUTH_SOURCE: 'org-endpoint' }
+        for (const key of ORG_ENDPOINT_OWNED_ENV_KEYS) env[key] = ''
+        env.ANTHROPIC_AUTH_TOKEN = 'endpoint-token'
+        return env
+    }
+
+    it('hands a daemon restarted by an endpoint session none of the keys that session owns, blank ones included', () => {
+        expect(sanitizeChildEnv(endpointSession())).toEqual({ PATH: '/usr/bin' })
+    })
+
+    it('keeps them inside the session, where the agent needs them', () => {
+        const kept = sanitizeChildEnv(endpointSession(), { boundary: 'in-session' })
+        for (const key of ORG_ENDPOINT_OWNED_ENV_KEYS) expect(kept).toHaveProperty(key)
+    })
+
+    it('leaves the same keys alone when no endpoint binding is present', () => {
+        const env = { ANTHROPIC_API_KEY: 'personal-key', ANTHROPIC_PROFILE: 'work' }
+        expect(sanitizeChildEnv(env)).toEqual(env)
     })
 })

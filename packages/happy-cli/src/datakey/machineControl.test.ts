@@ -61,6 +61,9 @@ function harness(options: {
             state.rotations.push({ machineId, request });
             if (options.rotate) await options.rotate(machineId, request);
         },
+        commitCompanyKey: async () => {},
+        readCompanyKeyRecord: async () => null,
+        writeCompanyKeyRecord: async () => {},
         randomKey: () => newKey,
         now: () => 1_000,
     };
@@ -78,7 +81,9 @@ function settle(h: ReturnType<typeof harness>, input: { mode: 'compat' | 'strict
     });
 }
 
-function pendingFrom(key: Uint8Array, overrides: Partial<PendingMachineKeyRotation> = {}): PendingMachineKeyRotation {
+type HardenRotation = Extract<PendingMachineKeyRotation, { version: 1 }>;
+
+function pendingFrom(key: Uint8Array, overrides: Partial<HardenRotation> = {}): HardenRotation {
     return {
         version: 1,
         machineId: 'machine-1',
@@ -151,6 +156,19 @@ describe('settleMachineControl in strict mode', () => {
 
         await expect(settle(h, { mode: 'strict', credentials })).rejects.toMatchObject({ reason: 'requires-datakey' });
         expect(h.calls).toEqual([]);
+    });
+
+    // aplus-dev-studio specs/script-automation-viewer-key R3
+    it('keeps the automation viewer public key through a machine key replacement', async () => {
+        const h = harness();
+        const viewerPublicKey = new Uint8Array(32).fill(9);
+        const base = dataKeyCredentials();
+        if (base.encryption.type !== 'dataKey') throw new Error('unreachable');
+
+        const settled = await settle(h, { mode: 'strict', credentials: { ...base, encryption: { ...base.encryption, viewerPublicKey } } });
+
+        expect(settled.encryption).toMatchObject({ machineKey: newKey, viewerPublicKey });
+        expect(h.state.written).toEqual(settled);
     });
 
     it('keeps a key that was never escrowed without asking the server', async () => {

@@ -81,13 +81,104 @@ const CLIENT_TURN_BLOCK_CANDIDATE = /^<!-- saycode:client-turn-prompt:([a-z0-9]+
  */
 export function splitClientTurnPromptBlocks(prompt: string | undefined): { standing: string | undefined; turn: string | undefined } {
   if (!prompt) return { standing: prompt, turn: undefined };
-  const blocks = [...prompt.matchAll(CLIENT_TURN_BLOCK_CANDIDATE)]
-    .map((match) => match[0])
-    .filter((block) => stripClientTurnPromptBlocks(block) === undefined);
+  const blocks = clientTurnPromptBlocks(prompt);
   return {
     standing: stripClientTurnPromptBlocks(prompt),
     turn: blocks.length > 0 ? blocks.join('\n\n') : undefined,
   };
+}
+
+function clientTurnPromptBlockMatches(prompt: string | undefined): Array<{ block: string; at: number }> {
+  if (!prompt) return [];
+  return [...prompt.matchAll(CLIENT_TURN_BLOCK_CANDIDATE)]
+    .map((match) => ({ block: match[0], at: match.index }))
+    .filter(({ block }) => stripClientTurnPromptBlocks(block) === undefined);
+}
+
+function clientTurnPromptBlocks(prompt: string | undefined): string[] {
+  return clientTurnPromptBlockMatches(prompt).map(({ block }) => block);
+}
+
+/**
+ * What a provider that started with `launched` still lacks for a message carrying `next`.
+ *
+ * A system prompt is fixed when its provider starts, so a different prompt used to mean a new
+ * provider — seconds of startup on a turn whose only difference was one client-turn block (a
+ * guide for this question, a hint for this turn's difficulty). Those blocks can travel with the
+ * turn input instead, as they already do for Codex (`buildCodexTurnPrompt`).
+ *
+ * `added` is the client-turn blocks only `next` has, to send with the turn. `restart` is true
+ * when that is not enough: the standing context differs, or `next` dropped a block the provider
+ * started with and would keep following.
+ */
+export function clientTurnPromptChange(
+  launched: string | undefined,
+  next: string | undefined,
+): { restart: boolean; added: string | undefined } {
+  const launchedBlocks = clientTurnPromptBlocks(launched);
+  const nextBlocks = clientTurnPromptBlocks(next);
+  const added = nextBlocks.filter((block) => !launchedBlocks.includes(block));
+  return {
+    restart: (stripClientTurnPromptBlocks(launched) ?? '') !== (stripClientTurnPromptBlocks(next) ?? '')
+      || launchedBlocks.some((block) => !nextBlocks.includes(block)),
+    added: added.length > 0 ? added.join('\n\n') : undefined,
+  };
+}
+
+const clientTurnBlockToken = (block: string) => /^<!-- saycode:client-turn-prompt:([a-z0-9]+-[a-z0-9]+):start -->/.exec(block)?.[1] ?? '?';
+
+/**
+ * Takes out the client-turn blocks the client marked as belonging to one turn (`turnOnlyPromptTokens`).
+ *
+ * `provider` is what a provider's system prompt may hold and what a restart is decided on; `turnOnly`
+ * always travels with its turn. Without this a provider *started* by such a turn would hold the block
+ * and need a restart on the very next turn, which no longer carries it.
+ */
+export function splitTurnOnlyPromptBlocks(
+  prompt: string | undefined,
+  tokens: readonly string[] | undefined,
+): { provider: string | undefined; turnOnly: string | undefined } {
+  const marked = tokens?.length
+    ? clientTurnPromptBlockMatches(prompt).filter(({ block }) => tokens.includes(clientTurnBlockToken(block)))
+    : [];
+  if (!prompt || marked.length === 0) return { provider: prompt, turnOnly: undefined };
+  let provider = prompt;
+  // Last block first, by position: earlier positions stay valid, and a copy of a block's text quoted
+  // inside a line is never taken for the block.
+  for (const { block, at } of [...marked].reverse()) {
+    const before = provider.slice(0, at).replace(/\n+$/, '');
+    const after = provider.slice(at + block.length).replace(/^\n+/, '');
+    provider = before && after ? `${before}\n\n${after}` : before || after;
+  }
+  return { provider: provider || undefined, turnOnly: marked.map(({ block }) => block).join('\n\n') };
+}
+
+/**
+ * For a log line: which part of the prompt differs. Block tokens are envelope checksums, never prompt text.
+ * A standing context change lists the lengths of the paragraphs only one side has (at most 20), which is
+ * enough to tell which composed block moved (each has a recognisable size) without logging any of it.
+ * A change no paragraph shows (order, repeats, blank lines) gives the two total lengths instead.
+ */
+export function describeClientPromptChange(launched: string | undefined, next: string | undefined): string {
+  const tokens = (prompt: string | undefined) => clientTurnPromptBlocks(prompt).map(clientTurnBlockToken);
+  const before = tokens(launched);
+  const after = tokens(next);
+  const standingLaunched = stripClientTurnPromptBlocks(launched) ?? '';
+  const standingNext = stripClientTurnPromptBlocks(next) ?? '';
+  const standingBefore = standingLaunched.split(/\n{2,}/).filter(Boolean);
+  const standingAfter = standingNext.split(/\n{2,}/).filter(Boolean);
+  const standingChange = [
+    ...standingBefore.filter((paragraph) => !standingAfter.includes(paragraph)).map((paragraph) => `-${paragraph.length}`),
+    ...standingAfter.filter((paragraph) => !standingBefore.includes(paragraph)).map((paragraph) => `+${paragraph.length}`),
+  ];
+  const standingDetail = standingChange.length === 0
+    ? `len ${standingLaunched.length}→${standingNext.length}`
+    : [...standingChange.slice(0, 20), ...(standingChange.length > 20 ? [`…+${standingChange.length - 20}`] : [])].join(' ');
+  return [
+    standingLaunched !== standingNext ? `standing context [${standingDetail}]` : undefined,
+    ...after.filter((token) => !before.includes(token)).map((token) => `+${token}`),
+    ...before.filter((token) => !after.includes(token)).map((token) => `-${token}`),
+  ].filter(Boolean).join(' ') || 'same';
 }
 
 /**
@@ -102,7 +193,14 @@ export type SaycodePromptBlockName =
   | 'axBase'
   | 'nextSteps';
 
-export type SaycodePromptBlockOverrides = Partial<Record<SaycodePromptBlockName, boolean>>;
+/**
+ * `archiveRequest` is a client capability with no prompt block of its own: "the client sending
+ * this turn archives the conversation when the agent asks" (Saycode specs/chat-agent-self-archive).
+ * It rides here so it reaches the runners turn by turn exactly like `nextSteps`.
+ */
+export type SaycodePromptBlockOverrides = Partial<Record<SaycodePromptBlockName, boolean>> & { archiveRequest?: boolean };
+
+const TURN_SCOPED_KEYS = ['nextSteps', 'archiveRequest'] as const;
 
 /**
  * Ties each toggle to its entry in {@link PROMPT_BLOCK_PROVENANCE}. Without this link
@@ -159,8 +257,10 @@ export function resolveMessagePromptBlocks(
   meta: { saycodePromptBlocks?: SaycodePromptBlockOverrides | null } | undefined,
 ): { standing: SaycodePromptBlockOverrides | undefined; turn: SaycodePromptBlockOverrides | undefined } {
   const standing = standingPromptBlocks(current, meta);
-  const turnCards = meta?.saycodePromptBlocks?.nextSteps === true;
-  return { standing, turn: turnCards ? { ...standing, nextSteps: true } : standing };
+  const incoming = meta?.saycodePromptBlocks;
+  const turnScoped = TURN_SCOPED_KEYS.filter((key) => incoming?.[key] === true);
+  if (turnScoped.length === 0) return { standing, turn: standing };
+  return { standing, turn: { ...standing, ...Object.fromEntries(turnScoped.map((key) => [key, true])) } };
 }
 
 function standingPromptBlocks(
@@ -172,15 +272,15 @@ function standingPromptBlocks(
   const incoming = meta.saycodePromptBlocks;
   if (!incoming) return undefined;
   const keys = Object.keys(incoming);
-  if (keys.length > 0 && keys.every((key) => key === 'nextSteps')) return kept;
+  if (keys.length > 0 && keys.every((key) => (TURN_SCOPED_KEYS as readonly string[]).includes(key))) return kept;
   return withoutTurnScopedBlocks(incoming);
 }
 
-/** Drops `nextSteps` from a standing value (an initial env value or a pre-split cache). */
+/** Drops the turn-scoped keys from a standing value (an initial env value or a pre-split cache). */
 export function withoutTurnScopedBlocks(
   blocks: SaycodePromptBlockOverrides | undefined,
 ): SaycodePromptBlockOverrides | undefined {
-  if (!blocks || !('nextSteps' in blocks)) return blocks;
-  const { nextSteps: _turnScoped, ...rest } = blocks;
+  if (!blocks || !TURN_SCOPED_KEYS.some((key) => key in blocks)) return blocks;
+  const { nextSteps: _card, archiveRequest: _archive, ...rest } = blocks;
   return rest;
 }

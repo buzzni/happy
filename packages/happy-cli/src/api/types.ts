@@ -1,8 +1,8 @@
 export type SetupTokenRotationState = 'switching' | 'switched' | 'exhausted' | 'apply-required' | 'forbidden' | 'unsupported' | 'retrying' | 'retry-expired' | 'failed' | 'resume-rebound';
 import type { RpcRequest, RpcResponseCallback } from './rpc/types';
 import { z } from 'zod'
-import type { ProviderUsageEventV1, Update, UpdateMachineBody } from '@slopus/happy-wire';
-import { authenticatedEnvelopesCapabilitySchema, projectPurgeCapabilitySchema, rpcBindingCapabilitySchema, sealedSpawnEnvCapabilitySchema, worktreeOpsCapabilitySchema, type RpcBindingCapability } from '@slopus/happy-wire';
+import type { OrgRequirementsAgentState, ProviderUsageEventV1, Update, UpdateMachineBody } from '@slopus/happy-wire';
+import { authenticatedEnvelopesCapabilitySchema, companyKeyReseedCapabilitySchema, OrgRequirementsCapabilitySchema, projectPurgeCapabilitySchema, rpcBindingCapabilitySchema, sealedSpawnEnvCapabilitySchema, terminalBindingCapabilitySchema, viewerChannelCapabilitySchema, workspaceSyncCapabilitySchema, worktreeOpsCapabilitySchema, type RpcBindingCapability } from '@slopus/happy-wire';
 import { UsageSchema } from '@/claude/types'
 import { DifficultyRoutingCapabilitySchema, DifficultyRoutingIntentSchema } from '@/difficultyRouting'
 import type { SandboxConfig } from '@/persistence'
@@ -119,7 +119,8 @@ export interface ClientToServerEvents {
       [key: string]: number
     }
   }) => void
-  'provider-usage-report': (data: ProviderUsageEventV1) => void
+  /** Answered `{ success: true }` once stored, `{ success: false, error }` otherwise (happy-server usageHandler). */
+  'provider-usage-report': (data: ProviderUsageEventV1, callback: (response: unknown) => void) => void
   /** Volatile token-level preview frame; `data` is session-key encrypted. */
   'session-stream': (data: { sid: string; time: number; data: string }) => void
 }
@@ -170,6 +171,7 @@ export const MachineMetadataSchema = z.object({
     sessionFollowup: z.literal(true).optional(),
     conversation: z.literal(true).optional(),
     protocolVersion: z.number().int().min(1).optional(),
+    contextIsolationVersion: z.union([z.literal(0), z.literal(1)]).optional(),
     /** false: 스크립트 조건·GitHub 트리거처럼 Job 밖 명령이 필요한 자동화는 실행하지 않는다(Windows 정식 빌드). */
     hostCommands: z.boolean().optional(),
     /**
@@ -182,6 +184,11 @@ export const MachineMetadataSchema = z.object({
      * channel host to send results and failure alerts. Whether the host can is `channelHost.deliver`.
      */
     delivery: z.literal(1).optional(),
+    /**
+     * aplus-dev-studio specs/scheduled-missed-run-policy R14 — this daemon reads `payload.missedRunPolicy` and its
+     * server accepts late catch-up claims. Without it Desktop hides the per-schedule missed-run choice.
+     */
+    missedRunPolicy: z.literal(1).optional(),
     /** aplus-dev-studio specs/e2ee-machine-control-boundary R12/R15 — seal with this sender, to this key. */
     authenticatedEnvelopes: authenticatedEnvelopesCapabilitySchema.optional(),
     /** Why this machine does or does not run script automations. Enums and a short fingerprint only (specs/script-runtime-readiness). */
@@ -265,6 +272,27 @@ export const MachineMetadataSchema = z.object({
    */
   aiAuthSelection: z.object({ version: z.literal(1) }).optional(),
   /**
+   * aplus-dev-studio specs/cross-machine-agent-delegation R11 — `agent-delegation:*` RPCs and the
+   * delegation lane are served. Desktop offers the link switch only for a machine that says so.
+   */
+  agentDelegation: z.object({ version: z.literal(1) }).optional(),
+  /**
+   * aplus specs/org-agent-plan §6.3-1 — `spawn-happy-session` accepts `agentPlan: { grantEnvelope }` for Codex.
+   * A separate field rather than a v2 of `aiAuthSelection`, which clients support at exactly version 1.
+   * Windows daemons do not publish it (§6.3-5).
+   */
+  agentPlan: z.object({ version: z.literal(1), claude: z.literal(1).optional(), claudeModels:z.array(z.string().min(1).max(200)).max(100).optional(), codexModels: z.array(z.string().min(1).max(200)).max(100).optional() }).optional(),
+  /**
+   * aplus-dev-studio specs/agent-app-api — `spawn-happy-session` accepts `returnSessionKey` and answers with the
+   * session's key. Absent on an older daemon (which drops the field) and on a strict machine (which refuses it).
+   */
+  spawnSessionKey: z.object({ version: z.literal(1) }).optional(),
+  /**
+   * aplus-dev-studio specs/agent-app-api T5 — `spawn-happy-session` accepts `appProfile` for a run-once Claude session.
+   * Absent on an older daemon, which would drop the field and run the session unrestricted.
+   */
+  appProfile: z.object({ version: z.literal(1) }).optional(),
+  /**
    * Saycode specs/claude-cli-benchmark-followups R2 — `spawn-happy-session` accepts `outputFormat`
    * for these agents. Absent on an older daemon, which would drop the field and run the session
    * without it, so a client must not send one. `agents` is a plain string array so a newer value
@@ -281,6 +309,16 @@ export const MachineMetadataSchema = z.object({
    * 클라이언트는 이 필드를 보고 나서만 `attemptId` 를 보낸다.
    */
   writeFileAttempt: z.object({ version: z.literal(1) }).optional(),
+  /** This daemon serves `listFilesPage` (aplus-dev-studio specs/remote-file-list-pages). */
+  listFilesPage: z.object({ version: z.literal(1) }).optional(),
+  /** This daemon serves the fixed status reads of daemon/fixedReadRpcsCapability (aplus-dev-studio specs/work-machine-migration). */
+  fixedReadRpcs: z.object({ version: z.literal(1) }).optional(),
+  /**
+   * Availability hint for newly launched Claude sessions. Detached sessions can outlive daemon
+   * upgrades: clients must check the target session's runtimeCapabilities.permissionGrants before
+   * offering a prefix grant. This machine marker alone never authorizes one.
+   */
+  permissionGrants: z.object({ bashPrefixMatcher: z.literal('plain-v1') }).optional(),
   /** Profile-based no-shell execution negotiated by Desktop extensions. */
   machineRun: z.object({
     protocolVersion: z.literal(1),
@@ -301,6 +339,11 @@ export const MachineMetadataSchema = z.object({
    * PC's table when they differ (aplus-dev-studio-desktop #2272).
    */
   toolPolicy: z.object({ version: z.literal(1), enforcement: z.array(z.string()), policyVersion: z.string().optional() }).optional(),
+  /**
+   * aplus-dev-studio-desktop specs/codexcli-org-requirements — what this runtime enforces of an organization's
+   * requirements. Absent: an older daemon or `HAPPY_ORG_REQUIREMENTS=off`; Desktop must not claim enforcement (R24).
+   */
+  orgRequirements: OrgRequirementsCapabilitySchema.optional(),
   /** aplus-dev-studio specs/e2ee-machine-control-boundary R18 — reads bound machine-scope requests (BYOS only). */
   rpcBinding: rpcBindingCapabilitySchema.optional(),
   /** aplus-dev-studio specs/e2ee-machine-control-boundary 4b-3 — runs `spawn-with-sealed-env`. */
@@ -309,11 +352,18 @@ export const MachineMetadataSchema = z.object({
   worktreeOps: worktreeOpsCapabilitySchema.optional(),
   /** aplus-dev-studio strict-followup-plan F1 — runs `worktree:purge-project` (cleanup after a project delete). */
   projectPurge: projectPurgeCapabilitySchema.optional(),
+  /** aplus-dev-studio workspace-sync-strict-design.md (F6) — runs `workspace:*` (code save, pull, clone) and signs the results. */
+  workspaceSync: workspaceSyncCapabilitySchema.optional(),
+  /** aplus specs/e2ee-machine-control-boundary F8: `datakey:reseed`, strict machines with an org pin only. */
+  companyKeyReseed: companyKeyReseedCapabilitySchema.optional(),
+  /** aplus terminal-binding-strict-design §4-7: opens remote terminals with their own key (contract v2), dataKey BYOS only. */
+  terminalBinding: terminalBindingCapabilitySchema.optional(),
+  browserViewerChannel: viewerChannelCapabilitySchema.optional(),
   /**
    * Agent Browser execution machine. protocol 2: spawns accept `browserAttestation` (a session-user
    * attestation). Studio sends one only when this is reported, and treats the machine by `tenancyMode`.
    */
-  agentBrowser: z.object({ protocol: z.number().int().positive(), tenancyMode: z.enum(['dedicated', 'shared']), hostMode: z.enum(['browser-only', 'dedicated-host']).optional() }).optional(),
+  agentBrowser: z.object({ desktopLogin: z.literal(1).optional(), profileId: z.string().min(1).max(256).optional(), protocol: z.number().int().positive(), tenancyMode: z.enum(['dedicated', 'shared']), hostMode: z.enum(['browser-only', 'dedicated-host']).optional(), sealedConsole: z.literal(1).optional() }).optional(),
 })
 
 export type MachineMetadata = z.infer<typeof MachineMetadataSchema>
@@ -327,6 +377,12 @@ export const DaemonRestartLifecycleSchema = z.object({
   busyTerminalCount: z.number().int().min(0).optional(),
   /** Epoch ms the drain ends at the latest. */
   deadlineAt: z.number().optional(),
+  /**
+   * aplus terminal-survive-runner-restart HR3 — whether this drain leaves the terminal-worker
+   * terminals running, and why not. Only from a daemon that advertises `terminalSurvival`.
+   */
+  terminals: z.union([z.enum(['keep', 'close']), z.string()]).optional(),
+  terminalsCloseReason: z.string().optional(),
   /** Bundle replaced on disk, waiting for a quiet moment (admission still open). */
   pendingHandoff: z.object({
     detectedAt: z.number(),
@@ -337,6 +393,19 @@ export const DaemonRestartLifecycleSchema = z.object({
 })
 
 export type DaemonRestartLifecycle = z.infer<typeof DaemonRestartLifecycleSchema>
+
+export const TerminalSurvivalStateSchema = z.object({
+  version: z.number().int(),
+  workers: z.object({ current: z.number().int().min(0), draining: z.number().int().min(0) }),
+  workerVersion: z.string().optional(),
+  lastAdoption: z.object({
+    at: z.number(),
+    adopted: z.number().int().min(0),
+    closed: z.number().int().min(0),
+    reaped: z.number().int().min(0),
+    failed: z.number().int().min(0),
+  }).optional(),
+})
 
 /**
  * Daemon state - dynamic runtime information (frequently updated)
@@ -371,6 +440,17 @@ export const DaemonStateSchema = z.object({
    * Declared here because this schema strips unknown keys.
    */
   lifecycle: DaemonRestartLifecycleSchema.optional(),
+  /**
+   * aplus terminal-survive-runner-restart HR4·HR10 — this daemon keeps terminals in terminal workers
+   * across a restart, and how those workers stand (counts only). Absent when workers are off.
+   */
+  terminalSurvival: TerminalSurvivalStateSchema.optional(),
+  /**
+   * aplus-dev-studio-desktop extension-session-and-worktree-hooks — `spawn-happy-session` and
+   * `resume-happy-session` take `launchMcpServers` and answer `launchMcpDropped`. Desktop sends the
+   * field only when this is present. A property of the running code, so part of the process state.
+   */
+  launchMcpServers: z.literal(1).optional(),
 })
 
 export type DaemonState = z.infer<typeof DaemonStateSchema>
@@ -389,6 +469,8 @@ export type Machine = {
  * Message metadata schema
  */
 export const MessageMetaSchema = z.object({
+  codexSkillRef: z.unknown().optional(),
+  setupTokenCapacityActor: z.unknown().optional(),
   // Retain malformed/unknown versions for explicit rejection; never strip into ordinary input.
   hubPrompt: z.unknown().optional(),
   sentFrom: z.string().optional(), // Source identifier
@@ -418,6 +500,10 @@ export const MessageMetaSchema = z.object({
   customSystemPrompt: z.string().nullable().optional(), // Custom system prompt for this message (null = reset)
   appendSystemPrompt: z.string().nullable().optional(), // Append to system prompt for this message (null = reset)
   saycodeSystemPromptEnabled: z.boolean().optional(), // Explicit policy for Saycode-owned instructions (missing = enabled for compatibility)
+  // Envelope tokens of the client-turn blocks in appendSystemPrompt that belong to this one turn (a guide for
+  // this question). Claude gets those with the turn input, never in the system prompt, so they cannot force a
+  // provider restart (Saycode specs/claude-turn-relaunch-latency). .catch(): a malformed list is "none marked".
+  turnOnlyPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
   // Per-block overrides for individually toggleable Saycode-owned blocks. Delegation
   // blocks default on; other missing entries inherit saycodeSystemPromptEnabled. The
   // chat title instruction is deliberately excluded because it is always on.
@@ -434,6 +520,9 @@ export const MessageMetaSchema = z.object({
     // (specs/desktop-next-steps-card). Holds for its own message only — see
     // resolveMessagePromptBlocks.
     nextSteps: z.boolean().optional(),
+    // Not a preference either: "the client sending this turn archives the conversation when the
+    // agent asks" (specs/chat-agent-self-archive). Turn-scoped like nextSteps.
+    archiveRequest: z.boolean().optional(),
   }).nullable().optional().catch(undefined),
   allowedTools: z.array(z.string()).nullable().optional(), // Allowed tools for this message (null = reset)
   disallowedTools: z.array(z.string()).nullable().optional(), // Disallowed tools for this message (null = reset)
@@ -558,6 +647,8 @@ export type Metadata = {
   setupTokenRotation?: { version: 1; principalType: 'machine'; bindingVersion: 0 | 2 },
   /** Captured session opt-in, retained only when ON for resume/recovery. */
   inputEvidenceEnabled?: boolean,
+  /** Immutable initial copy is retained on the automation run, outside mutable native metadata. */
+  automationExecutionSeedManifest?: import('@slopus/happy-wire').AutomationExecutionSeedManifest,
   runtimeCapabilities?: {
     agentContact?: { v: 1; runtimeId: string; principal: 'account' | 'managed'; prompt: boolean; steer: boolean;
       inputEvidence: 1 | null; guardedPrompt: 1 | null; mode: 'remote' | 'local' | 'transitioning'; modeEpoch: number },
@@ -568,7 +659,31 @@ export type Metadata = {
      * an older runtime (or an agent without the wait), which never expires anything.
      */
     approvalLifecycle?: 1,
+    /**
+     * Published by the running Claude process, never inferred from machine metadata. Clients may
+     * offer Bash(<prefix>:*) only when this session advertises plain-v1; absent means unsupported,
+     * including an older session that survived a daemon upgrade.
+     */
+    permissionGrants?: { bashPrefixMatcher: 'plain-v1' },
+    /**
+     * aplus-dev-studio-desktop specs/linked-pull-requests R1-3 — this session's agent has the
+     * `saycode_pr_link`/`saycode_pr_watch` tools. Clients use it only for that; reading and writing
+     * `linkedPullRequests` does not depend on it.
+     */
+    linkedPullRequests?: 1,
+    /**
+     * aplus-dev-studio-desktop specs/agent-background-work-panel R2/R4 — this runtime answers
+     * `background-task-stop` for the tasks it lists. Absent: an older runtime; clients show the list without Stop.
+     */
+    backgroundTaskStop?: 1,
   },
+  /**
+   * aplus-dev-studio-desktop specs/linked-pull-requests R1-1 — up to 20 `LinkedPullRequest` entries
+   * (claude/utils/linkedPullRequestTools.ts), written by the agent's tools and by Saycode Desktop.
+   * `unknown` for the reason `difficultyRoutingState` is: another client writes it, so every reader
+   * goes through `readLinkedPullRequests` and every writer keeps what it cannot read.
+   */
+  linkedPullRequests?: unknown,
   /** aplus-dev-studio specs/e2ee-machine-control-boundary R18 — reads bound session-scope requests. */
   rpcBinding?: RpcBindingCapability,
   name?: string,
@@ -579,6 +694,8 @@ export type Metadata = {
     /** English kebab-case slug for the task, supplied alongside the title for use as a git branch name. */
     branchSlug?: string,
   },
+  /** Set after a browser task was successfully created in this Happy session. */
+  agentBrowserUsed?: boolean,
   promptSuggestion?: {
     text: string,
     provider: string,
@@ -587,14 +704,37 @@ export type Metadata = {
   machineId?: string,
   claudeSessionId?: string, // Claude Code session ID
   codexThreadId?: string, // Codex app-server thread ID
+  acpSessionId?: string, // ACP agent session ID (OpenCode), continued with session/resume on a daemon resume
   tools?: string[],
   slashCommands?: string[],
+  /**
+   * Claude Code's live background tasks (`background_tasks_changed`), REPLACE on every publish. A turn starts
+   * from `tasks: null` (no list yet; a reader that falls back to the transcript reads it from `startedAt`) unless
+   * the last list still names live work, which stays until Claude Code replaces it. `available: false` is the
+   * last list of a provider process that has ended.
+   */
   claudeBackgroundTasks?: {
     startedAt: number;
     available: boolean;
-    tasks: Array<{ taskId: string; label: string; kind: 'shell' | 'agent' }> | null;
+    /**
+     * `taskType` (the SDK `task_type`), `startedAt` (first listed) and, for a Bash/Monitor task, `command` and
+     * `toolName` are aplus-dev-studio-desktop specs/agent-background-work-panel R1; readers treat them as optional.
+     */
+    tasks: Array<{ taskId: string; label: string; kind: 'shell' | 'agent'; taskType?: string; startedAt?: number; command?: string; toolName?: string }> | null;
   },
-  codexBackgroundTasks?: Array<{ callId: string; command: string; processId?: string; status: 'running' | 'unknown' }>,
+  /** `startedAt`: when this runtime first saw the terminal (specs/agent-background-work-panel R1). */
+  codexBackgroundTasks?: Array<{ callId: string; command: string; processId?: string; status: 'running' | 'unknown'; startedAt?: number }>,
+  /**
+   * The Codex sub-agents (child threads) running now, the shape of `claudeBackgroundTasks`; REPLACE on every
+   * publish. `taskId` is the child thread id, which is also the call id of its `CodexAgent` row.
+   * `tasks` is null only with `available: false` (a Codex too old to report child threads).
+   * aplus-dev-studio-desktop specs/subagent-running-indicator R11.
+   */
+  codexSubagentTasks?: {
+    startedAt: number;
+    available: boolean;
+    tasks: Array<{ taskId: string; label: string; kind: 'agent' }> | null;
+  },
   mcpServers?: Array<{ name: string; status: string; error?: string; checkedAt?: number }>,
   skills?: string[],
   plugins?: Array<{ name: string; path: string }>,
@@ -635,6 +775,20 @@ export type Metadata = {
    */
   createdBy?: { accountId: string; displayName?: string }
   /**
+   * The linked machine and its session this one was started for (aplus-dev-studio
+   * specs/cross-machine-agent-delegation R9). Desktop shows the child under that parent only when the
+   * parent's ledger names this session too.
+   */
+  delegatedFrom?: { machineId: string; sessionId: string }
+  /**
+   * The session runs on an organization LLM endpoint (aplus specs/org-llm-endpoints r3): written once by the daemon's
+   * spawn, non-secret — ids only, never an address, a target or a token. A client reads it to know the conversation is
+   * tied to that endpoint (and must not be continued in a new session under another source); a recovery with no local
+   * record refuses a new session when it is present. Absent on every other session and on older runtimes.
+   */
+  personalLlmEndpoint?: import('@/daemon/personalLlmEndpoint').PersonalEndpointMarker
+  orgLlmEndpoint?: { version: 1; bindingId: string; endpointId: string; selectedModel?: string }
+  /**
    * Who started the session (`user`, `schedule`, `github-trigger`, …). An open
    * enum written once at creation; absent on older sessions and on spawns that
    * don't supply it, which readers treat as unknown — never as `user`
@@ -671,10 +825,14 @@ export type AgentGoalStatus = {
       status: 'active',
       sourceSessionId: string,
       text: string,
+      /** Codex: why the goal is or is not running. Absent from older runtimes, which only report `active`. */
+      phase?: 'active' | 'paused' | 'blocked' | 'usageLimited',
       capabilities?: {
         clear?: boolean,
         stop?: boolean,
         edit?: boolean,
+        /** `goal-action {action:'resume'}` restarts a paused goal without changing its objective. */
+        resume?: boolean,
       },
       progress?: {
         currentStep?: number,
@@ -725,6 +883,31 @@ export type AgentState = {
   transientRetry?: AgentTransientRetry | null
   /** aplus-dev-studio specs/agent-tool-policy R16 — latest 50 `ask`/`blocked` decisions, no arguments. */
   toolPolicy?: { recent: ToolPolicyAuditRecord[] }
+  /** aplus-dev-studio-desktop specs/codexcli-org-requirements R10.6, R16a — absent outside any organization. */
+  orgRequirements?: OrgRequirementsAgentState
+  /**
+   * Saycode specs/cli-usage-limits-snapshot R8 — the plan rate-limit windows Claude last reported for this
+   * session. Clients must tolerate window ids they don't recognize; absent from older runtimes.
+   */
+  usageLimits?: UsageLimits
+}
+
+export type UsageLimitWindowStatus = 'allowed' | 'allowed_warning' | 'rejected'
+
+export type UsageLimitWindow = {
+  /** Claude's window id (`five_hour`, `seven_day`, `seven_day_opus`, …), or `plan` when the provider did not say which. */
+  id: string
+  status?: UsageLimitWindowStatus
+  /** Percent of the window used, 0-100. */
+  utilization: number | null
+  /** ISO 8601 time the window resets. */
+  resetsAt: string | null
+}
+
+export type UsageLimits = {
+  /** Epoch ms of the last change published. */
+  capturedAt: number
+  windows: UsageLimitWindow[]
 }
 
 /**
@@ -741,3 +924,6 @@ export type AgentTransientRetry = {
   scheduledAt: number
   retryAt: number
 }
+
+/** aplus-dev-studio specs/agent-app-api — advertised as machine metadata `spawnSessionKey`. */
+export const SPAWN_SESSION_KEY_CAPABILITY = { version: 1 as const };

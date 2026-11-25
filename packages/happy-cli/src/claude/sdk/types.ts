@@ -34,6 +34,8 @@ export type CanCallToolCallback = CanUseTool
 export interface QueryOptions {
     /** Local lifetime capability; never accept this object from RPC/JSON. */
     piiExecution?: Pick<Awaited<ReturnType<typeof import('../../piiGateway/execution').startPiiExecution>>, 'query'> & { mode?: 'host-masking' }
+    /** Internal run policy, derived from the authenticated Happy execution identity. */
+    isolatedAutomationContext?: boolean
     /** Process-local selected personal credential, delivered only over SDK stdin control. */
     personalClaudeAuth?: { oauthToken: string }
     abort?: AbortSignal
@@ -53,6 +55,10 @@ export interface QueryOptions {
      */
     tools?: string[]
     mcpServers?: Record<string, unknown>
+    /** Local plugin directories to load, e.g. the session's `--plugin-dir` arguments (claude/utils/pluginsFromArgs.ts). */
+    plugins?: Options['plugins']
+    /** Plugin ids (`plugin@marketplace`) turned off for this query through the inline settings (`enabledPlugins: false`). */
+    disabledPlugins?: string[]
     permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan'
     continue?: boolean
     resume?: string

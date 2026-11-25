@@ -46,7 +46,7 @@ it.skipIf(process.platform === 'win32')('resolves symlink aliases and serializes
 it('keeps both RPC ingresses and the real daemon launch boundary connected to the fence', async () => {
     const { readFile } = await import('node:fs/promises');
     const daemon = await readFile(new URL('./run.ts', import.meta.url), 'utf8');
-    expect(daemon).toContain('piiLaunchFence.run(options, () => spawnSessionUnchecked(options, trustedMcpContext))');
+    expect(daemon).toContain('piiLaunchFence.run(options, () => spawnSessionUnchecked(options, trustedMcpContext, workspaceLaunch))');
     const resume = daemon.slice(daemon.indexOf('const spawnResumedSession = async ('), daemon.indexOf('// Concurrent resume RPCs'));
     expect(resume).toContain('piiLaunchFence.run(');
     expect(resume).toContain('spawnResumedSessionUnchecked(happySessionId, options)');

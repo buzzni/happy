@@ -4,7 +4,7 @@ import type { SetupTokenAccountSwitch } from './setupTokenAccountSwitch'
 
 const observation = { observedAt: 10, reason: 'ok', retryAt: null, windows: [{ kind: 'unified5h', pct: 96, resetsAt: 20 }] }
 
-async function control(switcher: Pick<SetupTokenAccountSwitch, 'availability' | 'returnFromPersonal' | 'reportUsage' | 'rebind'> | null) {
+async function control(switcher: Pick<SetupTokenAccountSwitch, 'availability' | 'returnFromPersonal' | 'reportUsage' | 'reportActivity' | 'rebind'> & Partial<Pick<SetupTokenAccountSwitch, 'requestStart'>> | null) {
   return startDaemonControlServer({
     getSetupTokenAccountSwitch: () => switcher,
     getChildren: () => [], stopSession: () => ({ status: 'not-found' } as any),
@@ -16,7 +16,8 @@ async function control(switcher: Pick<SetupTokenAccountSwitch, 'availability' | 
 describe('setup-token control routes (specs/claude-setup-token-account-selection)', () => {
   it('forwards a session usage report and a switch request, authenticated by the control secret', async () => {
     const switcher = { availability: vi.fn(async () => ({ ok: true as const, allLimited: true, availableAccountIds: [], consentApproved: true })), returnFromPersonal: vi.fn(async () => ({ ok: true as const, environment: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture-org' } })),
-      reportUsage: vi.fn(async () => ({ ok: true as const })),
+      requestStart: vi.fn(async () => ({ok:true as const, admission:{state:'allowed' as const,validForMs:15000}})),
+      reportActivity: vi.fn(async () => ({ok:true as const})), reportUsage: vi.fn(async () => ({ ok: true as const })),
       rebind: vi.fn(async () => ({ ok: true as const, environment: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-next' } })),
     }
     const server = await control(switcher)
@@ -25,8 +26,22 @@ describe('setup-token control routes (specs/claude-setup-token-account-selection
     try {
       expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}' }, false)).status).toBe(401)
       expect(switcher.rebind).not.toHaveBeenCalled()
+      const start={sessionId:'session-a',binding:'{}',requestId:'00000000-0000-4000-8000-000000000001'}
+      expect((await post('/setup-token/start',start,false)).status).toBe(401)
+      expect(switcher.requestStart).not.toHaveBeenCalled()
+      expect((await post('/setup-token/start',{...start,requestId:'invalid'})).status).toBe(400)
+      expect(switcher.requestStart).not.toHaveBeenCalled()
+      expect(await (await post('/setup-token/start',start)).json()).toEqual({ok:true,admission:{state:'allowed',validForMs:15000}})
+      expect(switcher.requestStart).toHaveBeenCalledWith('session-a','{}',start.requestId,expect.any(AbortSignal))
+
       expect(await (await post('/setup-token/usage', { sessionId: 'session-a', binding: '{}', observation })).json()).toEqual({ ok: true })
       expect(switcher.reportUsage).toHaveBeenCalledWith('session-a', '{}', observation, expect.any(AbortSignal))
+      const activity = {instanceId:'i',turnId:'t',seq:1,state:'active'}
+      expect((await post('/setup-token/usage', {sessionId:'session-a',binding:'{}',activity}, false)).status).toBe(401)
+      expect(switcher.reportActivity).not.toHaveBeenCalled()
+      expect(await (await post('/setup-token/usage', {sessionId:'session-a',binding:'{}',activity})).json()).toEqual({ok:true})
+      expect(switcher.reportActivity).toHaveBeenCalledWith('session-a','{}',activity,expect.any(AbortSignal))
+      expect((await post('/setup-token/usage', {sessionId:'session-a',binding:'{}',activity,observation})).status).toBe(400)
       const organizationFailure={kind:'authentication',observedAt:1000}
       const personalConsent={proof:'fixture-proof',accountRef:'a'.repeat(64),nonce:'b'.repeat(48)}
       expect((await post('/setup-token/availability',{sessionId:'session-a',binding:'{}',personalConsent,organizationFailure},false)).status).toBe(401)
@@ -36,8 +51,30 @@ describe('setup-token control routes (specs/claude-setup-token-account-selection
       expect(switcher.returnFromPersonal).toHaveBeenCalledWith('session-a','{}',organizationFailure)
       expect(await (await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}' })).json()).toEqual({ ok: true, environment: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-next' } })
       const finalRefusal = { observedAt: 10, reason: 'rate-limited', retryAt: null, windows: [] };
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', startBudget: true })).status).toBe(200);
+      expect(switcher.rebind).toHaveBeenLastCalledWith('session-a', '{}', undefined, expect.any(AbortSignal), { startBudget: true });
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', startBudget: false })).status).toBe(400);
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', startExhausted: true })).status).toBe(200);
+      expect(switcher.rebind).toHaveBeenLastCalledWith('session-a', '{}', undefined, expect.any(AbortSignal), { startExhausted: true });
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', startExhausted: true, startBudget: true })).status).toBe(400);
+      // Saycode specs/usage-org-account-current-chat — the account the member chose, alone.
+      const chosen = '11111111-1111-4111-8111-111111111111';
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', managedAccountId: chosen })).status).toBe(200);
+      expect(switcher.rebind).toHaveBeenLastCalledWith('session-a', '{}', undefined, expect.any(AbortSignal), { managedAccountId: chosen });
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', managedAccountId: 'not-an-account' })).status).toBe(400);
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', managedAccountId: chosen, startBudget: true })).status).toBe(400);
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', managedAccountId: chosen, excludeManagedAccountIds: [chosen] })).status).toBe(200);
+      expect(switcher.rebind).toHaveBeenLastCalledWith('session-a', '{}', undefined, expect.any(AbortSignal), { managedAccountId: chosen, excludeManagedAccountIds: [chosen] });
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', excludeManagedAccountIds: [chosen] })).status).toBe(400);
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', managedAccountId: chosen, observation: finalRefusal })).status).toBe(400);
+
       expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', observation: finalRefusal })).status).toBe(200);
       expect(switcher.rebind).toHaveBeenLastCalledWith('session-a', '{}', finalRefusal, expect.any(AbortSignal));
+      const authFailure = { ...finalRefusal, reason: 'authentication-failed' };
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', observation: authFailure })).status).toBe(200);
+      expect(switcher.rebind).toHaveBeenLastCalledWith('session-a', '{}', authFailure, expect.any(AbortSignal));
+      expect((await post('/setup-token/rebind', { sessionId: 'session-a', binding: '{}', observation: { ...authFailure, reason: 'ok' } })).status).toBe(400);
+
       expect((await post('/setup-token/usage', { sessionId: 'session-a', binding: '{}', observation: { ...observation, windows: [{ kind: 'unified5h', pct: 101, resetsAt: 20 }] } })).status).toBe(400)
     } finally { await server.stop() }
   })
@@ -46,7 +83,7 @@ describe('setup-token control routes (specs/claude-setup-token-account-selection
     let cancelled = false;
     let started!: () => void;
     const ready = new Promise<void>(resolve => { started = resolve });
-    const switcher = { availability: vi.fn(), returnFromPersonal: vi.fn(), reportUsage: vi.fn(), rebind: vi.fn<SetupTokenAccountSwitch['rebind']>(async (_id, _binding, _observation, signal) => {
+    const switcher = { availability: vi.fn(), returnFromPersonal: vi.fn(), reportActivity: vi.fn(async () => ({ok:true as const})), reportUsage: vi.fn(), rebind: vi.fn<SetupTokenAccountSwitch['rebind']>(async (_id, _binding, _observation, signal) => {
       started();
       await new Promise<void>(resolve => signal!.addEventListener('abort', () => { cancelled = true; resolve() }, { once: true }));
       return { ok: false, reason: 'REQUEST_FAILED' };

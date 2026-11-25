@@ -199,8 +199,25 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
         const withdrawn = this.withdrawnPolicyRequestIds.delete(request.id);
         if (request.signal.aborted || withdrawn) throw new Error('Tool policy approval withdrawn');
         return result.decision === 'approved' || result.decision === 'approved_for_session'
-            ? { approved: true, policyGrant: result.policyGrant ?? 'once', ...(request.policy.reasonCode === 'browser_client_delegation' && request.args.browserClientConsentVersion === 2 ? { browserClientConsent: parseBrowserClientConsent(result.updatedInput?.browserClientConsent) } : {}) }
+            ? { approved: true, policyGrant: result.policyGrant ?? 'once', ...(request.policy.reasonCode === 'protected_tool_access' && result.updatedInput?.hostToolConsentVersion === 1 ? { hostToolConsentVersion: 1 as const } : {}), ...(request.policy.reasonCode === 'browser_client_delegation' && request.args.browserClientConsentVersion === 2 ? { browserClientConsent: parseBrowserClientConsent(result.updatedInput?.browserClientConsent) } : {}) }
             : { approved: false, policyGrant: 'once' };
+    }
+
+    /**
+     * Declined at once, never raised (codexcli-org-requirements R10.12): recorded with
+     * `reason: 'requirement_ceiling'` and no `resolution` — nothing waited, so the D1 vocabulary of how a
+     * raised card stopped waiting does not apply.
+     */
+    declineForCeiling(toolCallId: string, toolName: string, input: unknown): void {
+        const now = Date.now();
+        this.session.updateAgentState((currentState) => ({
+            ...currentState,
+            completedRequests: {
+                ...currentState.completedRequests,
+                [toolCallId]: { tool: toolName, arguments: input, createdAt: now, completedAt: now, status: 'denied', decision: 'denied', reason: 'requirement_ceiling' },
+            },
+        } satisfies AgentState));
+        logger.debug(`${this.getLogPrefix()} Declined ${toolName} (${toolCallId}): the organization permission ceiling in an unattended turn`);
     }
 
     /**

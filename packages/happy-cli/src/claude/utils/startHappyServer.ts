@@ -1,6 +1,15 @@
+import { createHostedTools, hostToolInput } from '@/toolPolicy/hostToolExecutor';
+import { protectedBrowserRequest } from '@/toolPolicy/protectedBrowserBridge';
+import type { createProtectedToolAccess } from '@/toolPolicy/protectedToolAccess';
+import { hostBinding } from '@/toolPolicy/hostToolCatalog';
 import { createLocalClientSession, registerLocalClientTools, LOCAL_CLIENT_TOOL_NAMES, type LocalClientSession } from '@/browserRuntime/localClientSession';
 import type { PolicyApprover } from '@/toolPolicy/policyGate';
 import { startSessionAgentBroker } from '@/commands/sessionAgentBroker';
+import { startHostOwnerContact, takeOwnerContactCapability } from '@/daemon/sessionOwnerContactHost';
+import { isDaemonCallerBindingCurrent, requestDaemonCallerBinding } from '@/daemon/controlClient';
+import { readCredentials, readSettings } from '@/persistence';
+import { configuration } from '@/configuration';
+import { createAgentRelationAuthority, readAgentRelationHost } from '@/daemon/agentRelationAuthority';
 import type { DelegatedAttendance } from '@/api/turnAttendance';
 import { registerSessionWriteScopeTools } from '@/daemon/sessionWriteScopeAgentTools';
 import { localToolAgentContext, requestLocalToolAgent } from '@/daemon/localToolAgentRelay';
@@ -38,10 +47,12 @@ import { MandatorySandboxError } from '@/sandbox/sandboxPolicy';
 import { registerBrowserTaskTools, BROWSER_TASK_TOOL_NAMES } from '@/browserRuntime/agentTools';
 import { createSiteHints, siteSkillRoots, type SiteHints } from '@/browserRuntime/siteHints';
 import { registerCheckpointAgentTools } from '@/checkpoint/checkpointAgentTools';
+import { formatAgentPlanWebSearchResult, type AgentPlanWebSearchResult } from '@/codex/agentPlanWebSearch';
 import type { CheckpointAgentReader } from '@/checkpoint/checkpointAgentReader';
 import { RuntimeClient } from '@/browserRuntime/runtimeClient';
 import { createBrokerGrantSource } from '@/browserRuntime/brokerGrantSource';
 import { BrowserRuntimeError } from '@/browserRuntime/contracts';
+import { BROWSER_TASK_UNAVAILABLE_REASON_ENV, BROWSER_TASK_UNAVAILABLE_REASON_PATTERN } from '@/daemon/browserTaskBroker';
 
 // chat-tool-output-streaming Phase 3 — bash_stream emits its agent-side
 // tool name via this constant so per-runner mappers (sessionProtocolMapper
@@ -50,10 +61,14 @@ import { BrowserRuntimeError } from '@/browserRuntime/contracts';
 import { runScriptAutomationTool, scriptAutomationToolRequestSchema } from './scriptAutomationTools';
 import { runScheduledTaskTool, scheduledTaskToolRequestSchema } from './scheduledTaskTools';
 import { registerTurnCardTools, TURN_CARD_TOOL_NAMES, type TurnCards } from './turnCardTools';
+import { LINKED_PULL_REQUEST_TOOL_NAMES, registerLinkedPullRequestTools, withLinkedPullRequestCapability } from './linkedPullRequestTools';
 
 export const BASH_STREAM_AGENT_TOOL_NAME = 'mcp__happy__bash_stream';
 
 export interface HappyServerHandlers {
+    protectedToolAccess?: () => ReturnType<typeof createProtectedToolAccess> | null | undefined;
+    hostedTools?: ReturnType<typeof createHostedTools>;
+    chromeAvailable?: boolean;
     localToolAvailable?: boolean;
     checkpointReader?: CheckpointAgentReader;
     admitTool?: <T>(work: () => Promise<T>) => Promise<T>;
@@ -76,6 +91,9 @@ export interface HappyServerHandlers {
     /** The run-once host keeps the session parked while a browser task waits for the user. */
     browserHostContinues?: boolean;
     mandatorySandbox?: boolean;
+    linkedPullRequestTools?: boolean;
+    /** Saycode plan sessions only: hosted search through the plan gateway (Codex sends none for plan models). */
+    webSearch?: (query: string) => Promise<AgentPlanWebSearchResult>;
 }
 
 // The first title generated through change_title is the one users rely on to
@@ -158,6 +176,22 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
     // Not in a mandatory sandbox: that boundary keeps its fixed minimal tool set (like propose_lesson).
     if (!handlers.mandatorySandbox) registerTurnCardTools(mcp, { client: handlers.client, turnCards: handlers.turnCards, runTool });
 
+    if (handlers.linkedPullRequestTools) registerLinkedPullRequestTools(mcp, { client: handlers.client, runTool });
+
+    // Not in a mandatory sandbox: that boundary keeps its fixed minimal tool set.
+    if (handlers.webSearch && !handlers.mandatorySandbox) {
+        const webSearch = handlers.webSearch;
+        mcp.registerTool('web_search', {
+            title: 'Web Search',
+            description: 'Search the web for current information and get a short answer with source URLs. Use it when the task needs facts that may have changed or that are not in the workspace. Each call is billed to this session\'s Saycode plan usage; search once per question rather than repeating similar queries.',
+            inputSchema: { query: z.string().min(1).max(1000).describe('What to find, as a natural-language question or search query.') },
+            annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        }, async ({ query }) => runTool(async () => {
+            const result = await webSearch(query);
+            return { ...(result.ok ? {} : { isError: true }), content: [{ type: 'text' as const, text: formatAgentPlanWebSearchResult(result) }] };
+        }));
+    }
+
     if (!handlers.mandatorySandbox && !scopedSession) mcp.registerTool('script_automations', {
         title: 'Manage Script Automations',
         description: 'Manage Node bundle scripts in the Execution > Automations admin of this project or Chat without an LLM session. List before registering scheduled collection or batch work. Supports list/get/upsert/run/list_runs/set_enabled; use registrationKey and expectedRevision for safe retries. upsert reads sourcePath relative to this project or Chat workspace, encrypts the bundle, and supports schedule=null or at/interval/daily/weekly, externalEnabled, JSON inputSchema, allowlisted origins and env:<mountedGroupId>:<KEY> secret references (in a Chat, only default-load env groups of the organization resolve). No API keys are issued by this tool. Return and use the same admin ID; do not install OS cron or hidden background timers.',
@@ -170,13 +204,13 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
             return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
         } catch (error) {
             const code = error instanceof Error && /^[A-Z0-9_-]{1,100}$/.test(error.message) ? error.message : 'SCRIPT_MANAGEMENT_FAILED';
-            return { isError: true, content: [{ type: 'text' as const, text: code }] };
+            return { isError: true, content: [{ type: 'text' as const, text: code === 'SCRIPT_VIEWER_KEY_MISMATCH' ? `${code}\n${viewerKeyMismatchHint('프로젝트 도구 > 자동화 > 스크립트 등록')}` : code }] };
         }
     }));
 
     if (!handlers.mandatorySandbox && !scopedSession) mcp.registerTool('scheduled_tasks', {
         title: 'Manage AI Repeating Tasks',
-        description: 'Manage AI repeating tasks in the current Work Chat or owned Project conversation only. list/get/create/set_paused. List first and use the returned exact ID and revision; if the task or time is ambiguous, ask the user. create uses a stable registrationKey (16-128 letters, digits, _ or -) for the same request across retries, a name, prompt, and interval (minimum 15 minutes) or daily time in the execution PC timezone. Results accumulate in this ordinary conversation and inherit its AI/model. set_paused=true stops future runs, preserves history and does not abort a running turn; false resumes. Do not retry with a new key after uncertain creation. A registration receipt is not proof that its first run finished. Never install cron, hidden timers, or use script_automations for AI prompts.',
+        description: 'Manage AI repeating tasks in the current Work Chat or owned Project conversation only. list/get/create/set_paused. List first and use the returned exact ID and revision; if the task or time is ambiguous, ask the user. create uses a stable registrationKey (16-128 letters, digits, _ or -) for the same request across retries, a name, prompt, and interval (minimum 15 minutes) or daily time in the execution PC timezone. Results are displayed in the same conversation. executionContext.kind distinguishes continued tasks (shared AI context) from isolated tasks (fresh context for each run, optional explicit references). list/get/set_paused support both. create registers a continued-context task; use the web UI to configure isolated execution. Never infer shared AI context from the display conversation. set_paused=true stops future runs, preserves history and does not abort a running turn; false resumes. Do not retry with a new key after uncertain creation. A registration receipt is not proof that its first run finished. Never install cron, hidden timers, or use script_automations for AI prompts.',
         inputSchema: { request: scheduledTaskToolRequestSchema },
     }, async ({ request }) => runTool(async () => {
         try {
@@ -186,7 +220,7 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
             return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
         } catch (error) {
             const code = error instanceof Error && /^[A-Z0-9_-]{1,100}$/.test(error.message) ? error.message : 'SCHEDULED_TASK_MANAGEMENT_FAILED';
-            return { isError: true, content: [{ type: 'text' as const, text: code }] };
+            return { isError: true, content: [{ type: 'text' as const, text: code === 'SCHEDULED_TASK_VIEWER_KEY_MISMATCH' ? `${code}\n${viewerKeyMismatchHint('프로젝트 도구 > 자동화')}` : code }] };
         }
     }));
 
@@ -323,29 +357,55 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
         }
     }));
 
-    // Agent Browser PoC: the task runtime replaces the extension-bridge tools,
-    // which fall back to the active tab and would bypass the task lease.
+    // Chrome is an explicit separately approved host capability, never a task-runtime fallback.
     if (handlers.browserTaskRuntime) {
         registerBrowserTaskTools(mcp, handlers.browserTaskRuntime, { agentSessionId: handlers.client.sessionId, profileId: handlers.browserTaskProfileId ?? 'default', exitAfterFirstTurn: handlers.exitAfterFirstTurn, hostContinues: handlers.browserHostContinues, siteHints: handlers.browserSiteHints });
         if (handlers.browserLocalClients) registerLocalClientTools(mcp, handlers.browserLocalClients, runTool);
-    } else if (!handlers.mandatorySandbox && !scopedSession) {
-        registerBrowserTools(mcp, runTool);
     }
+    if (handlers.chromeAvailable) registerBrowserTools(mcp, runTool, handlers);
+    if (handlers.hostedTools) mcp.registerTool('host_tool', {
+        title: 'Use an approved external tool',
+        description: 'Discover configured MCP sources with action=list; inspect their tools with inspect, then call by source/tool. Use command for an installed CLI such as ego-browser with exact argv and optional stdin. Every external execution requires human approval for access outside the project sandbox. This does not install tools, answer OS prompts, change organization policy, or retry uncertain outcomes.',
+        inputSchema: hostToolInput,
+    }, async (input, extra) => {
+        try {
+            const value = await handlers.hostedTools!.invoke(input, extra.signal);
+            const text = JSON.stringify(value);
+            if (text.length > 4 * 1024 * 1024) throw new Error('HOST_TOOL_RESULT_TOO_LARGE');
+            if (input.action === 'call' && value && typeof value === 'object' && Array.isArray((value as { content?: unknown }).content)) return value as import('@modelcontextprotocol/sdk/types.js').CallToolResult;
+            return { content: [{ type: 'text' as const, text }] };
+        } catch (error) {
+            const code = error instanceof Error && /^[A-Z_]{1,100}$/.test(error.message) ? error.message : 'HOST_TOOL_FAILED';
+            return { isError: true, content: [{ type: 'text' as const, text: code + ': No automatic retry. Check tool configuration, connection, approval or host support.' }] };
+        }
+    });
 
-    if (handlers.localToolAvailable && !handlers.mandatorySandbox && !handlers.browserTaskRuntime) {
-        const invoke = async (operation: Record<string, unknown>, signal?: AbortSignal) => runTool(async () => {
+    if (handlers.localToolAvailable) {
+        const invoke = async (operation: Record<string, unknown>, signal: AbortSignal) => {
             try {
                 const context = await localToolAgentContext(handlers.client.sessionId, handlers.client.getMetadata()?.machineId);
                 if (!context) throw new Error('CALLER_REQUIRED');
-                const value = await requestLocalToolAgent(context, operation, signal);
+                let value: Record<string, unknown>;
+                if ((handlers.mandatorySandbox || process.env.HAPPY_SANDBOX_POLICY_MODE === 'mandatory' || scopedSession) && operation.action === 'run') {
+                    const access = handlers.protectedToolAccess?.();
+                    if (!access) throw new Error('TOOL_ACCESS_APPROVER_REQUIRED');
+                    const description = await requestLocalToolAgent(context, { action: 'describe' }, signal);
+                    value = await access.run({ toolName: 'mcp__happy__local_tool_control', binding: hostBinding([context.machineId, context.sessionId, description]),
+                        target: { machine: context.machineId, tool: String(operation.extensionId) }, args: operation }, signal,
+                        async (_scope, assertCurrent, executionSignal) => {
+                            if (hostBinding(await requestLocalToolAgent(context, { action: 'describe' }, executionSignal)) !== hostBinding(description)) throw new Error('TOOL_ACCESS_CHANGED');
+                            return runTool(() => { assertCurrent(); return requestLocalToolAgent(context, operation, executionSignal); }) as Promise<Record<string, unknown>>;
+                        });
+                } else value = await runTool(() => requestLocalToolAgent(context, operation, signal)) as Record<string, unknown>;
                 return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
             } catch (error) {
                 const code = error instanceof Error && /^[A-Z_]{1,80}$/.test(error.message) ? error.message : 'LOCAL_TOOL_FAILED';
                 return { isError: true, content: [{ type: 'text' as const, text: code }] };
             }
-        });
+        };
         mcp.registerTool('local_tool_capabilities', {
-            title: 'Inspect approved computer tools', description: 'List currently approved local computer tool operations and their bounded input schemas. Inspect before controlling the computer. Native permission prompts and denied/ambiguous input require the user.', inputSchema: {},
+            title: 'Inspect approved computer tools', description: 'List currently approved local computer tool operations and their bounded input schemas. Inspect before controlling the computer. Native permission prompts and denied/ambiguous input require the user.'
+                + (handlers.browserTaskRuntime ? ' Prefer the browser_task_* tools for web pages; use computer control for other desktop apps.' : ''), inputSchema: {},
         }, (_input, extra) => invoke({ action: 'describe' }, extra.signal));
         mcp.registerTool('local_tool_control', {
             title: 'Control this computer', description: 'Run a currently approved operation from local_tool_capabilities. Use fresh window/element references; do not bypass native permission prompts. Requires the same authenticated user, machine and conversation on a running Desktop. Cancel releases only this conversation; remote work may remain unconfirmed.',
@@ -360,7 +420,7 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
  * logged-in Chrome. The session reaches the browser through the daemon
  * (`/browser/request`), which relays to the extension over a loopback socket.
  */
-function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createToolRunner>): void {
+function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createToolRunner>, handlers: HappyServerHandlers): void {
     const bridge: BridgeRequest = async (method, params, opts) => {
         const viewerKey = process.env.HAPPY_BROWSER_VIEWER_KEY
         if (process.env.HAPPY_BROWSER_VIEWER_SCOPE_REQUIRED === '1' && !viewerKey) {
@@ -382,6 +442,10 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
         });
     };
 
+    const guarded = handlers.mandatorySandbox || process.env.HAPPY_SANDBOX_POLICY_MODE === 'mandatory' || process.env.HAPPY_WRITE_SCOPE_SESSION === '1' || !!handlers.browserTaskRuntime;
+    const requestFor = (signal: AbortSignal) => guarded ? protectedBrowserRequest({ access: () => handlers.protectedToolAccess?.(), signal, admit: handlers.admitTool }) : bridge;
+    const browserRun: typeof runTool = work => guarded ? work() : runTool(work);
+
     // Only consulted when a command comes back looking wrong (see runBrowserTool).
     const status = async () => {
         const connection = await readDaemonControlPort();
@@ -397,7 +461,7 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
         inputSchema: {
             profile: z.string().optional().describe('Which connected Chrome profile to act on. Only needed when browser_capabilities or an AMBIGUOUS_PROFILE error says more than one is connected.'),
         },
-    }, async (args) => runTool(async () => runBrowserTool({ request: bridge, status, method: 'tabs_list', params: { profile: args.profile } })));
+    }, async (args, extra) => browserRun(async () => runBrowserTool({ request: requestFor(extra.signal), status, method: 'tabs_list', params: { profile: args.profile } })));
 
     mcp.registerTool('browser_snapshot', {
         description:
@@ -407,7 +471,7 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
             tabId: z.number().optional().describe('Tab to snapshot (defaults to the active tab)'),
             profile: z.string().optional().describe('Which connected Chrome profile to act on. Only needed when browser_capabilities or an AMBIGUOUS_PROFILE error says more than one is connected.'),
         },
-    }, async (args) => runTool(async () => runBrowserTool({ request: bridge, status, method: 'snapshot', params: { profile: args.profile, tabId: args.tabId } })));
+    }, async (args, extra) => browserRun(async () => runBrowserTool({ request: requestFor(extra.signal), status, method: 'snapshot', params: { profile: args.profile, tabId: args.tabId } })));
 
     mcp.registerTool('browser_screenshot', {
         description:
@@ -418,7 +482,7 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
             fullPage: z.boolean().optional().describe('Capture the whole scrollable page instead of just the visible area. Needs the optional debugger permission, which only the user can enable.'),
             profile: z.string().optional().describe('Which connected Chrome profile to act on. Only needed when browser_capabilities or an AMBIGUOUS_PROFILE error says more than one is connected.'),
         },
-    }, async (args) => runTool(async () => runBrowserTool({ request: bridge, status, method: 'screenshot', params: { profile: args.profile, tabId: args.tabId, fullPage: args.fullPage } })));
+    }, async (args, extra) => browserRun(async () => runBrowserTool({ request: requestFor(extra.signal), status, method: 'screenshot', params: { profile: args.profile, tabId: args.tabId, fullPage: args.fullPage } })));
 
     mcp.registerTool('browser_click', {
         description:
@@ -430,7 +494,7 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
             trusted: z.boolean().optional().describe('Dispatch a real (isTrusted) mouse event instead of a scripted click. Only needed when a page ignores scripted clicks. Requires the optional debugger permission, which only the user can enable. Not supported for elements inside an iframe (a @fN:eM ref) — use a normal click there.'),
             profile: z.string().optional().describe('Which connected Chrome profile to act on. Only needed when browser_capabilities or an AMBIGUOUS_PROFILE error says more than one is connected.'),
         },
-    }, async (args) => runTool(async () => runBrowserTool({ request: bridge, status, method: 'click', params: { profile: args.profile, ref: args.ref, tabId: args.tabId, trusted: args.trusted } })));
+    }, async (args, extra) => browserRun(async () => runBrowserTool({ request: requestFor(extra.signal), status, method: 'click', params: { profile: args.profile, ref: args.ref, tabId: args.tabId, trusted: args.trusted } })));
 
     mcp.registerTool('browser_fill', {
         description:
@@ -443,7 +507,7 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
             trusted: z.boolean().optional().describe('Type as real (isTrusted) input instead of setting the value directly. Needed for editors that ignore scripted input. Requires the optional debugger permission, which only the user can enable. Not supported for elements inside an iframe (a @fN:eM ref) — use a normal fill there.'),
             profile: z.string().optional().describe('Which connected Chrome profile to act on. Only needed when browser_capabilities or an AMBIGUOUS_PROFILE error says more than one is connected.'),
         },
-    }, async (args) => runTool(async () => runBrowserTool({ request: bridge, status, method: 'fill', params: { profile: args.profile, ref: args.ref, value: args.value, tabId: args.tabId, trusted: args.trusted } })));
+    }, async (args, extra) => browserRun(async () => runBrowserTool({ request: requestFor(extra.signal), status, method: 'fill', params: { profile: args.profile, ref: args.ref, value: args.value, tabId: args.tabId, trusted: args.trusted } })));
 
     mcp.registerTool('browser_scroll', {
         description:
@@ -458,8 +522,8 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
         }).refine((args) => (args.deltaX ?? 0) !== 0 || (args.deltaY ?? 0) !== 0, {
             message: 'At least one of deltaX or deltaY must be non-zero',
         }),
-    }, async (args) => runTool(async () => runBrowserTool({
-        request: bridge,
+    }, async (args, extra) => browserRun(async () => runBrowserTool({
+        request: requestFor(extra.signal),
         status,
         method: 'scroll',
         params: {
@@ -479,7 +543,7 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
             tabId: z.number().optional().describe('Tab to navigate (defaults to the active tab)'),
             profile: z.string().optional().describe('Which connected Chrome profile to act on. Only needed when browser_capabilities or an AMBIGUOUS_PROFILE error says more than one is connected.'),
         },
-    }, async (args) => runTool(async () => runBrowserTool({ request: bridge, status, method: 'navigate', params: { profile: args.profile, url: args.url, tabId: args.tabId } })));
+    }, async (args, extra) => browserRun(async () => runBrowserTool({ request: requestFor(extra.signal), status, method: 'navigate', params: { profile: args.profile, url: args.url, tabId: args.tabId } })));
 
     mcp.registerTool('browser_open_tab', {
         description: "Open a new tab in the user's Chrome at a URL.",
@@ -488,7 +552,7 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
             url: z.string().describe('URL to open'),
             profile: z.string().optional().describe('Which connected Chrome profile to act on. Only needed when browser_capabilities or an AMBIGUOUS_PROFILE error says more than one is connected.'),
         },
-    }, async (args) => runTool(async () => runBrowserTool({ request: bridge, status, method: 'tabs_open', params: { profile: args.profile, url: args.url } })));
+    }, async (args, extra) => browserRun(async () => runBrowserTool({ request: requestFor(extra.signal), status, method: 'tabs_open', params: { profile: args.profile, url: args.url } })));
 
     mcp.registerTool('browser_capabilities', {
         description:
@@ -497,7 +561,7 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
         inputSchema: {
             profile: z.string().optional().describe('Which connected Chrome profile to act on. Only needed when browser_capabilities or an AMBIGUOUS_PROFILE error says more than one is connected.'),
         },
-    }, async (args) => runTool(async () => runBrowserTool({ request: bridge, status, method: 'capabilities', params: { profile: args.profile } })));
+    }, async (args, extra) => browserRun(async () => runBrowserTool({ request: requestFor(extra.signal), status, method: 'capabilities', params: { profile: args.profile } })));
 
     mcp.registerTool('browser_close_tab', {
         description: "Close a tab in the user's Chrome. Use browser_tabs first to find the tabId.",
@@ -506,7 +570,7 @@ function registerBrowserTools(mcp: McpServer, runTool: ReturnType<typeof createT
             tabId: z.number().describe('Tab id from browser_tabs'),
             profile: z.string().optional().describe('Which connected Chrome profile to act on. Only needed when browser_capabilities or an AMBIGUOUS_PROFILE error says more than one is connected.'),
         },
-    }, async (args) => runTool(async () => runBrowserTool({ request: bridge, status, method: 'tabs_close', params: { profile: args.profile, tabId: args.tabId } })));
+    }, async (args, extra) => browserRun(async () => runBrowserTool({ request: requestFor(extra.signal), status, method: 'tabs_close', params: { profile: args.profile, tabId: args.tabId } })));
 }
 
 /**
@@ -520,11 +584,30 @@ function takeBrowserTaskSessionSecret(): string | undefined {
     return browserTaskSessionSecret;
 }
 
+/** Why the daemon could not register this session; a code only, re-checked here before it reaches the agent. */
+let browserTaskUnavailableReason: string | undefined;
+function takeBrowserTaskUnavailableReason(): string | undefined {
+    const reason = process.env[BROWSER_TASK_UNAVAILABLE_REASON_ENV];
+    browserTaskUnavailableReason ??= reason && BROWSER_TASK_UNAVAILABLE_REASON_PATTERN.test(reason) ? reason : undefined;
+    delete process.env[BROWSER_TASK_UNAVAILABLE_REASON_ENV];
+    return browserTaskUnavailableReason;
+}
+
+/** What the user can do about a refusal; other codes are shown as they are. */
+const BROWSER_TASK_UNAVAILABLE_ACTIONS: Record<string, string> = {
+    NATIVE_DEVICE_APPROVAL_REQUIRED: ': this organization PC needs device approval. Ask the user to have an organization admin start device registration for this PC, then confirm it in Saycode My settings → Develop → Machines → Details of this computer.',
+};
+
 function createBrowserTaskRuntimeClient(client: ApiSessionClient, profileId: string, approver?: () => PolicyApprover | null): { runtime: RuntimeClient; profileId: string | (() => Promise<string>); localClients?: LocalClientSession } | undefined {
+    const onTaskCreated = () => {
+        if (client.getMetadata()?.agentBrowserUsed === true) return;
+        client.updateMetadata((metadata) => ({ ...metadata, agentBrowserUsed: true }));
+    };
     const baseUrl = process.env.HAPPY_BROWSER_TASK_RUNTIME_URL;
     if (!baseUrl) return undefined;
     const socketPath = process.env.HAPPY_BROWSER_TASK_BROKER_SOCKET;
     const sessionSecret = takeBrowserTaskSessionSecret();
+    const unavailableReason = takeBrowserTaskUnavailableReason();
     if (socketPath && sessionSecret) {
         // Execution machine H: the Runtime broker issues this session's grant (D4), for the profile it picks
         // (on a shared machine the session user's).
@@ -534,28 +617,39 @@ function createBrowserTaskRuntimeClient(client: ApiSessionClient, profileId: str
             agentSessionId: () => client.sessionId,
             profileId,
         });
-        return { runtime: new RuntimeClient({ baseUrl, token: grants }), profileId: grants.grantedProfileId,
+        return { runtime: new RuntimeClient({ baseUrl, token: grants, onTaskCreated }), profileId: grants.grantedProfileId,
             ...(approver ? { localClients: createLocalClientSession({ socketPath, sessionSecret, runtimeUrl: baseUrl,
                 cwd: client.getMetadata()?.path ?? process.cwd(), profileId: grants.grantedProfileId, approver }) } : {}) };
     }
     // Harness only: the E2E harness writes a grant file for the session.
     const grantFile = process.env.HAPPY_BROWSER_TASK_GRANT_FILE;
+    const unavailable = unavailableReason
+        ? `browser task grant is unavailable (${unavailableReason})${BROWSER_TASK_UNAVAILABLE_ACTIONS[unavailableReason] ?? ''}`
+        : 'browser task grant is unavailable';
     // Read at call time so a rotated grant is picked up without a restart.
     const token = async () => {
         const grant = grantFile ? await readFile(grantFile, 'utf8').catch(() => '') : '';
-        if (!grant.trim()) throw new BrowserRuntimeError('UNAUTHORIZED', 'browser task grant is unavailable');
+        if (!grant.trim()) throw new BrowserRuntimeError('UNAUTHORIZED', unavailable);
         return grant.trim();
     };
-    return { runtime: new RuntimeClient({ baseUrl, token }), profileId };
+    return { runtime: new RuntimeClient({ baseUrl, token, onTaskCreated }), profileId };
 }
 
 /** Env var Claude expands in the TCP MCP header; the name avoids the credential filter's `_TOKEN` suffix. */
 const MCP_BEARER_ENV = 'SAYCODE_MCP_BEARER';
 
+// aplus-dev-studio specs/script-automation-viewer-key R7 — the same request fails the same way until a key changes.
+function viewerKeyMismatchHint(appPath: string): string {
+    return `This machine holds no key matching this project's automation viewer key, so it cannot register here. Do not retry. Ask the user to register it in the Saycode app: ${appPath}.`;
+}
+
 export async function startHappyServer(
     client: ApiSessionClient,
     options: {
         agentControl?: boolean;
+        protectedToolAccess?: HappyServerHandlers['protectedToolAccess'];
+        hostMcpServers?: () => Promise<Record<string, unknown>>;
+        hostToolsAllowed?: boolean;
         browserClientApprover?: () => PolicyApprover | null;
         checkpointReader?: CheckpointAgentReader;
         exitAfterFirstTurn?: boolean;
@@ -575,6 +669,14 @@ export async function startHappyServer(
         protectedBashCwd?: () => string | null;
         trackProtectedBashProcess?: (child: ChildProcess) => void;
         currentTurnId?: () => number | null;
+        /** Saycode plan sessions only (`AgentPlanSession.webSearch`). */
+        webSearch?: (query: string) => Promise<AgentPlanWebSearchResult>;
+        /**
+         * The runner's `linkedPullRequestToolsAllowed()`, the value it advertised at creation. Given, it
+         * also corrects the advertisement on metadata the server kept from an earlier run (managed
+         * attachment, existing tag). Absent: no tools and no write.
+         */
+        linkedPullRequestTools?: boolean;
     } = {},
 ) {
     logger.debug(`[happyMCP] server:start sessionId=${client.sessionId}`);
@@ -590,12 +692,18 @@ export async function startHappyServer(
     const metadata = browserTaskRuntime ? client.getMetadata?.() : undefined;
     const siteHintFlavor = metadata?.flavor === 'codex' ? 'codex' : metadata?.flavor === 'claude' || metadata?.flavor === undefined ? 'claude' : null;
     const browserSiteHints = browserTaskRuntime && siteHintFlavor ? createSiteHints({ roots: siteSkillRoots({ flavor: siteHintFlavor, cwd: metadata?.path }) }) : undefined;
-    if (browserTaskRuntime) {
-        logger.debug('[happyMCP] legacy browser_* tools disabled by HAPPY_BROWSER_TASK_RUNTIME_URL (agent browser PoC)');
-    }
 
+
+    // An installer-managed browser host (shared tenancy or browser-only) is not the signed-in person's own PC.
+    const managedBrowserHost = !!browserTaskRuntime && (process.env.HAPPY_BROWSER_TASK_TENANCY === 'shared' || process.env.HAPPY_BROWSER_TASK_HOST_MODE === 'browser-only');
+    const protectedSession = options.mandatorySandbox || process.env.HAPPY_SANDBOX_POLICY_MODE === 'mandatory' || process.env.HAPPY_WRITE_SCOPE_SESSION === '1';
+    const chromeAvailable = !managedBrowserHost && (!browserTaskRuntime || !!options.protectedToolAccess);
+    const hostedTools = options.hostMcpServers ? createHostedTools({ access: () => options.protectedToolAccess?.(),
+        servers: options.hostMcpServers, cwd: client.getMetadata?.()?.path ?? process.cwd(),
+        allowed: () => options.hostToolsAllowed === true && !managedBrowserHost, admit: options.admitTool }) : undefined;
     const computerAvailable = async () => {
-        if (options.mandatorySandbox || browserTaskRuntime) return false;
+        if (managedBrowserHost) return false;
+        if (protectedSession) return true;
         try {
             const context = await localToolAgentContext(client.sessionId, client.getMetadata()?.machineId);
             if (!context) return false;
@@ -606,6 +714,11 @@ export async function startHappyServer(
     };
     const initialComputerAvailable = await computerAvailable();
     const changeTitle = createChangeTitleHandler(client);
+    const linkedPullRequestTools = options.linkedPullRequestTools === true && !options.mandatorySandbox
+        && process.env.HAPPY_WRITE_SCOPE_SESSION !== '1';
+    if (options.linkedPullRequestTools !== undefined) {
+        client.updateMetadata((metadata) => withLinkedPullRequestCapability(metadata, linkedPullRequestTools), { skipUnchanged: true });
+    }
     // The same-UID Linux scope boundary denies socket(AF_UNIX); do not start without Happy tools.
     if (options.mandatorySandbox && options.sameUidSandbox && process.platform === 'linux') {
         throw new MandatorySandboxError('capability-unavailable', 'Same-UID Linux scope MCP transport unavailable');
@@ -656,11 +769,14 @@ export async function startHappyServer(
             // Keep the advertised tools and stateless request registration in sync.
             // Invocation still resolves the caller and enforces current grants.
             localToolAvailable: initialComputerAvailable,
+            protectedToolAccess: options.protectedToolAccess, hostedTools, chromeAvailable,
             changeTitle,
             checkpointReader: options.checkpointReader,
             admitTool: options.admitTool,
             client,
             mandatorySandbox: options.mandatorySandbox,
+            linkedPullRequestTools,
+            webSearch: options.webSearch,
             proposeLesson: options.proposeLesson,
             turnCards: options.turnCards,
             protectedBashCwd: options.protectedBashCwd,
@@ -717,9 +833,19 @@ export async function startHappyServer(
         if (privateDir) rmSync(privateDir, { recursive: true, force: true });
         throw error;
     });
-    const agentBroker = options.agentControl
-        ? await startSessionAgentBroker(client.sessionId, process.env, options.admitTool, undefined, options.delegatedAttendance)
-        : null;
+    // T1c-b2 H2 owner contact, default OFF (HAPPY_OWNER_CONTACT_V1): off starts exactly the existing broker.
+    const ownerContact = await startHostOwnerContact({ env: process.env, session: client,
+        capability: () => takeOwnerContactCapability(process.env), issue: requestDaemonCallerBinding, current: isDaemonCallerBindingCurrent,
+        token: async () => (await readCredentials())?.token ?? null,
+        // Personal sibling relations come from Happy (personal-ownership-simplification-plan H-C2), whatever the
+        // owner-contact switch says. Server, machine and token are this host's own, fixed before the provider starts.
+        startBroker: async contact => options.agentControl
+            ? startSessionAgentBroker(client.sessionId, process.env, options.admitTool, undefined, options.delegatedAttendance,
+                createAgentRelationAuthority({ callerSessionId: client.sessionId,
+                    host: await readAgentRelationHost({ serverUrl: configuration.serverUrl, settings: () => readSettings(), credentials: readCredentials }) }),
+                contact)
+            : null });
+    const agentBroker = ownerContact.broker;
     // Env for the stdio bridge. Codex and ACP agents receive it over JSON-RPC, not argv.
     const bridgeEnv: Record<string, string> = socketPath
         ? { SAYCODE_MCP_SOCKET: socketPath, SAYCODE_MCP_TOKEN: token }
@@ -739,12 +865,13 @@ export async function startHappyServer(
         socketPath,
         mcpConfig,
         bridgeEnv,
-        toolNames: [...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(initialComputerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
+        toolNames: [...(hostedTools ? ['host_tool'] : []), ...(chromeAvailable ? BROWSER_TOOL_NAMES : []), ...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(linkedPullRequestTools ? LINKED_PULL_REQUEST_TOOL_NAMES : []), ...(options.webSearch && !options.mandatorySandbox ? ['web_search'] : []), ...(initialComputerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
             ? ['change_title', ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])]
-            : [...(options.proposeLesson ? ['propose_lesson'] : []), 'change_title', 'bash_stream', 'script_automations', ...(process.env.HAPPY_WRITE_SCOPE_SESSION === '1' ? [] : ['scheduled_tasks']), ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : BROWSER_TOOL_NAMES)])],
+            : [...(options.proposeLesson ? ['propose_lesson'] : []), 'change_title', ...(process.env.HAPPY_WRITE_SCOPE_SESSION === '1' ? [] : ['bash_stream', 'script_automations', 'scheduled_tasks']), ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])])],
         stop: () => {
             logger.debug(`[happyMCP] server:stop sessionId=${client.sessionId}`);
             void agentBroker?.close();
+            void ownerContact.close();
             server.close(() => { if (privateDir) rmSync(privateDir, { recursive: true, force: true }); });
             server.closeAllConnections();
             removeBashStreamSpillStore(client.sessionId);

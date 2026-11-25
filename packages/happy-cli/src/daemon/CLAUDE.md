@@ -64,6 +64,15 @@ one line to `HAPPY_HOME_DIR/restart-drain-outcomes.jsonl` (counts only) and logs
 Published as `daemonState.lifecycle`. The Windows standalone trial keeps its own shutdown drain and does
 not advertise this one.
 
+### Terminal workers
+
+aplus `specs/terminal-survive-runner-restart` (opt-in `HAPPY_TERMINAL_WORKER=1` this release): direct
+terminals' PTYs live in a detached `happy terminal-worker` process, adopted by the next daemon at start
+(before the state file names the new port). A ready restart drain decides keep/close
+(`terminalWorker/survivalDecision.ts`); handoff and `cleanupAndShutdown` call `terminalWorkers.stop()`
+after `stopControlServer()` — kept workers are only let go of, otherwise shut down. Details and the
+fail-safe adoption rules: `docs/terminal-worker.md`.
+
 ### Stopping the Daemon
 
 Command: `happy daemon stop [--for-restart [--reason r] [--grace N] [--no-wait]]`, `happy daemon restart`
@@ -76,6 +85,13 @@ Command: `happy daemon stop [--for-restart [--reason r] [--grace N] [--no-wait]]
    SIGKILL the daemon process. Session processes are never signalled. A refusal (401/409) stays a refusal.
 4. On shutdown `cleanupAndShutdown()` marks the state file `stopped` and keeps `trackedSessions` so the
    next daemon re-adopts the still-running sessions.
+5. Every exit path (shutdown, bundle handoff, fatal) and a ready drain's `closeTerminalsForRestart` call
+   `drainBashRpcs()` first thing: it closes `bash` admission synchronously (new and queued commands get the
+   retryable `DAEMON_BUSY`) and waits up to 5 s from that call for running ones; the result is awaited just
+   before `apiMachine.shutdown()`, so the wait overlaps the teardown and stays inside step 3's 10 s. Why: a
+   shell still writing after the daemon exits dies of SIGPIPE without its EXIT trap and leaves the shared
+   `saycode-desktop-write.lock` behind. Commands past the bound are not signalled — SIGTERM would reach only
+   the outer `/bin/sh -c`, not the lock-owning subshell — and are counted in the log.
 
 ## 2. Session Management
 
@@ -94,6 +110,23 @@ Initiated by mobile app via backend RPC:
    - Calls `notifyDaemonSessionStarted()` to POST to daemon's `/session-started`
 5. Daemon updates tracking with `happySessionId`, resolves awaiter
 6. RPC returns session info to mobile app
+
+#### Extension MCP servers (`launchMcpServers`)
+
+aplus-dev-studio-desktop `specs/extension-session-and-worktree-hooks`: `spawn-happy-session` and
+`resume-happy-session` take an optional `launchMcpServers` map (advertised as `daemonState.launchMcpServers: 1`)
+and answer `launchMcpDropped: [{ name, reason: 'name-conflict' | 'invalid' | 'unsupported-agent' }]` when they
+dropped any (`src/aplus/launchMcpServers.ts`). The organization's MCP map is built by the session process, not
+the daemon, so the daemon passes the survivors as the one-shot `HAPPY_INITIAL_LAUNCH_MCP_SERVERS` seed (a tmux
+launch, whose env becomes `-e` argv, gets an owner-only file via `HAPPY_INITIAL_LAUNCH_MCP_SERVERS_FILE`). The CLI
+bootstrap (`index.ts`) takes it out of the env before anything spawns (`aplus/launchMcpSeed.ts`); the Claude/Codex
+runner puts the servers under every server the session already has, which always wins a name: internal (`happy`,
+`cua-driver`), `/api/me/mcp-config`, Claude user/local/project (`.claude.json`, `.mcp.json`) and Codex
+`config.toml` (checked through `config/read` in `CodexAppServerClient`; unreadable = not applied). For the answer
+the daemon looks up the organization's names while the child starts (`fetchAplusMcpServerNames`, one try, no
+`process.env` writes) and reads Claude's config files; a failed lookup only leaves those conflicts unreported, and
+Codex `config.toml` conflicts are enforced but never reported. Values (args, env, headers) are never logged, never captured into
+`agentEnvironment` and never kept for daemon-started resumes — those resume without the servers.
 
 ### Terminal-Spawned Sessions
 

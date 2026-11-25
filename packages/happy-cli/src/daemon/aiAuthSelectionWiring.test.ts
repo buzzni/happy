@@ -47,7 +47,10 @@ describe('capability 발행', () => {
 describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () => {
   it('machine-personal 은 관리 자격이 아니라 runtime 의 개인 로그인 증명으로만 해석된다', async () => {
     const text = await runSource()
-    expect(text).toMatch(/preparedMachineLaunch\?\.environment\s*\n?\s*\?\? await resolveManagedAiCredentialEnvironment\(options\.agent, options\.aiAuthSelection\)/)
+    // 해석 결과를 버리는 것이 아니라 아예 해석하지 않아야 빈 객체가 overlay 된다. machine-personal 은 runtime 의 양성 증명으로 해석한다.
+    expect(text).toMatch(
+      /honorsManagedAiCredentials\(options\.aiAuthSelection, Boolean\(options\.agentPlan\)\) \|\| options\.aiAuthSelection\?\.kind === 'machine-personal'\s*\n?\s*\?\s*await resolveManagedAiCredentialEnvironment\(options\.agent, options\.aiAuthSelection\)/,
+    )
     // The personal branch returns before any default/shared/organisation resolution.
     const runtime = await runSource('aiCredentialRuntime.ts')
     const personal = runtime.indexOf("if (selection?.kind === 'machine-personal') return serializeLaunch('prepare'")
@@ -62,7 +65,7 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
       const refusal = text.indexOf('personalSandboxSeedRefusal(options.aiAuthSelection, resolveSessionSandboxPolicyMode(process.env))', check)
       expect(check).toBeGreaterThan(0)
       // Before the next launch of that path (tmux spawn or the tracked spawn).
-      expect(refusal).toBeLessThan(text.indexOf(selection === 'tmuxSelection' ? 'await tmux.spawnInTmux(' : 'return finishSpawn(spawnTrackedHappyProcess({', check))
+      expect(refusal).toBeLessThan(text.indexOf(selection === 'tmuxSelection' ? 'await tmux.spawnInTmux(' : 'return await finishSpawn(spawnTrackedHappyProcess({', check))
       expect(refusal).toBeGreaterThan(check)
     }
   })
@@ -74,7 +77,7 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
     expect(pin).toBeGreaterThan(check)
     expect(text.slice(pin, pin + 700)).toContain('await proveDefaultPersonalLogin(managedAiCredentialEnvironment)')
     expect(text.slice(pin, pin + 700)).toContain('Object.assign(spawnEnvironment, pinProvenPersonal({}, proof))')
-    expect(pin).toBeLessThan(text.indexOf('return finishSpawn(spawnTrackedHappyProcess({', pin))
+    expect(pin).toBeLessThan(text.indexOf('return await finishSpawn(spawnTrackedHappyProcess({', pin))
     expect(text).toContain('proveDefaultPersonalLogin = aiCredentialRuntime.proveDefaultPersonal;')
   })
 
@@ -123,7 +126,7 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
     // a second selection/precreate; ordinary/channel launches must still use machineRotationFor.
     expect(text).toMatch(/let preparedMachineLaunch = ownedMachineLaunches\.get\(options\);\s*const machineRotationRuntime = preparedMachineLaunch \? null : await machineRotationFor\(options\);/);
     expect(text).toMatch(/if \(preparedMachineLaunch\) \{\s*preparedMachineSessionId = preparedMachineLaunch\.session\.id;\s*pendingMachineStarts\.add\(preparedMachineSessionId\);/);
-    expect(text).toMatch(/preparedMachineLaunch\?\.environment\s*\?\? await resolveManagedAiCredentialEnvironment\(options\.agent, options\.aiAuthSelection\)/);
+    expect(text).toContain("preparedMachineLaunch?.environment ?? (honorsManagedAiCredentials(options.aiAuthSelection, Boolean(options.agentPlan)) || options.aiAuthSelection?.kind === 'machine-personal'");
     expect(text).toContain('if (preparedMachineLaunch) Object.assign(extraEnv, preparedMachineLaunch.reconnectEnvironment);');
     // Review #896 — a channel launch decides once; spawnSession must not decide again and drop the channel data key.
     expect(text).toContain('channelRotationRuntimes.set(options, runtime);');
@@ -134,7 +137,7 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
     const text = await runSource();
     const owned = await runSource('ownedSpawnRuntime.ts');
     // A company-bound recovery must use its original runtime; new launches use the same selector.
-    expect(text).toContain('rotation: (options, companyId) => companyId ? machineRuntimeFor(companyId) : machineRotationFor(options),');
+    expect(text).toContain('rotation: (options, companyId) => options.agentPlan ? Promise.resolve(null) : companyId ? machineRuntimeFor(companyId) : machineRotationFor(options),');
     expect(text).toContain('start: (options, launch, pii) => { if (pii) ownedPiiLaunches.set(options, pii); if (launch) ownedMachineLaunches.set(options, launch); return ownedStartGuard.start(options, () => spawnSessionAdmitted(options)); },');
     expect(owned).toMatch(/rotation\.prepareLaunch\(\{ metadata, ownerAccountId: record\.intent\.sessionAccountId,\s*machineOwnerAccountId: record\.intent\.machineAccountId, ownershipPreparation:/);
     expect(owned).toContain('snapshot.executionProof = await input.executionProof(snapshot.body, { encryptionKey: decodeBase64(snapshot.encryptionKey), encryptionVariant: snapshot.encryptionVariant });');
@@ -152,10 +155,11 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
     expect(owned).toContain('const result = await deps.start(prepared.options, prepared.launch, prepared.pii);');
     // Dispatch evidence is set at both process-launch boundaries, after validation. Without it
     // a lost webhook could be misclassified as a retryable refusal and spawn a duplicate.
-    expect(text).toContain('onProcessSubmission: () => ownedStartGuard.submitted(options),');
-    expect(text).toContain('if (standaloneWindows) onProcessSubmission?.();');
-    expect(text).toContain('if (ownedStartGuard.wasSubmitted(options)) return finishSpawn(Promise.resolve({');
-    expect(text).toMatch(/try \{ onProcessSubmission\?\.\(\); return spawnHappyCLI\(/);
+    expect(text).toMatch(/onProcessSubmission: \(\) => \{\s*if \(workspaceLaunch\) workspaceLaunch.submitted = true;\s*ownedStartGuard\.submitted\(options\);/);
+    expect(text).toContain('if (standaloneWindows) { workspaceLaunch.submitted = true; onProcessSubmission?.(); }');
+    expect(text).toContain('if (ownedStartGuard.wasSubmitted(options)) return await finishSpawn(Promise.resolve({');
+    const regular = text.slice(text.indexOf('const happyProcess = prepared?.childProcess'), text.indexOf('scopeReports?.attach(happyProcess);'));
+    expect(regular).toMatch(/try \{\s*workspaceLaunch\.submitted = true; onProcessSubmission\?\.\(\);[\s\S]*?const child = spawnHappyCLI\(/);
   });
 
   it('두 spawn 경로가 자식에게 건네는 바로 그 env 를 검증한다', async () => {
@@ -164,20 +168,26 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
       .map((match) => match[1])
     expect(checks).toEqual(['tmuxEnv', 'spawnEnvironment'])
     // 검증 대상이 최종 env 인지: 두 이름 모두 헬퍼가 만든 값이고 자식에게 그대로 간다.
+    expect(text).toMatch(/const launchAuthorityEnvironment = options\.aiAuthSelection\?\.kind === 'personal-endpoint'\s*\? await personalEndpointEnvironment\(/)
+    expect(text).toContain(': preparedMachineLaunch?.environment ?? (honorsManagedAiCredentials(options.aiAuthSelection, Boolean(options.agentPlan))')
+    expect(text).toContain('const managedAiCredentialEnvironment = await applyManualPersonal(options.aiAuthSelection, launchAuthorityEnvironment,')
     expect(text).toMatch(/const tmuxEnv = applyAppliedAiAuthSourceEnv\(/)
     expect(text).toMatch(/const spawnEnvironment = applyAppliedAiAuthSourceEnv\(/)
-    expect(text).toMatch(/\}, tmuxEnv, start => launchManagedAiCredentialSession\(managedAiCredentialEnvironment, \(\) => \{\s*ownedStartGuard\.submitted\(options\); return start\(\);\s*\}\)\)/)
-    expect(text).toMatch(/env: spawnEnvironment,\s*managedAiCredentialEnvironment,/)
+    // tmux: the verified env, with only the launch MCP seed moved from `-e` argv to an owner-only file.
+    expect(text).toContain("const tmuxLaunchMcp = stageLaunchMcpServersSeedFile(tmuxEnv, join(configuration.happyHomeDir, 'tmp'));")
+    expect(text).toMatch(/\}, tmuxLaunchMcp\.environment, start => launchManagedAiCredentialSession\(launchAuthorityEnvironment, \(\) => \{\s*if \(workspaceLaunch\) workspaceLaunch.submitted = true;\s*ownedStartGuard\.submitted\(options\); return start\(\);\s*\}\)\)/)
+    expect(text).toMatch(/env: spawnEnvironment,\s*managedAiCredentialEnvironment,\s*launchAuthorityEnvironment,/)
     expect(text).toMatch(/launchManagedAiCredentialSession = aiCredentialRuntime\.launchSession/)
-    expect(text).toMatch(/await launchManagedAiCredentialSession\(managedAiCredentialEnvironment,\s*\(\) => \{[^;]*;\s*try \{ onProcessSubmission\?\.\(\); return spawnHappyCLI\(/)
-    expect(text).toMatch(/await launchManagedAiCredentialSession\(managedAiCredentialEnvironment, \(\) => prepared\.resume\(\)\)/)
+    const regular = text.slice(text.indexOf('const happyProcess = prepared?.childProcess'), text.indexOf('scopeReports?.attach(happyProcess);'))
+    expect(regular).toMatch(/await launchManagedAiCredentialSession\(launchAuthorityEnvironment,\s*\(\) => \{[\s\S]*?try \{\s*workspaceLaunch\.submitted = true; onProcessSubmission\?\.\(\);[\s\S]*?const child = spawnHappyCLI\(/)
+    expect(text).toMatch(/await launchManagedAiCredentialSession\(launchAuthorityEnvironment, \(\) => prepared\.resume\(\)\)/)
     expect(text).toMatch(/resumeTargetSessionId: happySessionId,\s*managedAiCredentialEnvironment,/)
   })
 
   it('어긋난 선택이 spawn 을 실제로 멈춘다 — 사유와 함께', async () => {
     const text = await runSource()
     const rejections = [...text.matchAll(
-      /if \((\w+)\.rejection\) \{\s*\n\s*return finishSpawn\(Promise\.resolve\(\{\s*\n\s*type: 'error',\s*\n\s*errorMessage: \1\.rejection,/g,
+      /if \((\w+)\.rejection\) \{\s*\n\s*return await finishSpawn\(Promise\.resolve\(\{\s*\n\s*type: 'error',\s*\n\s*errorMessage: \1\.rejection,/g,
     )]
     expect(rejections).toHaveLength(2)
   })
@@ -188,7 +198,77 @@ describe('배선 가드: spawn 이 선택을 존중하고 검증하는가', () =
       .map(match => match[1])
     expect(passes).toEqual(['tmuxSelection', 'spawnSelection'])
     // 넘기기만 하고 결과에 안 합치면 값은 조용히 사라진다 — 뮤테이션으로 확인한 구멍.
-    expect(text).toMatch(/\.\.\.result,\s*appliedAiAuthSource\s*\}/)
+    expect(text).toMatch(/\.\.\.result,\s*appliedAiAuthSource,\s*\.\.\.\(appliedPersonalEndpoint \? \{ personalLlmEndpoint: appliedPersonalEndpoint \} : \{\}\)/)
+  })
+})
+
+describe('org-endpoint wiring (aplus specs/org-llm-endpoints C5)', () => {
+  it('a resume rebuilds the recorded target and never falls into the setup-token rebind that may move an account', async () => {
+    const text = await runSource()
+    expect(text).toMatch(/const resumeOrgEndpoint = readOrgEndpointResumeSelection\(tracked\.agentEnvironment\);/)
+    expect(text).toMatch(/resumeOrgEndpoint\s*\?\s*\{ environment: await resolveManagedAiCredentialEnvironment\(resumeAgent, resumeOrgEndpoint\), rebound: false \}\s*:\s*await resumeSetupTokenEnvironment\(/)
+  })
+
+  it('an endpoint launch never takes the shared-machine rotation: it spends no company account', async () => {
+    const text = await runSource()
+    expect(text).toMatch(/explicitUserGrant: options\.aiAuthSelection\?\.kind === 'claude-setup-token' \|\| options\.aiAuthSelection\?\.kind === 'org-endpoint' \|\| options\.aiAuthSelection\?\.kind === 'personal-endpoint',/)
+  })
+
+  it('a resume asks Studio about the recorded binding before it rebuilds the endpoint, and a refusal ends the resume', async () => {
+    const text = await runSource()
+    const check = text.indexOf('.checkResume({', text.indexOf('const endpointVerdict = await'))
+    const rebuild = text.indexOf('resolveManagedAiCredentialEnvironment(resumeAgent, resumeOrgEndpoint)')
+    expect(check).toBeGreaterThan(0)
+    expect(check).toBeLessThan(rebuild)
+    expect(text).toMatch(/const endpointVerdict = await \(orgSubagent\?\.hasAuthority\(happySessionId\) \? orgSubagent : orgEndpointStudio\)\.checkResume\(/)
+    expect(text).toMatch(/if \(!endpointVerdict\.ok\) \{\s*return \{\s*type: 'error',\s*code: 'SESSION_RESUME_FAILED',/)
+    expect(text).toMatch(/bindingId: resumeOrgEndpoint\.bindingId, sessionId: happySessionId, endpointId: resumeOrgEndpoint\.endpointId,\s*targetId: resumeOrgEndpoint\.candidates\[0\]!, generation: resumeOrgEndpoint\.generation,/)
+  })
+
+  it('a started endpoint session is reported to Studio without holding the spawn result', async () => {
+    const text = await runSource()
+    // A subagent operation owns its signed report; the legacy reporter must not claim that binding.
+    expect(text).toMatch(/if \(appliedOrgLlmEndpoint && !readPersistedSessions\(\)\[result\.sessionId\]\?\.agentEnvironment\?\.\[ORG_SUBAGENT_OPERATION_ENV\]\)\s*void orgEndpointStartReports\.reportAfterSpawn\(result\.sessionId, appliedOrgLlmEndpoint\);/)
+    expect(text).toMatch(/send: \(report\) => orgEndpointStudio\.reportSessionStarted\(report\),/)
+    // The client authenticates with the daemon's own token and trusted origin, like its other Studio calls.
+    expect(text).toMatch(/createOrgLlmEndpointStudioClient\(\{\s*studioOrigin: readTrustedStudioOrigin\(process\.env\), bearer: \(\) => credentials\.token, fetch,/)
+  })
+
+  it('a resume sends a start report Studio never took before it asks Studio, and the record it updates is the tracked one and the persisted one', async () => {
+    const text = await runSource()
+    const resend = text.indexOf('orgEndpointStartReports.resendIfPending(happySessionId,')
+    const check = text.indexOf('.checkResume({', text.indexOf('const endpointVerdict = await'))
+    expect(resend).toBeGreaterThan(0)
+    expect(resend).toBeLessThan(check)
+    expect(text).toMatch(/if \(!orgSubagent\?\.hasAuthority\(happySessionId\)\) await orgEndpointStartReports\.resendIfPending\(happySessionId,/)
+    // Both copies: the cursor writers persist the tracked session's environment, so updating only the file would be undone.
+    expect(text).toMatch(/if \(tracked\) tracked\.agentEnvironment = agentEnvironment;\s*const saved = readPersistedSessions\(\)\[sessionId\];\s*if \(saved\) persistSession\(sessionId, \{ \.\.\.saved, agentEnvironment, savedAt: Date\.now\(\) \}\);/)
+  })
+
+  it('a resume of a session whose metadata carries the endpoint marker but whose record has no binding is refused', async () => {
+    const text = await runSource()
+    const resume = text.slice(text.indexOf('const resumeOrgEndpoint = readOrgEndpointResumeSelection('), text.indexOf('const resumeMachineRuntime = resumeBinding'))
+    expect(resume).toMatch(/if \(!resumeOrgEndpoint && !resumePersonal && isOrgEndpointBoundMetadata\(metadata\)\) \{\s*return \{\s*type: 'error',\s*code: 'SESSION_RESUME_FAILED',/)
+    expect(resume).toContain("if (pickedPersonal && !resumePersonal) return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'PERSONAL_ENDPOINT_SOURCE_CHANGE_FORBIDDEN' }")
+    // Before any other source is prepared for the resume.
+    expect(text.indexOf('isOrgEndpointBoundMetadata(metadata)')).toBeLessThan(text.indexOf('const resumeMachineRuntime = resumeBinding'))
+  })
+
+  it('a spawn that continues another conversation is refused for an endpoint parent before anything is created, whatever selection the requester sent', async () => {
+    const text = await runSource()
+    const guard = text.indexOf('orgEndpointParentRefusal({')
+    expect(guard).toBeGreaterThan(0)
+    expect(guard).toBeLessThan(text.indexOf('await fs.access(directory);'))
+    expect(text).toMatch(/options\.parentSessionId \|\| options\.resumeClaudeSessionId\s*\?\s*orgEndpointParentRefusal\(\{[\s\S]*?records: readPersistedSessions\(\), projectDir: getProjectPath\(options\.directory\),\s*\}\)/)
+    // No selection reaches the check: a same-endpoint selection must not excuse a parent that has a binding record or marker.
+    expect(text.slice(guard, text.indexOf('if (endpointParentRefusal)'))).not.toMatch(/selection/)
+    expect(text).toMatch(/if \(endpointParentRefusal\) return \{ type: 'error', errorMessage: endpointParentRefusal \};/)
+  })
+
+  it('the applied target reaches the spawn result', async () => {
+    const text = await runSource()
+    expect(text).toMatch(/appliedOrgLlmEndpoint = readAppliedOrgLlmEndpoint\(managedAiCredentialEnvironment\)/)
+    expect(text).toMatch(/\.\.\.\(appliedOrgLlmEndpoint \? \{ appliedOrgLlmEndpoint \} : \{\}\)/)
   })
 })
 

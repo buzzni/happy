@@ -1,3 +1,4 @@
+import { readSessionObservation, observationCapability } from '@/app/session/sessionObservation';
 import { piiSessionVisibility } from "@/app/session/piiSessionVisibility";
 import { buildNewMessageUpdate, eventRouter } from "@/app/events/eventRouter";
 import { db } from "@/storage/db";
@@ -5,7 +6,8 @@ import { allocateSessionSeqBatch, allocateUserSeqBatch } from "@/storage/seq";
 import { randomKeyNaked } from "@/utils/randomKeyNaked";
 import { z } from "zod";
 import { type Fastify } from "../types";
-import { requireSessionScopeAuth } from "@/app/api/utils/enableAuthentication";
+import { requireWorkMachineSessionScopeAuth } from "@/app/api/utils/enableAuthentication";
+import { lockWorkMachineExecution } from "@/app/machine/workMachineExecution";
 
 // Pagination contract:
 //   - after_seq=N  → forward sync: messages with seq > N, ordered ASC.
@@ -20,6 +22,8 @@ import { requireSessionScopeAuth } from "@/app/api/utils/enableAuthentication";
 const getMessagesQuerySchema = z.object({
     after_seq: z.coerce.number().int().min(0).optional(),
     before_seq: z.coerce.number().int().min(1).optional(),
+    observation_version: z.literal('1').optional(),
+    through_seq: z.coerce.number().int().min(0).optional(),
     limit: z.coerce.number().int().min(1).max(500).default(100)
 }).refine(
     (data) => !(data.after_seq !== undefined && data.before_seq !== undefined),
@@ -66,8 +70,10 @@ function toSendResponseMessage(message: Omit<SelectedMessage, "content">) {
 export function v3SessionRoutes(app: Fastify) {
     // Reachable by a managed child for its own session. The ownership query
     // below is unchanged and still applies; the decorator adds the grant.
+    app.get('/v3/session-observation', { preHandler: app.authenticate }, async (_request, reply) => reply.send(observationCapability()));
+    const authenticateMessage = requireWorkMachineSessionScopeAuth(app);
     app.get('/v3/sessions/:sessionId/messages', {
-        preHandler: requireSessionScopeAuth(app) as never,
+        preHandler: authenticateMessage,
         schema: {
             params: z.object({
                 sessionId: z.string()
@@ -77,7 +83,13 @@ export function v3SessionRoutes(app: Fastify) {
     }, async (request, reply) => {
         const userId = request.userId;
         const { sessionId } = request.params;
-        const { after_seq, before_seq, limit } = request.query;
+        const { after_seq, before_seq, limit, observation_version, through_seq } = request.query;
+        if (observation_version) {
+            if (before_seq !== undefined || (through_seq !== undefined && through_seq < (after_seq ?? 0)) || limit > 200) return reply.code(400).send({ error: 'invalid-observation-range' });
+            const result = await readSessionObservation(userId, sessionId, after_seq ?? 0, through_seq, limit, piiSessionVisibility(request));
+            return reply.code(result.status).send(result.body);
+        }
+        if (through_seq !== undefined) return reply.code(400).send({ error: 'observation-version-required' });
 
         const session = await db.session.findFirst({
             where: {
@@ -125,7 +137,7 @@ export function v3SessionRoutes(app: Fastify) {
     });
 
     app.post('/v3/sessions/:sessionId/messages', {
-        preHandler: requireSessionScopeAuth(app) as never,
+        preHandler: authenticateMessage,
         schema: {
             params: z.object({
                 sessionId: z.string()
@@ -160,6 +172,22 @@ export function v3SessionRoutes(app: Fastify) {
         const contentByLocalId = new Map(uniqueMessages.map((message) => [message.localId, message.content]));
 
         const txResult = await db.$transaction(async (tx) => {
+            // Serialize before reading localIds: a concurrent retry must see the
+            // first writer's committed rows before allocating its own sequence.
+            const [locked] = await tx.$queryRaw<{ id: string; workMachineId: string | null }[]>`
+                SELECT "id", "workMachineId" FROM "Session"
+                WHERE "id" = ${sessionId} AND "accountId" = ${userId} FOR UPDATE
+            `;
+            if (!locked) return null;
+            const claim = request.workMachineSessionGrant;
+            const browser = request.principal?.kind === 'browser-sync' && request.principal.workMachineIngress === true;
+            if (claim) {
+                if (locked.workMachineId !== claim.machineId || claim.expiresAt <= Date.now() || !await lockWorkMachineExecution(tx, claim)) {
+                    return { forbidden: true } as const;
+                }
+            } else if (locked.workMachineId && !browser) {
+                return { forbidden: true } as const;
+            }
             const localIds = uniqueMessages.map((message) => message.localId);
             const existing = await tx.sessionMessage.findMany({
                 where: {
@@ -220,6 +248,9 @@ export function v3SessionRoutes(app: Fastify) {
             // 10s `inTx` budget used by the server's other write transactions.
             timeout: 10000
         });
+
+        if (!txResult) return reply.code(404).send({ error: 'Session not found' });
+        if ('forbidden' in txResult) return reply.code(403).send({ error: 'Work machine session credential required' });
 
         // Announce outside the transaction, and take the whole block of update
         // seqs in one `Account.seq` increment: every writer for this account

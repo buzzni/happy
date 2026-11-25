@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     withoutRecoveredConfigFailure,
     fetchAplusMcpServers,
+    fetchAplusMcpServerNames,
     fetchAplusMcpServersResult,
     isConnectorPlatformConfigured,
     mcpConfigFailureStatuses,
@@ -19,6 +20,7 @@ describe('fetchAplusMcpServersResult', () => {
 
     afterEach(() => {
         vi.unstubAllGlobals();
+        vi.unstubAllEnvs();
         delete process.env.HAPPY_APLUS_MCP_CONFIG_URL;
         delete process.env.HAPPY_APLUS_MCP_CALLER_GRANT;
         delete process.env.HAPPY_APLUS_EXPECTED_CONNECTORS;
@@ -26,6 +28,28 @@ describe('fetchAplusMcpServersResult', () => {
         delete process.env.HAPPY_APLUS_MCP_INITIAL_LIFECYCLE;
         delete process.env.HAPPY_BROWSER_VIEWER_KEY;
         delete process.env.HAPPY_BROWSER_VIEWER_SCOPE_REQUIRED;
+    });
+
+    it('uses the latest session execution proof without forwarding it to redirects or untrusted Studio URLs', async () => {
+        vi.stubEnv('HAPPY_APLUS_STUDIO_ORIGIN', 'https://studio.test');
+        const fetchMock = vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(new Response(null, { status: 503 }))
+            .mockResolvedValueOnce(Response.json({ mcpServers: {} }));
+        vi.stubGlobal('fetch', fetchMock);
+        const liveProof = vi.fn().mockReturnValueOnce('wmx_first').mockReturnValueOnce('wmx_renewed');
+        const workMachineExecution = { sessionId: 'happy-session', token: liveProof };
+        await expect(fetchAplusMcpServersResult('account', 'machine-1', {
+            configUrl: 'https://studio.test/api/me/mcp-config', workMachineExecution,
+        })).resolves.toMatchObject({ ok: true });
+        expect(fetchMock.mock.calls.map(([, init]) => init?.headers)).toEqual([
+            expect.objectContaining({ 'X-Aplus-Work-Machine-Execution': 'wmx_first', 'X-Aplus-Session-Id': 'happy-session' }),
+            expect.objectContaining({ 'X-Aplus-Work-Machine-Execution': 'wmx_renewed', 'X-Aplus-Session-Id': 'happy-session' }),
+        ]);
+        expect(fetchMock.mock.calls.every(([, init]) => init?.redirect === 'error')).toBe(true);
+        await expect(fetchAplusMcpServersResult('account', 'machine-1', {
+            configUrl: 'https://untrusted.test/api/me/mcp-config', workMachineExecution,
+        })).resolves.toMatchObject({ ok: false });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
     it('retries a 5xx instead of starting the session with no A+ servers', async () => {
@@ -366,6 +390,77 @@ describe('fetchAplusMcpServersResult', () => {
         expect(process.env.HAPPY_APLUS_EXPECTED_MCP_SERVICES).toBe('[]');
     });
 
+    describe('organization requirements on the same response (codexcli-org-requirements T13)', () => {
+        const requirements = { schemaVersion: 1, companyId: 'c1', revision: 2, modelPolicyUpdatedAt: null, issuedAt: 1, items: {} };
+        const headersOf = (mock: ReturnType<typeof vi.fn>) => (mock.mock.calls[0]![1] as RequestInit).headers as Record<string, string>;
+
+        it('asks for requirements only when a reader is attached, and hands over the outcome', async () => {
+            const fetchMock = vi.fn(async () => new Response(JSON.stringify({ mcpServers: {}, requirementsStatus: 'ok', requirements }), { status: 200 }));
+            vi.stubGlobal('fetch', fetchMock);
+            const outcomes: unknown[] = [];
+            await fetchAplusMcpServersResult('happy-token', 'machine-1', { sessionId: 's1', onRequirements: (outcome) => outcomes.push(outcome) });
+            expect(headersOf(fetchMock)['x-aplus-requirements-version']).toBe('1');
+            expect(outcomes).toEqual([{ kind: 'response', status: 'ok', requirements }]);
+        });
+
+        it('sends no requirements header without a reader (an older runtime path stays byte-identical)', async () => {
+            const fetchMock = vi.fn(async () => new Response(JSON.stringify({ mcpServers: {} }), { status: 200 }));
+            vi.stubGlobal('fetch', fetchMock);
+            await fetchAplusMcpServersResult('happy-token', 'machine-1', { sessionId: 's1' });
+            expect(headersOf(fetchMock)).not.toHaveProperty('x-aplus-requirements-version');
+        });
+
+        it('reads a response without the fields as a Studio that does not serve them', async () => {
+            vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mcpServers: {} }), { status: 200 })));
+            const outcomes: unknown[] = [];
+            await fetchAplusMcpServersResult('happy-token', 'machine-1', { onRequirements: (outcome) => outcomes.push(outcome) });
+            expect(outcomes).toEqual([{ kind: 'response', status: undefined, requirements: undefined }]);
+        });
+
+        it('passes a garbled status on as no status rather than trusting it', async () => {
+            vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mcpServers: {}, requirementsStatus: 'released', requirements: null }), { status: 200 })));
+            const outcomes: unknown[] = [];
+            await fetchAplusMcpServersResult('happy-token', 'machine-1', { onRequirements: (outcome) => outcomes.push(outcome) });
+            expect(outcomes).toEqual([{ kind: 'response', status: undefined, requirements: null }]);
+        });
+
+        it('keeps requirements independent of an MCP readiness failure on the same response', async () => {
+            vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+                mcpServers: {},
+                mcpReadiness: { status: 'mcp-config-missing', expected: ['argos'], configured: [], missing: [{ name: 'argos', reason: 'not-configured' }] },
+                requirementsStatus: 'ok',
+                requirements,
+            }), { status: 200 })));
+            const outcomes: unknown[] = [];
+            const result = await fetchAplusMcpServersResult('happy-token', 'machine-1', { onRequirements: (outcome) => outcomes.push(outcome) });
+            expect(result).toMatchObject({ ok: false, reason: 'mcp-config-missing' });
+            expect(outcomes).toEqual([{ kind: 'response', status: 'ok', requirements }]);
+        });
+
+        it('reports a failed lookup once, after the retry', async () => {
+            const fetchMock = vi.fn(async () => new Response('down', { status: 503 }));
+            vi.stubGlobal('fetch', fetchMock);
+            const outcomes: unknown[] = [];
+            await fetchAplusMcpServersResult('happy-token', 'machine-1', { onRequirements: (outcome) => outcomes.push(outcome) });
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            expect(outcomes).toEqual([{ kind: 'failed' }]);
+        });
+
+        it('reports a run with no config URL as not configured', async () => {
+            delete process.env.HAPPY_APLUS_MCP_CONFIG_URL;
+            const outcomes: unknown[] = [];
+            await fetchAplusMcpServersResult('happy-token', 'machine-1', { onRequirements: (outcome) => outcomes.push(outcome) });
+            expect(outcomes).toEqual([{ kind: 'not-configured' }]);
+        });
+
+        it('names the five-minute refresh in the lifecycle header', async () => {
+            const fetchMock = vi.fn(async () => new Response(JSON.stringify({ mcpServers: {} }), { status: 200 }));
+            vi.stubGlobal('fetch', fetchMock);
+            await fetchAplusMcpServersResult('happy-token', 'machine-1', { lifecycle: 'requirements-refresh', onRequirements: () => {} });
+            expect(headersOf(fetchMock)['X-Aplus-Mcp-Lifecycle']).toBe('requirements-refresh');
+        });
+    });
+
     describe('resolveMcpFloorServerNames', () => {
         it('protects org-registered servers but not connectors', () => {
             const names = resolveMcpFloorServerNames(
@@ -414,5 +509,54 @@ describe('withoutRecoveredConfigFailure', () => {
         expect(withoutRecoveredConfigFailure({ ok: true, servers: {} }, [gmail])).toBeNull();
         expect(withoutRecoveredConfigFailure({ ok: true, servers: {} }, undefined)).toBeNull();
         expect(withoutRecoveredConfigFailure({ ok: false, reason: 'http-error', error: 'mcp-config responded with 403' }, [stale])).toBeNull();
+    });
+});
+
+describe('fetchAplusMcpServerNames', () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        delete process.env.HAPPY_APLUS_EXPECTED_CONNECTORS;
+        delete process.env.HAPPY_BROWSER_VIEWER_SCOPE_REQUIRED;
+    });
+
+    const childEnv = {
+        HAPPY_APLUS_MCP_CONFIG_URL: 'http://aplus.test/api/me/mcp-config?project_id=p1',
+        HAPPY_APLUS_MCP_CALLER_GRANT: 'grant-1',
+    };
+
+    it('names the servers the session process will be given, with the same URL and grant', async () => {
+        const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+            mcpServers: { github: { type: 'http', url: 'https://gw.test/github', headers: { Authorization: 'Bearer cap' } } },
+            connectorReadiness: { expected: ['github'] },
+            browserViewerRouting: { required: true },
+        }), { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await expect(fetchAplusMcpServerNames(childEnv, 'happy-token', 'machine-1')).resolves.toEqual(['github']);
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(String(url)).toBe('http://aplus.test/api/me/mcp-config?project_id=p1');
+        expect(init?.headers).toEqual({
+            Authorization: 'Bearer happy-token',
+            'X-Aplus-Machine-Id': 'machine-1',
+            'X-Aplus-Caller-Grant': 'grant-1',
+        });
+        // The daemon's own environment is every later session's: the lookup must not write to it.
+        expect(process.env.HAPPY_APLUS_EXPECTED_CONNECTORS).toBeUndefined();
+        expect(process.env.HAPPY_BROWSER_VIEWER_SCOPE_REQUIRED).toBeUndefined();
+    });
+
+    it('answers null when there is no configuration to ask or the answer is unusable', async () => {
+        const fetchMock = vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(new Response('down', { status: 503 }))
+            .mockRejectedValueOnce(new Error('socket hang up'))
+            .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await expect(fetchAplusMcpServerNames({}, 'happy-token', 'machine-1')).resolves.toBeNull();
+        await expect(fetchAplusMcpServerNames(childEnv, 'happy-token', undefined)).resolves.toBeNull();
+        expect(fetchMock).not.toHaveBeenCalled();
+        for (let i = 0; i < 3; i++) {
+            await expect(fetchAplusMcpServerNames(childEnv, 'happy-token', 'machine-1')).resolves.toBeNull();
+        }
     });
 });

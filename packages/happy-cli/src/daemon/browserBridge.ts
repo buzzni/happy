@@ -15,7 +15,7 @@
  * send/close/on, so this stays unit-testable (same pattern as PreviewWsProxy).
  */
 
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto'
 
 export interface BridgeSocket {
     send(data: string): void
@@ -45,6 +45,7 @@ interface PendingRequest {
 }
 
 interface Connection {
+    connectionId: string
     profile: string
     pairingId?: string
     viewerKey?: string
@@ -126,12 +127,22 @@ export class BrowserBridge {
     private readonly lastAuthFailureByScope = new Map<string, number>()
     private readonly lastViewerActivityByScope = new Map<string, number>()
     private setupPolicy: BrowserSetupPolicy
+    /** Set through setListenerUnavailable; read by local setup, which is refused while another process holds the port. */
+    heldPort: number | null = null
 
     constructor(opts: { authToken: string; requestTimeoutMs?: number; onViewerActivity?: (viewerKey: string) => void; setupPolicy?: BrowserSetupPolicy }) {
         this.authToken = opts.authToken
         this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
         this.onViewerActivity = opts.onViewerActivity
         this.setupPolicy = structuredClone(opts.setupPolicy ?? {})
+    }
+
+    /**
+     * Another process holds the fixed bridge port, so the extension is connected to it, not to this
+     * daemon. Without this, the caller is told to pair an extension that is already paired.
+     */
+    setListenerUnavailable(port: number | null): void {
+        this.heldPort = port
     }
 
     /**
@@ -175,6 +186,7 @@ export class BrowserBridge {
         }
 
         const connection: Connection = {
+            connectionId: randomUUID(),
             profile,
             ...(params.pairingId ? { pairingId: params.pairingId } : {}),
             ...(params.viewerKey ? { viewerKey: params.viewerKey } : {}),
@@ -215,11 +227,12 @@ export class BrowserBridge {
     getSetupPolicy(): BrowserSetupPolicy { return structuredClone(this.setupPolicy) }
 
     /** Connected extensions (introspection / status endpoint). */
-    connections(viewerKey?: string): Array<{ profile: string; pairingId?: string; viewerKey?: string }> {
+    connections(viewerKey?: string, includeIdentity = false): Array<{ profile: string; pairingId?: string; viewerKey?: string; connectionId?: string }> {
         return Array.from(this.byTarget.values())
             .filter((connection) => connection.viewerKey === viewerKey)
-            .map(({ profile, pairingId, viewerKey }) => ({
+            .map(({ profile, pairingId, viewerKey, connectionId }) => ({
                 profile,
+                ...(includeIdentity ? { connectionId } : {}),
                 ...(pairingId ? { pairingId } : {}),
                 ...(viewerKey ? { viewerKey } : {}),
             }))
@@ -254,7 +267,7 @@ export class BrowserBridge {
     request(
         method: string,
         params: unknown,
-        opts: { timeoutMs?: number; profile?: string; viewerKey?: string } = {},
+        opts: { timeoutMs?: number; profile?: string; viewerKey?: string; expectedConnectionId?: string } = {},
     ): Promise<unknown> {
         const connections = Array.from(this.byTarget.values())
             .filter((connection) => connection.viewerKey === opts.viewerKey)
@@ -268,6 +281,20 @@ export class BrowserBridge {
         const connection = opts.profile
             ? connections.find(({ profile }) => profile === opts.profile)
             : connections[0]
+        if (!connection && this.heldPort !== null) {
+            return Promise.reject(new BridgeRequestError(
+                'BRIDGE_PORT_IN_USE',
+                `another process holds browser bridge port ${this.heldPort}, so Chrome is connected to it instead of this daemon`
+            ))
+        }
+        if (!connection && opts.viewerKey && !opts.profile
+            && Array.from(this.byTarget.values()).some((other) => other.viewerKey === undefined)) {
+            // Only a machine-token pairing counts here: whether another viewer is connected must not leak.
+            return Promise.reject(new BridgeRequestError(
+                'VIEWER_NOT_CONNECTED',
+                'Chrome is connected to this bridge with the machine token, but not for this Saycode account'
+            ))
+        }
         if (!connection) {
             // Naming what *is* connected turns "nothing is connected" (false,
             // and unactionable, when the caller simply named the wrong
@@ -279,6 +306,9 @@ export class BrowserBridge {
             return Promise.reject(new BridgeRequestError('NO_EXTENSION_CONNECTED', detail))
         }
 
+        if (opts.expectedConnectionId !== undefined && connection.connectionId !== opts.expectedConnectionId) {
+            return Promise.reject(new BridgeRequestError('BROWSER_CONNECTION_CHANGED', 'Chrome connection changed; request approval again for the current connection'))
+        }
         const id = this.nextRequestId++
         const timeoutMs = opts.timeoutMs ?? this.requestTimeoutMs
         if (connection.viewerKey) this.reportViewerActivity(connection.viewerKey)

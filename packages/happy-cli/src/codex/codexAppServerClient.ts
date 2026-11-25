@@ -1,5 +1,7 @@
 import type { CodexHostExecution } from '@/piiGateway/codexHostExecution';
+import { CodexRolloutUsage } from './codexRolloutUsage';
 import { takeScopeConfirmation, confirmSessionWriteScope } from '@/daemon/sessionWriteScopeConfirmation';
+import { isSessionDigestMcpInvocation } from './utils/sessionDigestMcpInvocation';
 /**
  * Codex App Server Client — drives Codex via the v2 JSON-RPC protocol
  * (`codex app-server`), replacing the legacy MCP-based CodexMcpClient.
@@ -19,12 +21,17 @@ import { execSync, type ChildProcess } from 'node:child_process';
 import { spawn as crossSpawn } from 'cross-spawn';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import { logger } from '@/ui/logger';
+import { createProviderExitObserver, type ProviderExitObserver } from '@/managed/managedProviderExitObserver';
+import { probeProcessGroup } from '@/daemon/managedProcessGroup';
 import { withCodexRecallOwnership } from '@/memory/recallOwnerMarker';
 import { nativeCodexRecallOwnershipOverrides } from '@/memory/nativeCodexRecallOwnership';
 import { CODEX_CONFIG_UNREADABLE, CUA_DRIVER_SERVER } from '@/toolPolicy/cuaShadow';
 import { CodexBackgroundTasks, type CodexBackgroundTask } from './codexBackgroundTasks';
+import type { BackgroundTaskStopStatus } from '@/utils/backgroundTaskStop';
+import { CodexSubagentTracker, type CodexSubagentSpawn } from './codexSubagentTracker';
 import { readCodexOutput } from './codexOutputReader';
 import { resolveCodexStateEnvironment } from './codexStateRecovery';
+import { bindCodexThreadToProject } from './codexProjectBinding';
 import type {
     InitializeParams,
     NewConversationParams,
@@ -46,6 +53,7 @@ import type {
     ThreadGoalClearParams,
     ThreadGoalClearResponse,
     Thread,
+    ThreadTurn,
     InterruptConversationParams,
     SteerConversationParams,
     ReviewDecision,
@@ -66,6 +74,7 @@ import type { CheckpointSessionComposition, CheckpointTurnPreparation } from '@/
 import { CheckpointWriterProcessTree } from '@/checkpoint/checkpointWriterProcessTree';
 import { CODEX_INACTIVITY_ABORT_REASON, type CodexInactivityAbortFields } from './codexAbortNotice';
 import { prepareCodexMultiAuthProxy, type PreparedCodexMultiAuthProxy } from './codexMultiAuthProxy';
+import { AGENT_PLAN_PROVIDER_ID } from '@/launcher/agentPlanLaunch';
 import { initializeSandbox, wrapForMcpTransport } from '@/sandbox/manager';
 import { MandatorySandboxError, resolveSandboxInitFailureAction, type SandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import { describeSandboxCapabilityFailure, verifySandboxExecutionCapability } from '@/sandbox/executionCapability';
@@ -73,6 +82,9 @@ import packageJson from '../../package.json';
 import { resolveCodexSandboxPolicy } from './executionPolicy';
 import { CodexAuthRecoveryError, type CodexAuthCheck, type CodexAuthSource } from './codexAuthRecovery';
 import { sanitizeChildEnv } from '@/utils/childEnv';
+import { codexPlanTier } from '@/usage/aiPlanTier';
+import { codexRateLimits } from '@/usage/aiRateLimits';
+import type { UsageRateLimitsV1 } from '@slopus/happy-wire';
 
 type PendingRequest = {
     resolve: (result: unknown) => void;
@@ -104,6 +116,8 @@ type NativeCompletionObservation = {
 
 const CODEX_AGENT_MESSAGE_DELTA_FLUSH_MS = 80;
 const CODEX_AGENT_MESSAGE_DELTA_MAX_CHARS = 2_048;
+/** How long a spawn row waits for the child's label: the tracker's first-listing wait, so both name the child alike. */
+const CODEX_SUBAGENT_LABEL_WAIT_MS = 1_500;
 
 export type UserInputHandler = (params: unknown, signal: AbortSignal) => Promise<{ answers: Record<string, { answers: string[] }> }>;
 
@@ -155,8 +169,8 @@ function readCodexCliVersion(): { major: number; minor: number; patch: number } 
     }
 }
 
-function isAppServerAvailable(): boolean {
-    const version = readCodexCliVersion();
+/** `version` is `readCodexCliVersion()`, read once per connect and shared with `isSubagentTrackingAvailable`. */
+function isAppServerAvailable(version: ReturnType<typeof readCodexCliVersion>): boolean {
     if (!version) {
         return false;
     }
@@ -173,6 +187,15 @@ function isGoalActionsAvailable(): boolean {
     const { major, minor } = version;
     // thread/goal/set and thread/goal/clear are present in Codex 0.140+.
     return major > 0 || minor >= 140;
+}
+
+function isSubagentTrackingAvailable(version: ReturnType<typeof readCodexCliVersion>): boolean {
+    if (!version) {
+        return false;
+    }
+    const { major, minor } = version;
+    // Child-thread notifications (0.81+), thread/read sources (0.94+) and thread/status/changed (0.105+).
+    return major > 0 || minor >= 105;
 }
 
 function normalizeRawFileChangeList(changes: unknown): LegacyPatchChanges | undefined {
@@ -277,13 +300,77 @@ export class CodexAppServerClient {
     private shutdownInputFrozen = false;
     private disconnectRevision = 0;
     private initializedEpoch = -1;
+    /** aplus specs/org-member-ai-plan-usage — the ChatGPT plan this app-server last reported for its login. */
+    private reportedPlanTier: string | null = null;
+    /** P10 — the five-hour and weekly windows this app-server last reported. */
+    private reportedRateLimits: UsageRateLimitsV1 | null = null;
     private reconnecting = 0;
     private shutdownObservationFinished = false;
     private disconnectOperation: { key: string; promise: Promise<void> } | null = null;
     private outputFailed = false;
     private turnAdmissionAbort: AbortController | null = null;
+    private workspaceTurnOperations = 0;
     private nextId = 1;
     private pending = new Map<number, PendingRequest>();
+    private rolloutUsage = new CodexRolloutUsage(params => {
+        this.observeUsageCoverage('rawResponse/completed', params, params.threadId);
+        this.emitCodexUsage(params, true);
+    });
+    private rolloutUsagePaths = new Map<string, string>();
+    private rolloutUsageThreads = new Set<string>();
+    private pendingRolloutTurns = new Map<string, Set<string>>();
+    private rolloutUsageReads = new Map<string, Promise<void>>();
+    private rolloutUsageFailures = new Set<string>();
+    private rolloutUsageTimer: ReturnType<typeof setInterval> | null = null;
+
+    private observeRolloutUsage(method: string, params: any, threadId: string | null): void {
+        if (!threadId) return;
+        if (threadId !== this._threadId && !this.subagents.isTracked(threadId)) {
+            const turn = this.extractTurnId(params);
+            if (method === 'turn/started' && turn) {
+                const turns = this.pendingRolloutTurns.get(threadId) ?? new Set<string>();
+                turns.add(turn); this.pendingRolloutTurns.set(threadId, turns);
+            }
+            return;
+        }
+        if (threadId === this._threadId && !this.rolloutUsagePaths.has(threadId)) return;
+        const turnId = this.extractTurnId(params);
+        if (method === 'turn/started' && turnId) {
+            this.rolloutUsage.allowTurn(threadId, turnId);
+            this.rolloutUsageThreads.add(threadId);
+            if (!this.rolloutUsageTimer) {
+                this.rolloutUsageTimer = setInterval(() => {
+                    for (const thread of this.rolloutUsageThreads) void this.readRolloutUsage(thread);
+                }, 500);
+                this.rolloutUsageTimer.unref();
+            }
+        }
+        if (this.rolloutUsageThreads.has(threadId)) void this.readRolloutUsage(threadId);
+    }
+
+    private readRolloutUsage(threadId: string): Promise<void> {
+        const pending = this.rolloutUsageReads.get(threadId);
+        if (pending) return pending;
+        const read = (async () => {
+            try {
+                let path = this.rolloutUsagePaths.get(threadId);
+                if (!path) return; // Child metadata comes from the tracker's existing authenticated read.
+                await this.rolloutUsage.read(threadId, path);
+                this.rolloutUsageFailures.delete(threadId);
+            } catch {
+                if (!this.rolloutUsageFailures.has(threadId)) {
+                    this.rolloutUsageFailures.add(threadId);
+                    logger.warn('[CodexAppServer] Request usage rollout unavailable or invalid; coverage is unverified', { threadId });
+                }
+            }
+        })();
+        this.rolloutUsageReads.set(threadId, read);
+        void read.finally(() => this.rolloutUsageReads.delete(threadId));
+        return read;
+    }
+
+    private usageCoverage = new Map<string, { snapshot: boolean; response: boolean }>();
+    private usageCoverageGapThreads = new Set<string>();
     private processEpoch = 0;
     private connected = false;
     private sandboxConfig?: SandboxConfig;
@@ -293,9 +380,15 @@ export class CodexAppServerClient {
     private readonly markTurnDispatched?: () => void;
     private onTurnDispatch?: () => void;
     private readonly protectedWriterTree: CheckpointWriterProcessTree | null;
+    private readonly automationProcesses: Array<{ process: ChildProcess; observer: ProviderExitObserver }> = [];
+    private automationExitEvidence: { foregroundDrained: boolean; backgroundDrained: boolean; providerExitedCleanly: boolean } | null = null;
+    private automationInputClosed = false;
     private sandboxCleanup: (() => Promise<void>) | null = null;
     private multiAuthProxy: PreparedCodexMultiAuthProxy | null = null;
     private readonly managedProviderArgs: string[] | null;
+    /** aplus specs/org-agent-plan §6.3-2 — the plan provider through the runner's local proxy, or null. */
+    private readonly agentPlanProviderArgs: string[] | null;
+    private agentPlanAppliedToLaunch = false;
     private multiAuthProxyCleanup: Promise<void> | null = null;
     public sandboxEnabled = false;
     /**
@@ -309,6 +402,7 @@ export class CodexAppServerClient {
 
     // Session state
     private _threadId: string | null = null;
+    private pendingProjectBinding: { threadId: string; cwd: string; projectRoot: string | undefined; epoch: number } | null = null;
     private _turnId: string | null = null;
     private nativeThreadMetadata: { id: string; path: string } | null = null;
     private readonly nativeCompletionObservations = new Set<NativeCompletionObservation>();
@@ -357,9 +451,55 @@ export class CodexAppServerClient {
         (method, params) => this.request(method, params, 3000),
         (tasks) => this.eventHandler?.({ type: 'background_tasks', tasks }),
     );
+    // Sub-agent (child thread) list. Publishing never throws: the tracker catches a failing consumer.
+    private readonly subagents = new CodexSubagentTracker({
+        request: async (method, params) => {
+            const result = await this.request(method, params, 3000);
+            if (method === 'thread/read') {
+                const thread = (result as ReadConversationResponse)?.thread;
+                if (thread?.id === (params as { threadId?: string })?.threadId && thread?.path) {
+                    this.rolloutUsagePaths.set(thread.id, thread.path);
+                }
+            }
+            return result;
+        },
+        publish: (snapshot) => {
+            for (const [threadId, turns] of this.pendingRolloutTurns) {
+                if (!this.subagents.isTracked(threadId)) continue;
+                this.pendingRolloutTurns.delete(threadId);
+                for (const turnId of turns) this.observeRolloutUsage('turn/started', { threadId, turnId }, threadId);
+            }
+            this.eventHandler?.({ type: 'subagent_tasks', snapshot });
+        },
+    });
+    /** The main thread the tracker was pointed at, and on which app-server process (see `pointSubagentsAtMainThread`). */
+    private subagentsMain: { threadId: string | null; epoch: number } = { threadId: null, epoch: -1 };
+    /** Connect-time version gate. Below it there is no list to follow, so no spawn row either (R13: as before). */
+    private subagentTrackingAvailable = false;
 
     restoreBackgroundTasks(tasks: CodexBackgroundTask[]): void {
         this.backgroundTasks.restore(tasks);
+    }
+
+    /**
+     * Ends one listed background terminal by its own process id (aplus-dev-studio-desktop
+     * specs/agent-background-work-panel R2). `thread/backgroundTerminals/clean` is not used: it ends every
+     * terminal of the thread. The list drops the terminal on the next refresh, brought forward here.
+     */
+    async terminateBackgroundTask(callId: string): Promise<BackgroundTaskStopStatus> {
+        if (!this.backgroundTasks.has(callId)) return 'not_found';
+        // The thread that listed it, not the current one: after `/clear` a terminal of the old thread can still be listed.
+        const target = this.backgroundTasks.stopTarget(callId);
+        if (!target || !this.connected) return 'unavailable';
+        try {
+            await this.request('thread/backgroundTerminals/terminate', target, 5000);
+        } catch (error) {
+            // A Codex without the method rejects its name (an unknown request variant).
+            if (/unknown variant|method not found|code=-32601/i.test(String(error))) return 'unsupported';
+            throw error;
+        }
+        this.scheduleBackgroundRefresh(1000);
+        return 'requested';
     }
 
     private scheduleBackgroundRefresh(delay = 5000): void {
@@ -449,20 +589,44 @@ export class CodexAppServerClient {
         /** Host-only decision retained across reconnects; never a user/provider override. */
         private readonly recallHostPrepared = false,
         private readonly startupEnvironment?: { CODEX_SQLITE_HOME: string },
+        /**
+         * The organization agent plan's provider arguments (`agentPlanCodexArgs`). Like a managed run, they are
+         * the whole provider story: account rotation is not consulted and no side command runs on the machine's
+         * own login.
+         */
+        agentPlanProviderArgs?: string[] | null,
+        /** Fixed from the Happy run identity before the first native process starts. */
+        private readonly isolatedAutomationContext = false,
+        /** Set only by a launch-bound workspace owner; it must not alter manual memory/configuration. */
+        private readonly workspaceExitObservation = false,
         private readonly piiExecution?: CodexHostExecution,
     ) {
-        if (piiExecution && managedProviderArgs) throw new Error('pii-provider-runtime-conflict');
+        if (piiExecution && (managedProviderArgs || agentPlanProviderArgs)) throw new Error('pii-provider-runtime-conflict');
         this.sandboxConfig = sandboxConfig;
         this.sandboxPolicyMode = sandboxPolicyMode;
         this.beforeTurn = beforeTurn;
         this.completeTurn = completeTurn;
         this.managedProviderArgs = managedProviderArgs ?? null;
+        this.agentPlanProviderArgs = agentPlanProviderArgs ?? null;
         this.markTurnDispatched = markTurnDispatched;
         this.protectedWriterTree = completeTurn ? new CheckpointWriterProcessTree() : null;
     }
 
     get threadId(): string | null {
         return this._threadId;
+    }
+
+    /**
+     * The provider a thread start/resume/fork names. `null` lets Codex take the launch's configured provider;
+     * a plan session names the plan provider explicitly so a resumed plan thread cannot pick another one.
+     */
+    private get threadModelProvider(): string | null {
+        return this.agentPlanProviderArgs ? AGENT_PLAN_PROVIDER_ID : null;
+    }
+
+    /** True once a Codex process was started with the organization agent plan provider. */
+    get agentPlanApplied(): boolean {
+        return this.agentPlanAppliedToLaunch;
     }
 
     get turnId(): string | null {
@@ -524,6 +688,7 @@ export class CodexAppServerClient {
     }
 
     private assertInputOpen(): void {
+        if (this.automationInputClosed) throw new Error('AUTOMATION_CONTEXT_INPUT_CLOSED');
         if (this.shutdownInputFrozen) throw new Error('Codex input is frozen for shutdown');
     }
 
@@ -860,6 +1025,55 @@ export class CodexAppServerClient {
         this.pendingAgentMessageDeltaChars = 0;
     }
 
+    /** `rawResponse/completed` → `codex_usage` for the thread and turn that reported it. */
+    private emitCodexUsage(params: any, fromRollout = false): void {
+        const responseId = typeof params?.responseId === 'string' ? params.responseId : '';
+        const usage = params?.usage;
+        if (!responseId || !usage || typeof usage !== 'object') {
+            logger.warn('[CodexAppServer] Ignoring malformed rawResponse/completed usage notification');
+            return;
+        }
+        if (!fromRollout && this.rolloutUsage.hasResponse(responseId)) return;
+        const threadId = typeof params?.threadId === 'string' ? params.threadId : undefined;
+        const turnId = typeof params?.turnId === 'string' ? params.turnId : undefined;
+        this.eventHandler?.({
+            type: 'codex_usage',
+            ...(threadId ? { thread_id: threadId } : {}),
+            ...(turnId ? { turn_id: turnId } : {}),
+            response_id: responseId,
+            usage,
+        });
+        if (!fromRollout) this.rolloutUsage.markResponse(responseId);
+    }
+
+    /** The turn sendTurnAndWait is waiting on, by provider id; a deferred completion leaves it open. */
+    private isInsideActiveTurn(turnId: string | null): boolean {
+        const pending = this.pendingTurnCompletion;
+        return turnId !== null && pending !== null && pending.turnId === turnId && !this.completedTurnIds.has(turnId);
+    }
+
+    /** The spawn row (design §1.3), titled once the child's label is read; never after its turn or app-server ended. */
+    private async emitSubagentSpawned(spawn: CodexSubagentSpawn): Promise<void> {
+        const epoch = this.processEpoch;
+        try {
+            const label = await this.subagents.awaitLabel(spawn.threadId, CODEX_SUBAGENT_LABEL_WAIT_MS);
+            // A forced restart keeps the turn pending after reporting turn_aborted: an app-server going away ends it too.
+            if (this.processEpoch !== epoch || this.disconnectingEpoch === epoch || !this.isInsideActiveTurn(spawn.turnId)) {
+                logger.debug(`[CodexAppServer] Dropped the spawn row of thread ${spawn.threadId}: its turn or app-server ended`);
+                return;
+            }
+            this.eventHandler?.({
+                type: 'collab_agent_spawned',
+                call_id: spawn.callId,
+                turn_id: spawn.turnId,
+                thread_id: spawn.threadId,
+                label,
+            });
+        } catch (error) {
+            logger.debug('[CodexAppServer] Could not report a sub-agent spawn', { error: String(error) });
+        }
+    }
+
     private handleRawNotification(method: string, params: any): boolean {
         if (!this.shouldHandleRawNotification(method)) {
             return false;
@@ -951,21 +1165,7 @@ export class CodexAppServerClient {
         }
 
         if (method === 'rawResponse/completed') {
-            const responseId = typeof params?.responseId === 'string' ? params.responseId : '';
-            const usage = params?.usage;
-            if (!responseId || !usage || typeof usage !== 'object') {
-                logger.warn('[CodexAppServer] Ignoring malformed rawResponse/completed usage notification');
-                return true;
-            }
-            const threadId = typeof params?.threadId === 'string' ? params.threadId : undefined;
-            const turnId = typeof params?.turnId === 'string' ? params.turnId : undefined;
-            this.eventHandler?.({
-                type: 'codex_usage',
-                ...(threadId ? { thread_id: threadId } : {}),
-                ...(turnId ? { turn_id: turnId } : {}),
-                response_id: responseId,
-                usage,
-            });
+            this.emitCodexUsage(params);
             return true;
         }
 
@@ -983,8 +1183,31 @@ export class CodexAppServerClient {
             return method.startsWith('item/');
         }
 
+        // The parent's own sub-agent items are never transcript items, and never new work of this turn:
+        // a V2 `subAgentActivity completed` comes after the turn ended, under its id (design §1.2, P4).
+        if ((method === 'item/started' || method === 'item/completed')
+            && (item.type === 'collabAgentToolCall' || item.type === 'subAgentActivity')) {
+            const spawn = this.subagents.observeMainItem(method, item, this.extractTurnId(params));
+            if (spawn && this.subagentTrackingAvailable && this.isInsideActiveTurn(spawn.turnId)) {
+                void this.emitSubagentSpawned(spawn);
+            }
+            return true;
+        }
+
         if (method === 'item/started') {
             this.reopenConsumerLifecycleOnResumedWork(this.extractTurnId(params));
+        }
+
+        // Browser recovery and Desktop digests need live receipts, not only history backfill.
+        if (item.type === 'mcpToolCall' && typeof item.tool === 'string'
+            && (item.tool.startsWith('browser_task_') || isSessionDigestMcpInvocation(item))
+            && (method === 'item/started' || method === 'item/completed')) {
+            this.eventHandler?.({ type: method === 'item/started' ? 'mcp_tool_call_begin' : 'mcp_tool_call_end',
+                call_id: item.id, turn_id: this.extractTurnId(params),
+                invocation: { server: item.server, tool: item.tool, arguments: item.arguments },
+                ...(method === 'item/completed' ? { result: item.result, error: item.error } : {}),
+            });
+            return true;
         }
 
         if (method === 'item/started' && item.type === 'commandExecution') {
@@ -1098,12 +1321,16 @@ export class CodexAppServerClient {
         this.assertInputOpen();
         if ((this.outputFailed && this.process) || (!this.connected && !this.outputSettled)) throw new Error('Codex output must drain before reconnect');
         if (this.connected) return;
+        // A new app-server may run another login; nothing it has not reported yet is known.
+        this.reportedPlanTier = null;
+        this.reportedRateLimits = null;
 
         if (this.multiAuthProxy || this.multiAuthProxyCleanup) {
             await this.cleanupMultiAuthProxy();
         }
 
-        if (!isAppServerAvailable()) {
+        const codexVersion = readCodexCliVersion();
+        if (!isAppServerAvailable(codexVersion)) {
             throw new Error(
                 'Codex CLI is not installed\n\n' +
                 'Please install Codex CLI using one of these methods:\n\n' +
@@ -1117,7 +1344,7 @@ export class CodexAppServerClient {
         // The agent works inside this session: lineage and spawn seeds stop here.
         let env: Record<string, string> = sanitizeChildEnv(process.env, { boundary: 'in-session' });
         env = await resolveCodexStateEnvironment({ ...env, ...this.startupEnvironment });
-        if (!this.managedProviderArgs && !this.piiExecution) {
+        if (!this.managedProviderArgs && !this.agentPlanProviderArgs && !this.piiExecution) {
             // Account rotation swaps in another account's proxy, its own
             // client key and its own base URL. For a managed run that is a
             // different payer and a provider outside the approval, so the
@@ -1143,7 +1370,9 @@ export class CodexAppServerClient {
             '--listen',
             'stdio://',
             '-c', 'features.default_mode_request_user_input=true',
-            ...(this.piiExecution?.args ?? this.managedProviderArgs ?? this.multiAuthProxy?.args ?? []),
+            ...(this.piiExecution?.args ?? this.managedProviderArgs ?? this.agentPlanProviderArgs ?? this.multiAuthProxy?.args ?? []),
+            ...(this.isolatedAutomationContext ? ['-c', 'memories.use_memories=false', '-c', 'memories.generate_memories=false',
+                '-c', 'features.memories=false', '-c', 'features.hooks=false'] : []),
         ];
         this.sandboxEnabled = false;
         this.sandboxInitFailed = false;
@@ -1217,6 +1446,7 @@ export class CodexAppServerClient {
         // Use cross-spawn so npm-installed wrappers (codex.cmd / codex.ps1) resolve on Windows.
         // Native child_process.spawn fails with ENOENT for .cmd shims (issues #980, #1016).
         let proc: ReturnType<typeof crossSpawn>;
+        const observeExit = this.isolatedAutomationContext || this.workspaceExitObservation;
         try {
             this.assertInputOpen();
             if (revision !== this.disconnectRevision) throw new Error('Codex connection cancelled by disconnect');
@@ -1225,7 +1455,7 @@ export class CodexAppServerClient {
                 stdio: ['pipe', 'pipe', 'pipe'],
                 env,
                 windowsHide: true,
-                detached: Boolean(this.protectedWriterTree),
+                detached: Boolean(this.protectedWriterTree) || observeExit,
             });
         } catch (error) {
             await this.disconnectInternal();
@@ -1233,7 +1463,13 @@ export class CodexAppServerClient {
         }
         this.process = proc;
         this.piiExecution?.track(proc);
+        if (observeExit) {
+            const observer = createProviderExitObserver(); observer.watch(proc);
+            this.automationProcesses.push({ process: proc, observer });
+        }
         this.protectedWriterTree?.track(proc);
+        // The only point that may say the plan reached Codex (spec §6.3-3): the process was started with it.
+        if (this.agentPlanProviderArgs) this.agentPlanAppliedToLaunch = true;
 
         proc.on('error', (err) => {
             logger.debug('[CodexAppServer] Process error:', err);
@@ -1253,6 +1489,7 @@ export class CodexAppServerClient {
             if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
             this.backgroundTimer = null;
             this.backgroundTasks.invalidate();
+            this.subagents.invalidate();
             this.clearAgentMessageDeltas();
             void this.cleanupMultiAuthProxy();
             // Reject all pending requests
@@ -1297,7 +1534,7 @@ export class CodexAppServerClient {
                 onLine: line => { if (this.process === proc && this.processEpoch === epoch) this.handleLine(line, epoch); },
             }).then(() => this.flushAgentMessageDeltas());
             epochOutputDrain = this.outputDrain;
-            void this.outputDrain.then(() => { this.outputSettled = true; }, () => {
+            void this.outputDrain.then(() => { this.outputSettled = true; }, (error: unknown) => {
                 this.outputSettled = true;
                 this.failOutputStorage();
                 if (this.process !== proc || this.processEpoch !== epoch || this.disconnectingEpoch === epoch) return;
@@ -1307,7 +1544,7 @@ export class CodexAppServerClient {
                     request.reject(new Error('Codex output could not be drained')); this.pending.delete(id);
                 }
                 this.resolvePendingTurn(true);
-                logger.warn('[CodexAppServer] Output storage stream failed; completion is unconfirmed');
+                logger.warn('[CodexAppServer] Output storage stream failed; completion is unconfirmed', error);
             });
         } else {
             this.readline = createInterface({ input: proc.stdout! });
@@ -1326,6 +1563,8 @@ export class CodexAppServerClient {
             },
             capabilities: {
                 experimentalApi: true,
+                // Raw events are on for `rawResponse/completed` only; the items they also carry are never read.
+                optOutNotificationMethods: ['rawResponseItem/completed'],
             },
         };
         try {
@@ -1334,6 +1573,18 @@ export class CodexAppServerClient {
             this.notify('initialized');
             this.initializedEpoch = epoch;
             this.connected = true;
+            this.subagentTrackingAvailable = isSubagentTrackingAvailable(codexVersion);
+            this.subagents.setAvailable(this.subagentTrackingAvailable);
+            if (this.isolatedAutomationContext) {
+                const effective = await this.request('config/read', { cwd: process.cwd(), includeLayers: false }, 3000) as {
+                    config?: { memories?: { use_memories?: unknown; generate_memories?: unknown }; features?: { memories?: unknown; hooks?: unknown } };
+                };
+                const config = effective.config;
+                if (config?.memories?.use_memories !== false || config.memories.generate_memories !== false
+                    || config.features?.memories !== false || config.features.hooks !== false) {
+                    throw new Error('AUTOMATION_NATIVE_MEMORY_UNSUPPORTED');
+                }
+            }
             await confirmSessionWriteScope(scopeConfirmation, this.sandboxEnabled, this.sandboxConfig ?? undefined);
             logger.debug('[CodexAppServer] Connected and initialized');
         } catch (error) {
@@ -1404,6 +1655,95 @@ export class CodexAppServerClient {
         });
     }
 
+    /** Cooperative native writer proof for a private run, distinct from model answer completion.
+     * A failed background read, active/unknown child, signal or surviving group never counts as natural exit. */
+    async finishAutomationContext(budgetMs: number): Promise<{
+        foregroundDrained: boolean; backgroundDrained: boolean; providerExitedCleanly: boolean;
+    }> {
+        if (!this.isolatedAutomationContext) throw new Error('AUTOMATION_CONTEXT_POLICY_UNSUPPORTED');
+        return this.finishObservedNativeWriters(budgetMs);
+    }
+
+    private workspaceForegroundIdle(proc: ChildProcess | null, threadId: string | null): boolean {
+        return this.connected && !!proc && !!threadId && !this._turnId && !this.pendingTurnCompletion
+            && !this.deferredRawTurnCompletion && this.openCommandExecutionTurns.size === 0
+            && this.outstandingServerRequests === 0 && this.userInputRequests.size === 0 && this.serverRequestTasks.size === 0
+            && this.pending.size === 0 && this.workspaceTurnOperations === 0;
+    }
+
+    /** Read-only preflight; the root must recheck its own input/writer gate before freezing. */
+    async canDrainWorkspace(): Promise<boolean> {
+        if (!this.workspaceExitObservation || this.automationInputClosed || this.shutdownInputFrozen) return false;
+        const proc = this.process, threadId = this._threadId, epoch = this.processEpoch;
+        if (!this.workspaceForegroundIdle(proc, threadId) || !threadId) return false;
+        await this.backgroundTasks.refresh(threadId);
+        return proc === this.process && epoch === this.processEpoch && threadId === this._threadId
+            && this.workspaceForegroundIdle(proc, threadId) && this.backgroundTasks.confirmedEmpty && this.subagents.confirmedIdle;
+    }
+
+    async finishWorkspaceContext(budgetMs: number): Promise<{
+        foregroundDrained: boolean; backgroundDrained: boolean; providerExitedCleanly: boolean;
+    }> {
+        if (!this.workspaceExitObservation) throw new Error('WORKSPACE_EXIT_OBSERVATION_UNSUPPORTED');
+        if (!Number.isFinite(budgetMs) || budgetMs <= 0 || budgetMs > 30_000) throw new Error('Invalid exit observation budget');
+        if (this.automationExitEvidence) return { ...this.automationExitEvidence };
+        const deadline = performance.now() + budgetMs, proc = this.process, threadId = this._threadId, epoch = this.processEpoch;
+        const idle = () => this.workspaceForegroundIdle(proc, threadId);
+        // Unlike an isolated automatic run, a busy manual context must remain usable. Read before sealing.
+        if (!idle() || !threadId) return { foregroundDrained: false, backgroundDrained: false, providerExitedCleanly: false };
+        await this.backgroundTasks.refresh(threadId);
+        if (proc !== this.process || epoch !== this.processEpoch || threadId !== this._threadId || !idle()) {
+            return { foregroundDrained: false, backgroundDrained: false, providerExitedCleanly: false };
+        }
+        const backgroundDrained = this.backgroundTasks.confirmedEmpty && this.subagents.confirmedIdle;
+        const remaining = Math.ceil(deadline - performance.now());
+        if (!backgroundDrained || remaining <= 0) return { foregroundDrained: true, backgroundDrained, providerExitedCleanly: false };
+        return this.finishObservedNativeWriters(remaining);
+    }
+
+    private async finishObservedNativeWriters(budgetMs: number): Promise<{
+        foregroundDrained: boolean; backgroundDrained: boolean; providerExitedCleanly: boolean;
+    }> {
+        if (!Number.isFinite(budgetMs) || budgetMs <= 0 || budgetMs > 30_000) throw new Error('Invalid exit observation budget');
+        if (this.automationExitEvidence) return { ...this.automationExitEvidence };
+        const deadline = performance.now() + budgetMs;
+        const proc = this.process, threadId = this._threadId, epoch = this.processEpoch;
+        // Seal before the first await; a late reconnect or queued turn must not invalidate this exit observation.
+        this.automationInputClosed = true;
+        const foregroundIdle = () => this.connected && !!proc && !!threadId && !this._turnId && !this.pendingTurnCompletion
+            && !this.deferredRawTurnCompletion && this.openCommandExecutionTurns.size === 0
+            && this.outstandingServerRequests === 0 && this.userInputRequests.size === 0 && this.serverRequestTasks.size === 0;
+        const foregroundDrained = foregroundIdle();
+        if (!foregroundDrained || !threadId) return { foregroundDrained: false, backgroundDrained: false, providerExitedCleanly: false };
+        if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
+        this.backgroundTimer = null;
+        await this.backgroundTasks.refresh(threadId);
+        if (proc !== this.process || epoch !== this.processEpoch || !foregroundIdle()) {
+            return { foregroundDrained: false, backgroundDrained: false, providerExitedCleanly: false };
+        }
+        const backgroundDrained = this.backgroundTasks.confirmedEmpty && this.subagents.confirmedIdle;
+        if (!backgroundDrained) return { foregroundDrained, backgroundDrained, providerExitedCleanly: false };
+        // EOF alone asks for natural shutdown. This method never delivers a termination signal.
+        const remaining = Math.ceil(deadline - performance.now());
+        if (remaining <= 0) return { foregroundDrained, backgroundDrained, providerExitedCleanly: false };
+        const ended = await this.endInputAndAwaitExit(remaining);
+        if (ended.exited) await this.waitForOutputDrain();
+        const readProcesses = () => this.automationProcesses.map(child => ({ pid: child.process.pid ?? null, observed: child.observer.observed(), clean: child.observer.exitedCleanly(),
+            group: child.process.pid ? probeProcessGroup(child.process.pid).kind : 'indeterminate' }));
+        let processes = readProcesses();
+        while (ended.exited && ended.code === 0 && ended.signal === null && processes.length > 0
+            && processes.every(child => child.clean) && processes.some(child => child.group !== 'no-local-trace') && performance.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+            processes = readProcesses();
+        }
+        const providerExitedCleanly = ended.exited && ended.code === 0 && ended.signal === null
+            && processes.length > 0 && processes.every(child => child.clean && child.group === 'no-local-trace');
+        if (!providerExitedCleanly) logger.debug('[automation-context] EOF exit unconfirmed ' + JSON.stringify({ ended, processes }));
+        const result = { foregroundDrained, backgroundDrained, providerExitedCleanly };
+        if (providerExitedCleanly) this.automationExitEvidence = result;
+        return result;
+    }
+
     private disconnectInternal(opts?: Parameters<CodexAppServerClient['performDisconnectInternal']>[0]): Promise<void> {
         const key = JSON.stringify([!!opts?.preserveThreadState, !!opts?.preservePendingTurnCompletion, !!opts?.awaitProcessExit]);
         if (this.disconnectOperation) {
@@ -1435,10 +1775,16 @@ export class CodexAppServerClient {
          */
         awaitProcessExit?: boolean;
     }): Promise<void> {
+        if (this.rolloutUsageTimer) clearInterval(this.rolloutUsageTimer);
+        this.rolloutUsageTimer = null;
+        this.pendingRolloutTurns.clear();
         this.cancelUserInputRequests();
         if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
         this.backgroundTimer = null;
         this.backgroundTasks.invalidate();
+        this.subagents.invalidate();
+        this.usageCoverage.clear();
+        this.usageCoverageGapThreads.clear();
         this.clearAgentMessageDeltas();
         if (!this.connected
             && !this.process
@@ -1452,6 +1798,7 @@ export class CodexAppServerClient {
         logger.debug(`[CodexAppServer] Disconnecting; pid=${pid ?? 'none'}`);
 
         this.disconnectingEpoch = epoch;
+        await Promise.all([...this.rolloutUsageThreads].map(thread => this.readRolloutUsage(thread)));
         this.preserveDisconnectingTurn = opts?.preservePendingTurnCompletion === true;
         try {
             this.turnAdmissionAbort?.abort();
@@ -1477,7 +1824,10 @@ export class CodexAppServerClient {
             const alive = proc && proc.exitCode == null && proc.signalCode == null;
             try {
                 proc?.stdin?.end();
-                if (alive) proc?.kill('SIGTERM');
+                if (alive) {
+                    this.automationProcesses.find(child => child.process === proc)?.observer.markForced();
+                    proc?.kill('SIGTERM');
+                }
             } catch { /* ignore */ }
 
             // Force kill after 2s (unref so timer doesn't block process exit)
@@ -1633,19 +1983,76 @@ export class CodexAppServerClient {
 
     private cuaShadow: ((nativeServers: unknown) => Record<string, unknown> | null) | null = null;
 
+    /**
+     * Desktop extension MCP servers in this session's map (aplus/launchMcpServers.ts). They stand aside
+     * for a user `config.toml` server of the same name: Codex deep-merges the thread map into the native
+     * one, so the user's entry would keep its `env` (credentials) and run the injected command.
+     */
+    setLaunchMcpServerNames(names: readonly string[]): void {
+        this.launchMcpServerNames = [...names];
+    }
+
+    private launchMcpServerNames: string[] = [];
+
+    /** Read-only host discovery; credentials remain inside the session host. */
+    async readHostMcpServers(cwd: string): Promise<Record<string, unknown>> {
+        const result = await this.request('config/read', { cwd, includeLayers: false }, 3000) as { config?: { mcp_servers?: unknown } };
+        const servers = result.config?.mcp_servers;
+        if (servers === undefined) return {};
+        if (!servers || typeof servers !== 'object' || Array.isArray(servers)) throw new Error('HOST_TOOL_CONFIG_UNREADABLE');
+        return servers as Record<string, unknown>;
+    }
+
     private async buildThreadConfig(
         mcpServers?: Record<string, unknown>,
         writableRoots?: readonly string[],
         cwd = process.cwd(),
     ): Promise<Record<string, unknown> | null> {
         const config: Record<string, unknown> = {};
-        if (mcpServers) config.mcp_servers = mcpServers;
         // Never log this response: native config can contain credentials.
         let nativeRead: Promise<unknown> | null = null;
         const readNativeServers = () => nativeRead ??= (this.request('config/read', { cwd, includeLayers: false }, 3000) as Promise<{
             config?: { mcp_servers?: unknown };
         }>).then((effective) => effective.config?.mcp_servers);
-        if (this.recallHostPrepared && !this.managedProviderArgs && this.sandboxPolicyMode === 'owner-choice') {
+        const requested = mcpServers;
+        const injected = requested ? this.launchMcpServerNames.filter((name) => Object.hasOwn(requested, name)) : [];
+        if (mcpServers && injected.length > 0) {
+            let native: unknown;
+            let unreadable = false;
+            try {
+                native = await readNativeServers();
+            } catch {
+                unreadable = true;
+            }
+            // A config Happy cannot read may hold any of them: none is applied rather than one inheriting user env.
+            const nativeNames = native !== null && typeof native === 'object' && !Array.isArray(native) ? Object.keys(native) : [];
+            const yielded = unreadable ? injected : injected.filter((name) => nativeNames.includes(name));
+            if (yielded.length > 0) {
+                mcpServers = Object.fromEntries(Object.entries(mcpServers).filter(([name]) => !yielded.includes(name)));
+                logger.debug(`[launch-mcp] Codex config.toml holds ${unreadable ? '(unreadable)' : yielded.join(',')}; not applied: ${yielded.join(',')}`);
+            }
+        }
+        if (mcpServers) config.mcp_servers = mcpServers;
+        if (this.isolatedAutomationContext) {
+            const native = await readNativeServers();
+            if (native !== undefined && native !== null && (typeof native !== 'object' || Array.isArray(native))) {
+                throw new Error('AUTOMATION_NATIVE_MEMORY_UNSUPPORTED');
+            }
+            // Native config deep-merges. Explicitly turn off every inherited server not supplied by this run.
+            // Valid inert transports avoid copying native commands, arguments or credentials into the override.
+            const disabled: Record<string, unknown> = Object.create(null);
+            for (const [name, value] of Object.entries(native ?? {})) {
+                if (mcpServers && Object.hasOwn(mcpServers, name)) continue;
+                const entry = value !== null && typeof value === 'object' ? value as Record<string, unknown> : {};
+                disabled[name] = typeof entry.url === 'string'
+                    ? { url: 'http://127.0.0.1:9/disabled', enabled: false }
+                    : { command: process.execPath, args: ['-e', 'process.exit(0)'], enabled: false };
+            }
+            config.mcp_servers = { ...disabled, ...mcpServers };
+            config.memories = { use_memories: false, generate_memories: false };
+            config.features = { memories: false, hooks: false };
+        }
+        if (this.recallHostPrepared && !this.isolatedAutomationContext && !this.managedProviderArgs && this.sandboxPolicyMode === 'owner-choice') {
             let nativeServers: unknown;
             try {
                 // MCP stdio children filter their environment. Mark the existing native
@@ -1701,6 +2108,10 @@ export class CodexAppServerClient {
 
     // ─── Thread management ──────────────────────────────────────
 
+    listSkills(cwd: string): Promise<unknown> {
+        return this.request('skills/list', { cwds: [cwd], forceReload: true }, 5000);
+    }
+
     async startThread(opts: {
         model?: string;
         cwd?: string;
@@ -1712,7 +2123,7 @@ export class CodexAppServerClient {
     }): Promise<{ threadId: string; model: string }> {
         const params: NewConversationParams = {
             model: opts.model ?? null,
-            modelProvider: null,
+            modelProvider: this.threadModelProvider,
             profile: null,
             cwd: opts.cwd ?? process.cwd(),
             approvalPolicy: opts.approvalPolicy ?? null,
@@ -1722,17 +2133,23 @@ export class CodexAppServerClient {
             developerInstructions: opts.developerInstructions ?? null,
             compactPrompt: null,
             includeApplyPatchTool: null,
-            experimentalRawEvents: false,
+            // Also enables rawResponse/completed, the response-scoped usage source.
+            experimentalRawEvents: true,
             persistExtendedHistory: true,
         };
 
         const result = await this.request('thread/start', params) as NewConversationResponse;
         this._threadId = result.thread.id;
+        this.pointSubagentsAtMainThread();
         this.rememberNativeThreadMetadata(result.thread);
         this.scheduleBackgroundRefresh();
         this._turnId = null;
         this.rememberThreadDefaults(opts);
         logger.debug('[CodexAppServer] Thread started:', this._threadId);
+        // Native metadata updates need a rollout, which Codex persists on the first user turn.
+        this.pendingProjectBinding = process.env.SAYCODE_AGENT_ENV === '1'
+            ? { threadId: result.thread.id, cwd: params.cwd ?? process.cwd(), projectRoot: process.env.SAYCODE_AGENT_SCOPE, epoch: this.processEpoch }
+            : null;
         return { threadId: result.thread.id, model: result.model };
     }
 
@@ -1758,7 +2175,7 @@ export class CodexAppServerClient {
         const params: ResumeConversationParams = {
             threadId,
             model: opts?.model ?? defaults.model ?? null,
-            modelProvider: null,
+            modelProvider: this.threadModelProvider,
             cwd: opts?.cwd ?? defaults.cwd ?? process.cwd(),
             approvalPolicy: opts?.approvalPolicy ?? defaults.approvalPolicy ?? null,
             sandbox: opts?.sandbox ?? defaults.sandbox ?? null,
@@ -1770,10 +2187,13 @@ export class CodexAppServerClient {
             baseInstructions: null,
             developerInstructions,
             persistExtendedHistory: true,
+            // Only id, path and model are read; inlined history can outgrow one output line on long threads.
+            excludeTurns: true,
         };
 
-        const result = await this.request('thread/resume', params) as ResumeConversationResponse;
+        const result = await this.requestUnarchivingThread('thread/resume', params) as ResumeConversationResponse;
         this._threadId = result.thread.id;
+        this.pointSubagentsAtMainThread();
         this.rememberNativeThreadMetadata(result.thread);
         this.scheduleBackgroundRefresh();
         this._turnId = null;
@@ -1788,6 +2208,19 @@ export class CodexAppServerClient {
         });
         logger.debug('[CodexAppServer] Thread resumed:', this._threadId);
         return { threadId: result.thread.id, model: result.model };
+    }
+
+    /**
+     * Another client on the same CODEX_HOME (e.g. the Codex app) can archive a thread, and Codex refuses to
+     * use an archived thread until it is unarchived. Using the thread from here means it is wanted again.
+     */
+    private async requestUnarchivingThread(method: 'thread/resume' | 'thread/fork', params: { threadId: string }): Promise<unknown> {
+        return this.request(method, params).catch(async (error: unknown) => {
+            if (!(error instanceof Error && /\bis archived\b/.test(error.message))) throw error;
+            logger.debug(`[CodexAppServer] Unarchiving thread ${params.threadId} before ${method}`);
+            await this.request('thread/unarchive', { threadId: params.threadId });
+            return this.request(method, params);
+        });
     }
 
     async forkThread(opts: {
@@ -1809,7 +2242,7 @@ export class CodexAppServerClient {
             threadId: opts.threadId,
             ...(opts.path ? { path: opts.path } : {}),
             model: opts.model ?? defaults.model ?? null,
-            modelProvider: null,
+            modelProvider: this.threadModelProvider,
             cwd: opts.cwd ?? defaults.cwd ?? process.cwd(),
             approvalPolicy: opts.approvalPolicy ?? defaults.approvalPolicy ?? null,
             sandbox: opts.sandbox ?? defaults.sandbox ?? null,
@@ -1824,8 +2257,9 @@ export class CodexAppServerClient {
             threadSource: null,
         };
 
-        const result = await this.request('thread/fork', params) as ForkConversationResponse;
+        const result = await this.requestUnarchivingThread('thread/fork', params) as ForkConversationResponse;
         this._threadId = result.thread.id;
+        this.pointSubagentsAtMainThread();
         this.rememberNativeThreadMetadata(result.thread);
         this.scheduleBackgroundRefresh();
         this._turnId = null;
@@ -1853,7 +2287,19 @@ export class CodexAppServerClient {
         });
     }
 
+    /**
+     * Points the sub-agent tracker at the current main thread. Another thread, or the first start/resume on a new
+     * app-server process, starts the list over. A same-process resume of the same thread (developer instructions,
+     * MCP sync) does not: Codex hands it to the loaded session, whose children keep running.
+     */
+    private pointSubagentsAtMainThread(): void {
+        if (this.subagentsMain.threadId === this._threadId && this.subagentsMain.epoch === this.processEpoch) return;
+        this.subagents.setMainThread(this._threadId);
+        this.subagentsMain = { threadId: this._threadId, epoch: this.processEpoch };
+    }
+
     private rememberNativeThreadMetadata(thread: Thread): void {
+        if (thread.path) this.rolloutUsagePaths.set(thread.id, thread.path);
         this.nativeThreadMetadata = typeof thread.path === 'string' && thread.path.length > 0
             ? { id: thread.id, path: thread.path } : null;
     }
@@ -1891,6 +2337,33 @@ export class CodexAppServerClient {
             includeTurns: opts.includeTurns ?? true,
         };
         return await this.request('thread/read', params) as ReadConversationResponse;
+    }
+
+    /**
+     * Full history, oldest first, one turn per response: a whole-thread read arrives as a single output
+     * line and a long thread outgrows the reader's line limit. Codex without turn paging gets the whole read.
+     */
+    async readThreadTurns(threadId: string): Promise<ThreadTurn[]> {
+        const turns: ThreadTurn[] = [];
+        let cursor: string | null = null;
+        do {
+            const params = { threadId, cursor, limit: 1, sortDirection: 'asc', itemsView: 'full' };
+            let page: { data: ThreadTurn[]; nextCursor: string | null };
+            try {
+                page = await this.request('thread/turns/list', params) as typeof page;
+            } catch (error) {
+                // Any other failure must not retry as the oversized whole-thread read.
+                if (cursor !== null || !(error instanceof Error && error.message.includes('unknown variant `thread/turns/list`'))) throw error;
+                return (await this.readThread({ threadId, includeTurns: true })).thread.turns ?? [];
+            }
+            // A Codex that ignores itemsView silently pages its summary view, which drops items.
+            if (cursor === null && page.data.some(turn => turn.itemsView !== 'full')) {
+                return (await this.readThread({ threadId, includeTurns: true })).thread.turns ?? [];
+            }
+            turns.push(...page.data);
+            cursor = page.nextCursor;
+        } while (cursor);
+        return turns;
     }
 
     async listMcpServerStatus(opts: { threadId: string; serverNames?: string[]; measureServer?: <T>(action: () => Promise<T>) => Promise<T> }): Promise<ListMcpServerStatusResponse> {
@@ -1970,13 +2443,14 @@ export class CodexAppServerClient {
 
     async setGoal(opts: {
         threadId: string;
-        objective: string;
+        /** Omit to keep the stored objective (a status-only change: pause or resume). */
+        objective?: string;
         status?: ThreadGoalSetParams['status'];
         tokenBudget?: number | null;
     }): Promise<ThreadGoalSetResponse> {
         const params: ThreadGoalSetParams = {
             threadId: opts.threadId,
-            objective: opts.objective,
+            ...(opts.objective !== undefined ? { objective: opts.objective } : {}),
             ...(opts.status !== undefined ? { status: opts.status } : {}),
             ...(opts.tokenBudget !== undefined ? { tokenBudget: opts.tokenBudget } : {}),
         };
@@ -1998,7 +2472,7 @@ export class CodexAppServerClient {
      * sandboxes guard shared machines, so neither gets a second process.
      */
     get sideCommandAllowed(): boolean {
-        return !this.piiExecution && !this.managedProviderArgs && this.sandboxPolicyMode !== 'mandatory';
+        return !this.piiExecution && !this.managedProviderArgs && !this.agentPlanProviderArgs && this.sandboxPolicyMode !== 'mandatory';
     }
 
     /**
@@ -2010,7 +2484,38 @@ export class CodexAppServerClient {
     async prepareSideCommand(args: string[]): Promise<{ command: string; args: string[]; env: Record<string, string> } | null> {
         if (!this.connected || !this.sideCommandAllowed) return null;
         // The proxy env was built from the app-server's already sanitized env.
-        const env: Record<string, string> = { ...(this.multiAuthProxy?.env ?? sanitizeChildEnv(process.env, { boundary: 'in-session' })) };
+        return this.wrapSideLaunch(args, { ...(this.multiAuthProxy?.env ?? sanitizeChildEnv(process.env, { boundary: 'in-session' })) });
+    }
+
+    /**
+     * Launch for the `/btw` side question's own app-server (codexSideQuestion.ts): this app-server's
+     * payer, Codex state home and sandbox wrapper (Desktop specs/codexcli-side-question R4-d). The
+     * session's sandbox runtime is borrowed, never initialized or reset — it is process-wide.
+     * Null until connected or when side commands are not allowed.
+     */
+    async prepareSideAppServer(): Promise<{ command: string; args: string[]; env: Record<string, string> } | null> {
+        if (!this.connected || !this.sideCommandAllowed) return null;
+        const env = this.multiAuthProxy
+            ? { ...this.multiAuthProxy.env }
+            : await resolveCodexStateEnvironment({ ...sanitizeChildEnv(process.env, { boundary: 'in-session' }), ...this.startupEnvironment });
+        // Legacy notify runs outside the native sandbox independently of features.hooks.
+        // agents.enabled also prevents parent history from restoring its multi-agent version.
+        return this.wrapSideLaunch([
+            'app-server', '--listen', 'stdio://',
+            '-c', 'notify=[]',
+            '-c', 'features.multi_agent=false',
+            '-c', 'features.multi_agent_v2=false',
+            '-c', 'agents.enabled=false',
+        ], env);
+    }
+
+    /** The current thread's rollout file, when Codex reported one for it. */
+    get threadRolloutPath(): string | null {
+        return this.nativeThreadMetadata?.id === this._threadId ? this.nativeThreadMetadata?.path ?? null : null;
+    }
+
+    /** The multi-auth proxy arguments and this app-server's sandbox wrapper, on a side launch. Never initializes or resets the sandbox. */
+    private async wrapSideLaunch(args: string[], env: Record<string, string>): Promise<{ command: string; args: string[]; env: Record<string, string> }> {
         if (this.sandboxEnabled && process.platform === 'darwin') {
             env.CODEX_SANDBOX = 'seatbelt';
         } else if (this.sandboxEnabled && process.platform === 'linux' && env.CODEX_SANDBOX === 'seatbelt') {
@@ -2023,14 +2528,48 @@ export class CodexAppServerClient {
     }
 
     get authRecoverySource(): CodexAuthSource {
-        if (this.piiExecution || this.managedProviderArgs || this.sandboxPolicyMode === 'mandatory') return 'managed';
+        if (this.piiExecution || this.managedProviderArgs || this.agentPlanProviderArgs || this.sandboxPolicyMode === 'mandatory') return 'managed';
         if (this.multiAuthProxy) return 'multi-auth';
         if (process.env.CODEX_ACCESS_TOKEN || process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL) return 'unknown';
         return process.env.CODEX_HOME ? 'custom-home' : 'cli-login';
     }
 
+    /**
+     * The run login's ChatGPT plan (`chatgpt:plus`), read from the account notifications Codex
+     * already sends — never an extra request. A rotation proxy or a managed/plan provider picks
+     * the payer itself, so those report nothing.
+     */
+    get aiPlanTier(): string | null {
+        return this.reportsOwnLogin() ? this.reportedPlanTier : null;
+    }
+
+    /** The run login's windows from the same notifications, under the same rule as `aiPlanTier`. */
+    get aiRateLimits(): UsageRateLimitsV1 | null {
+        return this.reportsOwnLogin() ? this.reportedRateLimits : null;
+    }
+
+    private reportsOwnLogin(): boolean {
+        const source = this.authRecoverySource;
+        return source === 'cli-login' || source === 'custom-home';
+    }
+
+    private observeAccountPlan(method: string, params: any): void {
+        if (method === 'account/updated') {
+            this.reportedPlanTier = params?.authMode === 'chatgpt'
+                ? codexPlanTier({ type: 'chatgpt', planType: params?.planType })
+                : null;
+        } else if (method === 'account/rateLimits/updated') {
+            // A snapshot without a plan (API-key usage) leaves the login's plan as last reported.
+            this.reportedPlanTier = codexPlanTier({ type: 'chatgpt', planType: params?.rateLimits?.planType }) ?? this.reportedPlanTier;
+            this.reportedRateLimits = codexRateLimits(params?.rateLimits) ?? this.reportedRateLimits;
+        }
+    }
+
     get authRecoveryBusy(): boolean {
-        return !!this.pendingTurnCompletion || !!this.pendingInterrupt || this.outstandingServerRequests > 0 || this.pending.size > 0;
+        // Display-only project RPCs can be abandoned when explicit recovery replaces the process.
+        const pendingControl = [...this.pending.values()].some(request =>
+            request.method !== 'project/list' && request.method !== 'thread/metadata/update');
+        return !!this.pendingTurnCompletion || !!this.pendingInterrupt || this.outstandingServerRequests > 0 || pendingControl;
     }
 
     /** Explicit, idle-only recovery. Unlike legacy reconnect, failure never discards the thread. */
@@ -2301,6 +2840,8 @@ export class CodexAppServerClient {
         }
 
         logger.warn(`[CodexAppServer] interrupt did not settle turn in ${gracePeriodMs}ms; force-restarting app-server`);
+        // The children go down with the app-server being restarted.
+        this.subagents.invalidate();
         const pendingTurnId = this.pendingTurnCompletion?.turnId ?? this._turnId;
         if (this.pendingTurnCompletion) {
             const inactivity = this.consumeInactivityAbortFields();
@@ -2349,68 +2890,86 @@ export class CodexAppServerClient {
         /** Host observer invoked only after the provider accepts turn/start. */
         onSubmitted?: () => void;
     }): Promise<void> {
-        if (!this._threadId) {
-            throw new Error('No active thread. Call startThread first.');
-        }
-
-        this.assertInputOpen();
-        const turnPreparation = this.consumePreparedTurn(opts)
-            ?? await this.resolveBeforeTurn(opts)?.();
-        this.assertInputOpen();
-        // From here the prompt goes to the provider: whatever happens next, the turn's workspace is
-        // no longer discardable. specs/linux-checkpoint-enforcement-backend R4.
-        this.markTurnDispatched?.();
-        const effectiveOpts = applyCheckpointTurnPreparation(opts, turnPreparation);
-
-        const extraInputItems = opts?.extraInputItems ?? [];
-        const input: InputItem[] = [];
-        if (prompt.length > 0 || extraInputItems.length === 0) {
-            input.push({ type: 'text', text: prompt });
-        }
-        input.push(...extraInputItems);
-
-        // Build params — only include optional fields when set (server uses thread defaults otherwise)
-        const params: Record<string, unknown> = {
-            threadId: this._threadId,
-            input,
-        };
-        if (effectiveOpts?.cwd) params.cwd = effectiveOpts.cwd;
-        if (effectiveOpts?.approvalPolicy) params.approvalPolicy = effectiveOpts.approvalPolicy;
-        if (effectiveOpts?.model) params.model = effectiveOpts.model;
-        if (effectiveOpts?.effort) params.effort = effectiveOpts.effort;
-
-        // Map sandbox mode to the camelCase policy format the server expects.
-        if (effectiveOpts?.sandbox) {
-            params.sandboxPolicy = resolveCodexSandboxPolicy(
-                effectiveOpts.sandbox,
-                effectiveOpts.writableRoots ?? this.threadDefaults?.writableRoots ?? [],
-            );
-        }
-
-        // turn/start returns immediately; turn completes via events.
-        // We don't await completion here — the caller's event handler
-        // tracks task_complete / turn_aborted.
-        const observation = this.pendingTurnCompletion?.observation;
-        const result = await (opts?.beforeDispatch || opts?.onDispatched
-            ? this.request('turn/start', params, undefined, opts)
-            : this.request('turn/start', params)) as { turn?: { id?: string | null } };
-        try { opts?.onSubmitted?.(); } catch { logger.warn('[CodexAppServer] Submission observer failed'); }
-        const turnId = result?.turn?.id;
-        if (typeof turnId === 'string' && turnId.length > 0) {
-            if (observation && this.nativeCompletionObservations.has(observation)) {
-                observation.turnId = turnId;
-                observation.successful = observation.earlyCompletions.get(turnId) ?? null;
-                observation.earlyCompletions.clear();
-                if (observation.successful === false) this.settleNativeCompletionObservation(observation, false);
+        this.workspaceTurnOperations++;
+        try {
+            if (!this._threadId) {
+                throw new Error('No active thread. Call startThread first.');
             }
-            this._turnId = turnId;
-            if (this.pendingTurnCompletion) {
-                if (this.pendingTurnCompletion.startedTurnId !== turnId) {
-                    this.pendingTurnCompletion.startedTurnId = null;
+
+            this.assertInputOpen();
+            const turnPreparation = this.consumePreparedTurn(opts)
+                ?? await this.resolveBeforeTurn(opts)?.();
+            this.assertInputOpen();
+            // From here the prompt goes to the provider: whatever happens next, the turn's workspace is
+            // no longer discardable. specs/linux-checkpoint-enforcement-backend R4.
+            this.markTurnDispatched?.();
+            const effectiveOpts = applyCheckpointTurnPreparation(opts, turnPreparation);
+
+            const extraInputItems = opts?.extraInputItems ?? [];
+            const input: InputItem[] = [];
+            if (prompt.length > 0 || extraInputItems.length === 0) {
+                input.push({ type: 'text', text: prompt });
+            }
+            input.push(...extraInputItems);
+
+            // Build params — only include optional fields when set (server uses thread defaults otherwise)
+            const params: Record<string, unknown> = {
+                threadId: this._threadId,
+                input,
+            };
+            if (effectiveOpts?.cwd) params.cwd = effectiveOpts.cwd;
+            if (effectiveOpts?.approvalPolicy) params.approvalPolicy = effectiveOpts.approvalPolicy;
+            if (effectiveOpts?.model) params.model = effectiveOpts.model;
+            if (effectiveOpts?.effort) params.effort = effectiveOpts.effort;
+
+            // Map sandbox mode to the camelCase policy format the server expects.
+            if (effectiveOpts?.sandbox) {
+                params.sandboxPolicy = resolveCodexSandboxPolicy(
+                    effectiveOpts.sandbox,
+                    effectiveOpts.writableRoots ?? this.threadDefaults?.writableRoots ?? [],
+                );
+            }
+
+            // turn/start returns immediately; turn completes via events.
+            // We don't await completion here — the caller's event handler
+            // tracks task_complete / turn_aborted.
+            const observation = this.pendingTurnCompletion?.observation;
+            const result = await (opts?.beforeDispatch || opts?.onDispatched
+                ? this.request('turn/start', params, undefined, opts)
+                : this.request('turn/start', params)) as { turn?: { id?: string | null } };
+            try { opts?.onSubmitted?.(); } catch { logger.warn('[CodexAppServer] Submission observer failed'); }
+            const binding = this.pendingProjectBinding;
+            if (binding && binding.threadId === params.threadId) {
+                this.pendingProjectBinding = null;
+                void bindCodexThreadToProject({
+                    ...binding,
+                    request: (method, payload, timeoutMs) => binding.epoch === this.processEpoch
+                        ? this.request(method, payload, timeoutMs)
+                        : Promise.reject(new Error('Codex connection replaced')),
+                });
+            }
+            const turnId = result?.turn?.id;
+            if (typeof turnId === 'string' && turnId.length > 0) {
+                if (observation && this.nativeCompletionObservations.has(observation)) {
+                    observation.turnId = turnId;
+                    observation.successful = observation.earlyCompletions.get(turnId) ?? null;
+                    observation.earlyCompletions.clear();
+                    if (observation.successful === false) this.settleNativeCompletionObservation(observation, false);
                 }
-                this.pendingTurnCompletion.turnId = turnId;
-                this.pendingTurnCompletion.turnIdConfirmed = true;
+                // A terminal can be consumed in the same stdout chunk as the ACK, before this continuation.
+                if (!this.completedTurnIds.has(turnId)) {
+                    this._turnId = turnId;
+                    if (this.pendingTurnCompletion) {
+                        if (this.pendingTurnCompletion.startedTurnId !== turnId) {
+                            this.pendingTurnCompletion.startedTurnId = null;
+                        }
+                        this.pendingTurnCompletion.turnId = turnId;
+                        this.pendingTurnCompletion.turnIdConfirmed = true;
+                    }
+                }
             }
+        } finally {
+            this.workspaceTurnOperations--;
         }
     }
 
@@ -2449,95 +3008,106 @@ export class CodexAppServerClient {
         /** Max time without any turn activity before interrupting the provider. */
         turnTimeoutMs?: number;
     }): Promise<{ aborted: boolean }> {
-        if (!this._threadId) {
-            throw new Error('No active thread. Call startThread first.');
-        }
-
-        // Wait for any in-flight interruptTurn() to complete before starting a new
-        // turn. Otherwise the stale turn/interrupt RPC can reach Codex after our
-        // turn/start and abort the wrong turn.
-        if (this.pendingInterrupt) {
-            await this.pendingInterrupt;
-            // Yield to the event loop so any stale turn_aborted/task_complete
-            // notifications queued by the interrupted turn are processed now
-            // (harmlessly, since pendingTurnCompletion is null at this point).
-            await new Promise(resolve => setTimeout(resolve, 0));
-        }
-
-        await this.admitTurn();
-
-        // Clear any stale watchdog snapshot so it can only describe this turn's abort.
-        this.pendingInactivityAbort = null;
-
-        this.assertInputOpen();
-        const turnPreparation = this.consumePreparedTurn(opts)
-            ?? await this.resolveBeforeTurn(opts)?.();
-        this.assertInputOpen();
-        // From here the prompt goes to the provider: whatever happens next, the turn's workspace is
-        // no longer discardable. specs/linux-checkpoint-enforcement-backend R4.
-        this.markTurnDispatched?.();
-        const effectiveOpts = applyCheckpointTurnPreparation(opts, turnPreparation);
-
-        const timeoutMs = opts?.turnTimeoutMs ?? CodexAppServerClient.TURN_TIMEOUT_MS;
-        // Checkpoint completion quiesces the provider process. Its own rollout metadata
-        // must be captured now; no constructed path or model/RPC argument can replace it.
-        const completedThread = this.nativeThreadMetadata?.id === this._threadId
-            ? { ...this.nativeThreadMetadata } : null;
-        const observation = opts?.onCompleted ? {
-            turnId: null as string | null, threadId: this._threadId, thread: completedThread,
-            successful: null as boolean | null, applied: false, timer: undefined as ReturnType<typeof setTimeout> | undefined,
-            earlyCompletions: new Map<string, boolean>(),
-            onCompleted: opts.onCompleted, onSettled: opts.onCompletionObservationSettled,
-        } : undefined;
-        if (observation) this.nativeCompletionObservations.add(observation);
-        const completion = new Promise<boolean>((resolve) => {
-            this.pendingTurnCompletion = {
-                resolve,
-                turnId: null,
-                startedTurnId: null,
-                turnIdConfirmed: false,
-                hasSteeredInput: false,
-                inactivityTimeoutMs: timeoutMs,
-                inactivityTimer: null,
-                observation,
-            };
-            this.schedulePendingTurnInactivityTimeout();
-        });
-
+        this.workspaceTurnOperations++;
         try {
-            await this.sendTurn(
-                prompt,
-                effectiveOpts ? { ...effectiveOpts, beforeTurn: undefined } : undefined,
-            );
-        } catch (err) {
-            this.resolvePendingTurn(true);
-            throw err;
-        }
-
-        const aborted = await completion;
-        try {
-            if (this.completeTurn) {
-                const applyResult = await this.completeTurn(async () => {
-                    if (!this.protectedWriterTree) {
-                        throw new Error('checkpoint writer process tree is unavailable');
-                    }
-                    await this.protectedWriterTree.quiesce(() => this.disconnectInternal({
-                        preserveThreadState: true,
-                        awaitProcessExit: true,
-                    }));
-                });
-                if (applyResult.status !== 'completed') throw new Error('checkpoint turn apply did not complete');
+            if (!this._threadId) {
+                throw new Error('No active thread. Call startThread first.');
             }
-        } catch (error) {
-            if (observation) this.settleNativeCompletionObservation(observation, false);
-            throw error;
+
+            // Wait for any in-flight interruptTurn() to complete before starting a new
+            // turn. Otherwise the stale turn/interrupt RPC can reach Codex after our
+            // turn/start and abort the wrong turn.
+            if (this.pendingInterrupt) {
+                await this.pendingInterrupt;
+                // Yield to the event loop so any stale turn_aborted/task_complete
+                // notifications queued by the interrupted turn are processed now
+                // (harmlessly, since pendingTurnCompletion is null at this point).
+                await new Promise(resolve => setTimeout(resolve, 0));
+            }
+
+            await this.admitTurn();
+
+            // Clear any stale watchdog snapshot so it can only describe this turn's abort.
+            this.pendingInactivityAbort = null;
+
+            this.assertInputOpen();
+            const turnPreparation = this.consumePreparedTurn(opts)
+                ?? await this.resolveBeforeTurn(opts)?.();
+            this.assertInputOpen();
+            // From here the prompt goes to the provider: whatever happens next, the turn's workspace is
+            // no longer discardable. specs/linux-checkpoint-enforcement-backend R4.
+            this.markTurnDispatched?.();
+            const effectiveOpts = applyCheckpointTurnPreparation(opts, turnPreparation);
+
+            const timeoutMs = opts?.turnTimeoutMs ?? CodexAppServerClient.TURN_TIMEOUT_MS;
+            // Checkpoint completion quiesces the provider process. Its own rollout metadata
+            // must be captured now; no constructed path or model/RPC argument can replace it.
+            const completedThread = this.nativeThreadMetadata?.id === this._threadId
+                ? { ...this.nativeThreadMetadata } : null;
+            const observation = opts?.onCompleted ? {
+                turnId: null as string | null, threadId: this._threadId, thread: completedThread,
+                successful: null as boolean | null, applied: false, timer: undefined as ReturnType<typeof setTimeout> | undefined,
+                earlyCompletions: new Map<string, boolean>(),
+                onCompleted: opts.onCompleted, onSettled: opts.onCompletionObservationSettled,
+            } : undefined;
+            if (observation) this.nativeCompletionObservations.add(observation);
+            const completion = new Promise<boolean>((resolve) => {
+                this.pendingTurnCompletion = {
+                    resolve,
+                    turnId: null,
+                    startedTurnId: null,
+                    turnIdConfirmed: false,
+                    hasSteeredInput: false,
+                    inactivityTimeoutMs: timeoutMs,
+                    inactivityTimer: null,
+                    observation,
+                };
+                this.schedulePendingTurnInactivityTimeout();
+            });
+
+            try {
+                await this.sendTurn(
+                    prompt,
+                    effectiveOpts ? { ...effectiveOpts, beforeTurn: undefined } : undefined,
+                );
+            } catch (err) {
+                this.resolvePendingTurn(true);
+                throw err;
+            }
+
+            const aborted = await completion;
+            try {
+                if (this.completeTurn) {
+                    const applyResult = await this.completeTurn(async () => {
+                        if (!this.protectedWriterTree) {
+                            throw new Error('checkpoint writer process tree is unavailable');
+                        }
+                        if (this.isolatedAutomationContext) {
+                            const exit = await this.finishAutomationContext(10_000);
+                            if (!exit.providerExitedCleanly || !exit.foregroundDrained || !exit.backgroundDrained) {
+                                throw new Error('AUTOMATION_WORKSPACE_EXIT_UNCONFIRMED');
+                            }
+                        }
+                        await this.protectedWriterTree.quiesce(() => this.disconnectInternal({
+                            preserveThreadState: true,
+                            awaitProcessExit: true,
+                        }));
+                    });
+                    if (applyResult.status !== 'completed') throw new Error('checkpoint turn apply did not complete');
+                }
+            } catch (error) {
+                if (observation) this.settleNativeCompletionObservation(observation, false);
+                throw error;
+            }
+            if (observation && this.nativeCompletionObservations.has(observation)) {
+                observation.applied = true;
+                if (aborted || observation.successful !== null) this.settleNativeCompletionObservation(observation, !aborted && observation.successful === true);
+                else observation.timer = setTimeout(() => this.settleNativeCompletionObservation(observation, false), 2_000);
+            }
+            return { aborted };
+        } finally {
+            this.workspaceTurnOperations--;
         }
-        if (observation && this.nativeCompletionObservations.has(observation)) {
-            observation.applied = true;
-            if (aborted || observation.successful !== null) this.settleNativeCompletionObservation(observation, !aborted && observation.successful === true);
-            else observation.timer = setTimeout(() => this.settleNativeCompletionObservation(observation, false), 2_000);
-        }
-        return { aborted };
     }
 
     private resolveBeforeTurn(
@@ -2622,6 +3192,8 @@ export class CodexAppServerClient {
         // rather than let it mislabel a later turn's abort.
         this.pendingInactivityAbort = null;
         this._threadId = null;
+        this.subagents.setMainThread(null);
+        this.subagentsMain = { threadId: null, epoch: -1 };
         this._turnId = null;
         this.nativeThreadMetadata = null;
         this.threadDefaults = null;
@@ -2637,7 +3209,12 @@ export class CodexAppServerClient {
 
     private request(method: string, params?: unknown, timeoutMs?: number,
         dispatch?: { beforeDispatch?: () => void; onDispatched?: () => void }): Promise<unknown> {
-        if (this.shutdownInputFrozen && method !== 'turn/interrupt') return Promise.reject(new Error('Codex input is frozen for shutdown'));
+        if (this.automationInputClosed && !['thread/backgroundTerminals/list', 'turn/interrupt'].includes(method)) {
+            return Promise.reject(new Error('AUTOMATION_CONTEXT_INPUT_CLOSED'));
+        }
+        // The private workspace drain still needs a fresh read-only background snapshot after input freeze.
+        const workspaceBackgroundRead = this.workspaceExitObservation && method === 'thread/backgroundTerminals/list';
+        if (this.shutdownInputFrozen && method !== 'turn/interrupt' && !workspaceBackgroundRead) return Promise.reject(new Error('Codex input is frozen for shutdown'));
         try { if (this.piiExecution) params = this.piiExecution.request(method, params); }
         catch (error) { return Promise.reject(error); }
         const timeout = timeoutMs ?? CodexAppServerClient.REQUEST_TIMEOUT_MS;
@@ -2924,13 +3501,69 @@ export class CodexAppServerClient {
         return 'denied'; // default: deny if no handler
     }
 
+    private observeUsageCoverage(method: string, params: any, threadId: string | null | undefined): void {
+        if (!threadId || (threadId !== this._threadId && !this.subagents.isTracked(threadId))) return;
+        const turnId = this.extractTurnId(params);
+        if (!turnId) return;
+        const key = JSON.stringify([threadId, turnId]);
+        if ((method === 'turn/completed' || method === 'turn/aborted') && this.rolloutUsageThreads.has(threadId)) {
+            const timer = setTimeout(() => {
+                void this.readRolloutUsage(threadId).then(() => this.observeUsageCoverage('usage/settled', params, threadId));
+            }, 2000);
+            timer.unref();
+            return;
+        }
+        if (method === 'turn/completed' || method === 'turn/aborted' || method === 'usage/settled') {
+            const observed = this.usageCoverage.get(key);
+            this.usageCoverage.delete(key);
+            if (!observed?.snapshot || observed.response) return;
+            // A thread that reports no response usage does so on every turn: one warning names it, the rest are detail.
+            if (this.usageCoverageGapThreads.has(threadId)) {
+                logger.debug('[CodexAppServer] Usage coverage gap repeated', { threadId, turnId });
+                return;
+            }
+            this.usageCoverageGapThreads.add(threadId);
+            logger.warn('[CodexAppServer] Usage coverage gap: token snapshot observed without response usage by turn end', { threadId, turnId });
+            return;
+        }
+        const snapshot = method === 'thread/tokenUsage/updated' && params?.tokenUsage != null;
+        const response = method === 'rawResponse/completed'
+            && typeof params?.responseId === 'string' && params.responseId.length > 0
+            && params?.usage != null && typeof params.usage === 'object';
+        if (!snapshot && !response) return;
+        const observed = this.usageCoverage.get(key) ?? { snapshot: false, response: false };
+        observed.snapshot ||= snapshot;
+        observed.response ||= response;
+        this.usageCoverage.set(key, observed);
+    }
+
     private handleNotification(method: string, params: any): void {
+        this.observeAccountPlan(method, params);
         if (method === 'serverRequest/resolved') {
             const request = this.userInputRequests.get(params?.requestId);
             if (request && request.threadId === params?.threadId) {
                 this.userInputRequests.delete(params.requestId);
                 request.controller.abort();
             }
+            return;
+        }
+        // Sub-agent threads report on this connection too. Their lifecycle, items and statuses are not the
+        // main thread's (design §1.2): only the tracker sees them; their usage still counts.
+        const threadId = this.extractThreadId(params);
+        this.observeRolloutUsage(method, params, threadId);
+        this.observeUsageCoverage(method, params, threadId);
+        if (threadId && this.subagents.shouldDivert(threadId, this._threadId)) {
+            if (method === 'rawResponse/completed') this.emitCodexUsage(params);
+            this.subagents.observeOtherThread(method, params);
+            this.observeRolloutUsage(method, params, threadId);
+            // A tracked child's progress is the waiting main turn's too: a parent blocked on `wait_agent` is not hung.
+            // Foreign and unclassified threads never count (specs/codex-subagent-activity R1).
+            if (this.subagents.isTracked(threadId)
+                && (method === 'turn/started' || method.startsWith('item/') || method === 'thread/tokenUsage/updated')) {
+                this.schedulePendingTurnInactivityTimeout();
+            }
+            // Deltas are too many to log.
+            if (!/delta$/i.test(method)) logger.debug(`[CodexAppServer] Diverted ${method} from thread ${threadId}`);
             return;
         }
         if (method === 'turn/completed' || method === 'turn/aborted') {

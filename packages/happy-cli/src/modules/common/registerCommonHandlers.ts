@@ -1,4 +1,4 @@
-import { listWorkspaceDirectory, readWorkspaceFile, writeWorkspaceFile } from './workspaceFileBoundary';
+import { listWorkspaceDirectory, readWorkspaceFile, writeWorkspaceFile, createWorkspaceDownloadDirectoryReader, readWorkspaceFileChunk } from './workspaceFileBoundary';
 import { fileDiscovery } from './fileDiscovery';
 import type { SessionSource } from '@/utils/sessionSource';
 import { logger } from '@/ui/logger';
@@ -13,7 +13,8 @@ import { RpcHandlerManager } from '../../api/rpc/RpcHandlerManager';
 import type { AiAuthSelection } from '@/daemon/sessionEnv';
 import type { ReconnectSessionEnvironment } from '@/daemon/reconnectSessionEnv';
 import type { AiAuthSource } from '@/usage/aiAuthSource';
-import { validatePath } from './pathSecurity';
+import type { AgentPlanSpawnParam } from '@/daemon/agentPlanGrantEnvelope';
+import { approvedAnchor, isWithin, validatePath } from './pathSecurity';
 import { isStrictlyGuardedPath } from './happyHomeGuard';
 import { ensureDirectory } from './ensureDirectory';
 import { createWriteFileAttemptStore, isValidWriteFileAttemptId } from './writeFileAttempts';
@@ -21,6 +22,7 @@ import { createIgnoreMatcher } from './ignorePresets';
 import {
     createGitignoreContext,
     enterDirectory,
+    walkWorkspace,
     type GitignoreContext,
 } from './gitignoreWalker';
 import {
@@ -29,7 +31,7 @@ import {
     type BashRpcExecutionClass,
 } from './bashRpcScheduler';
 import type { PermissionMode } from '@/api/types';
-import { createTypedMachineRunHandler } from './typedMachineRun';
+import { createTypedMachineRunHandler, type TypedMachineRunHandlerOptions } from './typedMachineRun';
 import {
     createProfileAwareMachineRunHandler,
     TRUSTED_MACHINE_RUN_PROFILE_REGISTRY,
@@ -41,9 +43,21 @@ import {
 import { installManagedMachineTool, managedMachineToolPlatform, managedMachineToolStatus } from './managedMachineTool';
 import { sanitizeChildEnv, type ChildEnvBoundary } from '@/utils/childEnv';
 import type { ClaudeOutputFormat } from '@/claude/structuredOutput';
+import type { ClaudeAppProfile } from '@/claude/appProfile';
+import type { LaunchMcpDropped, LaunchMcpRequest } from '@/aplus/launchMcpServers';
 
 const execAsync = promisify(exec);
 const READ_FILE_CHUNK_MAX_BYTES = 3 * 1024 * 1024;
+/**
+ * A tree answer travels as one socket message, and happy-server closes the socket on
+ * a message over its 100 MB maxHttpBufferSize. A node costs a few hundred bytes once
+ * sealed and base64-encoded, so this keeps the answer well under that limit.
+ */
+const DIRECTORY_TREE_MAX_ENTRIES = 100_000;
+// A file entry is a few hundred bytes once sealed and base64-encoded, so even the
+// largest page stays far below happy-server's 100 MB socket message limit.
+const LIST_FILES_PAGE_DEFAULT_LIMIT = 5_000;
+const LIST_FILES_PAGE_MAX_LIMIT = 10_000;
 
 // Preset matcher is immutable at runtime — one instance covers every
 // getDirectoryTree call. Gitignore rules cascade per-request from this
@@ -210,6 +224,29 @@ interface GetDirectoryTreeRequest {
     maxDepth: number;
 }
 
+interface ListFilesPageRequest {
+    path: string;
+    maxDepth: number;
+    /** relPath of the last entry of the previous page; null or absent for the first page. */
+    cursor?: string | null;
+    limit?: number;
+}
+
+interface ListFilesPageEntry {
+    relPath: string;
+    absPath: string;
+    size: number;
+    modified: number;
+}
+
+interface ListFilesPageResponse {
+    success: boolean;
+    entries?: ListFilesPageEntry[];
+    /** null on the last page. */
+    nextCursor?: string | null;
+    error?: string;
+}
+
 interface TreeNode {
     name: string;
     path: string;
@@ -223,6 +260,7 @@ interface GetDirectoryTreeResponse {
     success: boolean;
     tree?: TreeNode;
     error?: string;
+    errorCode?: 'DIRECTORY_TREE_TOO_LARGE';
 }
 
 interface RipgrepRequest {
@@ -305,6 +343,8 @@ export interface SpawnSessionOptions {
     model?: string;
     effort?: string;
     environmentVariables?: Record<string, string>;
+    /** Internal RPC adapter choice; seed and record a missing root grant at the daemon environment boundary. */
+    seedDefaultAgentGrant?: boolean;
     /** Existing, daemon-canonicalized read-write roots mounted for this session. */
     additionalDirectories?: string[];
     /** OAuth token for the agent CLI (e.g. CLAUDE_CODE_OAUTH_TOKEN). */
@@ -324,6 +364,7 @@ export interface SpawnSessionOptions {
     mcpCallerGrantEnvelope?: string;
     /** Project scope appended only to the daemon-owned MCP config URL. */
     mcpConfigProjectId?: string;
+    personalChatId?: string;
     /** Connected provider names expected in the child MCP topology. */
     expectedConnectors?: string[];
     /**
@@ -363,6 +404,12 @@ export interface SpawnSessionOptions {
      */
     createdByAccountId?: string;
     createdByDisplayName?: string;
+    /**
+     * The linked machine and its session that asked for this one (aplus-dev-studio
+     * specs/cross-machine-agent-delegation R9), recorded as metadata `delegatedFrom`. Set only by the
+     * daemon's delegated spawn, never from a request. Not lineage — re-supplied on every spawn.
+     */
+    delegatedFrom?: { machineId: string; sessionId: string };
     /** Who asked for this session, recorded as metadata `source` (see SessionSource). Not lineage. */
     sessionSource?: SessionSource;
     axStep?: 'plan' | 'design' | 'free';
@@ -422,8 +469,20 @@ export interface SpawnSessionOptions {
      * would have used", which is the behaviour that predates the choice.
      */
     aiAuthSelection?: AiAuthSelection;
+    /**
+     * aplus specs/org-agent-plan §6.3-2 — the organization agent plan grant, sealed to this machine. Only sent
+     * to a daemon advertising `MachineMetadata.agentPlan`, for Codex, never together with `aiAuthSelection`.
+     */
+    agentPlan?: AgentPlanSpawnParam;
     /** Session-scoped Claude structured output, validated at the RPC boundary (specs/claude-cli-benchmark-followups R2). */
     outputFormat?: ClaudeOutputFormat;
+    /** aplus-dev-studio specs/agent-app-api T5 — a run-once Claude session's app profile, validated at the RPC boundary. */
+    appProfile?: ClaudeAppProfile;
+    /**
+     * MCP servers a Desktop extension adds to this launch, checked at the RPC boundary
+     * (aplus/launchMcpServers.ts). Only sent to a daemon advertising `daemonState.launchMcpServers`.
+     */
+    launchMcpServers?: LaunchMcpRequest;
 }
 
 export type SpawnSessionResult =
@@ -436,11 +495,19 @@ export type SpawnSessionResult =
          * asked for; `unknown` is an answer, not a missing value.
          */
         appliedAiAuthSource?: AiAuthSource;
+        personalLlmEndpoint?: import('@/daemon/personalLlmEndpoint').PersonalEndpointMarker;
+        /**
+         * aplus specs/org-llm-endpoints C5 — the endpoint target the daemon actually pointed the session at,
+         * present only for an `org-endpoint` selection. Studio records it as the session's URL binding.
+         */
+        appliedOrgLlmEndpoint?: { bindingId: string; targetId: string };
         additionalDirectories?: {
             version: 1;
             accepted: string[];
             skipped: Partial<Record<'missing' | 'not-directory' | 'canonicalize-failed' | 'duplicate' | 'primary', number>>;
         };
+        /** `launchMcpServers` entries this launch did not add, by name and reason. Absent when none. */
+        launchMcpDropped?: LaunchMcpDropped[];
     }
     | { type: 'requestToApproveDirectoryCreation'; directory: string }
     | {
@@ -478,7 +545,7 @@ export type ResumeSessionErrorCode =
     | 'SESSION_RESUME_FAILED';
 
 export type ResumeSessionResult =
-    | { type: 'success'; sessionId: string }
+    | { type: 'success'; sessionId: string; launchMcpDropped?: LaunchMcpDropped[] }
     | { type: 'requestToApproveDirectoryCreation'; directory: string }
     | {
         type: 'error';
@@ -523,6 +590,12 @@ export interface CommonHandlerOptions {
      * session's own handlers, `session` (default) for the machine scope (utils/childEnv).
      */
     childEnvBoundary?: ChildEnvBoundary;
+    /** Internal run sessions have no interactive process RPC producer. Host-only, never RPC input. */
+    processExecution?: 'disabled';
+    /** Host-owned operation admission; never populated from RPC input. */
+    withFilesystemMutation?: <T>(operation: () => Promise<T>) => Promise<T>;
+    /** Persist an unknown process writer before submission; host-only, never an RPC field. */
+    admitSubprocess?: TypedMachineRunHandlerOptions['admitSubprocess'];
     machineRun?: {
         /** Host-owned immutable registry. Extension input must never populate this. */
         profileRegistry: TrustedMachineRunProfileRegistry;
@@ -539,13 +612,26 @@ export interface CommonHandlerOptions {
         /** Only the machine scope downloads and installs managed tools. */
         allowToolInstall?: boolean;
     };
+    /** Tests lower it; production uses DIRECTORY_TREE_MAX_ENTRIES. */
+    directoryTreeMaxEntries?: number;
+    /**
+     * Folders outside `workingDirectory` the machine owner approved (modules/common/approvedFolders),
+     * asked on every check so an approval or revocation applies at once. Machine scope only.
+     */
+    approvedRoots?: () => readonly string[];
 }
 
 export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, workingDirectory: string, options: CommonHandlerOptions = {}) {
-    rpcHandlerManager.registerHandler('file-discovery', (request: unknown) => fileDiscovery(workingDirectory, request));
+    const downloadDirectories = createWorkspaceDownloadDirectoryReader();
+    const withFilesystemMutation = options.withFilesystemMutation ?? (async <T>(operation: () => Promise<T>) => operation());
+    const admitSubprocess = options.admitSubprocess;
+    const checkPath = (path: string) => validatePath(path, workingDirectory, options.approvedRoots?.());
+    // The root a workspace RPC is anchored to: the working directory, or the approved folder enclosing workspaceRoot.
+    const workspaceAnchor = (workspaceRoot: unknown) => approvedAnchor(workspaceRoot, workingDirectory, options.approvedRoots?.());
+    rpcHandlerManager.registerHandler('file-discovery', (request: unknown) => fileDiscovery(workspaceAnchor((request as { root?: unknown } | null)?.root), request));
     const bashScheduler = createBashRpcScheduler();
     const bashEnvBoundary = options.childEnvBoundary ?? 'session';
-    const rawMachineRunHandler = createTypedMachineRunHandler(workingDirectory);
+    const rawMachineRunHandler = createTypedMachineRunHandler(workingDirectory, { admitSubprocess });
     const machineRunOptions = options.machineRun;
     const profileHandlerOptions: MachineRunProfileHandlerOptions = machineRunOptions ? {
         extensionDataDirectory: machineRunOptions.extensionDataDirectory,
@@ -554,7 +640,8 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         platform: machineRunOptions.platform,
         writeScopePolicy: machineRunOptions.writeScopePolicy,
         managedTools: machineRunOptions.managedTools,
-    } : { platform: process.platform };
+        admitSubprocess,
+    } : { platform: process.platform, admitSubprocess };
     // `machine.run` is the profile-aware capability used by Desktop. The
     // hyphenated alias is profile-only by default; raw executable/argv is an
     // explicit internal compatibility mode and is never an extension default.
@@ -564,6 +651,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         profileHandlerOptions,
     );
     const machineRunHandler = async (request: unknown) => {
+        if (options.processExecution === 'disabled') throw new Error('AUTOMATION_PROCESS_RPC_UNSUPPORTED');
         const input = request && typeof request === 'object' && !Array.isArray(request) ? request as Record<string, unknown> : {};
         if (input.action === 'capabilities' || (input.action === 'start' && 'profileId' in input)) return profileMachineRunHandler(request);
         if (input.action === 'status' || input.action === 'cancel') {
@@ -582,7 +670,10 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         return rawMachineRunHandler(request);
     };
     rpcHandlerManager.registerHandler('machine-run', machineRunHandler);
-    rpcHandlerManager.registerHandler('machine.run', profileMachineRunHandler);
+    rpcHandlerManager.registerHandler('machine.run', async (request: unknown) => {
+        if (options.processExecution === 'disabled') throw new Error('AUTOMATION_PROCESS_RPC_UNSUPPORTED');
+        return profileMachineRunHandler(request);
+    });
     const managedTools = machineRunOptions?.managedTools;
     if (managedTools) {
         rpcHandlerManager.registerHandler('machine.tool', async (request: unknown) => {
@@ -604,13 +695,14 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
 
     // Shell command handler - executes commands in the default shell
     rpcHandlerManager.registerHandler<BashRequest, BashResponse>('bash', async (data) => {
+        if (options.processExecution === 'disabled') return { success: false, error: 'AUTOMATION_PROCESS_RPC_UNSUPPORTED' };
         logger.debug('Shell command request:', data.command);
 
         // Validate cwd if provided
         // Special case: "/" means "use shell's default cwd" (used by CLI detection)
         // Security: Still validate all other paths to prevent directory traversal
         if (data.cwd && data.cwd !== '/') {
-            const validation = validatePath(data.cwd, workingDirectory);
+            const validation = checkPath(data.cwd);
             if (!validation.valid) {
                 return { success: false, error: validation.error };
             }
@@ -628,14 +720,16 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
                     // Build options with shell enabled by default
                     // Note: ExecOptions doesn't support boolean for shell, but exec() uses the default shell when shell is undefined
                     // If cwd is "/", use undefined to let shell use its default (respects user's PATH)
+                    const commandCwd = data.cwd === '/' ? undefined : data.cwd;
                     const options: ExecOptions = {
-                        cwd: data.cwd === '/' ? undefined : data.cwd,
+                        cwd: commandCwd,
                         timeout: data.timeout || 30000, // Default 30 seconds timeout
                         windowsHide: true, // Prevent cmd.exe popup on Windows for every RPC bash call
                         env: sanitizeChildEnv(process.env, { boundary: bashEnvBoundary }),
                     };
 
                     logger.debug('Shell command executing...', { cwd: options.cwd, timeout: options.timeout });
+                    await admitSubprocess?.([commandCwd ?? process.cwd()]);
                     const { stdout, stderr } = await execAsync(data.command, options);
                     logger.debug('Shell command executed, processing result...');
 
@@ -718,7 +812,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         logger.debug('Read file request:', data.path);
 
         // Validate path is within working directory
-        const validation = validatePath(data.path, workingDirectory);
+        const validation = checkPath(data.path);
         if (!validation.valid) {
             return { success: false, error: validation.error };
         }
@@ -734,7 +828,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
     });
 
     rpcHandlerManager.registerHandler<ReadFileChunkRequest, ReadFileChunkResponse>('readFileChunk', async (data) => {
-        const validation = validatePath(data.path, workingDirectory);
+        const validation = checkPath(data.path);
         if (!validation.valid) {
             return { success: false, error: validation.error };
         }
@@ -780,7 +874,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         logger.debug('Write file request:', data.path);
 
         // Validate path is within working directory
-        const validation = validatePath(data.path, workingDirectory);
+        const validation = checkPath(data.path);
         if (!validation.valid) {
             return { success: false, error: validation.error };
         }
@@ -793,10 +887,10 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
             const buffer = Buffer.from(data.content, 'base64');
             const contentHash = sha256Hex(buffer);
             const expectedHash = data.expectedHash ?? null;
-            if (data.attemptId === undefined) return await withPathLock(path, () => writeFileWithHashGate(path, buffer, contentHash, expectedHash, false));
+            if (data.attemptId === undefined) return await withPathLock(path, () => withFilesystemMutation(() => writeFileWithHashGate(path, buffer, contentHash, expectedHash, false)));
 
             const attempt = writeFileAttempts.run(data.attemptId, { path, expectedHash, contentHash },
-                () => withPathLock(path, () => writeFileWithHashGate(path, buffer, contentHash, expectedHash, true)));
+                () => withPathLock(path, () => withFilesystemMutation(() => writeFileWithHashGate(path, buffer, contentHash, expectedHash, true))));
             if (attempt.kind === 'conflict') {
                 return { success: false, errorCode: 'ATTEMPT_CONFLICT', error: 'attemptId was already used for a different write' };
             }
@@ -811,8 +905,8 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
     // List directory handler
     // Separate method names are the capability gate: old daemons must not
     // silently ignore workspaceRoot and execute a machine-wide read.
-    for (const operation of ['listWorkspaceDirectory', 'readWorkspaceFile'] as const) {
-        rpcHandlerManager.registerHandler<{ workspaceRoot: string; path: string }, object>(operation, async (data) => {
+    for (const operation of ['listWorkspaceDirectory', 'readWorkspaceFile', 'listWorkspaceDownloadDirectory', 'closeWorkspaceDownloadDirectory', 'readWorkspaceFileChunk'] as const) {
+        rpcHandlerManager.registerHandler<{ workspaceRoot: string; path: string; offset?: number; length?: number; expectedIdentity?: string; listingId?: string }, object>(operation, async (data) => {
             // aplus-dev-studio specs/e2ee-machine-control-boundary R11. Checked here
             // rather than in workspaceFileBoundary, which also runs outside the CLI.
             if ([data?.workspaceRoot, data?.path].some((path) => typeof path === 'string' && isStrictlyGuardedPath(path))) {
@@ -823,10 +917,20 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
                 };
             }
             try {
-                if (operation === 'listWorkspaceDirectory') {
-                    return { success: true, entries: await listWorkspaceDirectory(workingDirectory, data.workspaceRoot, data.path) };
+                if (operation === 'listWorkspaceDownloadDirectory') {
+                    return { success: true, ...await downloadDirectories.list(workspaceAnchor(data.workspaceRoot), data.workspaceRoot, data.path, data.offset!, data.expectedIdentity, data.listingId) };
                 }
-                return { success: true, content: (await readWorkspaceFile(workingDirectory, data.workspaceRoot, data.path)).toString('base64') };
+                if (operation === 'closeWorkspaceDownloadDirectory') {
+                    await downloadDirectories.close(workspaceAnchor(data.workspaceRoot), data.workspaceRoot, data.path, data.listingId!);
+                    return { success: true };
+                }
+                if (operation === 'readWorkspaceFileChunk') {
+                    return { success: true, ...await readWorkspaceFileChunk(workspaceAnchor(data.workspaceRoot), data.workspaceRoot, data.path, data.offset!, data.length!, data.expectedIdentity) };
+                }
+                if (operation === 'listWorkspaceDirectory') {
+                    return { success: true, entries: await listWorkspaceDirectory(workspaceAnchor(data.workspaceRoot), data.workspaceRoot, data.path) };
+                }
+                return { success: true, content: (await readWorkspaceFile(workspaceAnchor(data.workspaceRoot), data.workspaceRoot, data.path)).toString('base64') };
             } catch (error) {
                 return {
                     success: false,
@@ -854,7 +958,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         }
         try {
             const buffer = Buffer.from(data.content, 'base64');
-            await writeWorkspaceFile(workingDirectory, data.workspaceRoot, data.path, buffer);
+            await withFilesystemMutation(() => writeWorkspaceFile(workspaceAnchor(data.workspaceRoot), data.workspaceRoot, data.path, buffer));
             return { success: true, hash: createHash('sha256').update(buffer).digest('hex') };
         } catch (error) {
             return {
@@ -869,7 +973,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         logger.debug('List directory request:', data.path);
 
         // Validate path is within working directory
-        const validation = validatePath(data.path, workingDirectory);
+        const validation = checkPath(data.path);
         if (!validation.valid) {
             return { success: false, error: validation.error };
         }
@@ -928,7 +1032,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         logger.debug('Rename file request:', data.path, 'newName:', data.newName);
 
         // Validate original path is within working directory
-        const validation = validatePath(data.path, workingDirectory);
+        const validation = checkPath(data.path);
         if (!validation.valid) {
             return { success: false, error: validation.error };
         }
@@ -950,7 +1054,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
             const newPath = join(dirname(validation.resolvedPath!), trimmedName);
 
             // Validate new path is within working directory
-            const newValidation = validatePath(newPath, workingDirectory);
+            const newValidation = checkPath(newPath);
             if (!newValidation.valid) {
                 return { success: false, error: newValidation.error };
             }
@@ -968,7 +1072,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
             }
 
             // Perform rename
-            await rename(validation.resolvedPath!, newValidation.resolvedPath!);
+            await withFilesystemMutation(() => rename(validation.resolvedPath!, newValidation.resolvedPath!));
             return { success: true, path: newValidation.resolvedPath };
         } catch (error) {
             logger.debug('Failed to rename:', error);
@@ -981,20 +1085,21 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         logger.debug('Delete file request:', data.path);
 
         // Validate path is within working directory
-        const validation = validatePath(data.path, workingDirectory);
+        const validation = checkPath(data.path);
         if (!validation.valid) {
             return { success: false, error: validation.error };
         }
 
         try {
             // Prevent deletion of the project root directory
+            // ...or anything holding it or an approved folder: an approved drive reaches the folders above home.
             const resolvedWorkingDir = resolve(workingDirectory);
-            if (validation.resolvedPath === resolvedWorkingDir) {
+            if ([resolvedWorkingDir, ...(options.approvedRoots?.() ?? []).map((root) => resolve(root))].some((root) => isWithin(root, validation.resolvedPath!))) {
                 return { success: false, error: 'Cannot delete the project root directory' };
             }
 
             // Perform deletion
-            await rm(validation.resolvedPath!, { recursive: true, force: false });
+            await withFilesystemMutation(() => rm(validation.resolvedPath!, { recursive: true, force: false }));
             return { success: true };
         } catch (error) {
             logger.debug('Failed to delete:', error);
@@ -1007,7 +1112,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         logger.debug('Copy file request:', data.path, 'newName:', data.newName);
 
         // Validate source path is within working directory
-        const validation = validatePath(data.path, workingDirectory);
+        const validation = checkPath(data.path);
         if (!validation.valid) {
             return { success: false, error: validation.error };
         }
@@ -1033,7 +1138,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
                 targetPath = join(dirname(validation.resolvedPath!), trimmedName);
 
                 // Validate new path is within working directory
-                const newValidation = validatePath(targetPath, workingDirectory);
+                const newValidation = checkPath(targetPath);
                 if (!newValidation.valid) {
                     return { success: false, error: newValidation.error };
                 }
@@ -1088,7 +1193,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
                 targetPath = candidatePath;
 
                 // Validate new path is within working directory
-                const newValidation = validatePath(targetPath, workingDirectory);
+                const newValidation = checkPath(targetPath);
                 if (!newValidation.valid) {
                     return { success: false, error: newValidation.error };
                 }
@@ -1099,7 +1204,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
             // false (force defaults to true and would silently overwrite), so
             // both are needed to close the gap between the stat check above
             // and the copy itself.
-            await cp(validation.resolvedPath!, targetPath, { recursive: true, force: false, errorOnExist: true });
+            await withFilesystemMutation(() => cp(validation.resolvedPath!, targetPath, { recursive: true, force: false, errorOnExist: true }));
             return { success: true, path: targetPath, name: targetName };
         } catch (error) {
             logger.debug('Failed to copy:', error);
@@ -1114,8 +1219,12 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
     // specs/project-workspace-auto-create/).
     rpcHandlerManager.registerHandler<EnsureDirectoryRequest, EnsureDirectoryResponse>('ensureDirectory', async (data) => {
         logger.debug('Ensure directory request:', data.path);
-        const result = await ensureDirectory(data.path, workingDirectory);
-        return { success: result.success, error: result.error };
+        try {
+            const result = await withFilesystemMutation(() => ensureDirectory(data.path, workingDirectory, options.approvedRoots?.()));
+            return { success: result.success, error: result.error };
+        } catch (error) {
+            return { success: false, error: error instanceof Error ? error.message : 'Directory admission unconfirmed' };
+        }
     });
 
     // Get directory tree handler - recursive with depth control
@@ -1123,10 +1232,15 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         logger.debug('Get directory tree request:', data.path, 'maxDepth:', data.maxDepth);
 
         // Validate path is within working directory
-        const validation = validatePath(data.path, workingDirectory);
+        const validation = checkPath(data.path);
         if (!validation.valid) {
             return { success: false, error: validation.error };
         }
+
+        // Counted per node and checked as a flag: buildTree's own catch would
+        // swallow a throw and hand back a tree with holes in it.
+        const maxEntries = options.directoryTreeMaxEntries ?? DIRECTORY_TREE_MAX_ENTRIES;
+        let entryCount = 0;
 
         // Helper function to build tree recursively. parentIgnore carries
         // the preset baseline plus any .gitignore layers accumulated from
@@ -1139,6 +1253,8 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
             parentIgnore: GitignoreContext,
             relPath: string,
         ): Promise<TreeNode | null> {
+            // Over the limit the answer is refused anyway; stop walking.
+            if (++entryCount > maxEntries) return null;
             try {
                 const stats = await stat(path);
 
@@ -1219,6 +1335,13 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
             const baseName = rootPath === '/' ? '/' : rootPath.split('/').pop() || rootPath;
             const tree = await buildTree(rootPath, baseName, 0, baseDirectoryIgnoreContext, '');
 
+            if (entryCount > maxEntries) {
+                return {
+                    success: false,
+                    errorCode: 'DIRECTORY_TREE_TOO_LARGE',
+                    error: `Directory tree has more than ${maxEntries} entries; open a subdirectory or lower maxDepth`,
+                };
+            }
             if (!tree) {
                 return { success: false, error: 'Failed to access the specified path' };
             }
@@ -1230,13 +1353,72 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         }
     });
 
+    // The files getDirectoryTree would return for the same path and maxDepth, a page at a
+    // time, for callers that need every file of a tree too large for one socket message
+    // (aplus-dev-studio specs/remote-file-list-pages). Stateless: a page resumes after
+    // the cursor in walkWorkspace order.
+    rpcHandlerManager.registerHandler<ListFilesPageRequest, ListFilesPageResponse>('listFilesPage', async (data) => {
+        const validation = checkPath(data.path);
+        if (!validation.valid) {
+            return { success: false, error: validation.error };
+        }
+        if (!Number.isSafeInteger(data.maxDepth) || data.maxDepth < 0) {
+            return { success: false, error: 'maxDepth must be a non-negative integer' };
+        }
+        const limit = data.limit ?? LIST_FILES_PAGE_DEFAULT_LIMIT;
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_FILES_PAGE_MAX_LIMIT) {
+            return { success: false, error: `limit must be an integer between 1 and ${LIST_FILES_PAGE_MAX_LIMIT}` };
+        }
+        // The answer carries `nextCursor: null` on the last page; a client echoing it back
+        // means the first page.
+        const cursor = data.cursor ?? undefined;
+        if (cursor !== undefined && typeof cursor !== 'string') {
+            return { success: false, error: 'cursor must be a string' };
+        }
+        const root = validation.resolvedPath!;
+        try {
+            // Same answer as getDirectoryTree for a root it cannot read, which callers read as
+            // "the workspace is not on this machine". readdir rather than stat: the walk
+            // swallows a directory it cannot list, which at the root would be an empty success.
+            await readdir(root);
+        } catch {
+            return { success: false, error: 'Failed to access the specified path' };
+        }
+        // getDirectoryTree's maxDepth counts the root as depth 0, so a file sits at most
+        // maxDepth segments down; walkWorkspace's maxDepth counts levels below the root.
+        if (data.maxDepth < 1) {
+            return { success: true, entries: [], nextCursor: null };
+        }
+
+        const entries: ListFilesPageEntry[] = [];
+        try {
+            await walkWorkspace({
+                root,
+                presetMatcher: directoryIgnoreMatcher,
+                maxDepth: data.maxDepth - 1,
+                after: cursor,
+                // One past the page tells whether another page follows.
+                onFile: (absPath, relPath, stats) => {
+                    entries.push({ relPath, absPath, size: stats.size, modified: stats.mtime.getTime() });
+                    return entries.length <= limit;
+                },
+            });
+        } catch (error) {
+            logger.debug('Failed to list files page:', error);
+            return { success: false, error: error instanceof Error ? error.message : 'Failed to list files' };
+        }
+        const page = entries.slice(0, limit);
+        return { success: true, entries: page, nextCursor: entries.length > limit ? page[page.length - 1].relPath : null };
+    });
+
     // Ripgrep handler - raw interface to ripgrep
     rpcHandlerManager.registerHandler<RipgrepRequest, RipgrepResponse>('ripgrep', async (data) => {
+        if (options.processExecution === 'disabled') return { success: false, error: 'AUTOMATION_PROCESS_RPC_UNSUPPORTED' };
         logger.debug('Ripgrep request with args:', data.args, 'cwd:', data.cwd);
 
         // Validate cwd if provided
         if (data.cwd) {
-            const validation = validatePath(data.cwd, workingDirectory);
+            const validation = checkPath(data.cwd);
             if (!validation.valid) {
                 return { success: false, error: validation.error };
             }
@@ -1244,6 +1426,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         }
 
         try {
+            await admitSubprocess?.([data.cwd ?? process.cwd()]);
             const result = await runRipgrep(data.args, { cwd: data.cwd });
             return {
                 success: true,
@@ -1262,11 +1445,12 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
 
     // Difftastic handler - raw interface to difftastic
     rpcHandlerManager.registerHandler<DifftasticRequest, DifftasticResponse>('difftastic', async (data) => {
+        if (options.processExecution === 'disabled') return { success: false, error: 'AUTOMATION_PROCESS_RPC_UNSUPPORTED' };
         logger.debug('Difftastic request with args:', data.args, 'cwd:', data.cwd);
 
         // Validate cwd if provided
         if (data.cwd) {
-            const validation = validatePath(data.cwd, workingDirectory);
+            const validation = checkPath(data.cwd);
             if (!validation.valid) {
                 return { success: false, error: validation.error };
             }
@@ -1274,6 +1458,7 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
         }
 
         try {
+            await admitSubprocess?.([data.cwd ?? process.cwd()]);
             const result = await runDifftastic(data.args, { cwd: data.cwd });
             return {
                 success: true,

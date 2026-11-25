@@ -3,11 +3,13 @@ import {
   HappySessionExecutionProofSchema, RotationOriginSchema, SessionExecutionCreateBodySchema,
   rotationDecodeBinary, rotationDigest, rotationIsFresh, rotationSha256,
   sessionCreateBodyHash, sessionTagHash, verifyRotationDocument,
+  automationExecutionSessionId,
   type HappySessionExecutionProof,
 } from '@slopus/happy-wire';
 import { inTx, afterTx } from '@/storage/inTx';
 import { eventRouter, buildNewSessionUpdate } from '@/app/events/eventRouter';
 import { randomKeyNaked } from '@/utils/randomKeyNaked';
+import { lockLegacyWorkMachineExecution } from '@/app/machine/workMachineExecution';
 
 export class ExecutionBindingError extends Error {
   constructor(readonly statusCode: 400 | 403 | 409 | 503, message: string) { super(message); }
@@ -55,10 +57,14 @@ function fresh(proof: HappySessionExecutionProof) {
 /** Only a new session can acquire this immutable relation. Existing rows require exact replay. */
 export async function createExecutionBoundSession(ownerAccountId: string, rawBody: unknown, rawProof: unknown,
   participate?: (tx: Prisma.TransactionClient, session: { id: string }, created: boolean) => Promise<void>,
-  checkParticipation?: () => void) {
+  checkParticipation?: () => void,
+  /** Server-only admission: never taken from the ordinary create request body. */
+  automationRunId?: string) {
   const verified = await verifySessionExecutionCreate(ownerAccountId, rawBody, rawProof);
   const { body, proof, ticketDigest, createProofDigest } = verified;
   const ticket = proof.ticket.body;
+  const reservedId = automationRunId === undefined ? undefined : automationExecutionSessionId(automationRunId);
+  if (reservedId && body.tag !== reservedId) conflict();
   const piiMode = body.piiMode ?? 'none';
   // Protected creation also requires the project ownership binding in this transaction.
   if (piiMode !== 'none' && !participate) refuse();
@@ -66,6 +72,7 @@ export async function createExecutionBoundSession(ownerAccountId: string, rawBod
     try {
       return await inTx(async tx => {
         fresh(proof);
+        if (!await lockLegacyWorkMachineExecution(tx, ticket.machineOwnerAccountId, ticket.machineId)) refuse();
         const machine = await tx.machine.findUnique({ where: { id: ticket.machineId } });
         if (!machine || machine.accountId !== ticket.machineOwnerAccountId) refuse();
         const existing = await tx.session.findUnique({ where: { accountId_tag: { accountId: ownerAccountId, tag: body.tag } } });
@@ -75,7 +82,7 @@ export async function createExecutionBoundSession(ownerAccountId: string, rawBod
           { companyId: ticket.companyId, machineId: ticket.machineId, operationId: ticket.operationId },
         ] } });
         if (existing || binding) {
-          if (existing && binding && binding.sessionId === existing.id && binding.sessionRowId === existing.id &&
+          if (existing && binding && (!reservedId || existing.id === reservedId) && binding.sessionId === existing.id && binding.sessionRowId === existing.id &&
             binding.sessionOwnerAccountId === ownerAccountId && binding.machineRowId === machine.id &&
             binding.machineOwnerAccountId === machine.accountId && binding.companyId === ticket.companyId &&
             binding.machineId === ticket.machineId && binding.launchId === ticket.launchId &&
@@ -88,6 +95,7 @@ export async function createExecutionBoundSession(ownerAccountId: string, rawBod
           conflict();
         }
         const session = await tx.session.create({ data: {
+          ...(reservedId ? { id: reservedId } : {}),
           piiMode, piiProtection: piiMode !== 'none',
           accountId: ownerAccountId, tag: body.tag, metadata: body.metadata, agentState: body.agentState,
           dataEncryptionKey: body.dataEncryptionKey ? new Uint8Array(Buffer.from(body.dataEncryptionKey, 'base64')) : undefined,

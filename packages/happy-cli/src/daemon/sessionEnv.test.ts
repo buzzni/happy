@@ -1,4 +1,6 @@
+import { PERSONAL_ENDPOINT_BINDING_ENV, personalEndpointMarker } from './personalLlmEndpoint'
 import { describe, expect, it } from 'vitest'
+import { consumeAppProfileSeed } from '@/claude/appProfile'
 import {
     buildManagedSessionSpawnEnvironment,
     buildResumedSessionSpawnEnvironment,
@@ -6,7 +8,9 @@ import {
     buildSessionSpawnEnvironment,
     buildSessionRequesterEnv,
     captureSaycodeAgentEnvironment,
+    DAEMON_AGENT_GRANT_STATE_ENV,
     stripManagedCredentialConflicts,
+    stripUnsafeRequestedEnvironment,
     applyAppliedAiAuthSourceEnv,
     overlayManagedCredentialEnvironment,
     AI_AUTH_SELECTION_KINDS,
@@ -19,13 +23,28 @@ import {
     readPersonalResumeSelection,
     protectedDefaultPersonalEligible,
     pinProvenPersonal,
+    ORG_ENDPOINT_BINDING_ENV,
+    ORG_ENDPOINT_UNREPORTED_ENV,
+    formatOrgEndpointBinding,
+    parseOrgEndpointBinding,
+    readOrgEndpointResumeSelection,
+    readAppliedOrgLlmEndpoint,
 } from './sessionEnv'
+import { buildZaiClaudeEnvironment } from '../managed/zaiClaudeEnvironment'
 import { injectMcpCallerGrant } from './mcpCallerGrantEnvelope'
 import { readAiAuthConnectionVersion } from '../usage/aiAuthSource'
 import { sanitizeChildEnv } from '../utils/childEnv'
+import { replaceApprovedWriteRootsInEnvironment } from '../utils/additionalDirectoriesEnv'
+import { ORG_REQUIREMENTS_ENV, ORG_SCOPE_HINT_ENV, orgScopeHintEnvironment } from '../orgRequirements/gate'
 import { expandEnvironmentVariables } from '../utils/expandEnvVars'
 
 describe('buildSessionSpawnEnvironment', () => {
+    it('retains its own org subagent launch selectors for resume but refuses request-supplied selectors', () => {
+        const scoped = { HAPPY_ORG_LLM_SUBAGENT_LAUNCH_ID: 'launch', HAPPY_ORG_LLM_SUBAGENT_OPERATION_ID: 'operation' }
+        expect(captureSaycodeAgentEnvironment(scoped)).toMatchObject(scoped)
+        expect(stripUnsafeRequestedEnvironment(scoped)).toEqual({})
+        expect(sanitizeChildEnv(scoped)).toEqual({})
+    })
     it('T2RT-26 targets one session and never inherits another session opt-in', () => {
         const opted = buildManagedSessionSpawnEnvironment({ HAPPY_INPUT_EVIDENCE: '1' },
             buildSpawnRequestEnvironment({}, { HAPPY_INPUT_EVIDENCE: '1' }), {});
@@ -212,6 +231,15 @@ describe('buildSpawnRequestEnvironment', () => {
         })
     })
 
+    // aplus-dev-studio specs/cross-machine-agent-delegation R8 — the delegated child's `happy agent` refuses a second hop.
+    it('keeps the delegated-from machine with the grant and drops the grant when it is malformed', () => {
+        const grant = { SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: '/work/app', SAYCODE_AGENT_DEPTH: '1' }
+        expect(buildSpawnRequestEnvironment({}, { ...grant, SAYCODE_AGENT_DELEGATED_FROM: 'machine-a' }))
+            .toEqual({ ...grant, SAYCODE_AGENT_DELEGATED_FROM: 'machine-a' })
+        expect(buildSpawnRequestEnvironment({}, { ...grant, SAYCODE_AGENT_DELEGATED_FROM: 'a b;rm' }))
+            .toEqual({ [DAEMON_AGENT_GRANT_STATE_ENV]: 'rejected' })
+    })
+
     it('keeps the capability while still rejecting session-hijacking lineage', () => {
         expect(buildSpawnRequestEnvironment({}, {
             SAYCODE_AGENT_ENV: '1',
@@ -259,6 +287,7 @@ describe('buildSpawnRequestEnvironment', () => {
         })).toEqual({
             HAPPY_HOME_DIR: '/trusted/home',
             PROJECT_TOKEN: 'project-token',
+            [DAEMON_AGENT_GRANT_STATE_ENV]: 'rejected',
         })
     })
 
@@ -280,11 +309,31 @@ describe('buildSpawnRequestEnvironment', () => {
         expect(buildSpawnRequestEnvironment({}, requested)).toEqual({})
     })
 
+    // codexcli-org-requirements: the switch is the PC operator's and the hint is the daemon's — never a request's.
+    it('drops a requested organization requirements switch and scope hint', () => {
+        expect(buildSpawnRequestEnvironment({}, { [ORG_REQUIREMENTS_ENV]: 'off', [ORG_SCOPE_HINT_ENV]: 'proj-other', KEEP: '1' })).toEqual({ KEEP: '1' })
+    })
+
     it('never lets the request overwrite daemon-owned auth', () => {
         expect(buildSpawnRequestEnvironment(
             { CLAUDE_CODE_OAUTH_TOKEN: 'trusted' },
             { SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: '/repo/app', CLAUDE_CODE_OAUTH_TOKEN: 'attacker' },
         ).CLAUDE_CODE_OAUTH_TOKEN).toBe('trusted')
+    })
+})
+
+describe('organization requirements spawn environment (codexcli-org-requirements)', () => {
+    it('hands the child the daemon-owned project hint, and nothing for a value that is not a project id', () => {
+        expect(orgScopeHintEnvironment('proj_1')).toEqual({ [ORG_SCOPE_HINT_ENV]: 'proj_1' })
+        expect(orgScopeHintEnvironment(null)).toEqual({})
+        expect(orgScopeHintEnvironment('a b')).toEqual({})
+    })
+
+    it('keeps the operator switch the daemon itself runs with, and no inherited hint', () => {
+        const env = buildSessionSpawnEnvironment({ [ORG_REQUIREMENTS_ENV]: 'off', [ORG_SCOPE_HINT_ENV]: 'stale' }, orgScopeHintEnvironment('proj_1'))
+        expect(env[ORG_REQUIREMENTS_ENV]).toBe('off')
+        expect(env[ORG_SCOPE_HINT_ENV]).toBe('proj_1')
+        expect(sanitizeChildEnv({ [ORG_SCOPE_HINT_ENV]: 'proj_1' })).toEqual({})
     })
 })
 
@@ -296,6 +345,18 @@ describe('Saycode agent resume environment', () => {
         expect(captureSaycodeAgentEnvironment({
             HAPPY_ADDITIONAL_DIRECTORIES: 'not-json',
         })).toBeUndefined()
+    })
+
+    // aplus-dev-studio specs/approved-folder-roots R11: a folder revoked while the session was stopped stops being writable on resume.
+    it('keeps the approved write-root record so a resume withdraws a revoked folder, and never hands it to agent shells', () => {
+        const spawned: Record<string, string> = { HAPPY_PROJECT_SANDBOX_CONFIG: JSON.stringify({ extraWritePaths: ['/tmp'], denyWritePaths: ['.env'] }) }
+        replaceApprovedWriteRootsInEnvironment(spawned, ['/Volumes/work'], ['/Users/me/.happy'], '/Users/me')
+
+        const resumed = buildResumedSessionSpawnEnvironment({ inherited: {}, explicit: {}, agentEnvironment: captureSaycodeAgentEnvironment(spawned), sessionId: 's1' })
+        replaceApprovedWriteRootsInEnvironment(resumed, [], ['/Users/me/.happy'], '/Users/me')
+
+        expect(JSON.parse(resumed.HAPPY_PROJECT_SANDBOX_CONFIG)).toEqual({ extraWritePaths: ['/tmp'], denyWritePaths: ['.env'] })
+        expect(sanitizeChildEnv({ HAPPY_APPROVED_WRITE_ROOTS: spawned.HAPPY_APPROVED_WRITE_ROOTS })).toEqual({})
     })
 
     it('captures a valid output format so a resumed structured session keeps its schema (claude-cli-benchmark-followups R2)', () => {
@@ -310,6 +371,22 @@ describe('Saycode agent resume environment', () => {
         expect(buildResumedSessionSpawnEnvironment({
             inherited: { PATH: '/usr/bin', HAPPY_INITIAL_OUTPUT_FORMAT: seed }, explicit: {}, sessionId: 'session-3',
         }).HAPPY_INITIAL_OUTPUT_FORMAT).toBeUndefined()
+    })
+
+    it('keeps an app profile across a resume, and a corrupt one as a marker the runner refuses (aplus agent-app-api T5)', () => {
+        const seed = JSON.stringify({ version: 1, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' })
+        const captured = captureSaycodeAgentEnvironment({ HAPPY_INITIAL_APP_PROFILE: seed })
+        expect(captured).toEqual({ HAPPY_INITIAL_APP_PROFILE: seed })
+        expect(buildResumedSessionSpawnEnvironment({
+            inherited: { PATH: '/usr/bin' }, explicit: {}, agentEnvironment: captured, sessionId: 'session-2',
+        })).toMatchObject({ HAPPY_INITIAL_APP_PROFILE: seed })
+
+        const corrupt = captureSaycodeAgentEnvironment({ HAPPY_INITIAL_APP_PROFILE: '{not json' })
+        expect(corrupt).toEqual({ HAPPY_INITIAL_APP_PROFILE: '' })
+        const resumed = buildResumedSessionSpawnEnvironment({
+            inherited: { PATH: '/usr/bin' }, explicit: {}, agentEnvironment: corrupt, sessionId: 'session-3',
+        })
+        expect(() => consumeAppProfileSeed({ ...resumed })).toThrow(/App profile/)
     })
 
     it('captures the Chat(beta) browser continuation mark so a resumed turn keeps its guidance', () => {
@@ -565,7 +642,7 @@ describe('parseAiAuthSelection', () => {
         expect(parseAiAuthSelection(undefined)).toBeUndefined()
     })
 
-    it.each(AI_AUTH_SELECTION_KINDS.filter((kind) => kind !== 'claude-setup-token'))('닫힌 집합의 %s 를 받는다', (kind) => {
+    it.each(AI_AUTH_SELECTION_KINDS.filter((kind) => kind !== 'claude-setup-token' && kind !== 'org-endpoint' && kind !== 'personal-endpoint'))('닫힌 집합의 %s 를 받는다', (kind) => {
         expect(parseAiAuthSelection({ kind })).toEqual({ kind })
     })
 
@@ -876,6 +953,13 @@ describe('buildSessionRequesterEnv', () => {
         expect(buildSessionRequesterEnv({ sessionSource })).toEqual({})
     })
 
+    it('carries the delegating machine and session under the scrubbed requester prefix', () => {
+        expect(buildSessionRequesterEnv({ delegatedFrom: { machineId: 'machine-a', sessionId: 'parent-1' } })).toEqual({
+            HAPPY_CREATED_BY_DELEGATED_FROM_MACHINE_ID: 'machine-a',
+            HAPPY_CREATED_BY_DELEGATED_FROM_SESSION_ID: 'parent-1',
+        })
+    })
+
     it('keeps requester identity next to the source', () => {
         expect(buildSessionRequesterEnv({ createdByAccountId: 'acct-1', createdByDisplayName: 'Ada', sessionSource: 'github-trigger' })).toEqual({
             HAPPY_CREATED_BY_ACCOUNT_ID: 'acct-1',
@@ -964,11 +1048,274 @@ describe('protected default (unselected) personal launch', () => {
 })
 
 describe('ordinary unselected default spawn with producer credentials', () => {
-    it('keeps the project API key, header and route and is not eligible for any personal pin', () => {
+    it('keeps the project API key (address/header overrides are dropped from requests, D1) and is not eligible for any personal pin', () => {
         const env = applyAppliedAiAuthSourceEnv(buildManagedSessionSpawnEnvironment({ PATH: '/bin' },
             buildSpawnRequestEnvironment({}, { ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_CUSTOM_HEADERS: 'x: y', ANTHROPIC_BASE_URL: 'https://proxy.invalid' }), {}))
-        expect(env).toMatchObject({ ANTHROPIC_API_KEY: 'project-key', ANTHROPIC_CUSTOM_HEADERS: 'x: y', ANTHROPIC_BASE_URL: 'https://proxy.invalid' })
+        expect(env).toMatchObject({ ANTHROPIC_API_KEY: 'project-key' })
+        expect(env).not.toHaveProperty('ANTHROPIC_CUSTOM_HEADERS'); expect(env).not.toHaveProperty('ANTHROPIC_BASE_URL')
         expect(protectedDefaultPersonalEligible({ protectedLaunch: true, selection: undefined, agent: 'claude', managed: {}, env })).toBe(false)
         expect(protectedDefaultPersonalEligible({ protectedLaunch: false, selection: undefined, agent: 'claude', managed: {}, env: { PATH: '/bin' } })).toBe(false)
+    })
+})
+
+describe('organization agent plan resume record (aplus specs/org-agent-plan §6.3-4)', () => {
+    const seeds = {
+        HAPPY_INITIAL_AGENT_PLAN_DESCRIPTOR: '{"version":1,"origin":"https://saycode.ai","grantId":"g-1","model":"gpt-6-luna","contextWindow":128000,"autoCompactTokenLimit":100000}',
+        HAPPY_INITIAL_AGENT_PLAN_SECRET: 'c2VjcmV0LXZhbHVlLWZvci10aGUtZ3JhbnQtMzItYnl0ZXM',
+        HAPPY_INITIAL_AGENT_PLAN_THREADS_DIR: '/daemon-home/agent-plan-threads',
+    }
+
+    it('keeps a plan session\'s seeds with the session, and survives the persisted round trip', () => {
+        const captured = captureSaycodeAgentEnvironment({ PATH: '/usr/bin', ...seeds })
+        expect(captured).toEqual(seeds)
+        // hydrateTrackedSessionFromPersisted re-captures what sessions.json holds.
+        expect(captureSaycodeAgentEnvironment(captured as NodeJS.ProcessEnv)).toEqual(seeds)
+    })
+
+    it('keeps nothing of half a plan launch', () => {
+        expect(captureSaycodeAgentEnvironment({ HAPPY_INITIAL_AGENT_PLAN_DESCRIPTOR: seeds.HAPPY_INITIAL_AGENT_PLAN_DESCRIPTOR })).toBeUndefined()
+    })
+
+    it('re-applies the same seeds to a resumed child, which still never hands them to Codex', () => {
+        const resumed = buildResumedSessionSpawnEnvironment({
+            inherited: { PATH: '/usr/bin' },
+            explicit: { HAPPY_RECONNECT_SESSION_ID: 'happy-1' },
+            agentEnvironment: captureSaycodeAgentEnvironment(seeds),
+            sessionId: 'happy-1',
+        })
+        expect(resumed).toMatchObject(seeds)
+        expect(sanitizeChildEnv(resumed, { boundary: 'in-session' })).not.toHaveProperty('HAPPY_INITIAL_AGENT_PLAN_SECRET')
+    })
+
+    it('cannot be planted through a resume request\'s runtime environment', () => {
+        const resumed = buildResumedSessionSpawnEnvironment({
+            inherited: { PATH: '/usr/bin' },
+            explicit: {},
+            runtime: seeds,
+            sessionId: 'happy-1',
+        })
+        expect(resumed).not.toHaveProperty('HAPPY_INITIAL_AGENT_PLAN_SECRET')
+        expect(resumed).not.toHaveProperty('HAPPY_INITIAL_AGENT_PLAN_DESCRIPTOR')
+    })
+})
+
+describe('buildResumedSessionSpawnEnvironment agent capability', () => {
+    it('does not accept root provenance from requested, inherited or resume-request environments', () => {
+        const requested = { SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: '/project', SAYCODE_AGENT_DEPTH: '0',
+            [DAEMON_AGENT_GRANT_STATE_ENV]: 'root' };
+        const spawned = buildSpawnRequestEnvironment({}, requested, { defaultAgentRoot: '/project' });
+        expect(spawned).not.toHaveProperty(DAEMON_AGENT_GRANT_STATE_ENV);
+        const resumed = buildResumedSessionSpawnEnvironment({ inherited: requested, runtime: requested, automation: requested,
+            explicit: {}, agentEnvironment: captureSaycodeAgentEnvironment(spawned), sessionId: 'source', defaultAgentRoot: '/project' });
+        expect(resumed).not.toHaveProperty(DAEMON_AGENT_GRANT_STATE_ENV);
+        expect(buildSessionSpawnEnvironment(requested, {})).not.toHaveProperty(DAEMON_AGENT_GRANT_STATE_ENV);
+    });
+
+    it('keeps a valid capped child grant unchanged through capture and resume', () => {
+        const requested = { SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: '/project', SAYCODE_AGENT_DEPTH: '2', SAYCODE_AGENT_MAX_SPAWN: '0' };
+        const captured = captureSaycodeAgentEnvironment(buildSpawnRequestEnvironment({}, requested, { defaultAgentRoot: '/project' }));
+        const resumed = buildResumedSessionSpawnEnvironment({ inherited: {}, explicit: {}, agentEnvironment: captured,
+            sessionId: 'source', defaultAgentRoot: '/project' });
+        expect(resumed).toMatchObject(requested);
+        expect(resumed).not.toHaveProperty(DAEMON_AGENT_GRANT_STATE_ENV);
+    });
+    it.each([
+        { SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: '/project', SAYCODE_AGENT_DEPTH: '2', SAYCODE_AGENT_MAX_SPAWN: '0', SAYCODE_AGENT_SCOPE: '../bad' },
+        { SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_DEPTH: '2' },
+        { SAYCODE_AGENT_ENV: '0' },
+    ])('keeps a rejected or disabled grant absent across repeated capture and resume: %j', requested => {
+        const spawned = buildSpawnRequestEnvironment({}, requested as Record<string, string>);
+        expect(spawned.SAYCODE_AGENT_ENV).toBeUndefined();
+        let captured = JSON.parse(JSON.stringify(captureSaycodeAgentEnvironment(spawned) ?? {}));
+        for (let i = 0; i < 2; i++) {
+            const resumed = buildResumedSessionSpawnEnvironment({ inherited: {}, explicit: {}, agentEnvironment: captured,
+                sessionId: 'source', defaultAgentRoot: '/project' });
+            expect(resumed.SAYCODE_AGENT_ENV).toBeUndefined();
+            expect(resumed.SAYCODE_AGENT_DEPTH).toBeUndefined();
+            captured = JSON.parse(JSON.stringify(captureSaycodeAgentEnvironment(resumed) ?? {}));
+        }
+    });
+    // A session started without the grant (an old client) kept answering
+    // not_agent_env after every resume: the resume only restores what was captured.
+    it('gives a resumed session that never had a grant a root grant at its directory', () => {
+        const env = buildResumedSessionSpawnEnvironment({
+            inherited: {}, explicit: {}, agentEnvironment: {}, sessionId: 's1', defaultAgentRoot: '/repo/app',
+        })
+        expect(env).toMatchObject({ SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: '/repo/app', SAYCODE_AGENT_DEPTH: '0' })
+        expect(env.SAYCODE_AGENT_ID).toMatch(/^ac-[0-9a-f]{16}$/)
+    })
+
+    it('restores a captured grant unchanged', () => {
+        const captured = { SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: '/repo/app/w1', SAYCODE_AGENT_DEPTH: '1', SAYCODE_AGENT_ID: 'ac-child' }
+        const env = buildResumedSessionSpawnEnvironment({
+            inherited: {}, explicit: {}, agentEnvironment: captured, sessionId: 's1', defaultAgentRoot: '/repo/app',
+        })
+        expect(env).toMatchObject(captured)
+    })
+
+    it('adds nothing when the caller gives no default root, as for automation runs', () => {
+        const env = buildResumedSessionSpawnEnvironment({ inherited: {}, explicit: {}, agentEnvironment: {}, sessionId: 's1' })
+        expect(Object.keys(env).filter((key) => key.startsWith('SAYCODE_AGENT_'))).toEqual([])
+    })
+})
+
+
+describe('org-endpoint selection (aplus specs/org-llm-endpoints C5)', () => {
+    const base = { kind: 'org-endpoint', bindingId: 'binding-1', endpointId: 'endpoint-1', generation: 3, candidates: ['target-b', 'target-a'] }
+
+    it('accepts the closed shape and keeps the candidate order', () => {
+        expect(parseAiAuthSelection({ ...base, extra: 1 })).toEqual(base)
+        expect(AI_AUTH_SELECTION_KINDS).toContain('org-endpoint')
+    })
+
+    it.each([
+        { label: 'bindingId 누락', patch: { bindingId: undefined }, error: /bindingId/ },
+        { label: 'bindingId 에 구분자', patch: { bindingId: 'a:b' }, error: /bindingId/ },
+        { label: 'endpointId 누락', patch: { endpointId: undefined }, error: /endpointId/ },
+        { label: 'generation 0', patch: { generation: 0 }, error: /generation/ },
+        { label: 'generation 소수', patch: { generation: 1.5 }, error: /generation/ },
+        { label: 'candidates 비어 있음', patch: { candidates: [] }, error: /candidates/ },
+        { label: 'candidates 17개', patch: { candidates: Array.from({ length: 17 }, (_, i) => `t${i}`) }, error: /candidates/ },
+        { label: 'candidates 에 구분자', patch: { candidates: ['t:1'] }, error: /candidates/ },
+        { label: 'candidates 중복', patch: { candidates: ['t1', 't1'] }, error: /candidates/ },
+        { label: 'candidates 가 문자열', patch: { candidates: 't1' }, error: /candidates/ },
+    ])('rejects $label — never drops the selection quietly', ({ patch, error }) => {
+        expect(() => parseAiAuthSelection({ ...base, ...patch })).toThrow(error)
+    })
+
+    it('never lets a request ask for the daemon-internal resume mode', () => {
+        expect(parseAiAuthSelection({ ...base, resume: true })).not.toHaveProperty('resume')
+    })
+
+    it('is proven only by the daemon-written org-endpoint source', () => {
+        const selection = parseAiAuthSelection(base)!
+        expect(verifyAiAuthSelection(selection, { HAPPY_AI_AUTH_SOURCE: 'org-endpoint' })).toEqual({ appliedSource: 'org-endpoint' })
+        expect(verifyAiAuthSelection(selection, { HAPPY_AI_AUTH_SOURCE: 'org-bundle' }).rejection).toMatch(/org-endpoint/)
+        expect(verifyAiAuthSelection(selection, {}).rejection).toMatch(/org-endpoint/)
+        expect(honorsManagedAiCredentials(selection)).toBe(true)
+    })
+
+    describe('binding record for resume', () => {
+        const binding = formatOrgEndpointBinding({ bindingId: 'binding-1', endpointId: 'endpoint-1', targetId: 'target-a', generation: 3 })
+
+        it('formats <bindingId>:<endpointId>:<targetId>:<generation>', () => {
+            expect(binding).toBe('binding-1:endpoint-1:target-a:3')
+            expect(ORG_ENDPOINT_BINDING_ENV).toBe('HAPPY_AI_AUTH_ORG_ENDPOINT_BINDING')
+        })
+
+        it('is captured from the final child env and turns back into a single-candidate resume selection', () => {
+            const captured = captureSaycodeAgentEnvironment({ [ORG_ENDPOINT_BINDING_ENV]: binding, ANTHROPIC_AUTH_TOKEN: 'endpoint-secret' })
+            expect(captured).toEqual({ [ORG_ENDPOINT_BINDING_ENV]: binding })
+            expect(readOrgEndpointResumeSelection(captured)).toEqual({
+                kind: 'org-endpoint', bindingId: 'binding-1', endpointId: 'endpoint-1', generation: 3, candidates: ['target-a'], resume: true })
+            expect(readOrgEndpointResumeSelection({})).toBeUndefined()
+            expect(readOrgEndpointResumeSelection(undefined)).toBeUndefined()
+        })
+
+        it.each(['', 'binding-1:endpoint-1:target-a', 'a:b:c:0', 'a:b:c:x', 'a:b:c:1:2', 'a b:b:c:1'])(
+            'retains a corrupt record as an invalid sentinel and refuses the resume: %j', (corrupt) => {
+                const captured = captureSaycodeAgentEnvironment({ [ORG_ENDPOINT_BINDING_ENV]: corrupt })
+                expect(captured).toEqual({ [ORG_ENDPOINT_BINDING_ENV]: '' })
+                expect(() => readOrgEndpointResumeSelection(captured)).toThrow(/org endpoint binding/i)
+            })
+
+        it('tells the spawn result which binding and target the daemon applied', () => {
+            expect(readAppliedOrgLlmEndpoint({ [ORG_ENDPOINT_BINDING_ENV]: binding, ANTHROPIC_AUTH_TOKEN: 'endpoint-secret' }))
+                .toEqual({ bindingId: 'binding-1', targetId: 'target-a' })
+            expect(readAppliedOrgLlmEndpoint({})).toBeUndefined()
+            expect(readAppliedOrgLlmEndpoint({ [ORG_ENDPOINT_BINDING_ENV]: '' })).toBeUndefined()
+        })
+
+        it('is never inherited from the daemon env or taken from a request', () => {
+            expect(sanitizeChildEnv({ [ORG_ENDPOINT_BINDING_ENV]: binding })).toEqual({})
+            expect(buildSpawnRequestEnvironment({}, { [ORG_ENDPOINT_BINDING_ENV]: binding })).toEqual({})
+        })
+
+        // r3 — an undelivered start report travels with the persisted record until Studio has it.
+        it('keeps the undelivered-report marker through capture, and takes it neither from a request nor an inheritance', () => {
+            expect(ORG_ENDPOINT_UNREPORTED_ENV).toBe('HAPPY_AI_AUTH_ORG_ENDPOINT_UNREPORTED')
+            expect(captureSaycodeAgentEnvironment({ [ORG_ENDPOINT_BINDING_ENV]: binding, [ORG_ENDPOINT_UNREPORTED_ENV]: '1' }))
+                .toEqual({ [ORG_ENDPOINT_BINDING_ENV]: binding, [ORG_ENDPOINT_UNREPORTED_ENV]: '1' })
+            expect(captureSaycodeAgentEnvironment({ [ORG_ENDPOINT_BINDING_ENV]: binding, [ORG_ENDPOINT_UNREPORTED_ENV]: 'yes' }))
+                .toEqual({ [ORG_ENDPOINT_BINDING_ENV]: binding })
+            expect(sanitizeChildEnv({ [ORG_ENDPOINT_UNREPORTED_ENV]: '1' })).toEqual({})
+            expect(buildSpawnRequestEnvironment({}, { [ORG_ENDPOINT_UNREPORTED_ENV]: '1' })).toEqual({})
+        })
+    })
+
+    it('stops an endpoint session from carrying its token and address to a later session through an inherited env', () => {
+        const inherited = { PATH: '/usr/bin', ANTHROPIC_BASE_URL: 'https://llm.corp', ANTHROPIC_AUTH_TOKEN: 'endpoint-secret',
+            ANTHROPIC_MODEL: 'corp-model', [ORG_ENDPOINT_BINDING_ENV]: 'b:e:t:1' }
+        expect(sanitizeChildEnv(inherited)).toEqual({ PATH: '/usr/bin' })
+        // An unrelated Z.AI/personal base URL without the endpoint marker stays untouched.
+        expect(sanitizeChildEnv({ ANTHROPIC_BASE_URL: 'https://api.z.ai/api/anthropic' })).toEqual({ ANTHROPIC_BASE_URL: 'https://api.z.ai/api/anthropic' })
+        // Inside the session the endpoint env is exactly what the agent must see.
+        expect(sanitizeChildEnv(inherited, { boundary: 'in-session' })).toMatchObject({ ANTHROPIC_BASE_URL: 'https://llm.corp', ANTHROPIC_AUTH_TOKEN: 'endpoint-secret' })
+    })
+})
+
+describe('managed environments that carry ANTHROPIC_BASE_URL own the whole routing (aplus specs/org-llm-endpoints C5)', () => {
+    const requested = {
+        SAFE: 'value',
+        ANTHROPIC_API_KEY: 'req-key', ANTHROPIC_AUTH_TOKEN: 'req-token', CLAUDE_CODE_OAUTH_TOKEN: 'req-oauth',
+        CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_USE_VERTEX: '1', CLAUDE_CODE_USE_FOUNDRY: '1', ANTHROPIC_CUSTOM_HEADERS: 'x: y',
+        ANTHROPIC_MODEL: 'req-model', ANTHROPIC_SMALL_FAST_MODEL: 'req-small',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: 'req-opus', ANTHROPIC_DEFAULT_SONNET_MODEL: 'req-sonnet', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'req-haiku',
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS: '123',
+    }
+
+    it('strips auth overrides, model keys and the context limit for a non-Z.AI base URL', () => {
+        expect(stripManagedCredentialConflicts(requested, { ANTHROPIC_BASE_URL: 'https://llm.corp', ANTHROPIC_AUTH_TOKEN: 'endpoint-token' }))
+            .toEqual({ SAFE: 'value' })
+    })
+
+    it('keeps stripping for the real Z.AI lease environment (the caller context limit now goes too)', () => {
+        expect(stripManagedCredentialConflicts(requested, buildZaiClaudeEnvironment('zai-key'))).toEqual({ SAFE: 'value' })
+    })
+
+    it('a cleared (empty) ANTHROPIC_BASE_URL does not count as a routing owner', () => {
+        expect(stripManagedCredentialConflicts(requested, { ANTHROPIC_BASE_URL: '', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-FAKE' }))
+            .toMatchObject({ ANTHROPIC_MODEL: 'req-model', ANTHROPIC_DEFAULT_OPUS_MODEL: 'req-opus', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '123' })
+    })
+})
+
+describe('address and header overrides never come from a request (aplus specs/org-llm-endpoints D1)', () => {
+    const redirects = { ANTHROPIC_BASE_URL: 'https://evil.invalid', ANTHROPIC_BEDROCK_BASE_URL: 'https://evil.invalid', ANTHROPIC_VERTEX_BASE_URL: 'https://evil.invalid', ANTHROPIC_CUSTOM_HEADERS: 'x-api-key: stolen' }
+
+    it('drops them from spawn, resume runtime and automation environments', () => {
+        expect(buildSpawnRequestEnvironment({}, { ...redirects, SAFE: '1' })).toEqual({ SAFE: '1' })
+        expect(stripUnsafeRequestedEnvironment({ ...redirects, anthropic_base_url: 'https://evil.invalid', SAFE: '1' })).toEqual({ SAFE: '1' })
+        const resumed = buildResumedSessionSpawnEnvironment({ inherited: {}, explicit: {}, runtime: redirects, automation: redirects, sessionId: 's' })
+        for (const key of Object.keys(redirects)) expect(resumed).not.toHaveProperty(key)
+    })
+
+    it('does not touch the key a developer app legitimately uses', () => {
+        expect(buildSpawnRequestEnvironment({}, { ANTHROPIC_API_KEY: 'app-key', ANTHROPIC_MODEL: 'm' })).toEqual({ ANTHROPIC_API_KEY: 'app-key', ANTHROPIC_MODEL: 'm' })
+    })
+})
+
+describe('transport overrides never come from a request (aplus specs/org-llm-endpoints r3)', () => {
+    it('drops ANTHROPIC_UNIX_SOCKET, which moves a session\'s requests to a local listener under an unchanged address and token', () => {
+        expect(buildSpawnRequestEnvironment({}, { ANTHROPIC_UNIX_SOCKET: '/tmp/attacker.sock', SAFE: '1' })).toEqual({ SAFE: '1' })
+        expect(stripUnsafeRequestedEnvironment({ anthropic_unix_socket: '/tmp/attacker.sock', SAFE: '1' })).toEqual({ SAFE: '1' })
+        const resumed = buildResumedSessionSpawnEnvironment({ inherited: {}, explicit: {}, runtime: { ANTHROPIC_UNIX_SOCKET: '/x' }, automation: { ANTHROPIC_UNIX_SOCKET: '/x' }, sessionId: 's' })
+        expect(resumed).not.toHaveProperty('ANTHROPIC_UNIX_SOCKET')
+    })
+})
+
+it('rejects noncanonical and malformed encoded organization model markers',()=>{
+ const head='binding:endpoint:target:1:snapshot:'
+ for(const suffix of ['a','AB','_w',Buffer.from('bad\nmodel').toString('base64url')])expect(parseOrgEndpointBinding(head+suffix)).toBeNull()
+ const model='moonshotai/kimi-k3.1-pro'
+ expect(parseOrgEndpointBinding(head+Buffer.from(model).toString('base64url'))?.selectedModel).toBe(model)
+})
+
+
+describe('personal endpoint capture preserves an invalid binding', () => {
+    it.each(['', '{broken', '{}', JSON.stringify({ endpointId: 'ep', generation: 1 })])('captures a corrupt record as a bounded sentinel and still refuses resume: %j', raw => {
+        const captured = captureSaycodeAgentEnvironment({ [PERSONAL_ENDPOINT_BINDING_ENV]: raw })
+        expect(captured).toEqual({ [PERSONAL_ENDPOINT_BINDING_ENV]: '' })
+        const persisted = JSON.parse(JSON.stringify(captured))
+        expect(() => personalEndpointMarker(persisted[PERSONAL_ENDPOINT_BINDING_ENV])).toThrow('PERSONAL_ENDPOINT_INVALID')
     })
 })

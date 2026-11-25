@@ -15,6 +15,7 @@ import {
   NEVER_RUN_AT,
   runServerAutomationTick,
   type ServerAutomationExecutorInput,
+  DIRTY_WORKTREE_RETENTION_MS,
   DIRTY_WORKTREE_WARN_AFTER_ATTEMPTS,
   MAX_GITHUB_WORKER_RUNTIME_MS,
   RUN_HEARTBEAT_MAX_MS,
@@ -32,6 +33,7 @@ import type { ServerAutomationRuntimeState } from './serverAutomationRuntimeStor
 import { MAX_WORKTREE_CLEANUP_ATTEMPTS } from './worktreeCleanupGiveUp'
 import { AGENT_TASK_CLIENT_PATH } from './agentTaskClient'
 import { withInboxItemInstruction } from './automationDomain'
+import { buildScheduledRunPrompt } from '@/utils/scheduledRunPrompt'
 import { buildSandboxRuntimeConfig } from '@/sandbox/config'
 
 function cacheRecord(generation = 2, migrationPending = false) {
@@ -182,6 +184,92 @@ function setup(options: { generation?: number; migrationPending?: boolean; claim
     prepareGithubWorktree, discardGithubWorktree, now,
   }
 }
+
+describe('legacy workspace preclaim admission', () => {
+  it('defers worktree cleanup without spending its retry budget when the workspace is busy', async () => {
+    const f = setup()
+    const cache = f.input.cache.read()
+    f.input.cache.read = () => ({ ...cache, automations: cache.automations.map(row => ({ ...row, paused: true })) })
+    const worktree = { automationId: 'automation-1', generation: 2, runId: 'old', repositoryRoot: '/repo',
+      worktreePath: '/isolated/old', directory: '/isolated/old', sessionId: null, createdAt: 1, cleanupAttempts: 3 }
+    f.store.write({ ...f.store.read(), githubWorktrees: [worktree] })
+    const reserveLegacyDispatch = vi.fn(async () => ({ acquired: false as const, reason: 'workspace-busy' as const, sessions: ['isolated'] }))
+    Object.assign(f.input, { reserveLegacyDispatch })
+    await runServerAutomationTick(f.input)
+    expect(reserveLegacyDispatch).toHaveBeenCalledWith(['/repo', '/isolated/old'])
+    expect(f.discardGithubWorktree).not.toHaveBeenCalled()
+    expect(f.store.state().githubWorktrees).toEqual([worktree])
+  })
+
+  it('continues with another folder when a dispatch handoff cannot be confirmed', async () => {
+    const f = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-1' } } })
+    const cache = f.input.cache.read()
+    f.input.cache.read = () => ({ ...cache, automations: [...cache.automations,
+      { ...cache.automations[0], automationId: 'automation-2' }] })
+    const state = f.store.read()
+    f.store.write({ ...state, schedules: [...state.schedules, { ...state.schedules[0], automationId: 'automation-2' }] })
+    const original = f.decryptPayload(cacheRecord(), new Uint8Array(32))
+    f.input.decryptPayload = row => ({ ...original, directory: row.automationId === 'automation-1' ? '/repo' : '/other' })
+    const finish = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('WORKSPACE_DISPATCH_HANDOFF_UNCONFIRMED'))
+    Object.assign(f.input, { reserveLegacyDispatch: vi.fn(async () => ({ acquired: true as const, finish })) })
+    expect(await runServerAutomationTick(f.input)).toEqual([
+      { automationId: 'automation-1', outcome: 'WOKE' }, { automationId: 'automation-2', outcome: 'WOKE' },
+    ])
+    expect(f.spawnSession).toHaveBeenCalledTimes(2)
+    expect(finish).toHaveBeenCalledTimes(2)
+    expect(f.logDebug).toHaveBeenCalledWith(expect.stringContaining('handoff unconfirmed'))
+  })
+
+  it.each(['busy', 'unconfirmed'] as const)('preserves the original once occurrence when workspace admission is %s', async reason => {
+    const f = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-1' } } })
+    const original = f.decryptPayload(cacheRecord(), new Uint8Array(32))
+    f.input.decryptPayload = () => ({ ...original, schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' }, scriptCommand: 'probe' })
+    const reserveLegacyDispatch = vi.fn(async () => {
+      if (reason === 'unconfirmed') throw new Error('WORKSPACE_REPOSITORY_IDENTITY_UNCONFIRMED')
+      return { acquired: false as const, reason: 'workspace-busy' as const, sessions: ['isolated'] }
+    })
+    Object.assign(f.input, { reserveLegacyDispatch })
+    const originalSchedules = f.store.read().schedules
+    expect(await runServerAutomationTick(f.input)).toEqual([])
+    expect(reserveLegacyDispatch).toHaveBeenCalledWith(['/repo'])
+    expect(f.store.read().schedules).toEqual(originalSchedules.map(schedule => ({ ...schedule,
+      contextAdmissionDeferred: { revision: cacheRecord().revision, scheduledFor: schedule.nextRunAt } })))
+    expect(f.transport.claim).not.toHaveBeenCalled()
+    expect(f.runScript).not.toHaveBeenCalled()
+    expect(f.spawnSession).not.toHaveBeenCalled()
+  })
+
+  it('retains an overdue legacy once occurrence for reconfirmation instead of silently spending it', async () => {
+    const f = setup({ claim: { ok: false, error: 'claim-denied' } })
+    const original = f.decryptPayload(cacheRecord(), new Uint8Array(32))
+    f.input.decryptPayload = () => ({ ...original, schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } })
+    const finish = vi.fn(async () => undefined)
+    Object.assign(f.input, { reserveLegacyDispatch: vi.fn(async () => ({ acquired: true as const, finish })) })
+    const due = f.store.read().schedules[0].nextRunAt
+    f.input.now += 120_000
+    await runServerAutomationTick(f.input)
+    expect(f.store.read().schedules[0]).toMatchObject({ nextRunAt: due,
+      contextAdmissionHold: { code: 'CLAIM_RECONFIRMATION_REQUIRED', revision: 2, scheduledFor: due } })
+    expect(f.store.read().schedules[0].spentOnceAt).toBeUndefined()
+    await runServerAutomationTick(f.input)
+    expect(f.transport.claim).toHaveBeenCalledOnce()
+    expect(finish).toHaveBeenCalledOnce()
+    expect(f.transport.start).not.toHaveBeenCalled()
+  })
+
+  it('holds the reservation through execution and releases it even after a refused claim', async () => {
+    const f = setup()
+    const finish = vi.fn(async () => undefined)
+    Object.assign(f.input, { reserveLegacyDispatch: vi.fn(async () => ({ acquired: true as const, finish })) })
+    f.transport.claim.mockImplementation(async () => {
+      expect(finish).not.toHaveBeenCalled()
+      return { ok: false, error: 'offline' }
+    })
+    await runServerAutomationTick(f.input)
+    expect(f.transport.claim).toHaveBeenCalledOnce()
+    expect(finish).toHaveBeenCalledOnce()
+  })
+})
 
 // #3556: daemon/run.ts와 동일하게 실제 exchange/preflight를 연결한다.
 // 외부 HTTP 응답과 세션 spawn만 fixture이며, fetch/SDK initialize/tools/list는 mock하지 않는다.
@@ -368,6 +456,32 @@ describe('예약 자동화 커넥터 실제 HTTP 경로 (#3556)', () => {
     expect(prompt).toContain('재연동·설정 변경')
     expect(prompt.endsWith(`\n\n${withInboxItemInstruction('prompt')}`)).toBe(true)
     expect(spawnSession.mock.calls[0]![0].agent).toBe(agent)
+  })
+
+  // Saycode specs/scheduled-missed-run-policy R1: the line carries the run's start time on the schedule's clock.
+  it.each([
+    [{ kind: 'daily-zoned' as const, hour: 9, minute: 0, timeZone: 'Asia/Seoul' }, 'Asia/Seoul'],
+    [{ kind: 'interval' as const, minutes: 15 }, Intl.DateTimeFormat().resolvedOptions().timeZone],
+  ])('새 세션 예약 회차 initialPrompt에 실제 실행 시각 줄을 Original task 앞에 넣는다 (%o)', async (schedule, zone) => {
+    const fixture = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-token' } } })
+    const payload = fixture.decryptPayload(cacheRecord(), new Uint8Array(32))
+    fixture.input.decryptPayload = () => ({ ...payload, schedule })
+    // The tick snapshot (input.now) is older than the start when claim/start replies are slow.
+    const startedAt = fixture.now + 65_000
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(startedAt)
+    try {
+      await expect(runServerAutomationTick(fixture.input)).resolves.toEqual([{ automationId: 'automation-1', outcome: 'WOKE' }])
+    } finally {
+      vi.useRealTimers()
+    }
+    const prompt = fixture.spawnSession.mock.calls[0]![0].initialPrompt
+    expect(prompt).not.toContain(buildScheduledRunPrompt('prompt', { at: fixture.now, timeZone: zone }).split('\n').find(line => line.startsWith('[CURRENT RUN TIME:')))
+    const expected = buildScheduledRunPrompt('prompt', { at: startedAt, timeZone: zone }).split('\n')
+    const runTimeLine = expected[expected.indexOf('Original task:') - 1]!
+    expect(runTimeLine).toMatch(new RegExp(`^\\[CURRENT RUN TIME: .+ \\(${zone}, UTC[+-]\\d{2}:\\d{2}\\)\\]$`))
+    expect(prompt).toContain(`\n${runTimeLine}\nOriginal task:\n\nprompt`)
+    expect(prompt.match(/\[CURRENT RUN TIME:/g)).toHaveLength(1)
   })
 })
 
@@ -4078,6 +4192,64 @@ describe('runServerAutomationTick', () => {
     })])
   })
 
+  // 2026-11-09 프로덕션 — "사람이 회수할 때까지" 지키던 dirty worktree 가 최장 59일, 63개
+  // (38GB)까지 쌓였고 아무도 회수하지 않았다. 기한이 지나면 변경을 보관하고 지운다.
+  it('archives and removes a dirty worktree kept past the retention window', async () => {
+    const { input, store, discardGithubWorktree, logDebug, now } = setup()
+    input.cache = { read: () => ({
+      cursor: 0n, serverTime: 0, syncedAt: 0, pendingAcknowledgements: [], automations: [],
+    }) }
+    store.write({
+      ...store.read(),
+      githubWorktrees: [{
+        automationId: 'automation-1', generation: 2, runId: 'run-old',
+        repositoryRoot: '/repo', worktreePath: '/isolated/run-old', directory: '/isolated/run-old',
+        sessionId: 'ended-session', createdAt: now - DIRTY_WORKTREE_RETENTION_MS, cleanupAttempts: 600,
+      }],
+    })
+    discardGithubWorktree.mockImplementation(async (request) => (
+      request.archive ? { ok: true } : { ok: false, dirty: true, error: 'worktree is dirty' }
+    ))
+
+    await runServerAutomationTick(input)
+
+    expect(discardGithubWorktree).toHaveBeenCalledWith({
+      repositoryRoot: '/repo', worktreePath: '/isolated/run-old', archive: true,
+    })
+    expect(store.state().githubWorktrees).toEqual([])
+    expect(logDebug).toHaveBeenCalledWith(expect.stringContaining('archived'))
+  })
+
+  it('archives a worktree the attempt budget gave up on instead of abandoning it on disk', async () => {
+    // 서브모듈 저장소가 깨져 `git status` 부터 실패하던 worktree 58개가 예산을 다 쓰고
+    // journal 에서만 빠져 디스크에 남았다. 버리기 전에 서브모듈을 보지 않는 보관 정리를 한 번 해 본다.
+    const { input, store, discardGithubWorktree, logDebug } = setup()
+    input.cache = { read: () => ({
+      cursor: 0n, serverTime: 0, syncedAt: 0, pendingAcknowledgements: [], automations: [],
+    }) }
+    store.write({
+      ...store.read(),
+      githubWorktrees: [{
+        automationId: 'automation-1', generation: 2, runId: 'run-old',
+        repositoryRoot: '/repo', worktreePath: '/isolated/run-old', directory: '/isolated/run-old',
+        sessionId: 'ended-session', createdAt: 1,
+        cleanupAttempts: MAX_WORKTREE_CLEANUP_ATTEMPTS - 1,
+      }],
+    })
+    discardGithubWorktree.mockImplementation(async (request) => (
+      request.archive ? { ok: true } : { ok: false, dirty: false, error: 'status failed' }
+    ))
+
+    await runServerAutomationTick(input)
+
+    expect(discardGithubWorktree).toHaveBeenLastCalledWith({
+      repositoryRoot: '/repo', worktreePath: '/isolated/run-old', archive: true,
+    })
+    expect(store.state().githubWorktrees).toEqual([])
+    expect(logDebug).toHaveBeenCalledWith(expect.stringContaining('archived'))
+    expect(logDebug).not.toHaveBeenCalledWith(expect.stringContaining('giving up'))
+  })
+
   it('gives up loudly once the cleanup attempt budget is spent', async () => {
     // 2026-08-30 프로덕션 — 서브모듈 때문에 remove 가 거부되자 재시도 상한이 없어
     // 누적 1,192회 실패하며 worktree 11개가 2.3GB 를 물고 있었다. 실패는 debug 로그에만
@@ -4290,6 +4462,253 @@ describe('host commands disallowed (Windows standalone runtime)', () => {
 })
 
 
+describe('isolated scheduled conversation admission', () => {
+  function isolatedSetup() {
+    const f = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-1' } } })
+    const cache = f.input.cache.read()
+    f.input.cache.read = () => ({ ...cache, automations: [{ ...cache.automations[0], payloadVersion: 6 }] })
+    const payload = f.input.decryptPayload(cacheRecord(), new Uint8Array(32))
+    f.input.decryptPayload = () => ({ ...payload, conversation: { sessionId: 'manual' }, contextPolicy: { kind: 'isolated', reference: null } })
+    f.input.resolveMcpSpawnContext = async () => ({ ok: true, value: { mcpCallerGrant: 'grant',
+      mcpConfigProjectId: 'chat:c', bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [] } })
+    return f
+  }
+
+  it.each(['reference', 'input'])('holds a one-time isolated occurrence before claim when its %s is unavailable', async reason => {
+    const f = isolatedSetup(), original = f.input.decryptPayload(cacheRecord(), new Uint8Array(32))
+    const previousResult = { automationId: 'automation-1', status: 'NONE_ELIGIBLE' }
+    f.input.decryptPayload = () => ({ ...original, ...(reason === 'input' ? { prompt: 'x'.repeat(65536) } : {}),
+      contextPolicy: { kind: 'isolated', reference: reason === 'reference' ? { kind: 'previous-result', maxBytes: 16384 } : null },
+      schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } })
+    const prepare = vi.fn(async () => { if (reason === 'reference') throw new Error('AUTOMATION_REFERENCE_HTTP_404'); return {} })
+    Object.assign(f.input, { prepareIsolatedContext: prepare })
+    const dispatch = vi.fn(async () => ({ state: 'started' as const, sessionId: 'automation-run:run-1' }))
+    f.input.dispatchIsolatedContext = dispatch
+    expect(await runServerAutomationTick(f.input)).toEqual([])
+    expect(f.transport.claim).not.toHaveBeenCalled(); expect(dispatch).not.toHaveBeenCalled()
+    expect(f.transport.report).not.toHaveBeenCalled()
+    const due = f.store.state().schedules[0].nextRunAt
+    expect(due).toBeLessThanOrEqual(f.now)
+    f.input.decryptPayload = () => ({ ...original,
+      contextPolicy: { kind: 'isolated', reference: { kind: 'previous-result', maxBytes: 16384 } },
+      schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } })
+    prepare.mockImplementation(async () => ({ previousResult }))
+    await runServerAutomationTick(f.input)
+    expect(f.transport.claim).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ scheduledFor: due }))
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ previousResult }))
+  })
+
+  it('preserves an overdue isolated once occurrence for reconfirmation after the server refuses its claim', async () => {
+    const f = isolatedSetup(), original = f.input.decryptPayload(cacheRecord(), new Uint8Array(32))
+    f.input.decryptPayload = () => ({ ...original, schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } })
+    f.input.now = f.now + 120_000
+    f.transport.claim.mockResolvedValue({ ok: false, error: 'claim-denied' })
+    f.input.dispatchIsolatedContext = vi.fn(async () => ({ state: 'started' as const, sessionId: 'automation-run:run-1' }))
+    const due = f.store.read().schedules[0].nextRunAt
+    await runServerAutomationTick(f.input)
+    expect(f.store.read().schedules[0]).toMatchObject({ nextRunAt: due,
+      contextAdmissionHold: { code: 'CLAIM_RECONFIRMATION_REQUIRED', revision: 2, scheduledFor: due } })
+    expect(f.store.read().schedules[0].spentOnceAt).toBeUndefined()
+    await runServerAutomationTick(f.input)
+    expect(f.transport.claim).toHaveBeenCalledOnce()
+    expect(f.transport.start).not.toHaveBeenCalled(); expect(f.input.dispatchIsolatedContext).not.toHaveBeenCalled()
+  })
+
+  it('dispatches an authorized immutable v6 run without touching manual delivery, resume or project links', async () => {
+    const f = isolatedSetup()
+    f.input.isSessionWaitingForUser = () => true
+    const deliver = vi.fn(async () => ({ ok: true as const, sessionId: 'manual' })); f.input.deliverConversation = deliver
+    const dispatch = vi.fn(async () => ({ state: 'started' as const, sessionId: 'automation-run:run-1' }))
+    f.input.dispatchIsolatedContext = dispatch
+    expect(await runServerAutomationTick(f.input)).toEqual([{ automationId: 'automation-1', outcome: 'WOKE' }])
+    expect(dispatch).toHaveBeenCalledWith({ automationId: 'automation-1', generation: 2, revision: 2,
+      runId: 'run-1', claimToken: 'claim-1', payload: f.input.decryptPayload(cacheRecord(), new Uint8Array(32)),
+      environmentVariables: { PROJECT_SECRET: 'project-value', GROUP_ONLY: 'group-value' },
+      mcpSpawnContext: expect.objectContaining({ mcpCallerGrant: 'grant', mcpConfigProjectId: 'chat:c' }) })
+    expect(f.input.resolveProjectEnvironment).toHaveBeenCalledWith({ runId: 'run-1', claimToken: 'claim-1', conversationSessionId: 'manual',
+      conversationDirectory: f.input.decryptPayload(cacheRecord(), new Uint8Array(32)).directory })
+    expect(deliver).not.toHaveBeenCalled(); expect(f.spawnSession).not.toHaveBeenCalled(); expect(f.resumeSession).not.toHaveBeenCalled()
+    expect(f.linkSession).not.toHaveBeenCalled()
+    expect(f.transport.report).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'WOKE', sessionId: 'automation-run:run-1' }))
+  })
+
+  it.each(['waiting', 'needs-attention', 'wrong-session'] as const)('reports %s without falling back to the manual context', async state => {
+    const f = isolatedSetup()
+    f.input.dispatchIsolatedContext = async () => ({ state: state === 'wrong-session' ? 'started' : state,
+      sessionId: state === 'wrong-session' ? 'manual' : 'automation-run:run-1', reason: 'workspace-busy' })
+    await runServerAutomationTick(f.input)
+    expect(f.transport.report).toHaveBeenCalledWith(expect.objectContaining({
+      outcome: 'ERROR',
+      failureCode: state === 'waiting' ? 'AUTOMATION_DEFERRED_OWNER_UNCONFIRMED' : state === 'needs-attention' ? 'AUTOMATION_START_UNCONFIRMED' : 'AUTOMATION_EXECUTION_IDENTITY_CONFLICT',
+    }))
+    expect(f.spawnSession).not.toHaveBeenCalled(); expect(f.resumeSession).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('holds an unready isolated once occurrence while continuing legacy work (missed record=%s)', async missedRunRecord => {
+    const f = isolatedSetup(), isolated = f.input.decryptPayload(cacheRecord(), new Uint8Array(32))
+    const cache = f.input.cache.read(), legacy = { ...cache.automations[0], automationId: 'legacy', payloadVersion: 1 as const }
+    f.input.cache.read = () => ({ ...cache, missedRunRecord, automations: [...cache.automations, legacy] })
+    const recordMissed = vi.fn(async () => ({ ok: true })); Object.assign(f.transport, { recordMissed })
+    const state = f.store.read()
+    f.store.write({ ...state, schedules: [...state.schedules, { ...state.schedules[0], automationId: 'legacy' }] })
+    f.input.decryptPayload = row => row.automationId === 'legacy' ? { ...isolated, conversation: undefined, contextPolicy: undefined }
+      : { ...isolated, schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } }
+    const dispatch = vi.fn(async () => ({ state: 'started' as const, sessionId: 'automation-run:run-1' }))
+    f.input.dispatchIsolatedContext = dispatch
+    f.input.isolatedContextReady = false
+    expect(await runServerAutomationTick(f.input)).toEqual([{ automationId: 'legacy', outcome: 'WOKE' }])
+    expect(f.transport.claim.mock.calls.map(([row]) => row.automationId)).toEqual(['legacy'])
+    expect(f.spawnSession).toHaveBeenCalledOnce(); expect(dispatch).not.toHaveBeenCalled()
+    expect(recordMissed).not.toHaveBeenCalled()
+    const held = f.store.state().schedules.find(row => row.automationId === 'automation-1')!
+    expect(held.nextRunAt).toBeLessThanOrEqual(f.now)
+    expect(f.transport.report).not.toHaveBeenCalledWith(expect.objectContaining({ automationId: 'automation-1' }))
+    f.transport.claim.mockClear()
+    f.input.isolatedContextReady = true
+    expect(await runServerAutomationTick(f.input)).toEqual([{ automationId: 'automation-1', outcome: 'WOKE' }])
+    expect(f.transport.claim.mock.calls.map(([row]) => row.automationId)).toEqual(['automation-1'])
+    expect(dispatch).toHaveBeenCalledOnce()
+    expect(f.transport.claim).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: held.nextRunAt }))
+  })
+
+  it.each(['unready', 'reference'])('keeps an overdue isolated occurrence due before missed-run recording while held for %s', async reason => {
+    const f = isolatedSetup(), original = f.input.decryptPayload(cacheRecord(), new Uint8Array(32))
+    const cache = f.input.cache.read(); f.input.cache.read = () => ({ ...cache, missedRunRecord: true })
+    f.input.now = f.now + 120_000
+    f.input.decryptPayload = () => ({ ...original, contextPolicy: { kind: 'isolated', reference: { kind: 'previous-result', maxBytes: 16384 } },
+      schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } })
+    const recordMissed = vi.fn(async () => ({ ok: true })); Object.assign(f.transport, { recordMissed })
+    f.input.isolatedContextReady = reason !== 'unready'
+    f.input.prepareIsolatedContext = vi.fn(async () => { throw new Error('AUTOMATION_REFERENCE_UNAVAILABLE') })
+    f.input.dispatchIsolatedContext = vi.fn(async () => ({ state: 'started' as const, sessionId: 'automation-run:run-1' }))
+    const originalSchedule = f.store.read().schedules[0]
+    await runServerAutomationTick(f.input); await runServerAutomationTick(f.input)
+    expect(recordMissed).not.toHaveBeenCalled(); expect(f.transport.claim).not.toHaveBeenCalled()
+    expect(f.transport.report).not.toHaveBeenCalled(); expect(f.input.dispatchIsolatedContext).not.toHaveBeenCalled()
+    expect(f.store.read().schedules[0]).toMatchObject(originalSchedule)
+  })
+
+  it.each(['unready', 'reference', 'legacy'])('preserves the original held once for reconfirmation after %s recovers beyond the claim window', async reason => {
+    const f = isolatedSetup(), original = f.input.decryptPayload(cacheRecord(), new Uint8Array(32)), cache = f.input.cache.read()
+    f.input.cache.read = () => ({ ...cache, missedRunRecord: true, automations: cache.automations.map(row => ({ ...row,
+      ...(reason === 'legacy' ? { payloadVersion: 1 as const } : {}) })) })
+    f.input.decryptPayload = () => ({ ...original, conversation: reason === 'legacy' ? undefined : original.conversation,
+      contextPolicy: reason === 'legacy' ? undefined : { kind: 'isolated', reference: { kind: 'previous-result', maxBytes: 16384 } },
+      schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } })
+    const recordMissed = vi.fn(async () => ({ ok: true })); Object.assign(f.transport, { recordMissed })
+    const prepare = vi.fn(async (): Promise<{ previousResult?: unknown }> => { throw new Error('AUTOMATION_REFERENCE_UNAVAILABLE') })
+    f.input.prepareIsolatedContext = prepare; f.input.isolatedContextReady = reason !== 'unready'
+    let blocked = true
+    if (reason === 'legacy') f.input.reserveLegacyDispatch = async () => blocked
+      ? { acquired: false, reason: 'workspace-busy', sessions: [] } : { acquired: true, finish: async () => {} }
+    f.input.dispatchIsolatedContext = vi.fn(async () => ({ state: 'started' as const, sessionId: 'automation-run:run-1' }))
+    await runServerAutomationTick(f.input)
+    const due = f.store.read().schedules[0].nextRunAt
+    blocked = false; f.input.isolatedContextReady = true; f.input.now = f.now + 120_000
+    prepare.mockResolvedValue({ previousResult: { automationId: 'automation-1', status: 'NONE_ELIGIBLE' } })
+    f.transport.claim.mockResolvedValue({ ok: false, error: 'claim-denied' })
+    await runServerAutomationTick(f.input)
+    expect(recordMissed).not.toHaveBeenCalled()
+    expect(f.transport.claim).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ scheduledFor: due }))
+    expect(f.store.read().schedules[0]).toMatchObject({ nextRunAt: due, contextAdmissionHold: {
+      code: 'CLAIM_RECONFIRMATION_REQUIRED', revision: cache.automations[0].revision, scheduledFor: due } })
+    expect(f.input.dispatchIsolatedContext).not.toHaveBeenCalled(); expect(f.spawnSession).not.toHaveBeenCalled()
+  })
+
+  it.each(['revision', 'due'])('does not let a stale admission %s suppress ordinary offline missed recording', async changed => {
+    const f = isolatedSetup(), original = f.input.decryptPayload(cacheRecord(), new Uint8Array(32)), cache = f.input.cache.read()
+    f.input.cache.read = () => ({ ...cache, missedRunRecord: true }); f.input.now = f.now + 120_000
+    f.input.decryptPayload = () => ({ ...original, schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } })
+    const state = f.store.read(), due = state.schedules[0].nextRunAt
+    f.store.write({ ...state, schedules: state.schedules.map(row => ({ ...row, contextAdmissionDeferred: {
+      revision: cache.automations[0].revision + (changed === 'revision' ? 1 : 0), scheduledFor: due + (changed === 'due' ? 1 : 0) } })) })
+    const recordMissed = vi.fn(async () => ({ ok: true })); Object.assign(f.transport, { recordMissed })
+    await runServerAutomationTick(f.input)
+    expect(recordMissed).toHaveBeenCalledOnce(); expect(f.transport.claim).not.toHaveBeenCalled()
+    expect(f.store.read().schedules[0].contextAdmissionDeferred).toBeUndefined()
+  })
+
+  it('still records an offline isolated once that was never held by admission', async () => {
+    const f = isolatedSetup(), original = f.input.decryptPayload(cacheRecord(), new Uint8Array(32)), cache = f.input.cache.read()
+    f.input.cache.read = () => ({ ...cache, missedRunRecord: true }); f.input.now = f.now + 120_000
+    f.input.decryptPayload = () => ({ ...original, schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } })
+    const recordMissed = vi.fn(async () => ({ ok: true })); Object.assign(f.transport, { recordMissed })
+    await runServerAutomationTick(f.input)
+    expect(recordMissed).toHaveBeenCalledOnce(); expect(f.transport.claim).not.toHaveBeenCalled()
+    expect(f.store.read().schedules[0].nextRunAt).toBeGreaterThan(f.input.now!)
+  })
+
+  it('keeps a deferred one-time run active under its durable runtime owner instead of reporting completion or claiming another occurrence', async () => {
+    const f = isolatedSetup(), original = f.input.decryptPayload(cacheRecord(), new Uint8Array(32))
+    f.input.decryptPayload = () => ({ ...original, schedule: { kind: 'once-zoned', date: '1970-01-01', hour: 0, minute: 16, timeZone: 'UTC' } })
+    const dispatch = vi.fn(async () => ({ state: 'waiting' as const, sessionId: 'automation-run:run-1', deferred: true as const }))
+    f.input.dispatchIsolatedContext = dispatch
+    expect(await runServerAutomationTick(f.input)).toEqual([{ automationId: 'automation-1', outcome: 'SKIPPED_GATE' }])
+    expect(f.transport.start).toHaveBeenCalledOnce()
+    expect(f.transport.report).not.toHaveBeenCalled()
+    expect(f.store.read().pendingReports).toEqual([])
+    expect(f.store.read().schedules[0].nextRunAt).toBe(NEVER_RUN_AT)
+    await runServerAutomationTick(f.input)
+    expect(f.transport.claim).toHaveBeenCalledOnce()
+    expect(dispatch).toHaveBeenCalledOnce()
+  })
+
+  it('refuses revoked target access before invoking the isolated runtime', async () => {
+    const f = isolatedSetup(), dispatch = vi.fn()
+    f.input.dispatchIsolatedContext = dispatch
+    f.input.resolveProjectEnvironment = async () => ({ ok: false, error: 'revoked' })
+    await runServerAutomationTick(f.input)
+    expect(dispatch).not.toHaveBeenCalled()
+    expect(f.transport.report).toHaveBeenCalledWith(expect.objectContaining({ failureCode: 'CONVERSATION_TARGET_UNAVAILABLE' }))
+  })
+
+  it('refuses an isolated policy without an isolated launcher instead of delivering into the manual session', async () => {
+    const f = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-1' } } });
+    const base = f.input.decryptPayload(cacheRecord(), new Uint8Array(32));
+    f.input.decryptPayload = () => ({ ...base, conversation: { sessionId: 'manual' },
+      contextPolicy: { kind: 'isolated', reference: null } });
+    f.input.resolveMcpSpawnContext = async () => ({ ok: true, value: { mcpCallerGrant: 'grant',
+      mcpConfigProjectId: 'chat:c', bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [] } });
+    const deliver = vi.fn(async () => ({ ok: true as const, sessionId: 'manual' }));
+    f.input.deliverConversation = deliver;
+    expect(await runServerAutomationTick(f.input)).toEqual([{ automationId: 'automation-1', outcome: 'ERROR' }]);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(f.spawnSession).not.toHaveBeenCalled();
+    expect(f.resumeSession).not.toHaveBeenCalled();
+    expect(f.transport.report).toHaveBeenCalledWith(expect.objectContaining({ failureCode: 'ISOLATED_CONTEXT_UNSUPPORTED' }));
+  });
+
+  it('keeps isolated cancellation pending without touching a manual or legacy session', async () => {
+    const f = setup();
+    const base = f.input.decryptPayload(cacheRecord(), new Uint8Array(32));
+    f.input.decryptPayload = () => ({ ...base, conversation: { sessionId: 'manual' },
+      contextPolicy: { kind: 'isolated', reference: null } });
+    const cache = f.input.cache.read();
+    f.input.cache.read = () => ({ ...cache, automations: [], pendingCancellations: [cacheRecord()] });
+    const state = f.store.read(); state.schedules[0].lastSessionId = 'previous-legacy-run'; f.store.write(state);
+    const cancel = vi.fn(async () => true); f.input.cancelScheduledSession = cancel;
+    const markCancelled = vi.fn(); f.input.cache.markCancelled = markCancelled;
+    await runServerAutomationTick(f.input);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(markCancelled).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('routes isolated cancellation only through the original run-owned adapter (confirmed=%s)', async confirmed => {
+    const f = setup(), record = { ...cacheRecord(), payloadVersion: 6 as const };
+    const base = f.input.decryptPayload(cacheRecord(), new Uint8Array(32));
+    f.input.decryptPayload = () => ({ ...base, conversation: { sessionId: 'manual' }, contextPolicy: { kind: 'isolated', reference: null } });
+    const cache = f.input.cache.read();
+    f.input.cache.read = () => ({ ...cache, automations: [], pendingCancellations: [record] });
+    const cancel = vi.fn(async () => confirmed), manualCancel = vi.fn(async () => true), markCancelled = vi.fn();
+    f.input.cancelScheduledSession = manualCancel; f.input.cache.markCancelled = markCancelled;
+    const input = { ...f.input, cancelIsolatedContext: cancel };
+    await runServerAutomationTick(input);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith({ automationId: record.automationId, revision: record.revision, generation: record.generation });
+    expect(manualCancel).not.toHaveBeenCalled(); expect(f.spawnSession).not.toHaveBeenCalled(); expect(f.resumeSession).not.toHaveBeenCalled();
+    expect(markCancelled.mock.calls).toEqual(confirmed ? [[[{ automationId: record.automationId, revision: record.revision }]]] : []);
+  });
+});
+
 describe('ordinary scheduled conversation execution', () => {
   it('keeps deletion pending until the sealed ordinary target is stopped, without resuming it', async () => {
     const f = setup(); const cache = f.input.cache.read(); const record = cacheRecord();
@@ -4346,6 +4765,16 @@ describe('ordinary scheduled conversation execution', () => {
     for (let i = 0; i < 3; i++) { f.input.now = 1000000 + i * 15 * 60000; await runServerAutomationTick(f.input); }
     expect(deliver).toHaveBeenCalledTimes(3); expect(f.spawnSession).not.toHaveBeenCalled(); expect(f.resumeSession).not.toHaveBeenCalled();
     expect(f.input.resolveProjectEnvironment).toHaveBeenCalledWith({ runId: 'r', claimToken: 't', conversationSessionId: 'ordinary' });
+  });
+  it('hands the preflighted connector grant to the ordinary conversation so a stopped one resumes with connectors', async () => {
+    const f = setup({ claim: { ok: true, value: { runId: 'r', claimToken: 't' } } });
+    const context = { mcpCallerGrant: 'grant', mcpConfigProjectId: 'chat:c', bindingStatus: 'BOUND' as const, connectorPolicy: 'optional' as const, requiredConnectors: [] };
+    f.input.resolveMcpSpawnContext = async () => ({ ok: true, value: context });
+    const base = f.input.decryptPayload(cacheRecord(), new Uint8Array(32));
+    f.input.decryptPayload = () => ({ ...base, conversation: { sessionId: 'ordinary' } });
+    const deliver = vi.fn(async () => ({ ok: true as const, sessionId: 'ordinary' })); f.input.deliverConversation = deliver;
+    await runServerAutomationTick(f.input);
+    expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'ordinary', mcpSpawnContext: context }));
   });
   it('revalidates the Project directory on each timer and never delivers after access is revoked', async () => {
     const f = setup({ claim: { ok: true, value: { runId: 'r', claimToken: 't' } } });
@@ -4408,6 +4837,22 @@ describe('unreachable pre-model retry', () => {
     })
     return { ...f, tickAt, grantCalledAt }
   }
+
+  it('does not consume an existing retry while another workspace owner blocks dispatch', async () => {
+    const f = retrySetup()
+    await f.tickAt(0)
+    const retry = f.store.state().unreachableRetries![0]
+    const beforeCalls = f.resolveMcpSpawnContext.mock.calls.length
+    const reserveLegacyDispatch = vi.fn(async () => ({ acquired: false as const, reason: 'workspace-busy' as const, sessions: ['isolated'] }))
+    Object.assign(f.input, { reserveLegacyDispatch })
+    await f.tickAt(MINUTE)
+    expect(reserveLegacyDispatch).toHaveBeenCalledWith(['/repo'])
+    expect(f.store.state().unreachableRetries).toEqual([expect.objectContaining({
+      attempt: retry.attempt, retryAt: retry.retryAt, report: retry.report,
+    })])
+    expect(f.resolveMcpSpawnContext).toHaveBeenCalledTimes(beforeCalls)
+    expect(f.transport.claim).toHaveBeenCalledOnce()
+  })
 
   it('runs the same run once the VPN comes up a couple of minutes after the laptop wakes', async () => {
     const f = retrySetup()
@@ -4741,6 +5186,18 @@ describe('unreachable pre-model retry', () => {
 })
 
 describe('pending report queue', () => {
+  it('replays an internal execution report without replacing the display chat session mapping', async () => {
+    const f = setup()
+    f.store.write({ ...f.store.read(), pendingReports: [{
+      runId: 'run-isolated', claimToken: 'claim', reportId: 'receipt-isolated', status: 'COMPLETED',
+      outcome: 'WOKE', sessionId: 'automation-run:run-isolated', detailCiphertext: null,
+    }] })
+    await runServerAutomationTick(f.input)
+    expect(f.transport.report).toHaveBeenCalledWith(expect.objectContaining({ runId: 'run-isolated' }))
+    expect(f.linkSession).not.toHaveBeenCalled()
+    expect(f.store.state().pendingReports).toEqual([])
+  })
+
   it('drops a report the server refuses for good and still sends the reports queued behind it', async () => {
     const f = setup()
     const state = f.store.read()
@@ -4834,6 +5291,25 @@ describe('one-time and weekly schedules (desktop-schedule-kinds)', () => {
       },
     }
   }
+
+  it('runs a due time-zoned one-time schedule once and then never claims it again', async () => {
+    const fixture = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-token' } } })
+    withSchedule(fixture, { ...pastOnce, kind: 'once-zoned', timeZone: 'Asia/Seoul' })
+
+    await runServerAutomationTick(fixture.input)
+    expect(fixture.transport.claim).toHaveBeenCalledTimes(1)
+    expect(fixture.store.state().schedules[0]!.nextRunAt).toBe(NEVER_RUN_AT)
+  })
+
+  it('places a time-zoned one-time schedule at that zone\'s wall clock', async () => {
+    const fixture = setup({ generation: 3 })
+    fixture.store.write({ ...fixture.store.read(), schedules: [] })
+    withSchedule(fixture, { kind: 'once-zoned', date: '1970-01-02', hour: 9, minute: 0, timeZone: 'Asia/Seoul' })
+
+    await runServerAutomationTick(fixture.input)
+
+    expect(fixture.store.state().schedules[0]).toMatchObject({ generation: 3, nextRunAt: Date.UTC(1970, 0, 2, 0, 0) })
+  })
 
   it('claims a one-time schedule first seen shortly after its time', async () => {
     const fixture = setup({ generation: 3, claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-token' } } })
@@ -4954,6 +5430,20 @@ describe('scheduled run waiting gate', () => {
     fixture.input.resolveMcpSpawnContext = async () => ({ ok: true, value: { mcpCallerGrant: 'grant', mcpConfigProjectId: 'chat:c', bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [] } })
   }
 
+  it.each([false, true])('preserves the live previous worker through an edit or resume (waiting=%s)', async waiting => {
+    const f = setup({ generation: 3, ...claimed })
+    withLastSession(f, 'session-old')
+    f.input.isSessionRunning = () => true
+    f.input.isSessionWaitingForUser = () => waiting
+    const cache = f.input.cache.read()
+    f.input.cache.read = () => ({ ...cache, automations: [{ ...cacheRecord(3), runRequestedAt: f.now }] })
+    await runServerAutomationTick(f.input)
+    expect(f.store.state().schedules[0]).toMatchObject({ generation: 3, lastSessionId: 'session-old' })
+    expect(f.spawnSession).not.toHaveBeenCalled()
+    if (waiting) expect(f.transport.report).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'SKIPPED_GATE', sessionId: 'session-old' }))
+    else expect(f.transport.claim).not.toHaveBeenCalled()
+  })
+
   it('reports a skipped run naming the waiting previous conversation instead of holding it as an overlap', async () => {
     const f = setup(claimed)
     withLastSession(f, 'session-old')
@@ -5011,5 +5501,414 @@ describe('scheduled run waiting gate', () => {
     c.input.deliverConversation = deliver as never
     await runServerAutomationTick(c.input)
     expect(deliver.mock.calls[0]![0].prompt).toBe('prompt')
+  })
+})
+
+// aplus-dev-studio specs/scheduled-missed-run-policy R4·R5·R7 — a schedule left stale by sleep or
+// shutdown is written to the server as one missed row before the daemon moves on.
+describe('놓친 예약 회차 기록', () => {
+  const T = Date.UTC(2026, 10, 7, 9, 0)
+  const MIN = 60_000
+
+  function stale(options: {
+    nextRunAt: number
+    record?: { ok: boolean; value?: any; error?: string }
+    serverRecords?: boolean
+    claim?: { ok: boolean; value?: any; error?: string }
+  }) {
+    const fixture = setup({ claim: options.claim })
+    const base = fixture.input.cache.read
+    fixture.input.cache = { read: () => ({ ...base(), ...(options.serverRecords === false ? {} : { missedRunRecord: true }) }) }
+    fixture.input.now = T
+    fixture.store.write({
+      ...fixture.store.read(),
+      schedules: [{ automationId: 'automation-1', generation: 2, nextRunAt: options.nextRunAt, lastSessionId: null }],
+    })
+    const recordMissed = vi.fn(async (_input: any): Promise<any> => options.record ?? ({ ok: true, value: { runId: 'missed-1', idempotent: false } }))
+    Object.assign(fixture.input.transport, { recordMissed })
+    return { ...fixture, recordMissed }
+  }
+
+  it('records the whole gap as one report and moves to the next slot only after the server stores it', async () => {
+    const { input, store, transport, recordMissed, spawnSession } = stale({ nextRunAt: T - 185 * MIN })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).toHaveBeenCalledTimes(1)
+    expect(recordMissed).toHaveBeenCalledWith({
+      automationId: 'automation-1', generation: 2, firstMissedAt: T - 185 * MIN, missedCount: 13,
+      failureCode: 'MISSED_OFFLINE',
+    })
+    // The 15 minute grid resumes at the first slot after the gap; nothing is claimed or run late.
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 10 * MIN)
+    expect(transport.claim).not.toHaveBeenCalled()
+    expect(spawnSession).not.toHaveBeenCalled()
+  })
+
+  it('keeps the stale schedule when the server does not confirm, and reports the same gap next tick', async () => {
+    const { input, store, transport, recordMissed } = stale({ nextRunAt: T - 185 * MIN, record: { ok: false, error: 'ack-timeout' } })
+
+    await runServerAutomationTick(input)
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T - 185 * MIN)
+    expect(transport.claim).not.toHaveBeenCalled()
+
+    // A daemon restart re-reads the same stale schedule; the report names the same first slot,
+    // so the server's slot fence absorbs it.
+    recordMissed.mockResolvedValue({ ok: true, value: { runId: 'missed-1', idempotent: true } })
+    await runServerAutomationTick(input)
+    expect(recordMissed.mock.calls.map(([call]) => call.firstMissedAt)).toEqual([T - 185 * MIN, T - 185 * MIN])
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 10 * MIN)
+  })
+
+  it('falls back to the existing claim path when the server refuses the record', async () => {
+    const { input, store, transport, recordMissed } = stale({
+      nextRunAt: T - 185 * MIN, record: { ok: false, error: 'claim-denied' }, claim: { ok: false, error: 'claim-denied' },
+    })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).toHaveBeenCalledTimes(1)
+    expect(transport.claim).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: T - 185 * MIN }))
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 15 * MIN)
+  })
+
+  it('behaves exactly as before against a server that does not advertise missed-run records', async () => {
+    const { input, store, transport, recordMissed } = stale({
+      nextRunAt: T - 185 * MIN, serverRecords: false, claim: { ok: false, error: 'claim-denied' },
+    })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).not.toHaveBeenCalled()
+    expect(transport.claim).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: T - 185 * MIN }))
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 15 * MIN)
+  })
+
+  it('claims a slot that is still inside the claim window right after recording the gap before it', async () => {
+    const { input, store, transport, recordMissed } = stale({
+      nextRunAt: T - 180 * MIN, claim: { ok: false, error: 'already-claimed' },
+    })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).toHaveBeenCalledWith(expect.objectContaining({ firstMissedAt: T - 180 * MIN, missedCount: 12 }))
+    expect(transport.claim).toHaveBeenCalledWith({ automationId: 'automation-1', generation: 2, scheduledFor: T })
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 15 * MIN)
+  })
+
+  it('does not record a delay inside the claim window', async () => {
+    const { input, transport, recordMissed } = stale({ nextRunAt: T - 60_000, claim: { ok: false, error: 'already-claimed' } })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).not.toHaveBeenCalled()
+    expect(transport.claim).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: T - 60_000 }))
+  })
+
+  it('does not record a stale run-now request or a GitHub trigger', async () => {
+    const runNow = stale({ nextRunAt: T - 185 * MIN, claim: { ok: false, error: 'claim-denied' } })
+    const base = runNow.input.cache.read
+    runNow.input.cache = { read: () => {
+      const state = base()
+      return { ...state, automations: state.automations.map((row) => ({ ...row, runRequestedAt: T - 185 * MIN })) }
+    } }
+    await runServerAutomationTick(runNow.input)
+    expect(runNow.recordMissed).not.toHaveBeenCalled()
+
+    const github = stale({ nextRunAt: T - 185 * MIN, claim: { ok: false, error: 'claim-denied' } })
+    github.input.decryptPayload = vi.fn(() => ({
+      name: 'PR review', schedule: { kind: 'github' as const, minutes: 15 as const }, prompt: 'Review',
+      directory: '/repo', scriptCommand: null, suppressSilent: false, agent: 'claude' as const,
+      githubTrigger: {
+        event: 'opened' as const,
+        filter: { baseBranch: null, label: null, excludeDraft: false, authors: [], paths: [] },
+        action: 'start-session' as const,
+        githubCredentialId: null,
+      },
+    }))
+    await runServerAutomationTick(github.input)
+    expect(github.recordMissed).not.toHaveBeenCalled()
+  })
+
+  it('retries when the server could not store the gap instead of moving on without a record', async () => {
+    const { input, store, transport, recordMissed } = stale({ nextRunAt: T - 185 * MIN, record: { ok: false, error: 'record-failed' } })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).toHaveBeenCalledTimes(1)
+    expect(transport.claim).not.toHaveBeenCalled()
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T - 185 * MIN)
+  })
+
+  it('reports the rest of the gap from the next slot, in the same tick, when the first slot had actually run', async () => {
+    // Its claim reached the server before the PC went down, but the daemon never heard back.
+    const { input, store, transport, recordMissed } = stale({ nextRunAt: T - 185 * MIN })
+    recordMissed.mockResolvedValueOnce({ ok: false, error: 'already-claimed' })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed.mock.calls.map(([call]) => [call.firstMissedAt, call.missedCount])).toEqual([
+      [T - 185 * MIN, 13], [T - 170 * MIN, 12],
+    ])
+    expect(transport.claim).not.toHaveBeenCalled()
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 10 * MIN)
+  })
+
+  it('claims the next slot right away when it is still inside the claim window after an already-run first slot', async () => {
+    const { input, transport, recordMissed } = stale({ nextRunAt: T - 15 * MIN - 60_000, record: { ok: false, error: 'already-claimed' }, claim: { ok: false, error: 'already-claimed' } })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).toHaveBeenCalledTimes(1)
+    expect(transport.claim).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: T - 60_000 }))
+  })
+
+  it('gives up on a gap the server never confirms after several ticks and lets later slots run', async () => {
+    const { input, store, transport, recordMissed } = stale({
+      nextRunAt: T - 185 * MIN, record: { ok: false, error: 'record-failed' }, claim: { ok: false, error: 'claim-denied' },
+    })
+
+    for (let tick = 0; tick < 4; tick++) await runServerAutomationTick(input)
+    expect(transport.claim).not.toHaveBeenCalled()
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T - 185 * MIN)
+
+    await runServerAutomationTick(input)
+    expect(recordMissed).toHaveBeenCalledTimes(5)
+    expect(transport.claim).toHaveBeenCalledTimes(1)
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 15 * MIN)
+  })
+
+  it('does not count a run-now request postponed behind a running session and then slept through', async () => {
+    const requestedAt = T - 3 * 60 * MIN
+    const fixture = stale({ nextRunAt: requestedAt, claim: { ok: false, error: 'claim-denied' } })
+    const base = fixture.input.cache.read
+    fixture.input.cache = { read: () => {
+      const state = base()
+      return { ...state, automations: state.automations.map((row) => ({ ...row, runRequestedAt: requestedAt })) }
+    } }
+    fixture.store.write({ ...fixture.store.read(), schedules: [{ automationId: 'automation-1', generation: 2, nextRunAt: requestedAt, lastSessionId: 'session-busy', runRequestRevision: 2 }] })
+    // The previous run is still going when the request comes due: the request waits a tick.
+    fixture.input.now = requestedAt + 1_000
+    fixture.input.isSessionRunning = vi.fn(() => true)
+    await runServerAutomationTick(fixture.input)
+    expect(fixture.store.state().schedules[0]).toMatchObject({ nextRunAt: requestedAt + 1_001, deferredRunRequestAt: requestedAt })
+
+    // The PC sleeps; on waking the session is over and the postponed time is far behind.
+    fixture.input.now = T
+    fixture.input.isSessionRunning = vi.fn(() => false)
+    await runServerAutomationTick(fixture.input)
+    expect(fixture.recordMissed).not.toHaveBeenCalled()
+    expect(fixture.transport.claim).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: requestedAt + 1_001 }))
+    expect(fixture.store.state().schedules[0]!).not.toHaveProperty('deferredRunRequestAt')
+  })
+
+  it('keeps deferring behind a still-running previous session instead of recording', async () => {
+    const { input, store, recordMissed } = stale({ nextRunAt: T - 185 * MIN })
+    store.write({ ...store.read(), schedules: [{ automationId: 'automation-1', generation: 2, nextRunAt: T - 185 * MIN, lastSessionId: 'session-busy' }] })
+    input.isSessionRunning = vi.fn(() => true)
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).not.toHaveBeenCalled()
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 1)
+  })
+})
+
+// aplus-dev-studio specs/scheduled-missed-run-policy R11~R13 — an automation opted into "run once when back"
+// runs its latest missed slot once, late, and collapses the rest into one row.
+describe('돌아오면 1회 실행', () => {
+  const T = Date.UTC(2026, 10, 7, 9, 0)
+  const MIN = 60_000
+
+  function back(options: {
+    nextRunAt?: number
+    policy?: 'catch_up_once' | 'skip' | 'default' | null
+    serverCatchesUp?: boolean
+    record?: { ok: boolean; value?: any; error?: string }
+    claim?: { ok: boolean; value?: any; error?: string }
+    schedule?: unknown
+    enabledAt?: number
+    generation?: number
+  }) {
+    const fixture = setup({ claim: options.claim ?? { ok: true, value: { runId: 'run-late', claimToken: 'claim-token' } } })
+    const base = fixture.input.cache.read
+    fixture.input.cache = { read: () => {
+      const state = base()
+      return {
+        ...state, missedRunRecord: true, ...(options.serverCatchesUp === false ? {} : { catchUpClaim: true }),
+        automations: state.automations.map((row) => ({
+          ...row, ...(options.enabledAt !== undefined ? { enabledAt: options.enabledAt } : {}),
+          ...(options.generation !== undefined ? { generation: options.generation } : {}),
+        })),
+      }
+    } }
+    fixture.input.now = T
+    fixture.store.write({
+      ...fixture.store.read(),
+      schedules: options.nextRunAt === undefined ? [] : [{ automationId: 'automation-1', generation: 2, nextRunAt: options.nextRunAt, lastSessionId: null }],
+    })
+    const payload = fixture.decryptPayload(cacheRecord(), new Uint8Array(32))
+    const policy = options.policy === undefined ? 'catch_up_once' : options.policy
+    fixture.input.decryptPayload = () => ({
+      ...payload,
+      ...(options.schedule ? { schedule: options.schedule } : {}),
+      ...(policy === null ? {} : { missedRunPolicy: policy }),
+    } as never)
+    const recordMissed = vi.fn(async (_input: any): Promise<any> => options.record ?? ({ ok: true, value: { runId: 'missed-1', idempotent: false } }))
+    Object.assign(fixture.input.transport, { recordMissed })
+    return { ...fixture, recordMissed }
+  }
+
+  it('records the earlier slots as one collapsed row and runs the latest slot once, on its own time', async () => {
+    const { input, store, transport, recordMissed, spawnSession } = back({ nextRunAt: T - 185 * MIN })
+
+    await runServerAutomationTick(input)
+
+    // 13 slots at 15 minutes: 12 collapse, the 13th (5 minutes ago) runs late.
+    expect(recordMissed).toHaveBeenCalledTimes(1)
+    expect(recordMissed).toHaveBeenCalledWith({
+      automationId: 'automation-1', generation: 2, firstMissedAt: T - 185 * MIN, missedCount: 12, failureCode: 'MISSED_COLLAPSED',
+    })
+    expect(transport.claim).toHaveBeenCalledTimes(1)
+    expect(transport.claim).toHaveBeenCalledWith({ automationId: 'automation-1', generation: 2, scheduledFor: T - 5 * MIN, catchUp: true })
+    expect(recordMissed.mock.invocationCallOrder[0]!).toBeLessThan(transport.claim.mock.invocationCallOrder[0]!)
+    expect(spawnSession).toHaveBeenCalledTimes(1)
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 15 * MIN)
+
+    await runServerAutomationTick(input)
+    expect(transport.claim).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['skip', 'default', null] as const)('runs nothing late for the %s policy', async (policy) => {
+    const { input, store, transport, recordMissed } = back({ nextRunAt: T - 185 * MIN, policy })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).toHaveBeenCalledWith(expect.objectContaining({ missedCount: 13, failureCode: 'MISSED_OFFLINE' }))
+    expect(transport.claim).not.toHaveBeenCalled()
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 10 * MIN)
+  })
+
+  it('keeps the default rule against a server that does not accept late claims', async () => {
+    const { input, transport, recordMissed } = back({ nextRunAt: T - 185 * MIN, serverCatchesUp: false })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).toHaveBeenCalledWith(expect.objectContaining({ missedCount: 13, failureCode: 'MISSED_OFFLINE' }))
+    expect(transport.claim).not.toHaveBeenCalled()
+  })
+
+  it('does not run the late slot twice when the claim answer is lost and the daemon tries again', async () => {
+    const { input, store, transport, recordMissed, spawnSession } = back({ nextRunAt: T - 185 * MIN, claim: { ok: false, error: 'ack-timeout' } })
+
+    await runServerAutomationTick(input)
+    // The collapsed row is stored; only the late slot is left to claim.
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T - 5 * MIN)
+
+    // The first claim did reach the server: the same slot is refused, and nothing is recorded again.
+    transport.claim.mockResolvedValue({ ok: false, error: 'already-claimed' })
+    await runServerAutomationTick(input)
+    expect(transport.claim.mock.calls.map(([call]) => [call.scheduledFor, call.catchUp])).toEqual([
+      [T - 5 * MIN, true], [T - 5 * MIN, true],
+    ])
+    expect(recordMissed).toHaveBeenCalledTimes(1)
+    expect(spawnSession).not.toHaveBeenCalled()
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 15 * MIN)
+  })
+
+  it('keeps the whole gap for the next tick when the collapsed row is not confirmed', async () => {
+    const { input, store, transport } = back({ nextRunAt: T - 185 * MIN, record: { ok: false, error: 'ack-timeout' } })
+
+    await runServerAutomationTick(input)
+
+    expect(transport.claim).not.toHaveBeenCalled()
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T - 185 * MIN)
+  })
+
+  it('does not run late once the collapsed row has failed to store several times', async () => {
+    // The schedule would move past the gap it never recorded; give the gap up like the default rule does.
+    const { input, transport, spawnSession, recordMissed } = back({
+      nextRunAt: T - 185 * MIN, record: { ok: false, error: 'record-failed' }, claim: { ok: false, error: 'claim-denied' },
+    })
+
+    for (let tick = 0; tick < 5; tick++) await runServerAutomationTick(input)
+
+    expect(recordMissed).toHaveBeenCalledTimes(5)
+    expect(transport.claim).toHaveBeenCalledTimes(1)
+    expect(transport.claim).toHaveBeenCalledWith({ automationId: 'automation-1', generation: 2, scheduledFor: T - 185 * MIN })
+    expect(spawnSession).not.toHaveBeenCalled()
+  })
+
+  it('still runs an opted-in one-time occurrence late once after the workspace held it before its claim', async () => {
+    const once = { kind: 'once-zoned' as const, date: '2026-11-07', hour: 6, minute: 0, timeZone: 'UTC' }
+    const slot = Date.UTC(2026, 10, 7, 6, 0)
+    const { input, transport, spawnSession, recordMissed } = back({ schedule: once, enabledAt: T - 4 * 60 * MIN, generation: 3 })
+    const reserve = vi.fn()
+      .mockResolvedValueOnce({ acquired: false as const, reason: 'workspace-busy' as const, sessions: ['other'] })
+      .mockResolvedValue({ acquired: true as const, finish: vi.fn(async () => undefined) })
+    Object.assign(input, { reserveLegacyDispatch: reserve })
+
+    await runServerAutomationTick(input)
+    expect(transport.claim).not.toHaveBeenCalled()
+
+    input.now = T + 5 * MIN
+    await runServerAutomationTick(input)
+    expect(recordMissed).not.toHaveBeenCalled()
+    expect(transport.claim).toHaveBeenCalledWith({ automationId: 'automation-1', generation: 3, scheduledFor: slot, catchUp: true })
+    expect(spawnSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('moves on without a second try when another run still holds the automation', async () => {
+    const { input, store, transport, spawnSession } = back({ nextRunAt: T - 185 * MIN, claim: { ok: false, error: 'active-run' } })
+
+    await runServerAutomationTick(input)
+    await runServerAutomationTick(input)
+
+    expect(transport.claim).toHaveBeenCalledTimes(1)
+    expect(spawnSession).not.toHaveBeenCalled()
+    expect(store.state().schedules[0]!.nextRunAt).toBe(T + 15 * MIN)
+  })
+
+  it('lets a slot still inside the claim window be the one run and collapses the gap before it', async () => {
+    const daily = { kind: 'daily-zoned' as const, hour: 9, minute: 0, timeZone: 'UTC' }
+    const { input, transport, recordMissed } = back({ nextRunAt: T - 24 * 60 * MIN, schedule: daily })
+    input.now = T + 30_000
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).toHaveBeenCalledWith(expect.objectContaining({ firstMissedAt: T - 24 * 60 * MIN, missedCount: 1, failureCode: 'MISSED_COLLAPSED' }))
+    expect(transport.claim).toHaveBeenCalledTimes(1)
+    expect(transport.claim).toHaveBeenCalledWith({ automationId: 'automation-1', generation: 2, scheduledFor: T })
+  })
+
+  it('runs a one-time schedule late once when the PC was off right after saving it, then never again', async () => {
+    // Saved at 05:00 for 06:00; the daemon first sees this generation at 09:00.
+    const once = { kind: 'once-zoned' as const, date: '2026-11-07', hour: 6, minute: 0, timeZone: 'UTC' }
+    const slot = Date.UTC(2026, 10, 7, 6, 0)
+    const { input, store, transport, recordMissed, spawnSession } = back({ schedule: once, enabledAt: T - 4 * 60 * MIN, generation: 3 })
+
+    await runServerAutomationTick(input)
+
+    expect(recordMissed).not.toHaveBeenCalled()
+    expect(transport.claim).toHaveBeenCalledWith({ automationId: 'automation-1', generation: 3, scheduledFor: slot, catchUp: true })
+    expect(spawnSession).toHaveBeenCalledTimes(1)
+    expect(store.state().schedules[0]).toMatchObject({ generation: 3, nextRunAt: NEVER_RUN_AT, spentOnceAt: slot })
+
+    // An edit or resume (new generation) after it ran does not bring the spent slot back.
+    const base = input.cache.read
+    input.cache = { read: () => ({ ...base(), automations: base().automations.map((row) => ({ ...row, generation: 4 })) }) }
+    await runServerAutomationTick(input)
+    expect(transport.claim).toHaveBeenCalledTimes(1)
+    expect(store.state().schedules[0]).toMatchObject({ generation: 4, nextRunAt: NEVER_RUN_AT })
+  })
+
+  it('leaves a one-time schedule without the opt-in exactly as before', async () => {
+    const once = { kind: 'once-zoned' as const, date: '2026-11-07', hour: 6, minute: 0, timeZone: 'UTC' }
+    const { input, store, transport } = back({ schedule: once, enabledAt: T - 4 * 60 * MIN, generation: 3, policy: null })
+
+    await runServerAutomationTick(input)
+
+    expect(transport.claim).not.toHaveBeenCalled()
+    expect(store.state().schedules[0]).toMatchObject({ generation: 3, nextRunAt: NEVER_RUN_AT })
   })
 })

@@ -9,6 +9,7 @@ import { StandaloneLaunchFailure, StandaloneSessionOwner } from './standaloneSes
 import { launchWindowsSession, probeWindowsProcessIdentity, readWindowsSessionReceipt, verifyWindowsSessionLauncher, WindowsSessionLaunchError } from './windowsSessionLauncher';
 import { resolveHappyCliSpawnCommand } from '../utils/spawnHappyCLI';
 import { createWindowsPiiOneShotExecutor } from './piiOneShotWindows';
+import { RESIDENT_MODULE_HOST_ENV } from '../utils/childEnv';
 import { terminateAllDaemonTerminalSessions } from './daemonTerminalSessions';
 import type { TerminateOutcome, WindowsTerminalHost } from './remoteTerminal';
 
@@ -134,7 +135,7 @@ export async function createStandaloneWindowsRuntime(options: {
       isNoProcessError: error => error instanceof WindowsSessionLaunchError,
       launch: async input => {
         await protectStandaloneObservationDirectory(nativeDirectory);
-        const command = resolveHappyCliSpawnCommand(input.args);
+        const command = resolveHappyCliSpawnCommand(input.args, undefined, !!input.env[RESIDENT_MODULE_HOST_ENV]);
         const native = await launchWindowsSession({ helperPath, helperSha256: digest,
           executable: process.execPath, args: command.args, cwd: input.cwd, env: input.env,
           instanceId: input.instanceId, launchId: input.launchId,

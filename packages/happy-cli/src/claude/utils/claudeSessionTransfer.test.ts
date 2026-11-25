@@ -14,6 +14,9 @@ import {
     readClaudeSessionTransferSourceChunk,
     resolveClaudeSessionTransferPath,
 } from './claudeSessionTransfer';
+import { configuration } from '@/configuration';
+import { agentPlanThreadsDir, recordAgentPlanThread } from '@/launcher/agentPlanThreads';
+import { markOrgEndpointConversation } from './orgEndpointConversation';
 
 const SESSION_ID = '93a9705e-bc6a-406d-8dce-8acc014dedbd';
 
@@ -59,6 +62,14 @@ describe('Claude session transfer input validation', () => {
             claudeSessionId: SESSION_ID,
             allowedRoot: root,
         })).toThrow('outside the working directory');
+    });
+
+    // aplus-dev-studio specs/approved-folder-roots R10: a chat moves into a project outside home once its folder is approved.
+    it('accepts a cwd in a folder the machine owner approved outside the allowed root', () => {
+        const outside = join(root, '..', 'approved-elsewhere', 'project');
+        expect(resolveClaudeSessionTransferPath({
+            directory: outside, claudeSessionId: SESSION_ID, allowedRoot: root, approvedRoots: [join(root, '..', 'approved-elsewhere')],
+        })).toContain(`${SESSION_ID}.jsonl`);
     });
 
     it('rejects a non-UUID native session id', () => {
@@ -125,6 +136,26 @@ describe('Claude session transfer input validation', () => {
         ])).toEqual(content);
         expect(first.eof).toBe(false);
         expect(second.eof).toBe(true);
+    });
+
+    it('refuses a plan transcript export whose authority marker would be lost on another PC', async () => {
+        const id = '17f957d1-282a-45cc-aeed-c809381c0001';
+        await recordAgentPlanThread(agentPlanThreadsDir(configuration.happyHomeDir), id, { sessionId: 'happy-plan', grantId: 'grant-plan', agent: 'claude' });
+        await expect(inspectClaudeSessionTransferSource({ directory: projectDirectory, claudeSessionId: id, allowedRoot: root })).rejects.toThrow('agent_plan_resume_requires_grant');
+    });
+
+    // aplus specs/org-llm-endpoints r3 — the mark does not travel; on another machine nothing would hold the conversation.
+    it('refuses to inspect or read an endpoint conversation for a transfer', async () => {
+        const source = { directory: projectDirectory, claudeSessionId: SESSION_ID, allowedRoot: root };
+        const path = resolveClaudeSessionTransferPath(source);
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, '{"type":"user"}\n');
+        const snapshot = await inspectClaudeSessionTransferSource(source);
+        markOrgEndpointConversation(dirname(path), SESSION_ID, { version: 1, bindingId: 'b', endpointId: 'e' });
+
+        await expect(inspectClaudeSessionTransferSource(source)).rejects.toThrow(/ORG_LLM_ENDPOINT_PARENT_BOUND/);
+        await expect(readClaudeSessionTransferSourceChunk({ ...source, expectedSize: snapshot.size, expectedModified: snapshot.modified, offset: 0, length: 1 }))
+            .rejects.toThrow(/ORG_LLM_ENDPOINT_PARENT_BOUND/);
     });
 
     it('rejects an oversized source before hashing it', async () => {

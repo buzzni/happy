@@ -47,6 +47,17 @@ export const AI_AUTH_SOURCES = [
     'platform-glm',
     /** A Cloud gateway capability. */
     'platform-gateway',
+    /**
+     * The organization agent plan gateway (aplus specs/org-agent-plan §6.1). Written only by the Codex runner,
+     * after the plan provider actually reached the Codex launch — never by the daemon (§6.3-3).
+     */
+    'platform-plan',
+    /**
+     * An organization LLM endpoint the admin registered (aplus specs/org-llm-endpoints). Written only by the
+     * daemon, after it actually injected that endpoint's address and token into the session.
+     */
+    'org-endpoint',
+    'personal-endpoint',
     /** Not established. Never inferred. */
     'unknown',
     // `org-bundle-observed` is deliberately absent: it is an in-process

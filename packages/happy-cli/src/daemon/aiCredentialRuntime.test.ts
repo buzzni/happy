@@ -7,15 +7,17 @@ import { homedir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
 import {
   AiCredentialRuntimeError,
+  CODEX_OWNER_MANAGED_REFRESH_TOKEN,
   createAiCredentialRuntime,
   runAiCredentialCommand,
   selectLeastRemainingCodexAccounts,
   syncDirectoryForDurability,
   timeAiCredentialCommand,
-  withUvToolBinOnPath,
   type AiCredentialCommandResult,
   type AiCredentialRuntimeDependencies,
 } from './aiCredentialRuntime'
+import { withUvToolBinOnPath } from './uvToolBin'
+import { applyAppliedAiAuthSourceEnv, buildManagedSessionSpawnEnvironment, buildSpawnRequestEnvironment, captureSaycodeAgentEnvironment, readOrgEndpointResumeSelection, verifyAiAuthSelection } from './sessionEnv'
 
 describe('timeAiCredentialCommand', () => {
   it('logs each helper duration with word-shaped subcommands only', async () => {
@@ -173,6 +175,233 @@ function setup(
 }
 
 describe('AI credential machine runtime', () => {
+  it('captures a newer live Codex login instead of the stale pool credential, without running a provider request', async () => {
+    const token = (exp: number) => `header.${Buffer.from(JSON.stringify({ sub: 'same-user', exp })).toString('base64url')}.signature`
+    const current = codexMultiAuthBundle()
+    current.accounts.accounts[0]!.accessToken = token(1)
+    Object.assign(current.accounts, { activeIndex: 2, pinnedAccountIndex: 1, activeIndexByFamily: { codex: 2 } })
+    Object.assign(current.accounts.accounts[0]!, { enabled: false, currentWorkspaceIndex: 2 })
+    const live = { tokens: { account_id: 'account-a', access_token: token(9999999999), refresh_token: 'new-login-refresh', id_token: token(9999999999) } }
+    const configured = setup()
+    const poolPath = '/home/operator/.codex/multi-auth/openai-codex-accounts.json'
+    const authPath = '/home/operator/.codex/auth.json'
+    configured.files.set(poolPath, JSON.stringify(current.accounts))
+    configured.files.set(authPath, JSON.stringify(live))
+
+    const captured = JSON.parse((await configured.runtime.capture({ provider: 'codex' })).payload)
+
+    expect(captured.accounts.accounts[0]).toMatchObject({ accountId: 'account-a', accessToken: live.tokens.access_token, refreshToken: 'new-login-refresh' })
+    expect(captured.accounts.accounts.slice(1)).toEqual(current.accounts.accounts.slice(1))
+    expect(captured.accounts).toMatchObject({ activeIndex: 2, pinnedAccountIndex: 1, activeIndexByFamily: { codex: 2 } })
+    expect(captured.accounts.accounts[0]).toMatchObject({ enabled: false, currentWorkspaceIndex: 2 })
+    expect(configured.files.get(poolPath)).toBe(JSON.stringify(current.accounts))
+    expect(configured.files.get(authPath)).toBe(JSON.stringify(live))
+    expect(configured.calls.some(call => call.command === 'codex')).toBe(false)
+    expect(captured.recoveryAuth).toBeUndefined()
+  })
+
+  it.each([
+    { name: 'a newer pool login', storedExp: 9999999999, liveExp: 9999999998, accountId: 'account-a', subject: 'same-user' },
+    { name: 'an equally fresh pool login', storedExp: 9999999999, liveExp: 9999999999, accountId: 'account-a', subject: 'same-user' },
+    { name: 'an expired live login', storedExp: 1, liveExp: 2, accountId: 'account-a', subject: 'same-user' },
+    { name: 'another workspace of the same user', storedExp: 1, liveExp: 9999999999, accountId: 'other-workspace', subject: 'same-user' },
+    { name: 'another user on the same workspace', storedExp: 1, liveExp: 9999999999, accountId: 'account-a', subject: 'other-user' },
+  ])('preserves the Codex capture for $name', async ({ storedExp, liveExp, accountId, subject }) => {
+    const token = (sub: string, exp: number) => `header.${Buffer.from(JSON.stringify({ sub, exp })).toString('base64url')}.signature`
+    const current = codexMultiAuthBundle()
+    current.accounts.accounts[0]!.accessToken = token('same-user', storedExp)
+    const configured = setup({ now: () => 10000 })
+    configured.files.set('/home/operator/.codex/multi-auth/openai-codex-accounts.json', JSON.stringify(current.accounts))
+    configured.files.set('/home/operator/.codex/auth.json', JSON.stringify({ tokens: { account_id: accountId, access_token: token(subject, liveExp), refresh_token: 'different-refresh' } }))
+
+    expect(JSON.parse((await configured.runtime.capture({ provider: 'codex' })).payload)).toEqual(current)
+    expect(configured.writeFile).not.toHaveBeenCalled()
+  })
+
+  it.each(['auth.json', 'multi-auth/openai-codex-accounts.json'])('refuses a newer live Codex snapshot when %s changes during capture', async changedFile => {
+    const token = (exp: number) => `header.${Buffer.from(JSON.stringify({ sub: 'same-user', exp })).toString('base64url')}.signature`
+    const current = codexMultiAuthBundle()
+    current.accounts.accounts[0]!.accessToken = token(1)
+    let reads = 0
+    const configured = setup({ readFile: vi.fn(async path => {
+      const raw = configured.files.get(path)
+      if (path === `/home/operator/.codex/${changedFile}` && ++reads === 2) return `${raw} `
+      if (raw === undefined) throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+      return raw
+    }) })
+    configured.files.set('/home/operator/.codex/multi-auth/openai-codex-accounts.json', JSON.stringify(current.accounts))
+    configured.files.set('/home/operator/.codex/auth.json', JSON.stringify({ tokens: { account_id: 'account-a', access_token: token(9999999999), refresh_token: 'new-login-refresh' } }))
+
+    await expect(configured.runtime.capture({ provider: 'codex' })).rejects.toMatchObject({ kind: 'AI_CREDENTIAL_LOST_RACE' })
+    expect(configured.writeFile).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: 'truncated', raw: '{"tokens":{"account_id":"acc' },
+    { name: 'non-object', raw: 'null' },
+    { name: 'unreadable', error: 'EACCES' },
+  ])('keeps the Codex pool capture when the live auth.json is $name', async ({ raw, error }) => {
+    const current = codexMultiAuthBundle()
+    const authPath = '/home/operator/.codex/auth.json'
+    const warn = vi.fn()
+    const configured = setup({ warn, readFile: vi.fn(async path => {
+      if (path === authPath && error) throw Object.assign(new Error('/private/path fixture-secret'), { code: error })
+      const value = configured.files.get(path)
+      if (value === undefined) throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+      return value
+    }) })
+    configured.files.set('/home/operator/.codex/multi-auth/openai-codex-accounts.json', JSON.stringify(current.accounts))
+    if (raw !== undefined) configured.files.set(authPath, raw)
+
+    expect(JSON.parse((await configured.runtime.capture({ provider: 'codex' })).payload)).toEqual(current)
+    expect(configured.writeFile).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('could not read auth.json'))
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('fixture-secret')
+  })
+
+  it('keeps every Codex refresh token on the owner machine when capturing a refresh-owner bundle', async () => {
+    const current = codexMultiAuthBundle()
+    const configured = setup()
+    configured.files.set('/home/operator/.codex/multi-auth/openai-codex-accounts.json', JSON.stringify(current.accounts))
+
+    const { payload } = await configured.runtime.capture({ provider: 'codex', refreshOwner: true })
+
+    const captured = JSON.parse(payload)
+    expect(captured.accounts.accounts.map((account: { refreshToken: string }) => account.refreshToken))
+      .toEqual([CODEX_OWNER_MANAGED_REFRESH_TOKEN, CODEX_OWNER_MANAGED_REFRESH_TOKEN, CODEX_OWNER_MANAGED_REFRESH_TOKEN])
+    expect(captured.accounts.accounts.map((account: { accessToken: string }) => account.accessToken)).toEqual(['access-a', 'access-b', 'access-c'])
+    for (const secret of ['refresh-a', 'refresh-b', 'refresh-c']) expect(payload).not.toContain(secret)
+    expect(configured.files.get('/home/operator/.codex/multi-auth/openai-codex-accounts.json')).toBe(JSON.stringify(current.accounts))
+  })
+
+  describe('owner refresh of a refresh-owner Codex bundle', () => {
+    const DAY = 86_400_000
+    const NOW = 1_800_000_000_000
+    const jwt = (expMs: number) => `header.${Buffer.from(JSON.stringify({ sub: 'user', exp: Math.floor(expMs / 1000) })).toString('base64url')}.signature`
+    const poolPath = '/home/operator/.codex/multi-auth/openai-codex-accounts.json'
+    const livePath = '/home/operator/.codex/auth.json'
+    const tempHome = '/tmp/happy-ai-credential-fixed'
+
+    function owner({ rotates = true, failsAfterRotating = false }: { rotates?: boolean; failsAfterRotating?: boolean } = {}) {
+      const configured = setup({ now: () => NOW })
+      const pool = codexMultiAuthBundle().accounts
+      Object.assign(pool.accounts[0]!, { accessToken: jwt(NOW + DAY), expiresAt: NOW + DAY })
+      Object.assign(pool.accounts[1]!, { accessToken: jwt(NOW + 9 * DAY), expiresAt: NOW + 9 * DAY })
+      Object.assign(pool.accounts[2]!, { accessToken: jwt(NOW + DAY), expiresAt: NOW + DAY, refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN })
+      configured.files.set(poolPath, JSON.stringify(pool))
+      const homes: string[] = []
+      const original = configured.execFile.getMockImplementation()!
+      configured.execFile.mockImplementation(async (command, args, options) => {
+        if (command === process.execPath && args[0] === '-e') {
+          const home = options!.environment!.CODEX_HOME!
+          homes.push(home)
+          const auth = JSON.parse(configured.files.get(`${home}/auth.json`)!)
+          if (rotates) {
+            auth.tokens = { ...auth.tokens, refresh_token: `rotated-${auth.tokens.account_id}`, access_token: jwt(NOW + 10 * DAY) }
+            configured.files.set(`${home}/auth.json`, JSON.stringify(auth))
+          }
+          if (failsAfterRotating) throw new AiCredentialRuntimeError('COMMAND_TIMEOUT')
+          return { stdout: '', stderr: '' }
+        }
+        return original(command, args, options)
+      })
+      return { ...configured, pool, homes }
+    }
+
+    it('rotates only an expiring owned account through Codex in a temporary home and keeps the refresh token on this machine', async () => {
+      const { runtime, files, homes } = owner()
+
+      const result = await runtime.refreshCodexOwner({ provider: 'codex', thresholdMs: 3 * DAY })
+
+      expect(homes).toEqual([tempHome])
+      const pool = JSON.parse(files.get(poolPath)!)
+      expect(pool.accounts[0]).toMatchObject({ accountId: 'account-a', refreshToken: 'rotated-account-a', accessToken: jwt(NOW + 10 * DAY), expiresAt: Math.floor((NOW + 10 * DAY) / 1000) * 1000 })
+      expect(pool.accounts[1].refreshToken).toBe('refresh-b')
+      expect(result).toMatchObject({ provider: 'codex', refreshedAccountIds: ['account-a'], failedAccounts: [] })
+      const delivered = JSON.parse(result.payload)
+      expect(delivered.accounts.accounts[0]).toMatchObject({ accessToken: jwt(NOW + 10 * DAY), refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN })
+      expect(result.payload).not.toContain('rotated-account-a')
+      expect([...files.keys()].some(path => path.startsWith(`${tempHome}/`))).toBe(false)
+    })
+
+    it('rotates the active account in the live Codex home so running sessions read the new login', async () => {
+      const { runtime, files, homes, pool } = owner()
+      files.set(livePath, JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: 'account-a', access_token: pool.accounts[0]!.accessToken, refresh_token: 'refresh-a', id_token: 'id' } }))
+
+      await runtime.refreshCodexOwner({ provider: 'codex', thresholdMs: 3 * DAY })
+
+      expect(homes).toEqual(['/home/operator/.codex'])
+      expect(JSON.parse(files.get(livePath)!).tokens.refresh_token).toBe('rotated-account-a')
+      expect(JSON.parse(files.get(poolPath)!).accounts[0].refreshToken).toBe('rotated-account-a')
+    })
+
+    it.each([
+      { name: 'another account', accountId: 'account-b', sub: 'user' },
+      { name: 'another user of the same workspace', accountId: 'account-a', sub: 'other-user' },
+    ])('does not store the login of $name when the live Codex home switches during the refresh', async ({ accountId, sub }) => {
+      const { runtime, files, pool, execFile } = owner()
+      const other = `header.${Buffer.from(JSON.stringify({ sub, exp: Math.floor((NOW + 10 * DAY) / 1000) })).toString('base64url')}.signature`
+      files.set(livePath, JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: 'account-a', access_token: pool.accounts[0]!.accessToken, refresh_token: 'refresh-a', id_token: 'id' } }))
+      const driver = execFile.getMockImplementation()!
+      execFile.mockImplementation(async (command, args, options) => {
+        if (command === process.execPath && args[0] === '-e') {
+          files.set(livePath, JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: accountId, access_token: other, refresh_token: 'other-login', id_token: 'id' } }))
+          return { stdout: '', stderr: '' }
+        }
+        return driver(command, args, options)
+      })
+
+      const result = await runtime.refreshCodexOwner({ provider: 'codex', thresholdMs: 3 * DAY })
+
+      expect(JSON.parse(files.get(poolPath)!).accounts[0]).toMatchObject({ accountId: 'account-a', refreshToken: 'refresh-a', accessToken: pool.accounts[0]!.accessToken })
+      expect(result).toMatchObject({ refreshedAccountIds: [], failedAccounts: [{ accountId: 'account-a', errorKind: 'CODEX_OWNER_REFRESH_RACED' }] })
+    })
+
+    it('keeps a login Codex already rotated even when the driver then fails', async () => {
+      const { runtime, files } = owner({ failsAfterRotating: true })
+
+      const result = await runtime.refreshCodexOwner({ provider: 'codex', thresholdMs: 3 * DAY })
+
+      expect(JSON.parse(files.get(poolPath)!).accounts[0].refreshToken).toBe('rotated-account-a')
+      expect(result).toMatchObject({ refreshedAccountIds: ['account-a'], failedAccounts: [] })
+    })
+
+    it('reports the driver failure when the login did not rotate', async () => {
+      const { runtime, files } = owner({ rotates: false, failsAfterRotating: true })
+      const before = files.get(poolPath)
+
+      const result = await runtime.refreshCodexOwner({ provider: 'codex', thresholdMs: 3 * DAY })
+
+      expect(result).toMatchObject({ refreshedAccountIds: [], failedAccounts: [{ accountId: 'account-a', errorKind: 'COMMAND_TIMEOUT' }] })
+      expect(files.get(poolPath)).toBe(before)
+    })
+
+    it('reports an answered refresh that did not rotate the login and leaves the pool unchanged', async () => {
+      const { runtime, files } = owner({ rotates: false })
+      const before = files.get(poolPath)
+
+      const result = await runtime.refreshCodexOwner({ provider: 'codex', thresholdMs: 3 * DAY })
+
+      expect(result).toMatchObject({ refreshedAccountIds: [], failedAccounts: [{ accountId: 'account-a', errorKind: 'CODEX_OWNER_REFRESH_NOT_ROTATED' }] })
+      expect(files.get(poolPath)).toBe(before)
+    })
+
+    it('first adopts a newer live login into the pool so a later switch cannot restore the stale copy', async () => {
+      const { runtime, files, homes } = owner()
+      files.set(livePath, JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: 'account-a', access_token: jwt(NOW + 9 * DAY), refresh_token: 'live-newer', id_token: 'id' } }))
+
+      const result = await runtime.refreshCodexOwner({ provider: 'codex', thresholdMs: 3 * DAY })
+
+      expect(homes).toEqual([])
+      expect(JSON.parse(files.get(poolPath)!).accounts[0]).toMatchObject({ refreshToken: 'live-newer', accessToken: jwt(NOW + 9 * DAY) })
+      expect(result.refreshedAccountIds).toEqual([])
+    })
+  })
+
+  it('advertises refresh-owner Codex capture', async () => {
+    expect(await setup().runtime.capabilities('m')).toMatchObject({ codexRefreshOwnerVersion: 1 })
+  })
+
   it('captures the working live Codex login into a recovery snapshot without changing the source files', async () => {
     const current = codexMultiAuthBundle()
     const token = (sub: string) => `header.${Buffer.from(JSON.stringify({ sub, exp: 9999999999 })).toString('base64url')}.signature`
@@ -833,6 +1062,76 @@ describe('AI credential machine runtime', () => {
     expect(JSON.parse(files.get(`${root}/settings.json`)!)).toEqual(settings)
     expect(files.get('/home/operator/.codex/auth.json')).toBe(JSON.stringify({ tokens: { account_id: personal.accountId, access_token: 'personal-access', refresh_token: personal.refreshToken } }))
     expect(calls.some(call => call.command === 'codex-multi-auth' && ['forecast', 'check', 'switch'].includes(call.args[0]!))).toBe(false)
+  })
+
+  it('replaces a copied Codex refresh token with the owner-managed placeholder and keeps other accounts', async () => {
+    const { runtime, files } = setup()
+    const path = '/home/operator/.codex/multi-auth/openai-codex-accounts.json'
+    const local = codexMultiAuthBundle().accounts
+    Object.assign(local.accounts[0]!, { accessToken: 'copied-access', refreshToken: 'copied-owner-refresh', expiresAt: 100 })
+    files.set(path, JSON.stringify(local))
+    const incoming = codexMultiAuthBundle()
+    incoming.accounts.accounts = [Object.assign({ ...incoming.accounts.accounts[0]! }, { accessToken: 'owner-access', refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, expiresAt: 200 })]
+
+    await runtime.apply({ provider: 'codex', payload: JSON.stringify(incoming), applyMode: 'merge' })
+
+    const pool = JSON.parse(files.get(path)!)
+    expect(pool.accounts[0]).toMatchObject({ accountId: 'account-a', accessToken: 'owner-access', refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, expiresAt: 200 })
+    expect(pool.accounts.slice(1)).toEqual(local.accounts.slice(1))
+    expect(files.get(path)).not.toContain('copied-owner-refresh')
+  })
+
+  it('keeps the owner machine refresh token when its own bundle is delivered back to it', async () => {
+    const { runtime, files } = setup()
+    const path = '/home/operator/.codex/multi-auth/openai-codex-accounts.json'
+    const local = codexMultiAuthBundle().accounts
+    Object.assign(local.accounts[0]!, { accessToken: 'owner-access', refreshToken: 'owner-refresh', expiresAt: 200 })
+    files.set(path, JSON.stringify(local))
+    const incoming = codexMultiAuthBundle()
+    incoming.accounts.accounts = [Object.assign({ ...incoming.accounts.accounts[0]! }, { accessToken: 'owner-access', refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, expiresAt: 200 })]
+
+    await runtime.apply({ provider: 'codex', payload: JSON.stringify(incoming), applyMode: 'merge' })
+
+    expect(JSON.parse(files.get(path)!).accounts[0]).toMatchObject({ refreshToken: 'owner-refresh', expiresAt: 200 })
+  })
+
+  it('never rolls an owner-managed Codex account back to an older delivery', async () => {
+    const { runtime, files } = setup()
+    const path = '/home/operator/.codex/multi-auth/openai-codex-accounts.json'
+    const local = codexMultiAuthBundle().accounts
+    Object.assign(local.accounts[0]!, { accessToken: 'newer-owner-access', refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, expiresAt: 300 })
+    files.set(path, JSON.stringify(local))
+    const incoming = codexMultiAuthBundle()
+    incoming.accounts.accounts = [Object.assign({ ...incoming.accounts.accounts[0]! }, { accessToken: 'older-owner-access', refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, expiresAt: 200 })]
+
+    await runtime.apply({ provider: 'codex', payload: JSON.stringify(incoming), applyMode: 'merge' })
+
+    expect(JSON.parse(files.get(path)!).accounts[0]).toMatchObject({ accessToken: 'newer-owner-access', expiresAt: 300 })
+  })
+
+  it('writes a newer owner-managed access token into the live Codex login of the active account', async () => {
+    const { runtime, files, calls, execFile } = setup()
+    const path = '/home/operator/.codex/multi-auth/openai-codex-accounts.json'
+    const livePath = '/home/operator/.codex/auth.json'
+    const local = codexMultiAuthBundle().accounts
+    Object.assign(local.accounts[0]!, { accessToken: 'old-owner-access', refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, expiresAt: 100 })
+    files.set(path, JSON.stringify(local))
+    files.set(livePath, JSON.stringify({ tokens: { account_id: 'account-a', access_token: 'old-owner-access', refresh_token: CODEX_OWNER_MANAGED_REFRESH_TOKEN } }))
+    const original = execFile.getMockImplementation()!
+    execFile.mockImplementation(async (command, args, options) => {
+      if (command === 'codex-multi-auth' && args[0] === 'switch') {
+        const pool = JSON.parse(files.get(path)!); const active = pool.accounts[Number(args[1]) - 1]
+        files.set(livePath, JSON.stringify({ tokens: { account_id: active.accountId, access_token: active.accessToken, refresh_token: active.refreshToken } }))
+      }
+      return original(command, args, options)
+    })
+    const incoming = codexMultiAuthBundle()
+    incoming.accounts.accounts = [Object.assign({ ...incoming.accounts.accounts[0]! }, { accessToken: 'new-owner-access', refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, expiresAt: 200 })]
+
+    await runtime.apply({ provider: 'codex', payload: JSON.stringify(incoming), applyMode: 'merge' })
+
+    expect(calls).toContainEqual({ command: 'codex-multi-auth', args: ['switch', '1'] })
+    expect(JSON.parse(files.get(livePath)!).tokens).toMatchObject({ account_id: 'account-a', access_token: 'new-owner-access', refresh_token: CODEX_OWNER_MANAGED_REFRESH_TOKEN })
   })
 
   it('preserves existing Codex tokens when the same identity is sent again', async () => {
@@ -1939,6 +2238,94 @@ describe('AI credential machine runtime', () => {
     ], expect.anything())
   })
 
+  // 2026-11-03 Mac: npm's global bin was not on PATH, so every install missed the 2.25.0 CLI found first and apply never converged.
+  it('runs codex-multi-auth from npm\'s global bin, so the pinned install reaches the CLI it checks', async () => {
+    let files!: Map<string, string>
+    const cliOnPath = (environment?: NodeJS.ProcessEnv) => environment?.PATH?.split(':')[0] === '/global/bin' && files.has('/global/lib/node_modules/codex-multi-auth/package.json') ? '2.16.0' : '2.25.0'
+    const execFile = vi.fn(async (command: string, args: string[], options?: { environment?: NodeJS.ProcessEnv }) => {
+      if (command === 'codex-multi-auth' && args[0] === '--version') return { stdout: `${cliOnPath(options?.environment)}\n`, stderr: '' }
+      if (command === 'npm' && args[0] === 'root') return { stdout: '/global/lib/node_modules\n', stderr: '' }
+      if (command === 'npm' && args[0] === 'install') files.set('/global/lib/node_modules/codex-multi-auth/package.json', JSON.stringify({ version: '2.16.0' }))
+      return { stdout: '', stderr: '' }
+    })
+    const configured = setup({ execFile, env: { PATH: '/tools/bin:/usr/bin' } })
+    files = configured.files
+    files.delete('/global/node_modules/codex-multi-auth/package.json')
+
+    await expect(configured.runtime.apply({
+      provider: 'codex', payload: JSON.stringify(codexMultiAuthBundle()),
+    })).resolves.toMatchObject({ configured: true })
+    const cliCalls = execFile.mock.calls.filter(([command]) => command === 'codex-multi-auth')
+    expect(cliCalls.length).toBeGreaterThan(0)
+    for (const [, , options] of cliCalls) expect(options?.environment?.PATH).toBe('/global/bin:/tools/bin:/usr/bin')
+  })
+
+  it('refreshes npm global root between captures on the same runtime', async () => {
+    let npmRoot = '/old/lib/node_modules'
+    const execFile = vi.fn(async (command: string, args: string[], options?: { environment?: NodeJS.ProcessEnv }) => {
+      if (command === 'npm' && args[0] === 'root') return { stdout: npmRoot, stderr: '' }
+      if (command === 'codex-multi-auth' && args[0] === '--version') {
+        return { stdout: options?.environment?.PATH?.split(':')[0] === '/old/bin' ? '2.16.0' : '2.19.0', stderr: '' }
+      }
+      return { stdout: '', stderr: '' }
+    })
+    const { runtime, files } = setup({ execFile, platform: 'linux', env: { PATH: '/new/bin:/old/bin:/usr/bin' } })
+    files.set('/old/lib/node_modules/codex-multi-auth/package.json', JSON.stringify({ version: '2.16.0' }))
+    files.set('/new/lib/node_modules/codex-multi-auth/package.json', JSON.stringify({ version: '2.19.0' }))
+    files.set('/home/operator/.codex/multi-auth/openai-codex-accounts.json', JSON.stringify(codexMultiAuthBundle().accounts))
+
+    expect(JSON.parse((await runtime.capture({ provider: 'codex' })).payload).packageVersion).toBe('2.16.0')
+    npmRoot = '/new/lib/node_modules'
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(JSON.parse((await runtime.capture({ provider: 'codex' })).payload).packageVersion).toBe('2.19.0')
+    }
+  })
+
+  it('refreshes npm global root after installing codex-multi-auth', async () => {
+    let npmRoot = '/old/lib/node_modules'
+    let files!: Map<string, string>
+    const execFile = vi.fn(async (command: string, args: string[], options?: { environment?: NodeJS.ProcessEnv }) => {
+      if (command === 'npm' && args[0] === 'root') return { stdout: npmRoot, stderr: '' }
+      if (command === 'npm' && args[0] === 'install') {
+        npmRoot = '/new/lib/node_modules'
+        files.set('/new/lib/node_modules/codex-multi-auth/package.json', JSON.stringify({ version: '2.16.0' }))
+      }
+      if (command === 'codex-multi-auth' && args[0] === '--version') {
+        return { stdout: options?.environment?.PATH?.split(':')[0] === '/old/bin' ? '2.8.4' : '2.16.0', stderr: '' }
+      }
+      return { stdout: '', stderr: '' }
+    })
+    const configured = setup({ execFile, platform: 'linux', env: { PATH: '/new/bin:/old/bin:/usr/bin' } })
+    files = configured.files
+    files.set('/old/lib/node_modules/codex-multi-auth/package.json', JSON.stringify({ version: '2.8.4' }))
+
+    await expect(configured.runtime.apply({
+      provider: 'codex', payload: JSON.stringify(codexMultiAuthBundle()),
+    })).resolves.toMatchObject({ configured: true })
+    expect(execFile).toHaveBeenCalledWith('npm', ['install', '--global', 'codex-multi-auth@2.16.0'], expect.anything())
+    const cliCalls = execFile.mock.calls.filter(([command]) => command === 'codex-multi-auth')
+    expect(cliCalls[0]?.[2]?.environment?.PATH?.split(':')[0]).toBe('/old/bin')
+    for (const [, , options] of cliCalls.slice(1)) expect(options?.environment?.PATH?.split(':')[0]).toBe('/new/bin')
+  })
+
+  it('uses one npm global root for CLI and package metadata inspection', async () => {
+    let npmRoot = '/old/lib/node_modules'
+    const execFile = vi.fn(async (command: string, args: string[]) => {
+      if (command === 'npm' && args[0] === 'root') return { stdout: npmRoot, stderr: '' }
+      if (command === 'codex-multi-auth' && args[0] === '--version') {
+        npmRoot = '/new/lib/node_modules'
+        return { stdout: '2.16.0', stderr: '' }
+      }
+      return { stdout: '', stderr: '' }
+    })
+    const { runtime, files } = setup({ execFile, platform: 'linux' })
+    files.set('/old/lib/node_modules/codex-multi-auth/package.json', JSON.stringify({ version: '2.16.0' }))
+    files.set('/new/lib/node_modules/codex-multi-auth/package.json', JSON.stringify({ version: '2.19.0' }))
+    files.set('/home/operator/.codex/multi-auth/openai-codex-accounts.json', JSON.stringify(codexMultiAuthBundle().accounts))
+
+    expect(JSON.parse((await runtime.capture({ provider: 'codex' })).payload).packageVersion).toBe('2.16.0')
+  })
+
   it('preserves untouched Codex multi-auth files when a later backup fails', async () => {
     let files!: Map<string, string>
     let failedSettingsBackup = false
@@ -2484,7 +2871,7 @@ describe('AI credential machine runtime', () => {
     await runtime.apply({ provider: 'claude', payload: '{}' })
 
     expect(execFile).toHaveBeenCalledWith('uv', [
-      'tool', 'install', 'saycode-claude-swap==0.27.0b3', '--python', '>=3.12', '--force',
+      'tool', 'install', 'saycode-claude-swap==0.27.0b4', '--python', '>=3.12', '--force',
     ], expect.anything())
   })
 
@@ -2518,7 +2905,7 @@ describe('AI credential machine runtime', () => {
     await runtime.apply({ provider: 'claude', payload: '{}' })
 
     expect(execFile).toHaveBeenCalledWith('uv', [
-      'tool', 'install', 'saycode-claude-swap==0.27.0b3', '--python', physical, '--force',
+      'tool', 'install', 'saycode-claude-swap==0.27.0b4', '--python', physical, '--force',
     ], expect.anything())
   })
 
@@ -2566,7 +2953,7 @@ describe('AI credential machine runtime', () => {
     await runtime.apply({ provider: 'claude', payload: '{}' })
 
     expect(execFile).toHaveBeenCalledWith('uv', [
-      'tool', 'install', 'saycode-claude-swap==0.27.0b3', '--python', '>=3.12', '--force',
+      'tool', 'install', 'saycode-claude-swap==0.27.0b4', '--python', '>=3.12', '--force',
     ], expect.anything())
   })
 
@@ -3555,6 +3942,28 @@ describe('resident personal runtime wiring',()=>{
   expect(aborted).toBe(true)
   runtime.stopPersonalScheduler()
  })
+ // 2026-11-24: the 5s tick reuses the roster (each read starts cswap twice); a consent is still read on the next tick.
+ it('reuses the roster across ticks and rereads it on the tick after a consent',async()=>{
+  const ref='11111111-1111-4111-8111-111111111111';let enabled=false
+  const row=()=>({accountRef:ref,credentialGeneration:1,number:1,roster:{email:'personal@token.local',organizationUuid:'',uuid:''},credentialType:'setup_token',probeEnabled:enabled,authState:'usable',usageStatus:'partial',reasonCodes:['coverage_unknown'],probeBudget:{scope:'local-per-token',accountUsed24h:0,accountLimit24h:96,accountRemaining24h:96,nextProbeAt:null,failureStreak:0,minIntervalSeconds:300,recommendedIntervalSeconds:900}})
+  const invoke=vi.fn(async(_command:string,args:string[])=>{
+   if(args[1]==='capabilities')return {stdout:JSON.stringify({artifact:'saycode-setup-token-runtime-v1',setupTokenObservation:true,durableProbeBudget:true,personalProbeVersion:1}),stderr:''}
+   if(args[1]==='status')return {stdout:JSON.stringify({accounts:[row()],budget:{machineUsed24h:0,machineLimit24h:288,machineRemaining24h:288,machineSlotFreesAt:null,accountLimit24h:96}}),stderr:''}
+   if(args[1]==='consent'){enabled=true;return {stdout:'{}',stderr:''}}
+   return {stdout:'{}',stderr:''}
+  })
+  const reads=()=>invoke.mock.calls.filter(([,args])=>args[1]==='status').length
+  const {runtime}=setup({execFile:invoke,now:()=>1000000})
+  try {
+   for(let i=0;i<3;i++)await runtime.personalSchedulerTick({online:true,inUse:true})
+   expect(reads()).toBe(1)
+   await runtime.tokenProbe({version:1,operation:'consent',accountRef:ref,credentialGeneration:1,enabled:true,ackCost:true})
+   const afterConsent=reads()
+   await runtime.personalSchedulerTick({online:true,inUse:true})
+   expect(reads()).toBe(afterConsent+1)
+   await vi.waitFor(()=>expect(invoke.mock.calls.some(([,args])=>args[1]==='collect')).toBe(true))
+  } finally { runtime.stopPersonalScheduler() }
+ })
  it('cancels a native command without returning buffered output',async()=>{
   const controller=new AbortController()
   const pending=runAiCredentialCommand(process.execPath,['-e','process.stdout.write("private"); setInterval(()=>{},1000)'],{signal:controller.signal,timeoutMs:5000})
@@ -3794,6 +4203,40 @@ describe('third-party credential file compare-and-swap (aplus D4 C3)', () => {
     expect(pool.accounts.map((account: { refreshToken: string }) => account.refreshToken)).toContain('refreshed-by-forecast')
   })
 
+  it('keeps the owner refresh token when its own owner-managed bundle is applied in replace mode', async () => {
+    const configured = setup()
+    const local = codexMultiAuthBundle().accounts
+    Object.assign(local.accounts[0]!, { accessToken: 'owner-access', refreshToken: 'owner-refresh', expiresAt: 200 })
+    configured.files.set(poolPath, JSON.stringify(local))
+    const incoming = codexMultiAuthBundle()
+    incoming.accounts.accounts = incoming.accounts.accounts.map((account, index) => Object.assign({ ...account },
+      { refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, ...(index === 0 ? { accessToken: 'owner-access', expiresAt: 200 } : {}) }))
+
+    await configured.runtime.apply({ provider: 'codex', payload: JSON.stringify(incoming) }).catch(() => undefined)
+
+    const pool = JSON.parse(configured.files.get(poolPath)!)
+    expect(pool.accounts.find((account: { accountId: string }) => account.accountId === 'account-a')).toMatchObject({ refreshToken: 'owner-refresh' })
+  })
+
+  it('never hands one email-only account another email-only account login in replace mode', async () => {
+    const configured = setup()
+    const local = { version: 3, activeIndex: 0, accounts: [
+      { email: 'owner@example.com', accessToken: 'owner-access', refreshToken: 'owner-refresh', expiresAt: 500, addedAt: 1, lastUsed: 1 },
+    ] }
+    configured.files.set(poolPath, JSON.stringify(local))
+    const incoming = codexMultiAuthBundle()
+    incoming.accounts.accounts = [
+      { email: 'other@example.com', accessToken: 'other-access', refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, expiresAt: 200, addedAt: 1, lastUsed: 1 } as never,
+      { email: 'Owner@Example.com', accessToken: 'owner-access', refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, expiresAt: 500, addedAt: 1, lastUsed: 1 } as never,
+    ]
+
+    await configured.runtime.apply({ provider: 'codex', payload: JSON.stringify(incoming) }).catch(() => undefined)
+
+    const pool = JSON.parse(configured.files.get(poolPath)!)
+    expect(pool.accounts.find((account: { email: string }) => account.email === 'other@example.com')).toMatchObject({ refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN, accessToken: 'other-access' })
+    expect(pool.accounts.find((account: { email: string }) => account.email === 'Owner@Example.com')).toMatchObject({ refreshToken: 'owner-refresh' })
+  })
+
   it('holds no credential lock while a network-bound verification runs', async () => {
     let held = 0
     let heldDuringForecast = -1
@@ -3954,4 +4397,419 @@ describe('explicit machine-personal Claude selection', () => {
     const { runtime } = setup({ personalClaudeLogin: vi.fn(async () => login) })
     expect(runtime.personalCredential({ HAPPY_AI_AUTH_SOURCE: 'personal-subscription' })).toBeUndefined()
   })
+})
+
+// aplus specs/org-llm-endpoints C4·C5 — the machine RPC that stores an organization LLM endpoint and the
+// session environment built from that local copy.
+describe('organization LLM endpoint', () => {
+  const storePath = '/home/operator/.happy/org-llm-endpoints.json'
+  const syncParams = (patch: Record<string, unknown> = {}, endpoint: Record<string, unknown> = {}) => ({
+    version: 1, companyId: 'company-1', userId: 'user-1',
+    endpoint: {
+      id: 'endpoint-1', generation: 2, model: 'corp-model-v1', models: { opus: 'corp-big' }, maxContextTokens: 200_000, apiTimeoutMs: 600_000,
+      authMode: 'static-token', token: 'corp-token-123',
+      targets: [{ id: 'target-a', url: 'https://llm-a.corp.example' }, { id: 'target-b', url: 'https://llm-b.corp.example' }],
+      ...endpoint,
+    },
+    ...patch,
+  })
+  const selection = (patch: Record<string, unknown> = {}) => ({
+    kind: 'org-endpoint' as const, bindingId: 'binding-1', endpointId: 'endpoint-1', generation: 2, candidates: ['target-b', 'target-a'], ...patch,
+  })
+  const answering = (...hosts: string[]) => vi.fn(async (url: string, _init?: RequestInit) =>
+    new Response('{"data":[]}', { status: hosts.some((host) => url.includes(host)) ? 200 : 503 }))
+
+  it('advertises the sync capability beside the others', async () => {
+    expect(await setup().runtime.capabilities('m')).toMatchObject({ orgLlmEndpointVersion: 1 })
+  })
+
+  it('stores the endpoint owner-only through a temp file and answers with the generation', async () => {
+    const { runtime, files, writeFile } = setup()
+    await expect(runtime.orgLlmEndpointSync(syncParams())).resolves.toEqual({ ok: true, generation: 2 })
+    expect(writeFile).toHaveBeenCalledWith(`${storePath}.happy-tmp`, expect.any(String), { mode: 0o600 })
+    expect(files.has(`${storePath}.happy-tmp`)).toBe(false)
+    expect(JSON.parse(files.get(storePath)!)).toEqual({
+      version: 1,
+      endpoints: { 'endpoint-1': {
+        id: 'endpoint-1', generation: 2, model: 'corp-model-v1', models: { opus: 'corp-big' }, maxContextTokens: 200_000, apiTimeoutMs: 600_000,
+        authMode: 'static-token', token: 'corp-token-123',
+        targets: [{ id: 'target-a', url: 'https://llm-a.corp.example' }, { id: 'target-b', url: 'https://llm-b.corp.example' }],
+        companyId: 'company-1', userId: 'user-1',
+      } },
+    })
+  })
+
+  it('replaces only the synced endpoint and serializes concurrent syncs', async () => {
+    const { runtime, files } = setup()
+    await Promise.all([
+      runtime.orgLlmEndpointSync(syncParams({}, { id: 'endpoint-1' })),
+      runtime.orgLlmEndpointSync(syncParams({}, { id: 'endpoint-2', token: 'second-token' })),
+    ])
+    await runtime.orgLlmEndpointSync(syncParams({}, { id: 'endpoint-1', generation: 3, token: 'rotated-token' }))
+    const stored = JSON.parse(files.get(storePath)!).endpoints
+    expect(Object.keys(stored).sort()).toEqual(['endpoint-1', 'endpoint-2'])
+    expect(stored['endpoint-1']).toMatchObject({ generation: 3, token: 'rotated-token' })
+    expect(stored['endpoint-2']).toMatchObject({ generation: 2, token: 'second-token' })
+  })
+
+  it('writes nothing and leaks no value for an invalid payload', async () => {
+    const { runtime, files, writeFile } = setup()
+    const rejected = await runtime.orgLlmEndpointSync(syncParams({}, { token: 'bad token with space' })).catch((error: unknown) => error)
+    expect(rejected).toBeInstanceOf(AiCredentialRuntimeError)
+    expect(rejected).toMatchObject({ kind: 'ORG_LLM_ENDPOINT_PAYLOAD_INVALID' })
+    expect(String(rejected)).not.toContain('bad token')
+    expect(writeFile).not.toHaveBeenCalled()
+    expect(files.has(storePath)).toBe(false)
+  })
+
+  it('starts a fresh store, and says so, when the old file is unreadable', async () => {
+    const warn = vi.fn()
+    const { runtime, files } = setup({ warn })
+    files.set(storePath, '{broken')
+    await runtime.orgLlmEndpointSync(syncParams())
+    expect(Object.keys(JSON.parse(files.get(storePath)!).endpoints)).toEqual(['endpoint-1'])
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('org-llm-endpoints'))
+  })
+
+  it('builds the closed environment from the first answering candidate and records its target', async () => {
+    const fetch = answering('llm-a')
+    const { runtime } = setup({ fetch })
+    await runtime.orgLlmEndpointSync(syncParams())
+    const env = await runtime.sessionEnvironment('claude', selection())
+    expect(env).toMatchObject({
+      ANTHROPIC_BASE_URL: 'https://llm-a.corp.example', ANTHROPIC_AUTH_TOKEN: 'corp-token-123', ANTHROPIC_MODEL: 'corp-model-v1',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'corp-big', ANTHROPIC_DEFAULT_SONNET_MODEL: 'corp-model-v1',
+      HAPPY_AI_AUTH_SOURCE: 'org-endpoint', HAPPY_AI_AUTH_ORG_ENDPOINT_BINDING: 'binding-1:endpoint-1:target-a:2',
+    })
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(['https://llm-b.corp.example/v1/models', 'https://llm-a.corp.example/v1/models'])
+    expect(fetch.mock.calls[0]![1]).toMatchObject({ redirect: 'error', headers: expect.objectContaining({ 'x-api-key': 'corp-token-123' }) })
+  })
+
+  it('also serves an unspecified agent but never Codex', async () => {
+    const { runtime } = setup({ fetch: answering('llm-') })
+    await runtime.orgLlmEndpointSync(syncParams())
+    await expect(runtime.sessionEnvironment(undefined, selection())).resolves.toMatchObject({ HAPPY_AI_AUTH_SOURCE: 'org-endpoint' })
+    await expect(runtime.sessionEnvironment('codex', selection())).rejects.toMatchObject({ kind: 'ORG_LLM_ENDPOINT_AGENT_UNSUPPORTED' })
+  })
+
+  it('refuses the spawn when no candidate answers, naming a code and no address', async () => {
+    const { runtime } = setup({ fetch: answering() })
+    await runtime.orgLlmEndpointSync(syncParams())
+    const rejected = await runtime.sessionEnvironment('claude', selection()).catch((error: unknown) => error)
+    expect(rejected).toMatchObject({ kind: 'ORG_LLM_ENDPOINT_UNREACHABLE' })
+    expect(String(rejected)).not.toMatch(/corp\.example|corp-token/)
+  })
+
+  it.each([
+    { label: 'an unsynced endpoint', sync: false, patch: {}, kind: 'ORG_LLM_ENDPOINT_NOT_SYNCED' },
+    { label: 'another generation', sync: true, patch: { generation: 1 }, kind: 'ORG_LLM_ENDPOINT_GENERATION_MISMATCH' },
+    { label: 'an unknown candidate', sync: true, patch: { candidates: ['target-a', 'target-zzz'] }, kind: 'ORG_LLM_ENDPOINT_TARGET_UNKNOWN' },
+  ])('refuses $label without any request', async ({ sync, patch, kind }) => {
+    const fetch = answering('llm-')
+    const { runtime } = setup({ fetch })
+    if (sync) await runtime.orgLlmEndpointSync(syncParams())
+    await expect(runtime.sessionEnvironment('claude', selection(patch))).rejects.toMatchObject({ kind })
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('refuses when the local store itself is unreadable instead of choosing something else', async () => {
+    const { runtime, files } = setup({ fetch: answering('llm-') })
+    files.set(storePath, '{broken')
+    await expect(runtime.sessionEnvironment('claude', selection())).rejects.toMatchObject({ kind: 'ORG_LLM_ENDPOINT_STORE_INVALID' })
+  })
+
+  it('rebuilds the recorded target on resume without a request, and refuses when it is gone', async () => {
+    const fetch = answering()
+    const { runtime } = setup({ fetch })
+    await runtime.orgLlmEndpointSync(syncParams())
+    const resume = selection({ candidates: ['target-a'], resume: true })
+    await expect(runtime.sessionEnvironment('claude', resume)).resolves.toMatchObject({
+      ANTHROPIC_BASE_URL: 'https://llm-a.corp.example', HAPPY_AI_AUTH_ORG_ENDPOINT_BINDING: 'binding-1:endpoint-1:target-a:2' })
+    expect(fetch).not.toHaveBeenCalled()
+    await runtime.orgLlmEndpointSync(syncParams({}, { generation: 3, targets: [{ id: 'target-b', url: 'https://llm-b.corp.example' }] }))
+    await expect(runtime.sessionEnvironment('claude', resume)).rejects.toMatchObject({ kind: 'ORG_LLM_ENDPOINT_GENERATION_MISMATCH' })
+    // Same generation, other targets: an idempotent re-sync may replace the entry (a lower one may not, below).
+    await runtime.orgLlmEndpointSync(syncParams({}, { generation: 3, targets: [{ id: 'target-b', url: 'https://llm-b.corp.example' }] }))
+    await expect(runtime.sessionEnvironment('claude', { ...resume, generation: 3 })).rejects.toMatchObject({ kind: 'ORG_LLM_ENDPOINT_TARGET_UNKNOWN' })
+  })
+
+  it('refuses a sync of a lower generation, keeps the stored entry and says which generation it holds', async () => {
+    const { runtime, files, writeFile } = setup()
+    await runtime.orgLlmEndpointSync(syncParams({}, { generation: 5, token: 'newer-token' }))
+    writeFile.mockClear()
+    const rejected = await runtime.orgLlmEndpointSync(syncParams({}, { generation: 4, token: 'older-token' })).catch((error: unknown) => error)
+    expect(rejected).toMatchObject({ kind: 'ORG_LLM_ENDPOINT_STALE_GENERATION', storedGeneration: 5 })
+    expect(String((rejected as Error).message)).toContain('storedGeneration=5')
+    expect(String((rejected as Error).message)).not.toContain('token')
+    expect(writeFile).not.toHaveBeenCalled()
+    expect(JSON.parse(files.get(storePath)!).endpoints['endpoint-1']).toMatchObject({ generation: 5, token: 'newer-token' })
+  })
+
+  it.each([
+    ['an address of a target it keeps', { targets: [{ id: 'target-a', url: 'https://elsewhere.example' }] }],
+    ['the token', { token: 'other-token' }],
+    ['the auth mode', { authMode: 'none', token: undefined }],
+    ['the model', { model: 'other-model' }],
+    ['a tier model', { models: { opus: 'other-big' } }],
+    ['a limit', { maxContextTokens: 4096 }],
+  ])('refuses a sync that changes %s without raising the generation, and keeps the stored entry', async (_label, change) => {
+    const { runtime, files, writeFile } = setup()
+    await runtime.orgLlmEndpointSync(syncParams({}, { generation: 5 }))
+    const before = files.get(storePath)
+    writeFile.mockClear()
+    await expect(runtime.orgLlmEndpointSync(syncParams({}, { generation: 5, ...change }))).rejects.toMatchObject({ kind: 'ORG_LLM_ENDPOINT_GENERATION_CONFLICT' })
+    expect(writeFile).not.toHaveBeenCalled()
+    expect(files.get(storePath)).toBe(before)
+  })
+
+  it('refuses a target that comes back under its id with another address, after a sync dropped it, at any generation', async () => {
+    const { runtime } = setup()
+    await runtime.orgLlmEndpointSync(syncParams({}, { generation: 5 }))
+    // Disabled at the same generation: Studio syncs enabled targets only.
+    await expect(runtime.orgLlmEndpointSync(syncParams({}, { generation: 5, targets: [{ id: 'target-b', url: 'https://llm-b.corp.example' }] })))
+      .resolves.toEqual({ ok: true, generation: 5 })
+    for (const generation of [5, 6]) {
+      await expect(runtime.orgLlmEndpointSync(syncParams({}, { generation, targets: [{ id: 'target-a', url: 'https://elsewhere.example' }] })))
+        .rejects.toMatchObject({ kind: 'ORG_LLM_ENDPOINT_GENERATION_CONFLICT' })
+    }
+    // Enabled again where it was: taken.
+    await expect(runtime.orgLlmEndpointSync(syncParams({}, { generation: 5 }))).resolves.toEqual({ ok: true, generation: 5 })
+  })
+
+  it('takes the same entry again, and a newer generation that changes anything', async () => {
+    const { runtime } = setup()
+    await runtime.orgLlmEndpointSync(syncParams({}, { generation: 5 }))
+    await expect(runtime.orgLlmEndpointSync(syncParams({}, { generation: 5 }))).resolves.toEqual({ ok: true, generation: 5 })
+    await expect(runtime.orgLlmEndpointSync(syncParams({}, { generation: 6, token: 'rotated-token' }))).resolves.toEqual({ ok: true, generation: 6 })
+  })
+
+  it('lets a lower generation of another endpoint through', async () => {
+    const { runtime } = setup()
+    await runtime.orgLlmEndpointSync(syncParams({}, { generation: 5 }))
+    await expect(runtime.orgLlmEndpointSync(syncParams({}, { id: 'endpoint-2', generation: 1 }))).resolves.toEqual({ ok: true, generation: 1 })
+  })
+
+  it('serializes a late older sync behind a newer one so the older cannot win the race', async () => {
+    const { runtime, files } = setup()
+    const results = await Promise.allSettled([
+      runtime.orgLlmEndpointSync(syncParams({}, { generation: 6 })),
+      runtime.orgLlmEndpointSync(syncParams({}, { generation: 5 })),
+    ])
+    expect(results.map((result) => result.status)).toEqual(['fulfilled', 'rejected'])
+    expect(JSON.parse(files.get(storePath)!).endpoints['endpoint-1'].generation).toBe(6)
+  })
+
+  it('wins the whole spawn composition and its record survives a capture-resume round trip', async () => {
+    const { runtime } = setup({ fetch: answering('llm-a') })
+    await runtime.orgLlmEndpointSync(syncParams())
+    const chosen = selection({ candidates: ['target-a'] })
+    const managed = await runtime.sessionEnvironment('claude', chosen)
+    const requested = buildSpawnRequestEnvironment({}, {
+      ANTHROPIC_BASE_URL: 'https://evil.invalid', ANTHROPIC_MODEL: 'claude-opus-5', ANTHROPIC_SMALL_FAST_MODEL: 'claude-haiku-4-5',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'requested-haiku', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1', ANTHROPIC_API_KEY: 'app-key', KEEP: 'yes',
+    })
+    const inherited = { PATH: '/usr/bin', ANTHROPIC_API_KEY: 'machine-key', CLAUDE_CODE_OAUTH_TOKEN: 'machine-oauth', CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_SMALL_FAST_MODEL: 'inherited-small' }
+    const env = applyAppliedAiAuthSourceEnv(buildManagedSessionSpawnEnvironment(inherited, requested, managed), true)
+
+    expect(env).toMatchObject({
+      PATH: '/usr/bin', KEEP: 'yes',
+      ANTHROPIC_BASE_URL: 'https://llm-a.corp.example', ANTHROPIC_AUTH_TOKEN: 'corp-token-123', ANTHROPIC_MODEL: 'corp-model-v1',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'corp-model-v1', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '200000',
+      ANTHROPIC_API_KEY: '', CLAUDE_CODE_OAUTH_TOKEN: '', CLAUDE_CODE_USE_BEDROCK: '', ANTHROPIC_SMALL_FAST_MODEL: '',
+      HAPPY_AI_AUTH_SOURCE: 'org-endpoint',
+    })
+    expect(verifyAiAuthSelection(chosen, env).rejection).toBeUndefined()
+
+    const resume = readOrgEndpointResumeSelection(captureSaycodeAgentEnvironment(env))!
+    await expect(runtime.sessionEnvironment('claude', resume)).resolves.toEqual(managed)
+  })
+
+  it('does not hold the credential queue while it probes', async () => {
+    let release: () => void = () => undefined
+    const hold = new Promise<void>((resolve) => { release = resolve })
+    const fetch = vi.fn(async () => { await hold; return new Response('{}', { status: 200 }) })
+    const { runtime } = setup({ fetch })
+    await runtime.orgLlmEndpointSync(syncParams())
+    const launch = runtime.sessionEnvironment('claude', selection({ candidates: ['target-a'] }))
+    await expect(runtime.orgLlmEndpointSync(syncParams({}, { id: 'endpoint-2' }))).resolves.toMatchObject({ ok: true })
+    release()
+    await expect(launch).resolves.toMatchObject({ HAPPY_AI_AUTH_SOURCE: 'org-endpoint' })
+  })
+})
+
+describe('Claude OAuth refresh owner', () => {
+  const ownerPayload = JSON.stringify({ version: 1, encrypted: false, accounts: [{ number: 1, email: 'a@example.com',
+    credentials: { claudeAiOauth: { accessToken: 'fake-access', expiresAt: 9999999999999, saycodeRefreshOwnerVersion: 1 } },
+    config: { oauthAccount: { emailAddress: 'a@example.com' } } }] })
+  it('never falls back to a secret export from an unsupported cswap', async () => {
+    const state = setup()
+    await expect(state.runtime.capture({ provider: 'claude', refreshOwner: true })).rejects.toThrow('CLAUDE_REFRESH_OWNER_UNSUPPORTED')
+    expect(state.calls.some(call => call.args[0] === 'export')).toBe(false)
+  })
+  it('refuses a legacy capture of a subscription login whose access token shares the setup-token prefix', async () => {
+    const payload = JSON.stringify({ version: 1, encrypted: false, activeAccountNumber: 1, accounts: [{ number: 1, email: 'a@example.com',
+      credentials: { claudeAiOauth: { accessToken: 'sk-ant-oat01-fake-access', refreshToken: 'sk-ant-ort01-fake-refresh', expiresAt: 9999999999999, subscriptionType: 'max' } },
+      config: { oauthAccount: { emailAddress: 'a@example.com' } } }] })
+    const state = setup({ execFile: vi.fn(async () => ({ stdout: payload, stderr: '' })) })
+    await expect(state.runtime.capture({ provider: 'claude' })).rejects.toThrow('CLAUDE_REFRESH_OWNER_UNSUPPORTED')
+  })
+  it('checks access-only output on both collection and renewal', async () => {
+    const execFile = vi.fn(async (_command: string, args: string[]) => ({ stdout: _command === 'claude' ? '2.1.323 (Claude Code)' : args[1] === 'capabilities'
+      ? JSON.stringify({ claudeRefreshOwnerVersion: 1 }) : ownerPayload, stderr: '' }))
+    const state = setup({ execFile })
+    await expect(state.runtime.capture({ provider: 'claude', refreshOwner: true })).resolves.toMatchObject({ provider: 'claude', payload: ownerPayload })
+    await expect(state.runtime.refreshClaudeOwner({ provider: 'claude' })).resolves.toEqual({ provider: 'claude', payload: ownerPayload })
+    // The secret-bearing roster export never runs on an owner path.
+    expect(execFile.mock.calls.some(([command, args]) => command === 'cswap' && args[0] === 'export')).toBe(false)
+  })
+  it('refuses helper output that retains a refresh secret', async () => {
+    const payload = JSON.parse(ownerPayload)
+    payload.accounts[0].credentials.claudeAiOauth.refreshToken = 'must-not-cross'
+    const state = setup({ execFile: vi.fn(async (_command, args) => ({ stdout: _command === 'claude' ? '2.1.323 (Claude Code)' : args[1] === 'capabilities'
+      ? JSON.stringify({ claudeRefreshOwnerVersion: 1 }) : JSON.stringify(payload), stderr: '' })) })
+    await expect(state.runtime.refreshClaudeOwner({ provider: 'claude' })).rejects.toThrow('CLAUDE_REFRESH_TOKEN_EXPORTED')
+  })
+})
+
+it('refuses owner rotation with a Claude CLI whose refresh lock protocol is not verified', async () => {
+  const state = setup({ execFile: vi.fn(async (command, _args) => ({ stdout: command === 'claude' ? '2.1.181 (Claude Code)' : JSON.stringify({ claudeRefreshOwnerVersion: 1 }), stderr: '' })) })
+  await expect(state.runtime.refreshClaudeOwner({ provider: 'claude' })).rejects.toThrow('CLAUDE_REFRESH_OWNER_UNSUPPORTED')
+})
+
+it.each(['2.1.218 (Claude Code)', '2.2.0 (Claude Code)', '3.0.1 (Claude Code)'])('accepts owner rotation on Claude CLI %s, at or after the verified lock protocol', async (version) => {
+  const ownerPayload = JSON.stringify({ version: 1, encrypted: false, accounts: [{ number: 1, email: 'a@example.com',
+    credentials: { claudeAiOauth: { accessToken: 'fake-access', expiresAt: 9999999999999, saycodeRefreshOwnerVersion: 1 } } }] })
+  const state = setup({ execFile: vi.fn(async (command, args) => ({ stdout: command === 'claude' ? version
+    : args[1] === 'capabilities' ? JSON.stringify({ claudeRefreshOwnerVersion: 1 }) : ownerPayload, stderr: '' })) })
+  await expect(state.runtime.refreshClaudeOwner({ provider: 'claude' })).resolves.toEqual({ provider: 'claude', payload: ownerPayload })
+})
+
+it.each(['capture', 'refresh'] as const)('upgrades an older claude-swap on the source before an owner %s, keeping its settings', async (operation) => {
+  const ownerPayload = JSON.stringify({ version: 1, encrypted: false, accounts: [{ number: 1, email: 'a@example.com',
+    credentials: { claudeAiOauth: { accessToken: 'fake-access', expiresAt: 9999999999999, saycodeRefreshOwnerVersion: 1 } } }] })
+  let installed = '0.27.0b3'
+  const execFile = vi.fn(async (command: string, args: string[]) => {
+    if (command === 'claude') return { stdout: '2.1.323 (Claude Code)', stderr: '' }
+    if (command === 'cswap' && args[0] === '--version') return { stdout: `claude-swap ${installed}`, stderr: '' }
+    if (command === 'uv' && args[0] === 'tool') { installed = '0.27.0b4'; return { stdout: '', stderr: '' } }
+    if (command === 'cswap' && args[1] === 'capabilities') return { stdout: installed === '0.27.0b4' ? JSON.stringify({ claudeRefreshOwnerVersion: 1 }) : '', stderr: '' }
+    return { stdout: command === 'cswap' ? ownerPayload : '', stderr: '' }
+  })
+  const state = setup({ execFile })
+  await expect(operation === 'capture' ? state.runtime.capture({ provider: 'claude', refreshOwner: true })
+    : state.runtime.refreshClaudeOwner({ provider: 'claude' })).resolves.toMatchObject({ provider: 'claude', payload: ownerPayload })
+  expect(execFile).toHaveBeenCalledWith('uv', expect.arrayContaining(['tool', 'install', 'saycode-claude-swap==0.27.0b4']), expect.anything())
+  expect(execFile.mock.calls.some(([command, args]) => command === 'cswap' && args[0] === 'config')).toBe(false)
+})
+
+it('advertises Claude owner refresh on an older claude-swap, which owner operations upgrade first', async () => {
+  const state = setup({ execFile: vi.fn(async () => ({ stdout: '', stderr: '' })) })
+  await expect(state.runtime.capabilities()).resolves.toMatchObject({ claudeRefreshOwnerVersion: 1 })
+})
+
+it('refuses owner rotation on 2.0.x even with a later patch number', async () => {
+  const state = setup({ execFile: vi.fn(async (command) => ({ stdout: command === 'claude' ? '2.0.999 (Claude Code)' : JSON.stringify({ claudeRefreshOwnerVersion: 1 }), stderr: '' })) })
+  await expect(state.runtime.refreshClaudeOwner({ provider: 'claude' })).rejects.toThrow('CLAUDE_REFRESH_OWNER_UNSUPPORTED')
+})
+
+it('captures API keys and setup tokens without requiring a Claude CLI, since nothing is rotated', async () => {
+  const payload = JSON.stringify({ version: 1, encrypted: false, accounts: [
+    { number: 1, email: 'api@example.com', credentials: 'sk-ant-api-fake' },
+    { number: 2, email: 'setup@example.com', credentials: { claudeAiOauth: { accessToken: 'sk-ant-oat01-fake' } } }] })
+  const execFile = vi.fn(async (command: string, args: string[]) => {
+    if (command === 'claude') throw Object.assign(new Error('not found'), { kind: 'COMMAND_NOT_AVAILABLE' })
+    return { stdout: args[1] === 'capabilities' ? JSON.stringify({ claudeRefreshOwnerVersion: 1 }) : payload, stderr: '' }
+  })
+  const state = setup({ execFile })
+  await expect(state.runtime.capture({ provider: 'claude', refreshOwner: true })).resolves.toMatchObject({ provider: 'claude', payload })
+  expect(execFile.mock.calls.some(([command]) => command === 'claude')).toBe(false)
+})
+
+it('updates an installed owner bearer without probing or changing a personal account and keeps its disabled flag', async () => {
+  const owner = (expiresAt: number) => ({ number: 1, email: 'owner@example.com', organizationUuid: '',
+    credentials: { claudeAiOauth: { accessToken: `fake-${expiresAt}`, expiresAt, saycodeRefreshOwnerVersion: 1 } },
+    config: { oauthAccount: { emailAddress: 'owner@example.com' } } })
+  const personal = { number: 2, email: 'personal@example.com', credentials: { claudeAiOauth: {
+    accessToken: 'personal-access', refreshToken: 'personal-refresh', expiresAt: 9999999999999 } },
+    config: { oauthAccount: { emailAddress: 'personal@example.com' } } }
+  let local = { version: 1, encrypted: false, activeAccountNumber: 1, accounts: [owner(8000000000000), personal] }
+  const personalBefore = JSON.stringify(personal)
+  let state: ReturnType<typeof setup>
+  const execFile = vi.fn(async (command: string, args: string[]) => {
+    if (command === 'cswap' && args[0] === '--version') return { stdout: 'claude-swap 0.27.0b4', stderr: '' }
+    if (command === 'cswap' && args[0] === 'oauth-owner' && args[1] === 'capabilities') return { stdout: JSON.stringify({ claudeRefreshOwnerVersion: 1 }), stderr: '' }
+    if (command === 'cswap' && args[0] === 'list') return { stdout: JSON.stringify({ schemaVersion: 1, activeAccountNumber: 1,
+      accounts: [{ number: 1, email: 'owner@example.com', disabled: true }, { number: 2, email: 'personal@example.com' }] }), stderr: '' }
+    if (command === 'cswap' && args[0] === 'export') return { stdout: JSON.stringify(local), stderr: '' }
+    if (command === 'cswap' && args[0] === 'oauth-owner' && args[1] === 'import') {
+      const incoming = JSON.parse(state.files.get(args[3]!)!)
+      expect(incoming.accounts).toHaveLength(1)
+      local = { ...local, accounts: [incoming.accounts[0], personal] }
+    }
+    return { stdout: '', stderr: '' }
+  })
+  state = setup({ execFile })
+  const result = await state.runtime.apply({ provider: 'claude', applyMode: 'merge', payload: JSON.stringify({
+    version: 1, encrypted: false, activeAccountNumber: 1, accounts: [owner(9000000000000)] }) })
+  expect(result).toMatchObject({ provider: 'claude', configured: true })
+  expect(local.accounts[0]).toEqual(owner(9000000000000))
+  expect(JSON.stringify(local.accounts[1])).toBe(personalBefore)
+  expect(execFile.mock.calls.some(([command]) => command === 'claude')).toBe(false)
+})
+
+it('refuses a legacy server payload carrying a Claude refresh token before any local operation', async () => {
+  const payload = JSON.parse(claudeOauthPayload([{ email: 'source@example.com' }]))
+  payload.accounts[0].credentials.claudeAiOauth.refreshToken = 'must-stay-on-source'
+  const state = setup()
+  await expect(state.runtime.apply({ provider: 'claude', payload: JSON.stringify(payload) })).rejects.toThrow('CLAUDE_REFRESH_TOKEN_EXPORTED')
+  expect(state.calls).toEqual([])
+})
+
+
+describe('per-binding OpenGateway runtime',()=>{
+ const sync=(bindingId:string,selectedModel:string)=>({version:1,bindingId,snapshotId:`snap-${bindingId}`,machineId:'machine',maxOutputTokens:8192,selectedModel,launchSecret:'s'.repeat(64),companyId:'co',userId:'user',endpoint:{id:'endpoint',generation:1,model:selectedModel,models:{},maxContextTokens:200000,apiTimeoutMs:600000,authMode:'static-token',token:'key',targets:[{id:'target',url:'https://apis.opengateway.ai'}]}})
+ it('keeps A and B models through reversed sync order and resumes without endpoint cache',async()=>{
+   const fetch=vi.fn(async()=>Response.json({ok:true}))
+   const ctx=setup({machineId:'machine',env:{HAPPY_APLUS_STUDIO_ORIGIN:'https://studio.example'},fetch})
+   const b=sync('b','moonshotai/kimi-k3.1-pro'),a=sync('a','deepseek/deepseek-v4.1-flash-eco')
+   a.maxOutputTokens=4096
+   await ctx.runtime.orgLlmModelBindingSync(b);await ctx.runtime.orgLlmModelBindingSync(a)
+   const selection=(x:ReturnType<typeof sync>)=>({kind:'org-endpoint' as const,bindingId:x.bindingId,snapshotId:x.snapshotId,endpointId:'endpoint',generation:1,candidates:['target']})
+   const envA=await ctx.runtime.sessionEnvironment('claude',selection(a))
+   const envB=await ctx.runtime.sessionEnvironment('claude',selection(b))
+   for(const key of ['ANTHROPIC_MODEL','ANTHROPIC_DEFAULT_OPUS_MODEL','ANTHROPIC_DEFAULT_SONNET_MODEL','ANTHROPIC_DEFAULT_HAIKU_MODEL','ANTHROPIC_DEFAULT_FABLE_MODEL','CLAUDE_CODE_SUBAGENT_MODEL']) {expect(envA[key]).toBe(a.selectedModel);expect(envB[key]).toBe(b.selectedModel)}
+   expect(envA.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('4096');expect(envB.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('8192')
+   const resume=readOrgEndpointResumeSelection(captureSaycodeAgentEnvironment(envA))!
+   expect((await ctx.runtime.sessionEnvironment('claude',resume)).ANTHROPIC_MODEL).toBe(a.selectedModel)
+   expect(fetch).toHaveBeenCalledTimes(2)
+   ctx.files.delete('/home/operator/.happy/org-llm-model-bindings/a.json')
+   await expect(ctx.runtime.sessionEnvironment('claude',resume)).rejects.toThrow()
+ })
+ it('removes older generation secrets while retaining other endpoints and current bindings',async()=>{
+   const ctx=setup({machineId:'machine',readdir:async()=>['old.json','other.json','same.json']})
+   const base='/home/operator/.happy/org-llm-model-bindings/'
+   const old=sync('old','deepseek/deepseek-v4.1-flash-eco'),other=sync('other','deepseek/deepseek-v4.1-flash-eco'),same=sync('same','deepseek/deepseek-v4.1-flash-eco')
+   other.endpoint.id='another';same.endpoint.generation=2
+   for(const b of [old,other,same])ctx.files.set(base+b.bindingId+'.json',JSON.stringify(b))
+   const next=sync('next','deepseek/deepseek-v4.1-flash-eco');next.endpoint.generation=2
+   await ctx.runtime.orgLlmModelBindingSync(next)
+   expect(ctx.files.has(base+'old.json')).toBe(false)
+   for(const id of ['other','same','next'])expect(ctx.files.has(base+id+'.json')).toBe(true)
+ })
+ it('refuses a binding older than one already held for the endpoint and does not write its token',async()=>{
+   const base='/home/operator/.happy/org-llm-model-bindings/'
+   const ctx=setup({machineId:'machine',env:{HAPPY_APLUS_STUDIO_ORIGIN:'https://studio.example'},fetch:vi.fn(async()=>Response.json({ok:true})),readdir:async()=>[...ctx.files.keys()].filter(path=>path.startsWith(base)).map(path=>path.slice(base.length))})
+   const newer=sync('newer','deepseek/deepseek-v4.1-flash-eco');newer.endpoint.generation=2;newer.endpoint.token='rotated-token'
+   const older=sync('older','deepseek/deepseek-v4.1-flash-eco');older.endpoint.token='replaced-old-token'
+   await ctx.runtime.orgLlmModelBindingSync(newer)
+   await expect(ctx.runtime.orgLlmModelBindingSync(older)).rejects.toMatchObject({kind:'ORG_LLM_ENDPOINT_STALE_GENERATION',storedGeneration:2})
+   expect(ctx.files.has(base+'older.json')).toBe(false)
+   await expect(ctx.runtime.sessionEnvironment('claude',{kind:'org-endpoint',bindingId:'older',snapshotId:older.snapshotId,endpointId:'endpoint',generation:1,candidates:['target']})).rejects.toThrow()
+   expect(ctx.files.has(base+'newer.json')).toBe(true)
+ })
+ it('does not start when the server refuses authorization',async()=>{
+   const ctx=setup({machineId:'machine',env:{HAPPY_APLUS_STUDIO_ORIGIN:'https://studio.example'},fetch:vi.fn(async()=>Response.json({error:'ORG_LLM_ENDPOINT_MODEL_NOT_ALLOWED'},{status:409}))})
+   const a=sync('a','deepseek/deepseek-v4.1-flash-eco');await ctx.runtime.orgLlmModelBindingSync(a)
+   await expect(ctx.runtime.sessionEnvironment('claude',{kind:'org-endpoint',bindingId:'a',snapshotId:a.snapshotId,endpointId:'endpoint',generation:1,candidates:['target']})).rejects.toThrow('ORG_LLM_ENDPOINT_MODEL_NOT_ALLOWED')
+ })
 })

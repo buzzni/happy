@@ -45,7 +45,7 @@ describe('Claude model changes across provider restarts', () => {
 
     it.each(['model', 'effort', 'boundary-model', 'boundary-effort'] as const)('applies consecutive %s changes at the SDK boundary', async (field) => {
         const modes: EnhancedMode[] = field.endsWith('model')
-            ? ['claude-sonnet-5', 'claude-fable-5-1', 'claude-opus-5', 'claude-opus-5'].map(model => ({ permissionMode: 'default', model }))
+            ? ['claude-sonnet-5', 'claude-fable-5-2', 'claude-opus-5', 'claude-opus-5'].map(model => ({ permissionMode: 'default', model }))
             : ['low', 'high', 'medium', 'medium'].map(effort => ({ permissionMode: 'default', model: 'claude-opus-5', effort: effort as EnhancedMode['effort'] }));
         const queue = new MessageQueue2<EnhancedMode>(hashObject);
         const handlers = new Map<string, () => Promise<unknown>>();
@@ -117,9 +117,9 @@ describe('Claude model changes across provider restarts', () => {
         expect(onModeApplied.mock.calls.map(([ids]) => ids)).toEqual(modes.map((_, i) => [`req-${i}`]));
         expect(new Set(onModeApplied.mock.calls.map(([, id]) => id)).size).toBe(modes.length);
         expect(snapshots.filter(s => s.tasks === null && s.available).length).toBeGreaterThanOrEqual(3);
-        expect(snapshots).toContainEqual(expect.objectContaining({ tasks: [{ taskId: 'bg-1', label: 'server', kind: 'shell' }], available: true }));
+        expect(snapshots).toContainEqual(expect.objectContaining({ tasks: [expect.objectContaining({ taskId: 'bg-1', label: 'server', kind: 'shell' })], available: true }));
         expect(snapshots).toContainEqual(expect.objectContaining({ tasks: [], available: false }));
-        expect(snapshots.at(-1)).toEqual(expect.objectContaining({ tasks: [{ taskId: 'bg-3', label: 'server', kind: 'shell' }], available: false }));
+        expect(snapshots.at(-1)).toEqual(expect.objectContaining({ tasks: [expect.objectContaining({ taskId: 'bg-3', label: 'server', kind: 'shell' })], available: false }));
         expect(lessonReviewLifecycle.completedAssistantTurns).toBe(modes.length);
         expect(cancelLessonReview).toHaveBeenCalled();
         expect(lessonReviewLifecycle.controller.signal.aborted).toBe(true);
@@ -130,7 +130,7 @@ describe('Claude model changes across provider restarts', () => {
         // A provider with live background work does not exit when its input ends, so a restart
         // for new settings used to leave every later message unanswered until that work ended.
         const before: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5', effort: 'low', appendSystemPrompt: 'turn context A' };
-        const after: EnhancedMode = { ...before, model: 'claude-fable-5-1', effort: 'high', appendSystemPrompt: 'turn context B' };
+        const after: EnhancedMode = { ...before, model: 'claude-fable-5-2', effort: 'high', appendSystemPrompt: 'turn context B' };
         const queue = new MessageQueue2<EnhancedMode>(hashObject);
         const handlers = new Map<string, () => Promise<unknown>>();
         const received: Array<{ text: unknown; generation: number }> = [];
@@ -191,15 +191,15 @@ describe('Claude model changes across provider restarts', () => {
             { text: 'turn-1', generation: 1 },
             { text: 'turn-2', generation: 2 },
         ]);
-        expect(engineChanges).toEqual([{ model: 'claude-fable-5-1' }, { effortLevel: 'high' }]);
+        expect(engineChanges).toEqual([{ model: 'claude-fable-5-2' }, { effortLevel: 'high' }]);
         // Once the work is done, the next message restarts the provider with every setting applied.
         expect(launches).toHaveLength(2);
-        expect(launches[1]).toMatchObject({ model: 'claude-fable-5-1', effort: 'high', systemPrompt: { append: expect.stringContaining('turn context B') } });
+        expect(launches[1]).toMatchObject({ model: 'claude-fable-5-2', effort: 'high', systemPrompt: { append: expect.stringContaining('turn context B') } });
     }, 15_000);
 
     it('tries a failed in-place model switch again on the next turn', async () => {
         const before: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5', appendSystemPrompt: 'turn context A' };
-        const after: EnhancedMode = { ...before, model: 'claude-fable-5-1', appendSystemPrompt: 'turn context B' };
+        const after: EnhancedMode = { ...before, model: 'claude-fable-5-2', appendSystemPrompt: 'turn context B' };
         const queue = new MessageQueue2<EnhancedMode>(hashObject);
         const handlers = new Map<string, () => Promise<unknown>>();
         const received: string[] = [];
@@ -243,7 +243,7 @@ describe('Claude model changes across provider restarts', () => {
         await claudeRemoteLauncher(session);
         // The failed switch still answers, and the next turn asks for the model again.
         expect(received).toEqual(['turn-0', 'turn-1', 'turn-2']);
-        expect(setModel.mock.calls).toEqual([['claude-fable-5-1'], ['claude-fable-5-1']]);
+        expect(setModel.mock.calls).toEqual([['claude-fable-5-2'], ['claude-fable-5-2']]);
     });
 
     it.each([
@@ -339,6 +339,69 @@ describe('Claude model changes across provider restarts', () => {
         await running;
         expect(order).toEqual([expect.stringMatching(/^event:Claude Code could not start: .*root/), 'fail-turn']);
         expect(client.closeClaudeSessionTurn).not.toHaveBeenCalledWith('failed');
+    });
+
+    it('fails one turn for a malformed --plugin-dir and then waits for the next message (specs/cli-plugin-dir-and-env-scrub R5-a)', async () => {
+        // Parsed before the first message, the error relaunched the provider at once, again and again.
+        const queue = new MessageQueue2<EnhancedMode>(hashObject);
+        const handlers = new Map<string, () => Promise<unknown>>();
+        const client = {
+            sessionId: 'plugin-dir-failure-test',
+            rpcHandlerManager: { registerHandler: (name: string, handler: () => Promise<unknown>) => handlers.set(name, handler) },
+            updateAgentState: vi.fn(), updateMetadata: vi.fn(), getMetadata: () => ({}),
+            setClaudeRuntimeAccount: vi.fn(), sendClaudeSessionMessage: vi.fn(), sendStreamDelta: vi.fn(),
+            setPendingTurnRequestId: vi.fn(), sendFinalAnswerForChannelTurn: vi.fn(),
+            applyClaudeTurnResult: vi.fn(), noteContextUsageSignal: vi.fn(), closeClaudeSessionTurn: vi.fn(),
+            failClaudeLaunchTurn: vi.fn(), sendSessionEvent: vi.fn(),
+        };
+        vi.mocked(query).mockReset();
+        queue.push('hello', { permissionMode: 'default', model: 'claude-sonnet-5' });
+        const session = {
+            lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 },
+            cancelLessonReview: vi.fn(),
+            sessionId: null, path: process.cwd(), queue, client, mcpServers: {}, claudeArgs: ['--plugin-dir'],
+            api: { push: () => ({ sendSessionNotification: vi.fn() }) },
+            consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(),
+        } as unknown as Session;
+        const running = claudeRemoteLauncher(session);
+        await vi.waitFor(() => expect(client.failClaudeLaunchTurn).toHaveBeenCalled());
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(client.failClaudeLaunchTurn).toHaveBeenCalledOnce();
+        expect(client.sendSessionEvent).toHaveBeenCalledOnce();
+        expect(client.sendSessionEvent).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('--plugin-dir requires') }));
+        expect(query).not.toHaveBeenCalled();
+        void handlers.get('switch')!();
+        await running;
+    });
+
+    it('marks the notice of a failed launch as the turn failure, so clients can report it with its reason', async () => {
+        // aplus specs/conversation-incident-alerts: walter-gpu 2026-11-09 capacity failures reached the
+        // incident channel as "no error text" because the notice looked like any other status message.
+        const queue = new MessageQueue2<EnhancedMode>(hashObject);
+        const handlers = new Map<string, () => Promise<unknown>>();
+        const client = {
+            sessionId: 'launch-failure-marker-test',
+            rpcHandlerManager: { registerHandler: (name: string, handler: () => Promise<unknown>) => handlers.set(name, handler) },
+            updateAgentState: vi.fn(), updateMetadata: vi.fn(), getMetadata: () => ({}),
+            setClaudeRuntimeAccount: vi.fn(), sendClaudeSessionMessage: vi.fn(), sendStreamDelta: vi.fn(),
+            setPendingTurnRequestId: vi.fn(), sendFinalAnswerForChannelTurn: vi.fn(),
+            applyClaudeTurnResult: vi.fn(), noteContextUsageSignal: vi.fn(), closeClaudeSessionTurn: vi.fn(),
+            failClaudeLaunchTurn: vi.fn(), sendSessionEvent: vi.fn(),
+        };
+        vi.mocked(query).mockReset();
+        queue.push('hello', { permissionMode: 'default', model: 'claude-sonnet-5' });
+        const session = {
+            lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 },
+            cancelLessonReview: vi.fn(),
+            sessionId: null, path: process.cwd(), queue, client, mcpServers: {}, claudeArgs: ['--plugin-dir'],
+            api: { push: () => ({ sendSessionNotification: vi.fn() }) },
+            consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(),
+        } as unknown as Session;
+        const running = claudeRemoteLauncher(session);
+        await vi.waitFor(() => expect(client.failClaudeLaunchTurn).toHaveBeenCalled());
+        expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: expect.stringContaining('--plugin-dir requires'), isError: true });
+        void handlers.get('switch')!();
+        await running;
     });
 
     it('tells the user to sign in to Claude Code on this machine when it answers "Not logged in"', async () => {
@@ -533,6 +596,48 @@ describe('/btw side question on the live provider', () => {
         expect(client.reportSideQuestionUsage).toHaveBeenCalledOnce();
         expect(client.reportSideQuestionUsage.mock.calls[0][0]).toMatchObject({ model: 'claude-opus-5-5', quality: 'estimated' });
         expect(client.sendClaudeSessionMessage.mock.calls.flat()).not.toContainEqual(expect.objectContaining({ subtype: 'control_request_progress' }));
+        // The same live control request asks for the context breakdown once the turn has its result.
+        expect(client.noteContextUsageSignal).toHaveBeenCalledWith({ kind: 'breakdown-request', request: expect.any(Function) });
         expect(await handlers.get('side-question')!({ question: 'after exit?' })).toEqual({ success: false, error: 'side-question:not-running' });
+    });
+});
+
+describe('an organization LLM endpoint session never leaves remote mode (aplus specs/org-llm-endpoints r3)', () => {
+    it('refuses the switch to the terminal with a message, keeps running, and switches again once the session is no longer an endpoint one', async () => {
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', 'org-endpoint');
+        try {
+            const queue = new MessageQueue2<EnhancedMode>(hashObject);
+            const handlers = new Map<string, () => Promise<unknown>>();
+            const events: Array<{ type: string; message?: string }> = [];
+            const client = {
+                sessionId: 'endpoint-local-mode-test',
+                rpcHandlerManager: { registerHandler: (name: string, handler: () => Promise<unknown>) => handlers.set(name, handler) },
+                updateAgentState: vi.fn(), updateMetadata: vi.fn(), getMetadata: () => ({}),
+                setClaudeRuntimeAccount: vi.fn(), sendClaudeSessionMessage: vi.fn(), sendStreamDelta: vi.fn(),
+                setPendingTurnRequestId: vi.fn(), sendFinalAnswerForChannelTurn: vi.fn(),
+                applyClaudeTurnResult: vi.fn(), noteContextUsageSignal: vi.fn(), closeClaudeSessionTurn: vi.fn(),
+                sendSessionEvent: vi.fn((event: { type: string; message?: string }) => events.push(event)),
+                setInputMode: vi.fn(),
+            };
+            const session = {
+                lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 },
+                cancelLessonReview: vi.fn(),
+                sessionId: null, path: process.cwd(), queue, client, mcpServers: {},
+                api: { push: () => ({ sendSessionNotification: vi.fn() }) },
+                consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(),
+            } as unknown as Session;
+            let settled = false;
+            const launcher = claudeRemoteLauncher(session).finally(() => { settled = true; });
+            await vi.waitFor(() => expect(handlers.has('switch')).toBe(true));
+            const answer = await handlers.get('switch')!();
+            expect(answer).toMatchObject({ success: false, error: expect.stringContaining('터미널') });
+            expect(events).toContainEqual({ type: 'message', message: (answer as { error: string }).error });
+            expect(client.setInputMode).not.toHaveBeenCalledWith('transitioning');
+            await new Promise(resolve => setTimeout(resolve, 50));
+            expect(settled).toBe(false);
+            vi.unstubAllEnvs();
+            await handlers.get('switch')!();
+            await expect(launcher).resolves.toBe('switch');
+        } finally { vi.unstubAllEnvs(); }
     });
 });

@@ -4,10 +4,17 @@
  * Lightweight CLI bootstrap. Agent commands must be dispatched before loading
  * the Happy runtime because provider modules have import-time side effects.
  */
+// First: on Windows the daemon and sessions have no console, so every console program they start
+// must get a hidden one (docs/windows-child-processes.md).
+import './utils/windowsHiddenConsoleInstall'
 import { captureStandaloneLaunchBootstrap } from './daemon/standaloneLaunchProtocol'
 import { handleAgentCommand } from './commands/agentCommand'
 import { loadBrowserTaskEnv } from './daemon/browserTaskEnv'
+import { captureLaunchMcpServersSeed } from './aplus/launchMcpSeed'
 
+// Extension MCP server definitions can hold secrets: out of the environment (and off disk) before
+// anything below can start a subprocess that would inherit them. The runner takes them from memory.
+captureLaunchMcpServersSeed(process.env)
 const args = process.argv.slice(2)
 if (args[0] === 'daemon' && args[1] === 'start-sync') loadBrowserTaskEnv(process.env)
 try { captureStandaloneLaunchBootstrap(process.env, args) }
@@ -29,6 +36,18 @@ if (args[0] === 'browser-client') {
   void import('./daemon/piiOneShotWindows').then(async ({ runPiiOneShotChildProcess }) => {
     process.exitCode = await runPiiOneShotChildProcess()
   }).catch(() => { process.exitCode = 2 })
+} else if (args[0] === 'terminal-worker') {
+  // aplus specs/terminal-survive-runner-restart: a detached PTY owner that outlives the daemon.
+  void import('./daemon/terminalWorker/workerMain')
+} else if (args[0] === 'work-machine') {
+  void import('./commands/workMachineCommand').then(({ handleWorkMachineCommand }) =>
+    handleWorkMachineCommand(args.slice(1)),
+  ).catch(error => {
+    console.error(error instanceof Error ? error.message : 'Work machine command failed')
+    process.exitCode = 1
+  })
+} else if (args[0] === 'personal-endpoint-probe') {
+  void import('./daemon/personalEndpointProbeWorker')
 } else if (args[0] === 'difficulty-routing-worker') {
   void import('./daemon/difficultyRoutingWorkerProcess')
 } else {

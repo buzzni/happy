@@ -1,8 +1,10 @@
+import type { ProviderIdentity } from './resumeCursorPersistence';
 import type { createDeviceEnrollment } from './deviceEnrollment';
 import { attachLocalToolAgentRelayRoutes } from './localToolAgentRelay';
 import { attachStandaloneDrain, type StandaloneDrain } from './standaloneDrain';
 import { attachRestartDrainRoutes, RESTART_DRAIN_HANDING_OFF, type RestartDrainControlPort } from './restartDrainRoutes';
 import { attachBrowserLocalSetupRoutes } from './browserLocalSetupRoutes';
+import { attachBrowserCookieImportRoutes } from './browserCookieImportRoutes';
 import type { BrowserLocalSetup } from './browserLocalSetup';
 /**
  * HTTP control server for daemon management
@@ -24,11 +26,16 @@ import { proxyHttp, PreviewProxyError } from './previewProxy';
 import { startServerProcess, StartServerError } from './startServer';
 import { stopServerProcess, StopServerError } from './stopServer';
 import { BrowserBridge, BridgeRequestError } from './browserBridge';
-import { attachTerminalWsRoute, type MachineEncryption as TerminalMachineEncryption } from './controlServerTerminalWs';
+import { attachTerminalWsRoute, type TerminalRouteMachine as TerminalMachineEncryption } from './controlServerTerminalWs';
+import type { AdoptedWorkerTerminal, TerminalWorkerHost } from './terminalWorker/workerHost';
+import type { TerminalOpenAdmissionInput } from './terminalOpenAdmission';
 import { scopeErrorCode } from './sessionWriteScopeErrors';
 import type { SessionWriteScopeRuntime } from './sessionWriteScopeRuntime';
+import { SetupTokenActivitySchema } from '@slopus/happy-wire';
 import type { SetupTokenAccountSwitch } from './setupTokenAccountSwitch';
 import type { AutomationTurnResult } from '@/api/automationTurnTracker';
+import type { SessionRetention } from './sessionRetention';
+import { STUDIO_CAPACITY_OPERATIONS } from './studioMachineRoutes';
 
 /**
  * The only control-server paths a managed runtime may serve, and even these
@@ -94,8 +101,10 @@ export type ManagedReportClaim =
     };
 import type { ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
+import { codexStartupHealth } from './codexStartupHealth';
 
 export function startDaemonControlServer({
+  sessionRetention,
   getChildren,
   stopSession,
   spawnSession,
@@ -106,24 +115,40 @@ export function startDaemonControlServer({
   portRegistry,
   browserBridge,
   allowedRoot = homedir(),
+  approvedRoots,
   getMachineEncryption = () => null,
   managedRuntime = false,
   verifyManagedReport,
   standaloneDrain,
   restartDrain,
+  canRefreshCodexRunner,
   writeScopeRuntime,
   browserLocalSetup,
+  desktopBrowserLogin,
   getDeviceEnrollment = () => null,
   getSetupTokenAccountSwitch = () => null,
+  getCallerLaunches = () => null,
+  admitSubprocess,
+  reserveLegacyDispatch,
+  terminalWorkers,
 }: {
+  admitSubprocess?: (roots: readonly string[]) => Promise<void>;
+  /** aplus terminal-survive-runner-restart — terminal workers for the direct terminal route. */
+  terminalWorkers?: TerminalWorkerHost;
+  reserveLegacyDispatch?: TerminalOpenAdmissionInput['reserveLegacyDispatch'];
+  sessionRetention?: SessionRetention;
+  /** T1c-b2 H2 owner-contact launch bootstrap; null while the rollout switch is off. */
+  getCallerLaunches?: () => { issue(raw: unknown): Promise<unknown>; current(raw: unknown): Promise<{ current: boolean }> } | null;
   getDeviceEnrollment?: () => ReturnType<typeof createDeviceEnrollment> | null;
   /** Saycode specs/claude-setup-token-account-selection — null until the AI credential runtime exists. */
-  getSetupTokenAccountSwitch?: () => Pick<SetupTokenAccountSwitch, 'availability' | 'returnFromPersonal' | 'reportUsage' | 'rebind'> | null;
+  getSetupTokenAccountSwitch?: () => (Pick<SetupTokenAccountSwitch, 'availability' | 'returnFromPersonal' | 'reportUsage' | 'reportActivity' | 'rebind'> & Partial<Pick<SetupTokenAccountSwitch, 'requestStart' | 'capacity'>>) | null;
   writeScopeRuntime?: SessionWriteScopeRuntime | null;
   standaloneDrain?: StandaloneDrain;
   /** aplus codexcli-daemon-restart-drain — absent on preflight and in tests that do not drain. */
   restartDrain?: RestartDrainControlPort;
+  canRefreshCodexRunner?: () => boolean | null;
   browserLocalSetup?: BrowserLocalSetup;
+  desktopBrowserLogin?: { status(): unknown; attach(input: unknown): Promise<void>; adminSocket(): string | undefined };
   getChildren: () => TrackedSession[];
   stopSession: (sessionId: string, context?: StopSessionContext) => StopSessionResult;
   spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
@@ -133,7 +158,7 @@ export function startDaemonControlServer({
    *  the conversation) — the daemon uses it to adopt sessions it isn't tracking. */
   onHappySessionRuntime?: (
     sessionId: string,
-    runtime: Partial<SessionRuntimeState> & { updatedAt: number },
+    runtime: Partial<SessionRuntimeState> & { updatedAt: number; providerIdentity?: ProviderIdentity },
     reporter?: { hostPid?: number },
   ) => void;
   /**
@@ -149,6 +174,8 @@ export function startDaemonControlServer({
    *  Defaults to homedir; only real callers that actually offer `/terminal`
    *  local-direct need to pass the caller's actual value. */
   allowedRoot?: string;
+  /** aplus-dev-studio specs/approved-folder-roots — folders outside allowedRoot the machine owner approved. */
+  approvedRoots?: () => readonly string[];
   /** Null until the daemon's machine registration resolves (it starts after
    *  this server does) — `/terminal` fails closed with a clean error until
    *  set. Defaults to an always-null getter (no local-direct support) so
@@ -163,7 +190,7 @@ export function startDaemonControlServer({
    */
   verifyManagedReport?: (input: ManagedReportClaim) =>
     Promise<{ ok: true } | { ok: false; reason: string }>;
-}): Promise<{ port: number; stop: () => Promise<void>; controlSecret: string }> {
+}): Promise<{ port: number; stop: () => Promise<void>; controlSecret: string; adoptTerminals: (terminals: AdoptedWorkerTerminal[]) => void }> {
   return new Promise((resolve) => {
     const app = fastify({
       logger: false // We use our own logger
@@ -237,6 +264,15 @@ export function startDaemonControlServer({
       }
     });
 
+    let codexStartupProbe: ReturnType<typeof codexStartupHealth> | undefined;
+    app.post('/codex-startup-health', async (_request, reply) => {
+      if (!canRefreshCodexRunner || process.platform !== 'darwin') return reply.code(404).send();
+      if (canRefreshCodexRunner() === null) return { status: 'starting' };
+      codexStartupProbe ??= codexStartupHealth().finally(() => { codexStartupProbe = undefined; });
+      const status = await codexStartupProbe;
+      return { status: status === 'managed-preferences' && !canRefreshCodexRunner() ? 'busy' : status };
+    });
+
     app.post('/device/status', { bodyLimit: 4096 }, async (request, reply) => {
       if (request.headers.origin !== undefined) return reply.code(403).send({ code: 'DEVICE_LOCAL_CONFIRM_REQUIRED' });
       const parsed = z.object({ companyId: z.string().min(1).max(512).regex(/^[^\u0000-\u001f\u007f-\u009f]+$/) }).strict().safeParse(request.body);
@@ -298,7 +334,11 @@ export function startDaemonControlServer({
       path: '/terminal',
       controlSecret,
       allowedRoot,
+      approvedRoots,
       getMachineEncryption,
+      ...(admitSubprocess ? { admitSubprocess } : {}),
+      ...(reserveLegacyDispatch ? { reserveLegacyDispatch } : {}),
+      ...(terminalWorkers ? { terminalWorkers } : {}),
     });
 
     // Set up Zod type provider
@@ -434,7 +474,10 @@ export function startDaemonControlServer({
           lastProcessedSeq: z.number().optional(),
           mode: z.enum(['local', 'remote']).optional(),
           /** PID of the reporting session process. Absent on older CLIs. */
-          hostPid: z.number().optional()
+          hostPid: z.number().optional(),
+          /** The provider conversation the session runs. Absent on older CLIs. */
+          claudeSessionId: z.string().min(1).max(200).optional(),
+          codexThreadId: z.string().min(1).max(200).optional(),
         }),
         response: {
           200: z.object({
@@ -447,7 +490,7 @@ export function startDaemonControlServer({
         }
       }
     }, async (request, reply) => {
-      const { sessionId, reportSeq, thinking, hasOpenToolCall, pendingUserInput, lastUserInteractionAt, lastTurnEndAt, assistantTurns, providerTokens, launchedBackgroundJob, lastProcessedSeq, mode, hostPid } = request.body;
+      const { sessionId, reportSeq, thinking, hasOpenToolCall, pendingUserInput, lastUserInteractionAt, lastTurnEndAt, assistantTurns, providerTokens, launchedBackgroundJob, lastProcessedSeq, mode, hostPid, claudeSessionId, codexThreadId } = request.body;
 
       const refusal = await refuseUnverifiedManagedReport({
         kind: 'session-runtime',
@@ -472,6 +515,7 @@ export function startDaemonControlServer({
         ...(launchedBackgroundJob !== undefined ? { launchedBackgroundJob } : {}),
         ...(lastProcessedSeq !== undefined ? { lastProcessedSeq } : {}),
         ...(mode !== undefined ? { mode } : {}),
+        ...(claudeSessionId || codexThreadId ? { providerIdentity: { ...(claudeSessionId ? { claudeSessionId } : {}), ...(codexThreadId ? { codexThreadId } : {}) } } : {}),
         updatedAt: Date.now()
       }, hostPid !== undefined ? { hostPid } : undefined);
 
@@ -482,38 +526,84 @@ export function startDaemonControlServer({
     const setupTokenWindow = z.object({ kind: z.enum(['unified5h', 'unified7d']), pct: z.number().min(0).max(100).nullable(), resetsAt: z.number().int().nonnegative().nullable() }).strict();
     const setupTokenObservation = z.object({ observationId: z.string().min(1).max(128).optional(),
       observedAt: z.number().int().nonnegative(), windows: z.array(setupTokenWindow).max(2),
-      reason: z.enum(['ok', 'rate-limited']), retryAt: z.number().int().nonnegative().nullable(),
-    }).strict().refine(o => o.windows.length > 0 || o.reason === 'rate-limited');
+      reason: z.enum(['ok', 'rate-limited', 'authentication-failed']), retryAt: z.number().int().nonnegative().nullable(),
+    }).strict().refine(o => o.windows.length > 0 || o.reason === 'rate-limited' || o.reason === 'authentication-failed');
     const rotationSignal = (response: { on(event: 'close', listener: () => void): unknown; writableEnded: boolean }) => {
       const cancellation = new AbortController();
       response.on('close', () => { if (!response.writableEnded) cancellation.abort(); });
       return cancellation.signal;
     };
+    typed.post('/setup-token/capacity', {
+      bodyLimit: 16384,
+      schema: { body: z.object({ sessionId: z.string().min(1).max(128), binding: z.string().min(1).max(8192),
+        operation: z.enum(STUDIO_CAPACITY_OPERATIONS), runtimeId: z.string().min(1).max(128),
+        actor: z.object({ companyId: z.string(), machineId: z.string(), sessionId: z.string(), requestId: z.string(), contentHash: z.string(), proof: z.string().max(4096) }).strict(),
+        extra: z.record(z.string(), z.unknown()).optional() }).strict() },
+    }, async (request, reply) => {
+      const switcher = getSetupTokenAccountSwitch();
+      return switcher?.capacity ? switcher.capacity(request.body.sessionId, request.body.binding, request.body.operation, request.body.actor, request.body.runtimeId, request.body.extra, rotationSignal(reply.raw)) : { ok: false, reason: 'CAPACITY_UNAVAILABLE' };
+    });
+    typed.post('/setup-token/start', {
+      bodyLimit: 16384,
+      schema: { body: z.object({ sessionId: z.string().min(1).max(128), binding: z.string().min(1).max(8192), requestId: z.string().uuid() }).strict() },
+    }, async (request, reply) => {
+      const switcher = getSetupTokenAccountSwitch();
+      return switcher?.requestStart ? switcher.requestStart(request.body.sessionId, request.body.binding, request.body.requestId, rotationSignal(reply.raw)) : { ok: false, reason: 'STUDIO_UNAVAILABLE' };
+    });
     typed.post('/setup-token/usage', {
       bodyLimit: 8192,
-      schema: { body: z.object({ sessionId: z.string().min(1).max(128), binding: z.string().min(1).max(8192), observation: setupTokenObservation }).strict() },
+      schema: { body: z.object({ sessionId: z.string().min(1).max(128), binding: z.string().min(1).max(8192), observation: setupTokenObservation.optional(), activity: SetupTokenActivitySchema.optional() }).strict().refine(v => !!v.observation !== !!v.activity) },
     }, async (request, reply) => {
       const signal = rotationSignal(reply.raw);
       const switcher = getSetupTokenAccountSwitch();
-      return switcher ? switcher.reportUsage(request.body.sessionId, request.body.binding, request.body.observation, signal) : { ok: false as const, reason: 'STUDIO_UNAVAILABLE' as const };
+      if (request.body.activity) return switcher ? switcher.reportActivity(request.body.sessionId, request.body.binding, request.body.activity, signal) : { ok: false, reason: 'STUDIO_UNAVAILABLE' };
+      return switcher ? switcher.reportUsage(request.body.sessionId, request.body.binding, request.body.observation!, signal) : { ok: false as const, reason: 'STUDIO_UNAVAILABLE' as const };
     });
     for (const action of ['availability', 'return'] as const) typed.post(`/setup-token/${action}`, {
       bodyLimit: 16384,
-      schema: { body: z.object({ sessionId: z.string().min(1).max(128), binding: z.string().min(1).max(8192), organizationFailure: z.object({ kind: z.literal('authentication'), observedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict().optional(), personalConsent: z.object({ proof: z.string().min(1).max(4096), accountRef: z.string().regex(/^[a-f0-9]{64}$/), nonce: z.string().regex(/^[a-f0-9]{48}$/) }).strict().optional() }).strict() },
+      schema: { body: z.object({ sessionId: z.string().min(1).max(128), binding: z.string().min(1).max(8192), organizationFailure: z.object({ kind: z.literal('authentication'), observedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict().optional(), personalConsent: z.object({ commit: z.literal(true).optional(), purpose: z.literal('manual').optional(), proof: z.string().min(1).max(4096), accountRef: z.string().regex(/^[a-f0-9]{64}$/), nonce: z.string().regex(/^[a-f0-9]{48}$/) }).strict().optional() }).strict() },
     }, async (request) => {
       const switcher = getSetupTokenAccountSwitch()
       if (!switcher) return { ok: false as const, reason: 'STUDIO_UNAVAILABLE' }
       return action === 'availability' ? switcher.availability(request.body.sessionId, request.body.binding, request.body.personalConsent, request.body.organizationFailure)
         : switcher.returnFromPersonal(request.body.sessionId, request.body.binding, request.body.organizationFailure)
     });
+    // Host bootstrap before provider start: the host reports only its runtime and public key, and the
+    // daemon answers from its own launch state. Not a managed report path, so a managed runtime refuses.
+    typed.post('/caller-binding', { bodyLimit: 4096, schema: { body: z.unknown() } }, async (request, reply) => {
+      const launches = getCallerLaunches();
+      try {
+        if (launches) return await launches.issue(request.body);
+      } catch { /* The refusal reason stays in the daemon. */ }
+      return reply.code(403).send({ error: 'owner-contact-unavailable' });
+    });
+    // Read-only: a host rechecks before each signature and reply that its binding was not replaced or revoked.
+    typed.post('/caller-binding/current', { bodyLimit: 1024, schema: { body: z.unknown() } }, async request => {
+      try { return { current: (await getCallerLaunches()?.current(request.body))?.current === true }; }
+      catch { return { current: false }; }
+    });
     typed.post('/setup-token/rebind', {
       bodyLimit: 4096,
-      schema: { body: z.object({ sessionId: z.string().min(1).max(128), binding: z.string().min(1).max(8192), observation: setupTokenObservation.optional() }).strict() },
+      schema: { body: z.object({ sessionId: z.string().min(1).max(128), binding: z.string().min(1).max(8192), observation: setupTokenObservation.optional(), startBudget: z.literal(true).optional(), startExhausted: z.literal(true).optional(), managedAccountId: z.string().uuid().optional(), excludeManagedAccountIds: z.array(z.string().uuid()).max(50).optional() }).strict()
+        .refine(v => !v.startExhausted || (!v.startBudget && !v.observation)).refine(v => !v.managedAccountId || (!v.startBudget && !v.startExhausted && !v.observation)).refine(v => !v.excludeManagedAccountIds || !!v.managedAccountId) },
     }, async (request, reply) => {
       const signal = rotationSignal(reply.raw);
       const switcher = getSetupTokenAccountSwitch();
-      return switcher ? switcher.rebind(request.body.sessionId, request.body.binding, request.body.observation, signal) : { ok: false as const, reason: 'STUDIO_UNAVAILABLE' as const };
+      if (!switcher) return { ok: false as const, reason: 'STUDIO_UNAVAILABLE' as const };
+      const { sessionId, binding, observation, startBudget, startExhausted, managedAccountId, excludeManagedAccountIds } = request.body;
+      if (managedAccountId) return switcher.rebind(sessionId, binding, undefined, signal, { managedAccountId, ...(excludeManagedAccountIds ? { excludeManagedAccountIds } : {}) });
+      return startExhausted ? switcher.rebind(sessionId, binding, observation, signal, { startExhausted }) : startBudget ? switcher.rebind(sessionId, binding, observation, signal, { startBudget }) : switcher.rebind(sessionId, binding, observation, signal);
     });
+
+    if (sessionRetention) for (const action of ['get', 'set'] as const) {
+      typed.post(`/session-retention/${action}`, { bodyLimit: 4096, schema: { body: z.unknown() } }, async request => {
+        try { return await sessionRetention[action](request.body); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : '';
+          return { error: /^RETENTION_[A-Z_]+$/.test(message) ? message : 'RETENTION_INVALID' };
+        }
+      });
+    }
 
     // List all tracked sessions
     typed.post('/list', {
@@ -830,6 +920,7 @@ export function startDaemonControlServer({
     }, async (request, reply) => {
       try {
         const result = await startServerProcess(request.body, {
+          ...(admitSubprocess ? { admitSubprocess } : {}),
           // Give Node's ChildProcess 'error' event (ENOENT) time to fire
           // before we claim success. Matches the web-ui handler's
           // setImmediate+error-once pattern.
@@ -979,6 +1070,7 @@ export function startDaemonControlServer({
             200: z.object({
               connections: z.array(z.object({
                 profile: z.string(),
+                connectionId: z.string().optional(),
                 pairingId: z.string().optional(),
                 viewerKey: z.string().optional(),
               })),
@@ -988,7 +1080,7 @@ export function startDaemonControlServer({
         }
       }, async (request) => {
         return {
-          connections: browserBridge.connections(request.query.viewerKey),
+          connections: browserBridge.connections(request.query.viewerKey, true),
           hasRecentAuthFailure: browserBridge.hasRecentAuthFailure(request.query.viewerKey)
         };
       });
@@ -1000,6 +1092,7 @@ export function startDaemonControlServer({
             params: z.unknown().optional(),
             timeoutMs: z.number().int().positive().optional(),
             profile: z.string().optional(),
+            expectedConnectionId: z.string().uuid().optional(),
             viewerKey: z.string().regex(/^bv1_[A-Za-z0-9_-]{32}$/).optional()
           }),
           response: {
@@ -1021,11 +1114,12 @@ export function startDaemonControlServer({
           }
         }
       }, async (request, reply) => {
-        const { method, params, timeoutMs, profile, viewerKey } = request.body;
+        const { method, params, timeoutMs, profile, viewerKey, expectedConnectionId } = request.body;
         try {
           const result = await browserBridge.request(method, params ?? {}, {
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             ...(profile !== undefined ? { profile } : {}),
+            ...(expectedConnectionId !== undefined ? { expectedConnectionId } : {}),
             ...(viewerKey !== undefined ? { viewerKey } : {})
           });
           logger.debug(`[CONTROL SERVER] browser/request ${method} -> ok`);
@@ -1034,7 +1128,7 @@ export function startDaemonControlServer({
           if (e instanceof BridgeRequestError) {
             logger.debug(`[CONTROL SERVER] browser/request ${method} failed: ${e.code} ${e.message}`);
             reply.code(
-              e.code === 'NO_EXTENSION_CONNECTED' ? 503 :
+              e.code === 'NO_EXTENSION_CONNECTED' || e.code === 'BRIDGE_PORT_IN_USE' || e.code === 'VIEWER_NOT_CONNECTED' ? 503 :
               e.code === 'TIMEOUT' ? 504 :
               502
             );
@@ -1045,8 +1139,16 @@ export function startDaemonControlServer({
       });
     }
 
+    if (desktopBrowserLogin && !managedRuntime && !standaloneDrain) {
+      typed.post('/browser/desktop-login/capability', { schema: { body: z.object({}).strict() } }, async () => desktopBrowserLogin.status());
+      typed.post('/browser/desktop-login/attach', async (request, reply) => {
+        try { await desktopBrowserLogin.attach(request.body); return { protocol: 1, attached: true }; }
+        catch { return reply.code(403).send({ error: 'DESKTOP_BROWSER_LOGIN_REQUIRED' }); }
+      });
+      attachBrowserCookieImportRoutes(app, desktopBrowserLogin);
+    }
     attachLocalToolAgentRelayRoutes(app);
-    if (browserLocalSetup) attachBrowserLocalSetupRoutes(app, browserLocalSetup);
+    if (browserLocalSetup && browserBridge) attachBrowserLocalSetupRoutes(app, browserLocalSetup, browserBridge);
     attachStandaloneDrain(app, managedRuntime ? undefined : standaloneDrain, requestShutdown);
     attachRestartDrainRoutes(app, managedRuntime ? undefined : restartDrain, { standaloneDrainActive: Boolean(standaloneDrain) });
 
@@ -1087,6 +1189,11 @@ export function startDaemonControlServer({
       resolve({
         port,
         controlSecret,
+        // No route (a managed runtime) means nobody to hand them to: they close.
+        adoptTerminals: (terminals) => {
+          if (terminalWs) terminalWs.adopt(terminals);
+          else for (const { session } of terminals) void session.terminate().finally(() => session.forget());
+        },
         stop: async () => {
           logger.debug('[CONTROL SERVER] Stopping server');
           await terminalWs?.close();

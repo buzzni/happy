@@ -1,9 +1,13 @@
-import { HubInputGate, TurnInputEvidence, type QueueInputEvidence, type EvidenceBatch } from './turnInputEvidence';
+import { HubInputGate, TurnInputEvidence, queueInputEvidence, type QueueInputEvidence, type EvidenceBatch } from './turnInputEvidence';
 import type { MessageQueue2 } from '@/utils/MessageQueue2';
 import type { SetupTokenRotationState } from './types';
 import { logger } from '@/ui/logger'
 import { buildScheduledRunPrompt } from '@/utils/scheduledRunPrompt'
 import { EventEmitter } from 'node:events'
+import { watchWorkMachineCredential, type WorkMachineSessionCredentials } from '@/daemon/workMachineCredential';
+import {
+    clearWorkMachineSessionStop, createWorkMachineInputLedger, writeWorkMachineSessionStop, type WorkMachineInputLedger,
+} from '@/daemon/workMachineSessionStop';
 import { io, Socket } from 'socket.io-client'
 import { AgentState, ClientToServerEvents, FileEventMessage, FileEventMessageSchema, Metadata, ServerToClientEvents, Session, Update, UserMessage, UserMessageSchema, Usage } from './types'
 import { decodeBase64, decryptBlob, decrypt, encodeBase64, encrypt, encryptBlob } from './encryption';
@@ -14,19 +18,19 @@ import type { CodexTurnLatencyProgress } from '@/codex/codexTurnLatency';
 import { backoff, isSessionGoneError } from '@/utils/time';
 import { configuration } from '@/configuration';
 import { RawJSONLines } from '@/claude/types';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { SessionStateWrites, SessionStateWriteRefused } from './sessionStateWrites';
 import { SessionStorageBarrier, type StorageConfirmation } from './sessionStorageBarrier';
 import { deriveKey } from '@/utils/deriveKey';
 import { RpcHandlerManager } from './rpc/RpcHandlerManager';
 import { createRpcRequestListener } from './rpc/rpcRequestListener';
-import { registerCommonHandlers } from '../modules/common/registerCommonHandlers';
+import { registerCommonHandlers, type CommonHandlerOptions } from '../modules/common/registerCommonHandlers';
 import { TRUSTED_MACHINE_RUN_PROFILE_REGISTRY } from '../modules/common/machineRunProfile';
 import { hostManagedMachineTools } from '../modules/common/moaiMachineRunProfiles';
 import { calculateCost } from '@/utils/pricing';
 import { shouldReconnect } from '@/utils/lidState';
 import { RECONNECT_DIAL_TIMEOUT_MS, RECONNECT_NOT_READY_POLL_MS, reconnectDelayMs } from '@/api/reconnectCadence';
-import { createEnvelope, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
+import { AUTOMATION_EXECUTION_SESSION_PREFIX, automationExecutionEvidenceLocalId, isAutomationExecutionSessionId, bindRpcRequest, createEnvelope, readBoundRpcResponse, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
 import {
     closeClaudeTurnWithStatus,
     observeClaudeBackgroundInput,
@@ -47,17 +51,32 @@ import {
     type ProviderUsageEventV1,
 } from '@slopus/happy-wire';
 import { ClaudeTurnUsageTracker } from '@/usage/claudeTurnUsage';
+import { ClaudeTranscriptUsageReader } from '@/usage/claudeTranscriptUsage';
+import { ClaudeStreamedUsage } from '@/usage/claudeStreamedUsage';
+import { PROVIDER_USAGE_ACK_TIMEOUT_MS, ProviderUsageDelivery } from '@/usage/providerUsageDelivery';
+import type { ProviderUsageStore } from '@/usage/providerUsageSpool';
 import { ClaudeRuntimeAccountPublisher } from '@/claude/claudeRuntimeAccount';
-import { ClaudeContextUsageTracker, type ClaudeContextUsageSignal } from '@/claude/claudeContextUsage';
+import { ClaudeContextUsageTracker, type ClaudeContextUsageSignal, type ClaudeControlRequest } from '@/claude/claudeContextUsage';
 import { createClaudeTurnUsageEvent, createClaudeUsageEvent } from '@/usage/providerUsageAdapters';
+import type { AiPlanTierSource } from '@/usage/aiPlanTier';
+import { claudeRateLimits } from '@/usage/aiRateLimits';
 import type { ObservedAiAuthSource } from '@/claude/aiAuthObservation';
 import { createTurnSequence, registerCleanBackgroundProcessesHandler, sessionBackgroundProcesses } from '@/utils/sessionBackgroundProcesses';
 
 const DAEMON_RUNTIME_REPORT_MAX_INTERVAL_MS = 30_000;
+/**
+ * Runtime reports sent to the daemon and not yet answered. Past it a report only marks
+ * that one is owed, and the latest state goes out when a slot frees: a burst of state
+ * changes (a fork replaying its whole transcript) used to fire one request per change
+ * and time the daemon's control server out, /session-started included.
+ */
+const DAEMON_RUNTIME_REPORTS_IN_FLIGHT_MAX = 4;
 /** Repairs a Desktop that restarted or reconnected while the meter was showing (Saycode specs/desktop-chat-context-window-meter R12). */
 const CONTEXT_USAGE_RESEND_INTERVAL_MS = 30_000;
 /** Ticks a take-down (reset, local mode) is repeated for: a lost one would leave old numbers on screen. */
 const CONTEXT_USAGE_TAKE_DOWN_REPEATS = 2;
+/** A `summary` breakdown is computed locally by the runtime; one that takes longer is not coming. */
+const CONTEXT_USAGE_BREAKDOWN_TIMEOUT_MS = 10_000;
 
 /**
  * ACP (Agent Communication Protocol) message data types.
@@ -315,6 +334,15 @@ function buildMultipartUploadBody(
 }
 
 /**
+ * How the usage on a Claude assistant row is treated.
+ * - `final`: the row carries the usage its response ended on (a transcript line) — metered now.
+ * - `streaming`: handed over by the SDK stream before its response ended — metered once the
+ *   stream ends it (src/usage/claudeStreamedUsage.ts).
+ * - `historical`: replayed history — never metered.
+ */
+export type ClaudeMessageUsage = 'final' | 'streaming' | 'historical';
+
+/**
  * The managed relay contract, as the child must enforce it.
  *
  * `serverOrigin` is the exact origin every managed attachment URL must be on.
@@ -386,8 +414,30 @@ export function assertManagedServerOrigin(managed: ManagedCredentialMode): strin
 /** One waiter per open prompt; a session does not hold many at once. */
 const MAX_PENDING_CHANNEL_BINDS = 64;
 
+export interface ApiSessionClientOptions {
+    providerUsageStore?: ProviderUsageStore;
+    trackShutdownStorage?: boolean;
+    storageHighWaterBytes?: number;
+    storageHighWaterWrites?: number;
+    /** Live host dependency; never part of a session snapshot or RPC payload. */
+    withFilesystemMutation?: CommonHandlerOptions['withFilesystemMutation'];
+    admitSubprocess?: CommonHandlerOptions['admitSubprocess'];
+}
+
 export class ApiSessionClient extends EventEmitter {
-    private readonly token: string;
+    private token: string;
+    private disposeWorkMachineCredential?: () => void;
+    /** Asks the server whether a work machine session may start a turn now; refused while draining or frozen. */
+    private permitWorkMachineTurn?: () => Promise<void>;
+    /**
+     * The clean-stop record this process owes (aplus specs/work-machine-migration requirement 6):
+     * which routed input a started turn took, and whether a turn was running when it was told to stop.
+     */
+    private workMachineStop: {
+        path: string; ledger: WorkMachineInputLedger; turnInFlight: boolean; release: () => void;
+    } | null = null;
+    /** Server seqs of the input still in the agent loop's queue. */
+    private queuedInputSeqs: () => ReadonlySet<number> = () => new Set();
     readonly sessionId: string;
     /**
      * Identity of *this process's* attachment to the session, minted per client instance
@@ -410,8 +460,13 @@ export class ApiSessionClient extends EventEmitter {
 
     configureInputQueue<T>(queue: MessageQueue2<T>, mode: 'local' | 'remote', evidence: boolean): void {
         this.inputEvidenceSupported = evidence;
-        queue.setInputValidator(input => this.admitInput(input), input => { this.admitInput(input, true); });
+        queue.setInputValidator(input => this.admitInput(input), input => {
+            this.admitInput(input, true);
+            if (input.ref.kind === 'rest' && typeof input.ref.serverSeq === 'number') this.workMachineStop?.ledger.queued(input.ref.serverSeq);
+        });
         this.invalidateGuardedInputs = () => queue.discardInvalid();
+        this.queuedInputSeqs = () => new Set(queue.queue.flatMap(item =>
+            item.evidence?.ref.kind === 'rest' && typeof item.evidence.ref.serverSeq === 'number' ? [item.evidence.ref.serverSeq] : []));
         this.setInputMode(mode);
     }
     setInputMode(mode: 'remote' | 'local' | 'transitioning'): void {
@@ -430,12 +485,7 @@ export class ApiSessionClient extends EventEmitter {
         this.updateMetadata(meta => ({ ...meta, runtimeCapabilities: { ...meta.runtimeCapabilities, agentContact } }));
     }
     setInputSteerAvailable(available: boolean): void { this.contactSteer = available; this.setInputMode(this.inputGate.mode); }
-    queueInput(message: UserMessage): QueueInputEvidence {
-        return { ref: message.serverMessageId
-            ? { kind: 'rest', serverMessageId: message.serverMessageId, serverSeq: message.serverSeq ?? null }
-            : { kind: 'unidentified', runtimeInputId: randomUUID() },
-            ...(message.meta && Object.hasOwn(message.meta, 'hubPrompt') ? { guard: message.meta.hubPrompt ?? null } : {}) };
-    }
+    queueInput(message: UserMessage): QueueInputEvidence { return queueInputEvidence(message); }
     admitInput(input: QueueInputEvidence, publishAccepted = false): boolean {
         if (input.continuation && !this.inputEvidence.isContinuationCurrent(input.continuation)) return false;
         if (input.guard === undefined) return true;
@@ -604,6 +654,8 @@ export class ApiSessionClient extends EventEmitter {
         reportedAt: number;
     } | null = null;
     private daemonRuntimeReportSeq = 0;
+    private daemonRuntimeReportsInFlight = 0;
+    private daemonRuntimeReportOwed = false;
     private currentMode: 'local' | 'remote' = 'remote';
     private lastUserInteractionAt: number | undefined;
     private lastTurnEndAt: number | undefined;
@@ -612,7 +664,10 @@ export class ApiSessionClient extends EventEmitter {
     private assistantTurns = 0;
     private providerTokens = 0;
     private providerUsageEventIds = new Set<string>();
+    private aiPlanTierSource: AiPlanTierSource | null = null;
     private readonly claudeTurnUsage = new ClaudeTurnUsageTracker();
+    private readonly claudeStreamedUsage = new ClaudeStreamedUsage();
+    private readonly providerUsageDelivery: ProviderUsageDelivery;
     private readonly runtimeAccount = new ClaudeRuntimeAccountPublisher(() => this.sessionId, frame => this.emitSessionStream(frame));
     private personalClaudeFallback: Parameters<ClaudeRuntimeAccountPublisher['update']>[1];
     setPersonalClaudeFallback(value: Parameters<ClaudeRuntimeAccountPublisher['update']>[1]) { this.personalClaudeFallback = value; }
@@ -647,7 +702,31 @@ export class ApiSessionClient extends EventEmitter {
         return this.managed?.serverOrigin ?? null;
     }
 
-    constructor(token: string, session: Session, managed?: ManagedCredentialMode, private readonly options: { trackShutdownStorage?: boolean; storageHighWaterBytes?: number; storageHighWaterWrites?: number } = {}) {
+    /**
+     * Desktop P0a §4.5 owner-relay-v1 call over the existing rpc-call protocol, sealed with this
+     * session's key (T1c-b2 H2). One attempt, 20s deadline; the key and remote errors stay here.
+     */
+    async callOwnerRelay(method: string, request: unknown, signal: AbortSignal): Promise<unknown> {
+        if (!/^owner-relay-v1:[A-Za-z0-9_-]{16,128}$/.test(method)) throw new Error('invalid-owner-relay-method');
+        // p0a §4.5: only the source session's DEK, never the legacy/account key, and the existing RPC binding
+        // (method, scope = this source session, issuedAt, nonce) so the receiver can refuse replays and cross-method use.
+        if (this.encryptionVariant !== 'dataKey') throw new Error('owner-relay-unavailable');
+        signal.throwIfAborted();
+        const nonce = randomBytes(16).toString('base64');
+        const bound = bindRpcRequest({ method, scope: this.sessionId, params: request, issuedAt: Date.now(), nonce });
+        const params = encodeBase64(encrypt(this.encryptionKey, this.encryptionVariant, bound));
+        const response = await this.socket.timeout(20_000).emitWithAck('rpc-call', { method, params });
+        signal.throwIfAborted();
+        let opened: unknown = null;
+        try {
+            if (response?.ok && typeof response.result === 'string') opened = decrypt(this.encryptionKey, this.encryptionVariant, decodeBase64(response.result));
+        } catch { opened = null; }
+        const reply = readBoundRpcResponse(opened, nonce);
+        if (!reply.ok || reply.result === null || reply.result === undefined) throw new Error('owner-relay-unavailable');
+        return reply.result;
+    }
+
+    constructor(token: string, session: Session, managed?: ManagedCredentialMode, private readonly options: ApiSessionClientOptions = {}) {
         super()
         for (const value of [options.storageHighWaterBytes, options.storageHighWaterWrites]) {
             if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) throw new Error('Invalid storage high water mark');
@@ -680,6 +759,10 @@ export class ApiSessionClient extends EventEmitter {
         this.agentStateVersion = session.agentStateVersion;
         this.encryptionKey = session.encryptionKey;
         this.encryptionVariant = session.encryptionVariant;
+        this.providerUsageDelivery = new ProviderUsageDelivery({
+            isConnected: () => this.socket.connected,
+            emit: (event, ack) => { this.socket.timeout(PROVIDER_USAGE_ACK_TIMEOUT_MS).emit('provider-usage-report', event, ack); },
+        }, options.providerUsageStore);
         this.sendSync = new InvalidateSync(() => this.flushOutbox(), (e) => this.onSyncFatal('send', e));
         this.receiveSync = new InvalidateSync(() => this.fetchMessages(), (e) => this.onSyncFatal('receive', e));
 
@@ -694,7 +777,10 @@ export class ApiSessionClient extends EventEmitter {
         });
         registerCommonHandlers(this.rpcHandlerManager, this.metadata.path, {
             childEnvBoundary: 'in-session',
+            ...(isAutomationExecutionSessionId(this.sessionId) ? { processExecution: 'disabled' as const } : {}),
             machineRun: { profileRegistry: TRUSTED_MACHINE_RUN_PROFILE_REGISTRY, managedTools: hostManagedMachineTools(configuration.happyHomeDir) },
+            ...(options.withFilesystemMutation ? { withFilesystemMutation: options.withFilesystemMutation } : {}),
+            ...(options.admitSubprocess ? { admitSubprocess: options.admitSubprocess } : {}),
         });
         // aplus-dev-studio-desktop#2111 — stops only what this session's runtime recorded at spawn.
         registerCleanBackgroundProcessesHandler(this.rpcHandlerManager, this.sessionId);
@@ -739,6 +825,7 @@ export class ApiSessionClient extends EventEmitter {
             logger.debug('Socket connected successfully');
             this.stateRetryDelayMs = 1000;
             this.resumeStateWrites();
+            this.providerUsageDelivery.resume();
             // dial 성공: cadence 를 끝내고 백오프를 첫 단계로 되돌린다.
             this.stopSmartReconnect();
             this.reconnectAttempts = 0;
@@ -800,6 +887,12 @@ export class ApiSessionClient extends EventEmitter {
 
                 if (data.body.t === 'new-message') {
                     if (this.shutdownReceiveSeq !== null) return;
+                    // A work machine generation that froze can still hold this socket. Its input comes
+                    // only through the read the server authorizes per request (refused once frozen).
+                    if (this.disposeWorkMachineCredential) {
+                        this.receiveSync.invalidate();
+                        return;
+                    }
                     this.receivePollDelayMs = ApiSessionClient.RECEIVE_POLL_INTERVAL_MS;
                     this.receivePollTicksRemaining = 1;
                     const messageSeq = data.body.message?.seq;
@@ -1120,14 +1213,19 @@ export class ApiSessionClient extends EventEmitter {
     private routeIncomingMessage(message: unknown, serverMessageId?: string, serverSeq?: number) {
         const userResult = UserMessageSchema.safeParse(message);
         if (userResult.success) {
+            if (isAutomationExecutionSessionId(this.sessionId)) {
+                logger.warn('[API] Rejected external text for an isolated automation execution');
+                return;
+            }
             const incoming: UserMessage = serverMessageId
                 ? { ...userResult.data, serverMessageId, serverSeq }
                 : userResult.data;
             if (!this.admitInput(this.queueInput(incoming))) return;
+            if (serverSeq !== undefined) this.workMachineStop?.ledger.routed(serverSeq, 'user');
             this.inputEvidence.cancelContinuation('replaced');
             const automationRunId = incoming.meta?.sentFrom === 'automation' ? automationRunIdFromLocalKey(incoming.localKey) : null;
             const userMessage = automationRunId
-                ? { ...incoming, content: { ...incoming.content, text: buildScheduledRunPrompt(incoming.content.text) } }
+                ? { ...incoming, content: { ...incoming.content, text: buildScheduledRunPrompt(incoming.content.text, { at: Date.now() }) } }
                 : incoming;
             const settledAutomationTurns = automationRunId
                 ? this.automationTurns.arm(automationRunId)
@@ -1149,7 +1247,12 @@ export class ApiSessionClient extends EventEmitter {
         // Check for file events (image attachments from app)
         const fileResult = FileEventMessageSchema.safeParse(message);
         if (fileResult.success) {
+            if (isAutomationExecutionSessionId(this.sessionId)) {
+                logger.warn('[API] Rejected external attachment for an isolated automation execution');
+                return;
+            }
             const ev = fileResult.data.content.data.ev;
+            if (serverSeq !== undefined) this.workMachineStop?.ledger.routed(serverSeq, 'file');
             logger.debug('[API] Received file event', {
                 size: ev.size,
                 hasMimeType: Boolean(ev.mimeType),
@@ -1181,6 +1284,14 @@ export class ApiSessionClient extends EventEmitter {
 
         const initialSeq = this.lastSeq;
         let afterSeq = this.lastSeq;
+        // aplus specs/work-machine-migration plan 5.1: drain refuses new turns but still lets the
+        // generation read. A work machine session asks once per catch-up before a user message can
+        // start a turn; refused, that message and everything after it stay for the next generation.
+        // File events carry the next message's attachments, so they wait for that decision too: held
+        // until the next row, never past the end of a catch-up.
+        let turnPermitted = !this.permitWorkMachineTurn;
+        let turnRefused = false;
+        const heldFileEvents: Array<{ body: unknown; id: string; seq: number }> = [];
         while (true) {
             const response = await axios.get<V3GetSessionMessagesResponse>(
                 `${configuration.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
@@ -1226,6 +1337,24 @@ export class ApiSessionClient extends EventEmitter {
 
                 try {
                     const body = decrypt(this.encryptionKey, this.encryptionVariant, decodeBase64(message.content.c));
+                    if (!turnPermitted && FileEventMessageSchema.safeParse(body).success) {
+                        heldFileEvents.push({ body, id: message.id, seq: message.seq });
+                        continue;
+                    }
+                    if (!turnPermitted && (heldFileEvents.length > 0 || UserMessageSchema.safeParse(body).success)) {
+                        turnPermitted = await this.permitWorkMachineTurn!().then(() => true, () => false);
+                        if (this.shutdownReceiveSeq !== null) return;
+                        if (!turnPermitted) {
+                            logger.debug('[API] Work machine turn not permitted; leaving the message for a later read', {
+                                sessionId: this.sessionId,
+                                seq: message.seq,
+                            });
+                            maxSeq = (heldFileEvents[0]?.seq ?? message.seq) - 1;
+                            turnRefused = true;
+                            break;
+                        }
+                    }
+                    for (const held of heldFileEvents.splice(0)) this.deliverInput(() => this.routeIncomingMessage(held.body, held.id, held.seq));
                     this.deliverInput(() => this.routeIncomingMessage(body, message.id, message.seq));
                 } catch (error) {
                     logger.debug('[API] Failed to decrypt fetched message', {
@@ -1236,7 +1365,8 @@ export class ApiSessionClient extends EventEmitter {
                 }
             }
 
-            this.lastSeq = Math.max(this.lastSeq, maxSeq);
+            this.lastSeq = Math.max(this.lastSeq, heldFileEvents.length > 0 ? heldFileEvents[0].seq - 1 : maxSeq);
+            if (turnRefused) break;
             const hasMore = !!response.data.hasMore;
             if (hasMore && maxSeq === afterSeq) {
                 logger.debug('[API] fetchMessages pagination stalled, stopping to avoid infinite loop', {
@@ -1556,43 +1686,60 @@ export class ApiSessionClient extends EventEmitter {
         }
     }
 
-    private applyClaudeSessionMessageSideEffects(body: RawJSONLines, observedAiAuthSource?: ObservedAiAuthSource) {
-        this.noteClaudeContextUsage(body);
-        // Track usage from assistant messages
-        if (body.type === 'assistant' && body.message?.usage) {
-            let sourceEventId: string | undefined;
-            try {
-                const rawMessage = body.message as { id?: unknown; model?: unknown };
-                const rawTimestamp = (body as { timestamp?: unknown }).timestamp;
-                const parsedTimestamp = typeof rawTimestamp === 'string'
-                    ? Date.parse(rawTimestamp)
-                    : rawTimestamp;
-                const occurredAt = typeof parsedTimestamp === 'number' && Number.isFinite(parsedTimestamp)
-                    ? Math.floor(parsedTimestamp)
-                    : Date.now();
-                const providerUsageEvent = createClaudeUsageEvent({
-                    sessionId: this.sessionId,
-                    occurredAt,
-                    messageId: typeof rawMessage.id === 'string' ? rawMessage.id : null,
-                    transcriptUuid: body.uuid,
-                    model: typeof rawMessage.model === 'string' ? rawMessage.model : null,
-                    usage: body.message.usage,
-                    observedAiAuthSource,
-                });
-                sourceEventId = providerUsageEvent.sourceEventId;
-                this.sendProviderUsageEvent(providerUsageEvent);
-                this.claudeTurnUsage.noteAssistant({
-                    usage: body.message.usage,
-                    model: typeof rawMessage.model === 'string' ? rawMessage.model : null,
-                });
-            } catch (error) {
-                logger.warn('[SOCKET] Failed to normalize provider usage data:', error);
-            }
+    private reportClaudeAssistantUsage(
+        body: RawJSONLines & { type: 'assistant' },
+        usage: Usage,
+        quality: 'exact' | 'estimated',
+        observedAiAuthSource?: ObservedAiAuthSource,
+    ) {
+        let sourceEventId: string | undefined;
+        const rawMessage = body.message as { id?: unknown; model?: unknown };
+        try {
+            const rawTimestamp = (body as { timestamp?: unknown }).timestamp;
+            const parsedTimestamp = typeof rawTimestamp === 'string'
+                ? Date.parse(rawTimestamp)
+                : rawTimestamp;
+            const occurredAt = typeof parsedTimestamp === 'number' && Number.isFinite(parsedTimestamp)
+                ? Math.floor(parsedTimestamp)
+                : Date.now();
+            const providerUsageEvent = createClaudeUsageEvent({
+                sessionId: this.sessionId,
+                occurredAt,
+                messageId: typeof rawMessage.id === 'string' ? rawMessage.id : null,
+                transcriptUuid: body.uuid,
+                model: typeof rawMessage.model === 'string' ? rawMessage.model : null,
+                usage,
+                quality,
+                observedAiAuthSource,
+            });
+            sourceEventId = providerUsageEvent.sourceEventId;
+            this.sendProviderUsageEvent(providerUsageEvent);
+            this.claudeTurnUsage.noteAssistant({
+                usage,
+                model: typeof rawMessage.model === 'string' ? rawMessage.model : null,
+            });
+        } catch (error) {
+            logger.warn('[SOCKET] Failed to normalize provider usage data:', error);
+        }
 
-            try {
-                this.sendUsageData(body.message.usage, body.message.model, sourceEventId);
-            } catch (error) {
-                logger.debug('[SOCKET] Failed to send usage data:', error);
+        try {
+            this.sendUsageData(usage, typeof rawMessage.model === 'string' ? rawMessage.model : undefined, sourceEventId);
+        } catch (error) {
+            logger.debug('[SOCKET] Failed to send usage data:', error);
+        }
+    }
+
+    private applyClaudeSessionMessageSideEffects(body: RawJSONLines, observedAiAuthSource?: ObservedAiAuthSource, usage: ClaudeMessageUsage = 'final') {
+        this.noteClaudeContextUsage(body);
+        // Replayed history restores context/summary but must not charge usage or seed the next turn tracker.
+        if (usage !== 'historical' && body.type === 'assistant' && body.message?.usage) {
+            const messageId = (body.message as { id?: unknown }).id;
+            const report = (reported: Usage, final: boolean) =>
+                this.reportClaudeAssistantUsage(body, reported, final ? 'exact' : 'estimated', observedAiAuthSource);
+            if (usage === 'streaming' && typeof messageId === 'string') {
+                this.claudeStreamedUsage.noteAssistant(messageId, body.message.usage, report);
+            } else {
+                report(body.message.usage, usage !== 'streaming');
             }
         }
 
@@ -1730,10 +1877,11 @@ export class ApiSessionClient extends EventEmitter {
         this.automationTurns.noteFinalAnswer(text);
         const mapped = mapClaudeChannelFinalAnswer(this.claudeSessionProtocolState, text);
         const turn = this.claudeSessionProtocolState.currentTurnId;
-        const envelopes = mapped.envelopes.length || !this.inputEvidenceSupported || typeof text !== 'string' || !text.trim()
+        const recordFinal = this.inputEvidenceSupported || isAutomationExecutionSessionId(this.sessionId);
+        const envelopes = mapped.envelopes.length || !recordFinal || typeof text !== 'string' || !text.trim()
             ? mapped.envelopes : turn
                 ? [createEnvelope('agent', { t: 'final-answer', text }, { turn })]
-                : [this.inputEvidence.unmappedFinalEvidence()];
+                : this.inputEvidenceSupported ? [this.inputEvidence.unmappedFinalEvidence()] : [];
         this.enqueueSessionProtocolEnvelopes(envelopes, false);
     }
 
@@ -1754,19 +1902,19 @@ export class ApiSessionClient extends EventEmitter {
      * It is an argument so that nothing else — a local-mode transcript line,
      * a later run — can pick it up.
      */
-    sendClaudeSessionMessage(body: RawJSONLines, localId?: string, observedAiAuthSource?: ObservedAiAuthSource) {
+    sendClaudeSessionMessage(body: RawJSONLines, localId?: string, observedAiAuthSource?: ObservedAiAuthSource, usage: ClaudeMessageUsage = 'final') {
         const mapped = mapClaudeLogMessageToSessionEnvelopes(body, this.claudeSessionProtocolState);
         this.claudeSessionProtocolState.currentTurnId = mapped.currentTurnId;
         this.enqueueSessionProtocolEnvelopes(mapped.envelopes, true, localId);
-        this.applyClaudeSessionMessageSideEffects(body, observedAiAuthSource);
+        this.applyClaudeSessionMessageSideEffects(body, observedAiAuthSource, usage);
         // A `tool-call-start` may have just named the turn a waiting prompt belongs to.
         this.drainChannelPermissionBinds();
     }
 
-    async sendClaudeSessionMessageFromLocalTranscript(body: RawJSONLines): Promise<void> {
+    async sendClaudeSessionMessageFromLocalTranscript(body: RawJSONLines, options?: { historical?: boolean }): Promise<void> {
         const attachments = extractLocalTranscriptImageAttachments(body);
         if (attachments.length === 0) {
-            this.sendClaudeSessionMessage(body);
+            this.sendClaudeSessionMessage(body, undefined, undefined, options?.historical ? 'historical' : 'final');
             return;
         }
 
@@ -1796,7 +1944,46 @@ export class ApiSessionClient extends EventEmitter {
         if (mapped.envelopes.length === 0) {
             this.sendSync.invalidate();
         }
-        this.applyClaudeSessionMessageSideEffects(body);
+        this.applyClaudeSessionMessageSideEffects(body, undefined, options?.historical ? 'historical' : 'final');
+    }
+
+    private claudeUsageTranscript: { projectDir: string; sessionId: string; reader: ClaudeTranscriptUsageReader } | null = null;
+    private claudeUsageReconciliation: Promise<void> | null = null;
+
+    setClaudeUsageTranscript(projectDir: string, sessionId: string): void {
+        if (this.claudeUsageTranscript?.projectDir === projectDir && this.claudeUsageTranscript.sessionId === sessionId) return;
+        this.claudeUsageTranscript = { projectDir, sessionId, reader: new ClaudeTranscriptUsageReader(projectDir, sessionId) };
+    }
+
+    async reconcileClaudeTranscriptUsage(): Promise<void> {
+        const previous = this.claudeUsageReconciliation ?? Promise.resolve();
+        const work = previous.then(async () => {
+            const source = this.claudeUsageTranscript;
+            if (!source) return;
+            try {
+                for (const [id, usage] of await source.reader.read(this.claudeStreamedUsage.pendingIds())) {
+                    this.claudeStreamedUsage.noteTranscriptFinal(id, usage);
+                }
+            } catch {
+                // Diagnostic only: do not log transcript contents or interrupt the conversation.
+                logger.warn('[usage] Claude transcript final usage unavailable; pending requests remain unconfirmed');
+            }
+        });
+        this.claudeUsageReconciliation = work;
+        await work;
+        if (this.claudeUsageReconciliation === work) this.claudeUsageReconciliation = null;
+    }
+
+    async finishClaudeUsageExecution(): Promise<void> {
+        await this.reconcileClaudeTranscriptUsage();
+        const unresolved = this.claudeStreamedUsage.pendingIds().size;
+        if (unresolved > 0) logger.warn(`[usage] Claude execution ended with ${unresolved} request(s) without confirmed final usage; reporting observed estimates`);
+        this.claudeStreamedUsage.drain();
+    }
+
+    /** The SDK's partial stream: where the usage a response ended on arrives (src/usage/claudeStreamedUsage.ts). */
+    noteClaudeStreamEvent(message: { parent_tool_use_id: string | null; event: unknown }): void {
+        this.claudeStreamedUsage.noteStreamEvent(message);
     }
 
     observeClaudeBackgroundInput(message: RawJSONLines): void {
@@ -1810,8 +1997,10 @@ export class ApiSessionClient extends EventEmitter {
         this.enqueueSessionProtocolEnvelopes(mapped.envelopes);
     }
 
-    closeClaudeSessionTurn(status: SessionTurnEndStatus = 'completed') {
-        const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status);
+    closeClaudeSessionTurn(status: SessionTurnEndStatus = 'completed', options?: { opensTurn: true }) {
+        void this.reconcileClaudeTranscriptUsage();
+        this.claudeStreamedUsage.drain(false);
+        const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status, options?.opensTurn);
         this.claudeSessionProtocolState.currentTurnId = mapped.currentTurnId;
         if (!mapped.envelopes.length) this.inputEvidence.setPending(null);
         this.enqueueSessionProtocolEnvelopes(mapped.envelopes);
@@ -1886,7 +2075,10 @@ export class ApiSessionClient extends EventEmitter {
             }
         };
 
-        this.enqueueMessage(content, invalidate, localId);
+        const evidenceLocalId = isAutomationExecutionSessionId(this.sessionId) && envelope.role === 'agent' && !envelope.subagent
+            && ['turn-start', 'final-answer', 'turn-end'].includes(envelope.ev.t)
+            ? automationExecutionEvidenceLocalId(this.sessionId.slice(AUTOMATION_EXECUTION_SESSION_PREFIX.length), envelope.id) : undefined;
+        this.enqueueMessage(content, invalidate, localId ?? evidenceLocalId);
     }
 
     private applySessionProtocolRuntimeSideEffects(envelope: SessionEnvelope) {
@@ -1980,6 +2172,8 @@ export class ApiSessionClient extends EventEmitter {
         type: 'switch', mode: 'local' | 'remote'
     } | {
         type: 'message', message: string, setupTokenRotation?: { version: 1; state: SetupTokenRotationState }
+        /** This notice is why the turn failed; clients report it as the failure reason. */
+        isError?: true
     } | {
         type: 'permission-mode-changed', mode: 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan'
     } | {
@@ -2029,7 +2223,21 @@ export class ApiSessionClient extends EventEmitter {
     noteContextUsageSignal(signal: ClaudeContextUsageSignal) {
         if (this.currentMode !== 'remote') return;
         if (signal.kind === 'provider-model') this.contextUsage.noteProviderModel(signal.model);
+        else if (signal.kind === 'breakdown-request') this.refreshContextUsageBreakdown(signal.request);
         else this.contextUsage.noteCompactBoundary();
+    }
+
+    /**
+     * Asks the running Claude process what fills its window (`get_context_usage`, `detail: 'summary'`:
+     * local estimates, no token-count API calls) and adds the answer to the frame. Best effort: a
+     * runtime that fails, times out or answers in another shape leaves the frame as it was.
+     */
+    refreshContextUsageBreakdown(request: ClaudeControlRequest) {
+        if (this.currentMode !== 'remote' || this.closed) return;
+        const ticket = this.contextUsage.beginBreakdown();
+        request({ subtype: 'get_context_usage', detail: 'summary' }, { signal: AbortSignal.timeout(CONTEXT_USAGE_BREAKDOWN_TIMEOUT_MS) })
+            .then((response) => { if (!this.closed) this.contextUsage.noteBreakdown(ticket, response); })
+            .catch((error: unknown) => logger.debug('[context-usage] breakdown request failed', error));
     }
 
     /** `/clear` or another Claude session id: the new conversation may run under other settings. */
@@ -2097,7 +2305,9 @@ export class ApiSessionClient extends EventEmitter {
         }
         // Every runner reports its thinking state here; a turn starts on idle → thinking.
         // Observed before the archive recheck below, which only skips the send.
+        const turnWasRunning = this.turns.current() !== null;
         this.turns.observeThinking(thinking);
+        if (turnWasRunning !== (this.turns.current() !== null)) this.workMachineStop?.ledger.turnBoundary(this.queuedInputSeqs());
         // A reconnect recheck is reading the server-side `active` flag to
         // decide if we were archived while disconnected — a keepalive now
         // would set active=true and mask it. Skip; the next tick resumes.
@@ -2127,6 +2337,16 @@ export class ApiSessionClient extends EventEmitter {
      */
     markCurrentTurnAborted(): void {
         sessionBackgroundProcesses.markTurnAborted(this.sessionId, this.turns.current());
+    }
+
+    /**
+     * Exempts the conversation from the daemon's turn-end reap, as a Claude `run_in_background` launch does: a Codex
+     * sub-agent keeps running after the main turn ends, and its `CodexAgent` tool call carries no background flag.
+     * Called by runCodex when the running sub-agent list holds a child. Sticky like the tool-call path; the next
+     * runtime report carries it (keep-alive resends an unchanged report within 30 s).
+     */
+    markLaunchedBackgroundJob(): void {
+        this.launchedBackgroundJob = true;
     }
 
     private reportDaemonRuntime(thinking: boolean, force = false) {
@@ -2181,11 +2401,29 @@ export class ApiSessionClient extends EventEmitter {
             pendingUserInput,
             reportedAt: now
         };
+        this.sendDaemonRuntimeReport();
+    }
+
+    /** Sends the state lastDaemonRuntimeReport holds, or owes it while the in-flight slots are full. */
+    private sendDaemonRuntimeReport(): void {
+        const report = this.lastDaemonRuntimeReport;
+        if (!report) return;
+        if (this.daemonRuntimeReportsInFlight >= DAEMON_RUNTIME_REPORTS_IN_FLIGHT_MAX) {
+            this.daemonRuntimeReportOwed = true;
+            return;
+        }
+        this.daemonRuntimeReportsInFlight += 1;
+        const settled = () => {
+            this.daemonRuntimeReportsInFlight -= 1;
+            if (!this.daemonRuntimeReportOwed) return;
+            this.daemonRuntimeReportOwed = false;
+            this.sendDaemonRuntimeReport();
+        };
         void notifyDaemonSessionRuntime(this.sessionId, {
             reportSeq: ++this.daemonRuntimeReportSeq,
-            thinking: daemonThinking,
-            hasOpenToolCall,
-            pendingUserInput,
+            thinking: report.thinking,
+            hasOpenToolCall: report.hasOpenToolCall,
+            pendingUserInput: report.pendingUserInput,
             ...(this.lastUserInteractionAt !== undefined ? { lastUserInteractionAt: this.lastUserInteractionAt } : {}),
             ...(this.lastTurnEndAt !== undefined ? { lastTurnEndAt: this.lastTurnEndAt } : {}),
             ...(this.assistantTurns > 0 ? { assistantTurns: this.assistantTurns } : {}),
@@ -2196,7 +2434,10 @@ export class ApiSessionClient extends EventEmitter {
             // swallows messages that arrive while the session has no process.
             lastProcessedSeq: Math.min(this.runtimeProcessedSeqCap ?? this.lastSeq, this.shutdownReceiveSeq ?? Infinity),
             mode: this.currentMode,
-        });
+            // The daemon's resume record names the provider conversation from here (a work machine export reads it).
+            ...(typeof this.metadata?.claudeSessionId === 'string' ? { claudeSessionId: this.metadata.claudeSessionId } : {}),
+            ...(typeof this.metadata?.codexThreadId === 'string' ? { codexThreadId: this.metadata.codexThreadId } : {}),
+        }).then(settled, settled);
     }
 
     /**
@@ -2228,7 +2469,12 @@ export class ApiSessionClient extends EventEmitter {
         // The only place the window size arrives. Sent whatever the fallback below decides: a
         // metered turn makes no usage-report, and this frame is what shows its first window.
         if (this.currentMode === 'remote' && !this.contextUsage.noteTurnResult(modelUsage)) this.resendContextUsage();
+        // Before the fallback decides: a message still held is this turn's usage too.
+        void this.reconcileClaudeTranscriptUsage();
+        // Reset turn-local accounting even while a background request is still pending.
         const fallback = this.claudeTurnUsage.resolveResult({ usage, modelUsage });
+        // Background requests can finish in later turns. Never seal their first partial here.
+        if (this.claudeStreamedUsage.pendingIds().size > 0) return;
         if (!fallback || typeof result.uuid !== 'string' || !result.uuid.trim()) return;
         let sourceEventId: string | undefined;
         try {
@@ -2316,9 +2562,25 @@ export class ApiSessionClient extends EventEmitter {
         this.socket.emit('usage-report', usageReport);
     }
 
+    /**
+     * aplus specs/org-member-ai-plan-usage — the running agent's plan observation
+     * (src/usage/aiPlanTier.ts). The runner sets it while a run is live and clears it
+     * when the run ends; events sent without one stay exactly as an older CLI sends them.
+     */
+    setAiPlanTierSource(source: AiPlanTierSource | null) {
+        this.aiPlanTierSource = source;
+    }
+
     sendProviderUsageEvent(event: ProviderUsageEventV1) {
-        const parsed = ProviderUsageEventV1Schema.parse(event);
-        this.socket.emit('provider-usage-report', parsed);
+        const planTier = event.planTier ?? this.aiPlanTierSource?.current(event.provider) ?? null;
+        // aplus specs/org-member-ai-plan-usage P10 — Claude's windows as the session already holds them; nothing is fetched.
+        const rateLimits = event.rateLimits ?? (event.provider === 'anthropic' ? claudeRateLimits(this.agentState?.usageLimits) : null);
+        const parsed = ProviderUsageEventV1Schema.parse({
+            ...event,
+            ...(planTier ? { planTier } : {}),
+            ...(rateLimits ? { rateLimits } : {}),
+        });
+        this.providerUsageDelivery.send(parsed);
         if (!this.providerUsageEventIds.has(parsed.sourceEventId)) {
             this.providerUsageEventIds.add(parsed.sourceEventId);
             this.providerTokens += parsed.tokens.total;
@@ -2430,14 +2692,23 @@ export class ApiSessionClient extends EventEmitter {
         return this.options.trackShutdownStorage ? apply() : backoff(apply);
     }
 
-    /** With storage tracking enabled, handlers must be pure and safe to replay against newer state (idempotent). */
-    updateMetadata(handler: (metadata: Metadata) => Metadata) {
+    /**
+     * With storage tracking enabled, handlers must be pure and safe to replay against newer state (idempotent).
+     * `skipUnchanged`: a handler that returns the document it was given sends nothing, also on a replay.
+     * `onStored` runs once the server has the result (or, with `skipUnchanged`, already had it).
+     */
+    updateMetadata(handler: (metadata: Metadata) => Metadata, options: { skipUnchanged?: boolean; onStored?: () => void } = {}) {
         let attempt: { encrypted: string; expectedVersion: number; uncertain: boolean } | null = null;
         this.metadataWrites.enqueue(() => this.runStateWrite(async () => {
             if (this.closed) return false;
             if (!attempt || !this.options.trackShutdownStorage) {
                 try {
-                    const updated = handler(this.metadata!);
+                    const current = this.metadata!;
+                    const updated = handler(current);
+                    if (options.skipUnchanged && updated === current) {
+                        options.onStored?.();
+                        return true;
+                    }
                     attempt = { expectedVersion: this.metadataVersion, encrypted: encodeBase64(encrypt(this.encryptionKey, this.encryptionVariant, updated)), uncertain: false };
                 } catch (error) {
                     if (this.options.trackShutdownStorage) throw new SessionStateWriteRefused('Invalid local metadata transform');
@@ -2453,7 +2724,9 @@ export class ApiSessionClient extends EventEmitter {
                 && answer.metadata === encrypted && answer.version === expectedVersion + 1)) {
                 this.metadata = decrypt(this.encryptionKey, this.encryptionVariant, decodeBase64(answer.metadata));
                 this.metadataVersion = answer.version;
-                return answer.metadata === encrypted && Number.isSafeInteger(answer.version) && answer.version === expectedVersion + 1;
+                const stored = answer.metadata === encrypted && Number.isSafeInteger(answer.version) && answer.version === expectedVersion + 1;
+                if (stored) options.onStored?.();
+                return stored;
             } else if (answer.result === 'version-mismatch') {
                 if (answer.version > this.metadataVersion) {
                     this.metadataVersion = answer.version;
@@ -2615,8 +2888,85 @@ export class ApiSessionClient extends EventEmitter {
         return this.options.trackShutdownStorage === true && this.storageBarrier.isCurrent(proof);
     }
 
+    bindWorkMachineCredential(credential: WorkMachineSessionCredentials, apply: (token: string) => void, permitTurn: () => Promise<void>): void {
+        if (this.disposeWorkMachineCredential || credential.sessionId !== this.sessionId
+            || credential.initial.token !== this.token) throw new Error('Work machine session authorization mismatch');
+        this.permitWorkMachineTurn = permitTurn;
+        if (credential.stopRecord) this.recordWorkMachineStopOnExit(credential.stopRecord);
+        this.disposeWorkMachineCredential = watchWorkMachineCredential({
+            initial: credential.initial,
+            renew: credential.renew,
+            apply: renewed => {
+                this.token = renewed.token;
+                apply(renewed.token);
+                this.socket.auth = { ...(this.socket.auth as Record<string, unknown>), token: renewed.token };
+                this.stopSmartReconnect();
+                if (this.socket.active) this.socket.disconnect();
+                this.startSmartReconnect();
+            },
+            retrying: () => logger.warn('[API] Work machine session credential refresh will retry'),
+            stop: reason => {
+                logger.warn(`[API] Work machine session authorization ${reason}`);
+                this.latchWorkMachineTurn();
+                this.shutdownReceiveSeq = this.lastSeq;
+                this.stopReceivePolling();
+                this.onSyncFatal('receive', new Error('Work machine session authorization lost'));
+            },
+        });
+    }
+
+    /**
+     * Removes the previous process's record now and writes this one's when the client closes or the
+     * process exits, whichever comes first. A stop signal notes a running turn before the runner's
+     * handler can abort it: a turn cut short is not a finished one.
+     */
+    private recordWorkMachineStopOnExit(path: string): void {
+        clearWorkMachineSessionStop(path);
+        const latch = () => this.latchWorkMachineTurn();
+        const onExit = () => this.finishWorkMachineStop();
+        for (const signal of ['SIGTERM', 'SIGINT'] as const) process.prependListener(signal, latch);
+        process.once('exit', onExit);
+        this.workMachineStop = {
+            path, ledger: createWorkMachineInputLedger(), turnInFlight: false,
+            release: () => {
+                for (const signal of ['SIGTERM', 'SIGINT'] as const) process.off(signal, latch);
+                process.off('exit', onExit);
+            },
+        };
+    }
+
+    private latchWorkMachineTurn(): void {
+        if (!this.workMachineStop) return;
+        this.workMachineStop.turnInFlight ||= this.turns.current() !== null || this.openToolCallIds.size > 0
+            || this.openAskUserQuestionIds.size > 0 || Object.keys(this.agentState?.requests ?? {}).length > 0;
+    }
+
+    /** Synchronous: it also runs from the process `exit` handler. */
+    private finishWorkMachineStop(): void {
+        const stop = this.workMachineStop;
+        if (!stop) return;
+        this.latchWorkMachineTurn();
+        this.workMachineStop = null;
+        stop.release();
+        const processed = Math.min(this.runtimeProcessedSeqCap ?? this.lastSeq, this.shutdownReceiveSeq ?? Infinity);
+        try {
+            writeWorkMachineSessionStop(stop.path, {
+                v: 1, sessionId: this.sessionId, cleanStop: true, stoppedAt: Date.now(), turnInFlight: stop.turnInFlight,
+                ...stop.ledger.cursor(processed),
+                ...(typeof this.metadata?.claudeSessionId === 'string' ? { claudeSessionId: this.metadata.claudeSessionId } : {}),
+                ...(typeof this.metadata?.codexThreadId === 'string' ? { codexThreadId: this.metadata.codexThreadId } : {}),
+            });
+        } catch (error) {
+            // Without the record the export refuses this session; it never signs a guessed cursor.
+            logger.warn('[API] Work machine stop record could not be written', error);
+        }
+    }
+
     async close() {
         logger.debug('[API] socket.close() called');
+        this.disposeWorkMachineCredential?.();
+        this.finishWorkMachineStop();
+        await this.finishClaudeUsageExecution();
         // socket.close() 가 부를 disconnect 핸들러보다 먼저 세운다.
         this.closed = true;
         this.clearStateRetry();
@@ -2629,6 +2979,8 @@ export class ApiSessionClient extends EventEmitter {
         this.stopSmartReconnect();
         this.syncContextUsageResend();
         this.runtimeAccount.dispose();
+        // The socket stays open, for a bounded time, for the answers usage events are still owed.
+        await this.providerUsageDelivery.close();
         this.socket.close();
     }
 

@@ -14,8 +14,9 @@
  * private askpass and its env, never the command line, a log line or an answer.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHmac } from 'node:crypto';
-import { appendFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { appendFile, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
@@ -24,6 +25,7 @@ import {
     WORKTREE_RESULT_ATTESTATION_KEY_LABEL,
     WORKTREE_TICKET_MAX_TTL_MS,
     canonicalWorktreeJson,
+    isExcludedFromWorkspaceSnapshot,
     isManagedWorktreePath,
     managedWorktreePath,
     readSealedGitCredential,
@@ -40,10 +42,13 @@ import {
 import { deriveServerRpcKey } from '@/api/encryption';
 import { worktreeRemovalReservations } from './worktreeRemovalReservations';
 import { DurableTicketGuard } from './usedWorktreeTickets';
+import { workspaceRemotePins, type WorkspaceRemotePins } from './workspaceRemotePins';
 import { stopProjectNativeProcesses, type NativeStopResult } from './projectNativeProcesses';
 import { isWithinDirectory } from '@/modules/common/happyHomeGuard';
+import { approvedAnchor } from '@/modules/common/pathSecurity';
 import { openSealedForMachine } from '@/modules/common/machineSeal';
 import { logger } from '@/ui/logger';
+import type { LegacyDispatchReservation } from '@/utils/workspaceTurnAdmission';
 
 export const WORKTREE_OPS_METHODS = WORKTREE_OPS.map((op) => worktreeOpMethod(op));
 export type WorktreeOpsMethod = ReturnType<typeof worktreeOpMethod>;
@@ -64,8 +69,11 @@ const MERGE_CONFLICT = /conflict|automatic merge failed/i;
 const NO_REMOTE_BRANCH = /couldn't find remote ref|remote ref does not exist/i;
 const PRIVATE_ENV_EXCLUDES = [':(exclude).env', ':(exclude).env.local', ':(exclude,glob)**/.env', ':(exclude,glob)**/.env.local'];
 const MAX_DIRTY_STATUS_CHARS = 64 * 1024;
+/** Desktop holds the shared lock through a pull or fetch; waiting covers that instead of failing a conversation start. */
+const REPOSITORY_LOCK_WAIT_MS = 60_000;
+const REPOSITORY_LOCK_POLL_MS = 250;
 /** The operations that reach a remote, and so may bring a sealed credential. */
-const REMOTE_OPS: ReadonlySet<WorktreeOp> = new Set(['create', 'publish', 'reconcile', 'prepare-conversation']);
+const REMOTE_OPS: ReadonlySet<WorktreeOp> = new Set(['create', 'publish', 'reconcile', 'prepare-conversation', 'remote-status', 'pull-remote', 'clone', 'sync-remote']);
 
 type MachineKeyView = { id: string; encryptionKey: Uint8Array; encryptionVariant: 'legacy' | 'dataKey' };
 
@@ -79,10 +87,22 @@ export type ProjectPurgeIo = {
 export type WorktreeOpsDeps = {
     machine: () => MachineKeyView;
     allowedRoot: string;
+    /** Folders the machine owner approved outside it (modules/common/approvedFolders), asked on every check. */
+    approvedRoots?: () => readonly string[];
     happyHomeDir: string;
     now?: () => number;
     purge?: ProjectPurgeIo;
+    reserveLegacyDispatch?: (roots: readonly string[]) => Promise<LegacyDispatchReservation>;
+    admitSubprocess?: (roots: readonly string[]) => Promise<void>;
+    /** How long a write waits for another process's repository lock before refusing. */
+    repositoryLockWaitMs?: number;
 };
+
+const operationAdmission = new AsyncLocalStorage<{
+    roots: readonly string[];
+    admitSubprocess?: WorktreeOpsDeps['admitSubprocess'];
+    assertTicketFresh: () => void;
+} | undefined>();
 
 export type WorktreeOpAnswer =
     | { success: true; result: Record<string, unknown>; finishedAt: number; attestation: string }
@@ -144,7 +164,10 @@ function terminateProcessTree(child: ChildProcess): void {
 
 /** A sealed credential, opened: a private askpass that answers git's prompts from its env. */
 export type PreparedGitCredential = {
-    /** Turns off the machine's helpers so the sealed credential is the one git uses. */
+    /**
+     * Turns off the machine's helpers so the sealed credential is the one git uses, and plain http so
+     * it never goes out in the clear, whatever address `origin` holds (workspace-sync-strict-design.md §4-1).
+     */
     config: string[];
     env: NodeJS.ProcessEnv;
     dispose(): Promise<void>;
@@ -165,7 +188,7 @@ export async function prepareGitCredential(credential: { username: string; token
     const askpass = join(dir, 'askpass.sh');
     await writeFile(askpass, ASKPASS_SCRIPT, { mode: 0o700 });
     return {
-        config: ['-c', 'credential.helper='],
+        config: ['-c', 'credential.helper=', '-c', 'protocol.http.allow=never'],
         env: {
             GIT_ASKPASS: askpass,
             SSH_ASKPASS: askpass,
@@ -185,9 +208,27 @@ type GitOptions = {
     readOnly?: boolean;
 };
 
-function runGit(cwd: string, args: string[], options: GitOptions = {}): Promise<GitResult> {
+/**
+ * A remote call never follows a redirect: the repository was checked by its address, and a redirect
+ * would take the request (and a credential) to another. Nor does it use plain http, whatever address
+ * `origin` holds and whichever login answers (workspace-sync-strict-design.md §4-1). ssh stays: a
+ * machine's own login may be its ssh key, and the repository check covers ssh addresses too.
+ */
+const NETWORK_CONFIG = ['-c', 'http.followRedirects=false', '-c', 'protocol.http.allow=never'];
+
+async function runGit(cwd: string, args: string[], options: GitOptions = {}): Promise<GitResult> {
+    const admission = operationAdmission.getStore();
+    if (admission?.admitSubprocess && !options.readOnly) await admission.admitSubprocess([...new Set([...admission.roots, cwd])]);
+    // Fixed metadata diffs must not invoke repository-configured external diff/textconv programs.
+    const commandIndex = args[0] === '-c' ? 2 : 0;
+    if (args[commandIndex] === 'diff') args = [...args.slice(0, commandIndex + 1), '--no-ext-diff', '--no-textconv', ...args.slice(commandIndex + 1)];
     return new Promise((resolvePromise) => {
-        const child = spawn('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...(options.credential?.config ?? []), ...args], {
+        const child = spawn('git', [
+            '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+            ...(options.network ? NETWORK_CONFIG : []),
+            ...(options.credential?.config ?? []),
+            ...args,
+        ], {
             cwd,
             env: {
                 ...(options.network ? networkGitEnv() : localGitEnv()),
@@ -258,13 +299,15 @@ type PathGuard = {
     missing(path: string): Promise<void>;
 };
 
-function pathGuard(allowedRoot: string, happyHomeDir: string): PathGuard {
+function pathGuard(allowedRoot: string, happyHomeDir: string, approvedRoots: () => readonly string[] = () => []): PathGuard {
     let allowed: Promise<string> | null = null;
     return {
         async directory(path) {
             // A path only another platform calls absolute would resolve against the daemon's cwd.
             if (!isAbsolute(path)) throw new OpFailure('PATH_DENIED', 'Not an absolute path on this machine');
-            allowed ??= realpath(allowedRoot);
+            const anchor = approvedAnchor(path, allowedRoot, approvedRoots());
+            // The allowed root is fixed for the daemon's life; an approved folder can be revoked, so it is resolved each time.
+            const realAnchor = anchor === allowedRoot ? (allowed ??= realpath(allowedRoot)) : realpath(anchor).catch(() => anchor);
             let real: string;
             try {
                 real = await realpath(path);
@@ -272,7 +315,7 @@ function pathGuard(allowedRoot: string, happyHomeDir: string): PathGuard {
                 if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new OpFailure('WORKSPACE_MISSING', 'The folder does not exist');
                 throw new OpFailure('PATH_DENIED', 'The folder cannot be read');
             }
-            if (!inside(await allowed, real) || isWithinDirectory(real, happyHomeDir)) {
+            if (!inside(await realAnchor, real) || isWithinDirectory(real, happyHomeDir)) {
                 throw new OpFailure('PATH_DENIED', 'The folder is outside the allowed root');
             }
             if (!(await stat(real)).isDirectory()) throw new OpFailure('PATH_DENIED', 'Not a folder');
@@ -280,7 +323,7 @@ function pathGuard(allowedRoot: string, happyHomeDir: string): PathGuard {
         },
         async missing(path) {
             if (!isAbsolute(path)) throw new OpFailure('PATH_DENIED', 'Not an absolute path on this machine');
-            if (!isWithinDirectory(path, allowedRoot) || isWithinDirectory(path, happyHomeDir)) {
+            if (!isWithinDirectory(path, approvedAnchor(path, allowedRoot, approvedRoots())) || isWithinDirectory(path, happyHomeDir)) {
                 throw new OpFailure('PATH_DENIED', 'The folder is outside the allowed root');
             }
         },
@@ -371,6 +414,8 @@ async function resolveWorktreeTarget(guard: PathGuard, path: string, projectId: 
 
 const repositoryQueues = new Map<string, Promise<unknown>>();
 let drainingRepositoryWrites = false;
+/** Module state like the queues above: one handler set per daemon, set by createWorktreeOpsHandlers. */
+let repositoryLockWaitMs = REPOSITORY_LOCK_WAIT_MS;
 
 /** Called before daemon shutdown/handoff releases ownership; never unlock live Git children. */
 export async function drainWorktreeOperations(): Promise<void> {
@@ -382,24 +427,25 @@ export async function drainWorktreeOperations(): Promise<void> {
 async function serialized<T>(path: string, run: () => Promise<T>): Promise<T> {
     if (drainingRepositoryWrites) throw new OpFailure('WORKTREE_OPERATION_IN_PROGRESS', 'The daemon is shutting down. Retry after reconnecting.');
     const key = slashed(path);
+    // Fixed on arrival: writes queued behind one another must not each wait a full window.
+    const giveUpAt = Date.now() + repositoryLockWaitMs;
     const previous = repositoryQueues.get(key) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
         // The process queue cannot exclude Desktop or another daemon. Share their lock after
         // the ticket/path guard has resolved this repository; no credential or wire change.
         const common = await runGit(path, ['rev-parse', '--git-common-dir'], { readOnly: true });
         // Existing prepare/purge operations also accept a folder that is not a repository yet.
-        if (common.code !== 0) return run();
+        if (common.code !== 0) {
+            operationAdmission.getStore()?.assertTicketFresh();
+            return run();
+        }
         const directory = await realpath(resolve(path, common.stdout.trim()));
         const lock = join(directory, 'saycode-desktop-write.lock');
+        await acquireRepositoryLock(lock, giveUpAt);
         try {
-            await mkdir(lock);
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-                throw new OpFailure('WORKTREE_OPERATION_IN_PROGRESS', `Another Git operation is in progress. Retry after it finishes. If its process terminated, verify no Git writer is running before removing the lock: ${lock}`, { lockPath: lock });
-            }
-            throw error;
+            operationAdmission.getStore()?.assertTicketFresh();
+            return await run();
         }
-        try { return await run(); }
         finally { await rmdir(lock).catch(() => undefined); }
     });
     repositoryQueues.set(key, next);
@@ -410,8 +456,28 @@ async function serialized<T>(path: string, run: () => Promise<T>): Promise<T> {
     }
 }
 
+/** Waits out another process's write (Desktop's pull, another daemon); a daemon shutdown stops the wait. */
+async function acquireRepositoryLock(lock: string, giveUpAt: number): Promise<void> {
+    const startedAt = Date.now();
+    for (let attempt = 0; ; attempt += 1) {
+        try {
+            await mkdir(lock);
+            if (attempt > 0) logger.debug('[worktree-ops] repository lock acquired after waiting', { lock, waitedMs: Date.now() - startedAt });
+            return;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        }
+        if (attempt === 0) logger.debug('[worktree-ops] waiting for repository lock', { lock, waitMs: Math.max(0, giveUpAt - startedAt) });
+        if (drainingRepositoryWrites) throw new OpFailure('WORKTREE_OPERATION_IN_PROGRESS', 'The daemon is shutting down. Retry after reconnecting.');
+        if (Date.now() >= giveUpAt) {
+            throw new OpFailure('WORKTREE_OPERATION_IN_PROGRESS', `Another Git operation is in progress. Retry after it finishes. If its process terminated, verify no Git writer is running before removing the lock: ${lock}`, { lockPath: lock });
+        }
+        await new Promise((resolve) => setTimeout(resolve, REPOSITORY_LOCK_POLL_MS));
+    }
+}
+
 async function repositoryRoot(dir: string): Promise<string | null> {
-    const result = await runGit(dir, ['rev-parse', '--show-toplevel']);
+    const result = await runGit(dir, ['rev-parse', '--show-toplevel'], { readOnly: true });
     return result.code === 0 ? result.stdout.trim() : null;
 }
 
@@ -434,7 +500,7 @@ async function readCapability(dir: string): Promise<WorktreeOpResult<'capability
 }
 
 async function prepare(dir: string): Promise<WorktreeOpResult<'prepare'>> {
-    const inside = await runGit(dir, ['rev-parse', '--is-inside-work-tree']);
+    const inside = await runGit(dir, ['rev-parse', '--is-inside-work-tree'], { readOnly: true });
     if (inside.code !== 0 || inside.stdout.trim() !== 'true') {
         await gitOk(dir, ['init', '--quiet', '--initial-branch=main'], 'WORKTREE_PREPARE_FAILED');
     }
@@ -444,7 +510,7 @@ async function prepare(dir: string): Promise<WorktreeOpResult<'prepare'>> {
 }
 
 async function excludeFile(repo: string): Promise<string> {
-    return resolve(repo, (await gitOk(repo, ['rev-parse', '--git-path', 'info/exclude'], 'WORKTREE_ADD_FAILED')).trim());
+    return resolve(repo, (await gitOk(repo, ['rev-parse', '--git-path', 'info/exclude'], 'WORKTREE_ADD_FAILED', { readOnly: true })).trim());
 }
 
 async function excludeLines(repo: string, lines: string[]): Promise<void> {
@@ -470,13 +536,13 @@ async function snapshotCurrent(dir: string): Promise<{ revision: string; branch:
     const repo = await repositoryRoot(dir);
     if (!repo) throw new OpFailure('WORKTREE_SNAPSHOT_FAILED', 'git repository root not found');
     await stageNonPrivate(dir, 'WORKTREE_SNAPSHOT_FAILED');
-    const unchanged = (await runGit(dir, ['diff', '--cached', '--quiet'])).code === 0;
-    const hasHead = (await runGit(dir, ['rev-parse', '--verify', 'HEAD'])).code === 0;
+    const unchanged = (await runGit(dir, ['diff', '--cached', '--quiet'], { readOnly: true })).code === 0;
+    const hasHead = (await runGit(dir, ['rev-parse', '--verify', 'HEAD'], { readOnly: true })).code === 0;
     if (!unchanged || !hasHead) {
         await gitOk(dir, [...STUDIO_AUTHOR, 'commit', '--allow-empty', '-m', 'A+ Studio: 새 작업 버전 시작 전 저장'], 'WORKTREE_SNAPSHOT_FAILED');
     }
-    const revision = (await gitOk(dir, ['rev-parse', 'HEAD'], 'WORKTREE_SNAPSHOT_FAILED')).trim();
-    const head = await runGit(dir, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    const revision = (await gitOk(dir, ['rev-parse', 'HEAD'], 'WORKTREE_SNAPSHOT_FAILED', { readOnly: true })).trim();
+    const head = await runGit(dir, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { readOnly: true });
     return { revision, branch: head.code === 0 ? head.stdout.trim() || null : null };
 }
 
@@ -533,7 +599,7 @@ async function createWorktree(guard: PathGuard, ticket: WorktreeTicket & { op: '
     if (!repo) throw new OpFailure('WORKTREE_REPO_NOT_FOUND', 'git repository root not found');
     return serialized(repo, async () => {
         for (const ref of [params.name, ...(params.baseSource === 'origin' ? [params.baseRef!] : [])]) {
-            await gitOk(workspace, ['check-ref-format', '--branch', ref], 'WORKTREE_INVALID_REF');
+            await gitOk(workspace, ['check-ref-format', '--branch', ref], 'WORKTREE_INVALID_REF', { readOnly: true });
         }
         // A workspace inside someone else's repository must not get a worktree there unless the
         // server confirmed that repository root with the user (the 2026-07-19 incident).
@@ -562,7 +628,7 @@ async function createWorktree(guard: PathGuard, ticket: WorktreeTicket & { op: '
                     const error = gitError(fetched);
                     throw new OpFailure(AUTH_FAILURE.test(error) ? 'WORKTREE_AUTH_REQUIRED' : 'WORKTREE_FETCH_FAILED', error);
                 }
-                baseRevision = (await gitOk(repo, ['rev-parse', '--verify', `${fetchRef}^{commit}`], 'WORKTREE_FETCH_FAILED')).trim();
+                baseRevision = (await gitOk(repo, ['rev-parse', '--verify', `${fetchRef}^{commit}`], 'WORKTREE_FETCH_FAILED', { readOnly: true })).trim();
             } finally {
                 await runGit(repo, ['update-ref', '-d', fetchRef]);
             }
@@ -570,7 +636,7 @@ async function createWorktree(guard: PathGuard, ticket: WorktreeTicket & { op: '
             if (baseRef) {
                 base = baseRef;
             } else {
-                const originHead = await runGit(repo, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
+                const originHead = await runGit(repo, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { readOnly: true });
                 base = originHead.code === 0 && originHead.stdout.trim() ? originHead.stdout.trim() : 'HEAD';
             }
             baseRevision = base;
@@ -687,7 +753,7 @@ async function requireBranch(dir: string, branch: string): Promise<void> {
 /** The server's checkpoint: everything but private env files, committed when anything is staged. */
 async function checkpoint(dir: string, message: string): Promise<void> {
     await stageNonPrivate(dir, 'WORKTREE_CHECKPOINT_FAILED');
-    if ((await runGit(dir, ['diff', '--cached', '--quiet'])).code !== 0) {
+    if ((await runGit(dir, ['diff', '--cached', '--quiet'], { readOnly: true })).code !== 0) {
         await gitOk(dir, [...STUDIO_AUTHOR, 'commit', '-m', message], 'WORKTREE_CHECKPOINT_FAILED');
     }
 }
@@ -714,7 +780,7 @@ async function fetchBranch(dir: string, remote: string, branch: string, credenti
             if (allowMissing && NO_REMOTE_BRANCH.test(error)) return null;
             throw new OpFailure(AUTH_FAILURE.test(error) ? 'WORKTREE_AUTH_REQUIRED' : 'WORKTREE_FETCH_FAILED', error);
         }
-        return (await gitOk(dir, ['rev-parse', '--verify', `${fetchRef}^{commit}`], 'WORKTREE_FETCH_FAILED')).trim();
+        return (await gitOk(dir, ['rev-parse', '--verify', `${fetchRef}^{commit}`], 'WORKTREE_FETCH_FAILED', { readOnly: true })).trim();
     } finally {
         await runGit(dir, ['update-ref', '-d', fetchRef]);
     }
@@ -820,7 +886,7 @@ async function updateWorktree(guard: PathGuard, ticket: WorktreeTicket & { op: '
             // Every conflict one way: a side that deleted the file wins as a deletion.
             const stage = params.conflictChoice === 'current' ? '2' : '3';
             for (const conflict of await unmergedPaths(target.path)) {
-                if ((await runGit(target.path, ['cat-file', '-e', `:${stage}:${conflict}`])).code === 0) {
+                if ((await runGit(target.path, ['cat-file', '-e', `:${stage}:${conflict}`], { readOnly: true })).code === 0) {
                     await runGit(target.path, ['checkout', params.conflictChoice === 'current' ? '--ours' : '--theirs', '--', conflict]);
                     await runGit(target.path, ['add', '--', conflict]);
                 } else {
@@ -837,7 +903,7 @@ async function updateWorktree(guard: PathGuard, ticket: WorktreeTicket & { op: '
             if (conflicts.length > 0) throw new OpFailure('WORKTREE_UPDATE_CONFLICT', gitError(merged), { conflicts });
             throw new OpFailure('WORKTREE_UPDATE_FAILED', gitError(merged));
         }
-        return { head: (await gitOk(target.path, ['rev-parse', 'HEAD'], 'WORKTREE_UPDATE_FAILED')).trim() };
+        return { head: (await gitOk(target.path, ['rev-parse', 'HEAD'], 'WORKTREE_UPDATE_FAILED', { readOnly: true })).trim() };
     });
 }
 
@@ -899,7 +965,7 @@ async function publishWorktree(guard: PathGuard, ticket: WorktreeTicket & { op: 
             const error = gitError(pushed);
             throw new OpFailure(AUTH_FAILURE.test(error) ? 'WORKTREE_AUTH_REQUIRED' : 'WORKTREE_PUSH_FAILED', error);
         }
-        return { commit: (await gitOk(target.path, ['rev-parse', 'HEAD'], 'WORKTREE_PUSH_FAILED')).trim() };
+        return { commit: (await gitOk(target.path, ['rev-parse', 'HEAD'], 'WORKTREE_PUSH_FAILED', { readOnly: true })).trim() };
     });
 }
 
@@ -933,7 +999,7 @@ async function createBranch(guard: PathGuard, ticket: WorktreeTicket & { op: 'cr
     const params: WorktreeOpParams<'create-branch'> = ticket.params;
     const dir = await guard.directory(params.workspaceDir);
     return serialized(dir, async () => {
-        await gitOk(dir, ['check-ref-format', '--branch', params.branchName], 'WORKSPACE_BRANCH_INVALID');
+        await gitOk(dir, ['check-ref-format', '--branch', params.branchName], 'WORKSPACE_BRANCH_INVALID', { readOnly: true });
         const inside = await runGit(dir, ['rev-parse', '--is-inside-work-tree'], { readOnly: true });
         if (inside.code !== 0 || inside.stdout.trim() !== 'true') {
             await gitOk(dir, ['init', '--quiet', '--initial-branch=main'], 'WORKSPACE_BRANCH_FAILED');
@@ -957,7 +1023,7 @@ async function prepareConversation(
     const dir = await guard.directory(params.workspaceDir);
     return serialized(dir, async () => {
         const base = params.baseBranch;
-        await gitOk(dir, ['check-ref-format', '--branch', base], 'WORKSPACE_CHECKOUT_FAILED');
+        await gitOk(dir, ['check-ref-format', '--branch', base], 'WORKSPACE_CHECKOUT_FAILED', { readOnly: true });
         const current = await currentBranch(dir);
         if (params.source === 'local' && params.allowCurrentBranchDirty && current === base) return { branch: base };
         const status = await gitOk(dir, ['status', '--porcelain=v2', '--untracked-files=all', '--', ...params.statusPathspecs], 'WORKSPACE_STATUS_FAILED', { readOnly: true });
@@ -1104,6 +1170,503 @@ async function purgeProject(guard: PathGuard, ticket: WorktreeTicket & { op: 'pu
     });
 }
 
+// ── The workspace's online repository (aplus-dev-studio workspace-sync-strict-design.md, F6) ─────
+
+/** The repository the workspace's `origin` names; with a server address, it must be that one. */
+async function workspaceOriginIdentity(dir: string, remoteUrl: string | null): Promise<string | null> {
+    const addresses = await originAddresses(dir);
+    if (addresses.length === 0) throw new OpFailure('WORKSPACE_NO_REMOTE', '연결된 온라인 저장소가 없습니다.');
+    if (remoteUrl) {
+        await requireSameRepository(dir, remoteUrl);
+        return repositoryIdentity(remoteUrl);
+    }
+    const identities = new Set(addresses.map((address) => repositoryIdentity(address)));
+    if (identities.size !== 1) throw new OpFailure('WORKTREE_REMOTE_MISMATCH', 'origin의 주소들이 서로 다른 저장소를 가리킵니다.');
+    // A path or another non-URL origin the user set up on this machine has nothing to pin.
+    return [...identities][0] ?? null;
+}
+
+/** A pin decides when there is one; otherwise this machine's own `origin` becomes the pin. */
+async function requirePinnedOrigin(pins: WorkspaceRemotePins, dir: string, remoteUrl: string | null): Promise<void> {
+    const identity = await workspaceOriginIdentity(dir, remoteUrl);
+    const pinned = await pins.pinned(slashed(dir), 'workspace');
+    if (pinned === null) {
+        if (identity) await pins.pin(slashed(dir), 'workspace', identity);
+        return;
+    }
+    if (identity !== pinned) {
+        throw new OpFailure('WORKSPACE_REMOTE_NOT_PINNED', '이 작업 공간이 처음 연결한 온라인 저장소와 다른 저장소입니다.', { pinned });
+    }
+}
+
+/** Check the selected transport with the same environment/configuration as the network call. */
+async function workspaceRemote(
+    dir: string,
+    remoteUrl: string | null,
+    credential: PreparedGitCredential | null,
+    push = false,
+): Promise<string> {
+    if (!credential || !remoteUrl) return 'origin';
+    const options = { network: true, credential, readOnly: true };
+    const fetchAddress = await runGit(dir, ['ls-remote', '--get-url', remoteUrl], options);
+    const addresses = [fetchAddress];
+    if (push) {
+        // Explicit URL pushes prefer the longest matching pushInsteadOf prefix, falling
+        // back to the normal insteadOf expansion when no push rule matches.
+        const rules = await runGit(dir, ['config', '--null', '--get-regexp', '^url\\..*\\.pushinsteadof$'], options);
+        if (rules.code !== 0 && rules.code !== 1) {
+            throw new OpFailure('WORKTREE_REMOTE_MISMATCH', '온라인 push 주소를 확인할 수 없습니다.');
+        }
+        let longest = -1;
+        let pushAddress = fetchAddress.stdout.trim();
+        for (const entry of rules.stdout.split('\0').filter(Boolean)) {
+            const separator = entry.indexOf('\n');
+            const prefix = entry.slice(separator + 1);
+            if (separator >= 0 && remoteUrl.startsWith(prefix) && prefix.length > longest) {
+                longest = prefix.length;
+                pushAddress = entry.slice(4, separator - '.pushinsteadof'.length) + remoteUrl.slice(prefix.length);
+            }
+        }
+        addresses.push({ code: 0, stdout: pushAddress, stderr: '' });
+    }
+    const identity = repositoryIdentity(remoteUrl); // requirePinnedOrigin already checked this identity.
+    if (!identity || addresses.some((result) => result.code !== 0 || !result.stdout.trim()
+        || result.stdout.trim().split('\n').some((address) => repositoryIdentity(address) !== identity))) {
+        throw new OpFailure('WORKTREE_REMOTE_MISMATCH', '선택한 온라인 주소가 연결된 저장소와 다른 저장소를 가리킵니다.');
+    }
+    return remoteUrl;
+}
+
+/** The folder is a repository's root, not a folder inside some repository around it. */
+async function isRepositoryRoot(dir: string): Promise<boolean> {
+    return await repositoryRoot(dir) === slashed(dir);
+}
+
+async function headCommit(dir: string): Promise<string | null> {
+    const head = await runGit(dir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { readOnly: true });
+    return head.code === 0 ? head.stdout.trim() : null;
+}
+
+/** Changed and new files, private env files aside. */
+async function dirtyCount(dir: string): Promise<number> {
+    const status = await gitOk(dir, ['status', '--porcelain', '--untracked-files=all', '--', '.', ...PRIVATE_ENV_EXCLUDES], 'WORKSPACE_STATUS_FAILED', { readOnly: true });
+    return status.split('\n').filter(Boolean).length;
+}
+
+async function countCommits(dir: string, range: string): Promise<number> {
+    return Number((await gitOk(dir, ['rev-list', '--count', range], 'WORKSPACE_STATUS_FAILED', { readOnly: true })).trim());
+}
+
+async function workspaceRemoteStatus(
+    guard: PathGuard,
+    pins: WorkspaceRemotePins,
+    ticket: WorktreeTicket & { op: 'remote-status' },
+    credential: PreparedGitCredential | null,
+): Promise<WorktreeOpResult<'remote-status'>> {
+    const params: WorktreeOpParams<'remote-status'> = ticket.params;
+    const dir = await guard.directory(params.workspaceDir);
+    return serialized(dir, async () => {
+        if (!await isRepositoryRoot(dir)) return { isRepo: false, head: null, branch: null, dirtyCount: 0, ahead: null, behind: null, baseBehind: null };
+        await requirePinnedOrigin(pins, dir, params.remoteUrl);
+        const remote = await workspaceRemote(dir, params.remoteUrl, credential);
+        const online = await fetchBranch(dir, remote, params.branch, credential, true);
+        const base = params.baseBranch ? await fetchBranch(dir, remote, params.baseBranch, credential, true) : null;
+        const head = await headCommit(dir);
+        const behind = (target: string | null) => target === null ? null : countCommits(dir, head ? `${head}..${target}` : target);
+        return {
+            isRepo: true,
+            head,
+            branch: await currentBranch(dir),
+            dirtyCount: await dirtyCount(dir),
+            ahead: online === null ? null : head ? await countCommits(dir, `${online}..${head}`) : 0,
+            behind: await behind(online),
+            baseBehind: await behind(base),
+        };
+    });
+}
+
+/** A clean workspace moves forward to each online commit in turn; anything else is the user's to decide. */
+async function fastForwardWorkspace(
+    dir: string,
+    params: WorktreeOpParams<'pull-remote'>,
+    targets: string[],
+    head: string | null,
+    credential: PreparedGitCredential | null,
+    remote: string,
+): Promise<WorktreeOpResult<'pull-remote'>> {
+    if (await dirtyCount(dir) > 0) return { status: 'dirty', head, conflictCount: 0 };
+    if (await currentBranch(dir) !== params.branch) {
+        const local = (await runGit(dir, ['show-ref', '--verify', '--quiet', `refs/heads/${params.branch}`], { readOnly: true })).code === 0;
+        await gitOk(dir, local ? ['checkout', params.branch] : ['checkout', '-b', params.branch, targets[0]!], 'WORKSPACE_CHECKOUT_FAILED');
+    }
+    for (const target of targets) {
+        if ((await runGit(dir, ['merge', '--ff-only', target])).code !== 0) return { status: 'diverged', head: await headCommit(dir), conflictCount: 0 };
+    }
+    if (params.push) {
+        const pushed = await runGit(dir, ['push', remote, `refs/heads/${params.branch}:refs/heads/${params.branch}`], {
+            network: true, credential, timeoutMs: NETWORK_TIMEOUT_MS,
+        });
+        if (pushed.code !== 0) {
+            const error = gitError(pushed);
+            throw new OpFailure(AUTH_FAILURE.test(error) ? 'WORKTREE_AUTH_REQUIRED' : 'WORKSPACE_PUSH_FAILED', error);
+        }
+    }
+    const after = await headCommit(dir);
+    return { status: after === head ? 'up-to-date' : 'fast-forwarded', head: after, conflictCount: 0 };
+}
+
+/** As the server's "최신 코드 받아오기": the current files become a commit, then the online code merges in. */
+async function mergeIntoWorkspace(dir: string, params: WorktreeOpParams<'pull-remote'>, targets: string[]): Promise<WorktreeOpResult<'pull-remote'>> {
+    if (await currentBranch(dir) !== params.branch) throw new OpFailure('WORKTREE_BRANCH_MISMATCH', `작업 공간이 ${params.branch} 브랜치가 아닙니다.`);
+    await checkpoint(dir, 'A+ Studio: 최신 코드 받아오기 전 저장');
+    const before = await headCommit(dir);
+    for (const target of targets) {
+        const merged = await runGit(dir, [...STUDIO_AUTHOR, 'merge', '--no-edit', target]);
+        if (merged.code === 0) continue;
+        const conflicts = await unmergedPaths(dir);
+        // Left in place, markers and all: undoing it would take away what the user has to resolve.
+        if (conflicts.length > 0) return { status: 'conflict', head: await headCommit(dir), conflictCount: conflicts.length };
+        await abortMerge(dir);
+        throw new OpFailure('WORKSPACE_MERGE_FAILED', gitError(merged));
+    }
+    const after = await headCommit(dir);
+    return { status: after === before ? 'up-to-date' : 'merged', head: after, conflictCount: 0 };
+}
+
+async function pullWorkspaceRemote(
+    guard: PathGuard,
+    pins: WorkspaceRemotePins,
+    ticket: WorktreeTicket & { op: 'pull-remote' },
+    credential: PreparedGitCredential | null,
+): Promise<WorktreeOpResult<'pull-remote'>> {
+    const params: WorktreeOpParams<'pull-remote'> = ticket.params;
+    const dir = await guard.directory(params.workspaceDir);
+    return serialized(dir, async () => {
+        if (!await isRepositoryRoot(dir)) return { status: 'not-a-repo', head: null, conflictCount: 0 };
+        await requirePinnedOrigin(pins, dir, params.remoteUrl);
+        const head = await headCommit(dir);
+        // The browser showed the user this head; anything since is the user's to look at first.
+        if (head !== params.expectedHead) return { status: 'head-moved', head, conflictCount: 0 };
+        // A conflict an earlier pull left is the user's to resolve: committing it would save the markers.
+        const unresolved = await unmergedPaths(dir);
+        if (unresolved.length > 0) return { status: 'conflict', head, conflictCount: unresolved.length };
+        const remote = await workspaceRemote(dir, params.remoteUrl, credential, params.mode === 'ff-only' && params.push);
+        const targets = [(await fetchBranch(dir, remote, params.branch, credential, false))!];
+        if (params.baseBranch) targets.push((await fetchBranch(dir, remote, params.baseBranch, credential, false))!);
+        return params.mode === 'ff-only'
+            ? fastForwardWorkspace(dir, params, targets, head, credential, remote)
+            : mergeIntoWorkspace(dir, params, targets);
+    });
+}
+
+/** Each existing folder down to `path` is itself, not a link that would land the clone elsewhere. */
+async function requireUnlinkedPath(path: string): Promise<void> {
+    let current = path;
+    while (!await lstat(current).then(() => true, () => false)) {
+        const parent = dirname(current);
+        if (parent === current) return;
+        current = parent;
+    }
+    if (slashed(await realpath(current)) !== slashed(current)) throw new OpFailure('PATH_DENIED', 'A folder on the workspace path is a link');
+}
+
+async function cloneWorkspace(
+    guard: PathGuard,
+    pins: WorkspaceRemotePins,
+    ticket: WorktreeTicket & { op: 'clone' },
+    credential: PreparedGitCredential | null,
+): Promise<WorktreeOpResult<'clone'>> {
+    const params: WorktreeOpParams<'clone'> = ticket.params;
+    const path = resolve(params.workspaceDir);
+    if (!isManagedProjectFolder(path, ticket.projectId)) throw new OpFailure('PATH_DENIED', "Not this project's managed workspace folder");
+    const identity = repositoryIdentity(params.remoteUrl);
+    if (!identity) throw new OpFailure('WORKSPACE_REMOTE_INVALID', 'The repository address names no repository');
+    await requireUnlinkedPath(path);
+    let existing: string | null = null;
+    try {
+        existing = await guard.directory(path);
+    } catch (error) {
+        if (!(error instanceof OpFailure) || error.errorCode !== 'WORKSPACE_MISSING') throw error;
+        await guard.missing(path);
+        await mkdir(path, { recursive: true });
+    }
+    const dir = existing ?? await guard.directory(path);
+    const pinned = await pins.pinned(slashed(dir), 'workspace');
+    if (pinned !== null && pinned !== identity) {
+        throw new OpFailure('WORKSPACE_REMOTE_NOT_PINNED', '이 작업 공간이 처음 연결한 온라인 저장소와 다른 저장소입니다.', { pinned });
+    }
+    return serialized(dir, async () => {
+        if ((await readdir(dir)).length > 0) {
+            // A retry after the clone already landed: the same repository, nothing to do.
+            const configured = (await runGit(dir, ['config', '--get', 'remote.origin.url'], { readOnly: true })).stdout.trim();
+            const head = await headCommit(dir);
+            if (head && await isRepositoryRoot(dir) && repositoryIdentity(configured) === identity) {
+                await pins.pin(slashed(dir), 'workspace', identity);
+                return { changed: false, head, branch: await currentBranch(dir) ?? params.branch };
+            }
+            throw new OpFailure('WORKSPACE_NOT_EMPTY', '작업 공간 폴더에 이미 다른 파일이 있습니다.');
+        }
+        const cloned = await runGit(dir, ['clone', '--quiet', '--branch', params.branch, '--single-branch', '--', params.remoteUrl, '.'], {
+            network: true, credential, timeoutMs: CHECKOUT_TIMEOUT_MS,
+        });
+        if (cloned.code !== 0) {
+            // git takes back what it wrote; the empty folder stays for a retry.
+            const error = gitError(cloned);
+            if (AUTH_FAILURE.test(error)) throw new OpFailure('WORKTREE_AUTH_REQUIRED', error);
+            throw new OpFailure(/remote branch .* not found/i.test(error) ? 'WORKSPACE_CLONE_BRANCH_MISSING' : 'WORKSPACE_CLONE_FAILED', error);
+        }
+        await pins.pin(slashed(dir), 'workspace', identity);
+        return { changed: true, head: (await gitOk(dir, ['rev-parse', 'HEAD'], 'WORKSPACE_CLONE_FAILED', { readOnly: true })).trim(), branch: params.branch };
+    });
+}
+
+// ── The code save (`workspace:sync-remote`, the server's `buildOwnerSyncBashScript.ts` in TypeScript) ──
+
+/** The CLI's own cap; the server's value applies only below it. */
+const SYNC_SIZE_CAP_BYTES = 500 * 1024 * 1024;
+const SYNC_PUSH_ATTEMPTS = 3;
+const SYNC_DETAIL_FILES = 20;
+const SECRET_FILTER_LINES = ['.env', '.env.*'];
+const SECRET_FILTER_HEADER = '# auto-added by aplus-dev-studio (block env secrets)';
+const DEPLOY_START_SCRIPT = '.aplus/runtime-start.sh';
+const CLONE_BRANCH_MISSING = /remote branch .* not found/i;
+
+/** The server's `ensure_gitignore_secret_filters`: `.env` and `.env.*` are in the folder's .gitignore. */
+async function ensureSecretFilters(dir: string): Promise<void> {
+    const file = join(dir, '.gitignore');
+    const current = await readFile(file, 'utf8').catch(() => null);
+    if (current === null) {
+        await writeFile(file, `${SECRET_FILTER_HEADER}\n${SECRET_FILTER_LINES.join('\n')}\n`);
+        return;
+    }
+    const lines = current.split('\n');
+    const missing = SECRET_FILTER_LINES.filter((line) => !lines.includes(line));
+    if (missing.length > 0) await appendFile(file, missing.map((line) => `\n${SECRET_FILTER_HEADER}\n${line}\n`).join(''));
+}
+
+/** The server's empty-workspace check: something besides internal metadata, env files and .gitignore. */
+async function hasSourceFile(dir: string, prefix = ''): Promise<boolean> {
+    for (const entry of await readdir(join(dir, prefix), { withFileTypes: true })) {
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (isExcludedFromWorkspaceSnapshot(path) || entry.name === '.gitignore') continue;
+        if (entry.isDirectory() ? await hasSourceFile(dir, path) : true) return true;
+    }
+    return false;
+}
+
+/**
+ * The workspace's files into `into`, the snapshot filter applied: a link is copied as a link (never
+ * followed), anything that is not a file, folder or link is left out. Returns the bytes copied, and
+ * stops as soon as they pass `capBytes`.
+ */
+async function copySnapshot(from: string, into: string, capBytes: number): Promise<{ sizeBytes: number; over: boolean }> {
+    let sizeBytes = 0;
+    const walk = async (prefix: string): Promise<boolean> => {
+        for (const entry of await readdir(join(from, prefix), { withFileTypes: true })) {
+            const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+            if (isExcludedFromWorkspaceSnapshot(path)) continue;
+            const source = join(from, path);
+            const target = join(into, path);
+            if (entry.isDirectory()) {
+                await mkdir(target, { recursive: true });
+                if (!await walk(path)) return false;
+            } else if (entry.isSymbolicLink()) {
+                await symlink(await readlink(source), target);
+            } else if (entry.isFile()) {
+                sizeBytes += (await lstat(source)).size;
+                if (sizeBytes > capBytes) return false;
+                await copyFile(source, target);
+            }
+        }
+        return true;
+    };
+    const complete = await walk('');
+    return { sizeBytes, over: !complete };
+}
+
+/** The online repository in `dir`, one commit deep, or an empty repository on `branch` when it has no such branch yet. */
+async function cloneForSnapshot(dir: string, params: WorktreeOpParams<'sync-remote'>, credential: PreparedGitCredential | null): Promise<void> {
+    const cloned = await runGit(dirname(dir), ['clone', '--quiet', '--depth', '1', '--branch', params.branch, '--', params.remoteUrl, dir], {
+        network: true, credential, timeoutMs: CHECKOUT_TIMEOUT_MS,
+    });
+    if (cloned.code === 0) return;
+    const error = gitError(cloned);
+    if (AUTH_FAILURE.test(error)) throw new OpFailure('WORKTREE_AUTH_REQUIRED', error);
+    if (!CLONE_BRANCH_MISSING.test(error)) throw new OpFailure('WORKSPACE_CLONE_FAILED', error);
+    await mkdir(dir, { recursive: true });
+    await gitOk(dir, ['init', '--quiet', `--initial-branch=${params.branch}`], 'WORKSPACE_CLONE_FAILED');
+    await gitOk(dir, ['remote', 'add', 'origin', params.remoteUrl], 'WORKSPACE_CLONE_FAILED');
+}
+
+/** Deletions staged for files the filter left out while the workspace still has them. */
+async function filteredTrackedFiles(snapshot: string, workspace: string): Promise<string[]> {
+    const deleted = (await gitOk(snapshot, ['diff', '--cached', '--no-renames', '--diff-filter=D', '--name-only', '-z'], 'WORKSPACE_SYNC_FAILED', { readOnly: true }))
+        .split('\0').filter(Boolean);
+    const exists = (path: string) => lstat(path).then(() => true, () => false);
+    const filtered: string[] = [];
+    for (const file of deleted) {
+        if (await exists(join(workspace, file)) && !await exists(join(snapshot, file))) filtered.push(file);
+    }
+    return filtered;
+}
+
+/** Push, and on a rejection fetch the newer online commits and replay this one on them, as the server's script retries. */
+async function pushSnapshot(dir: string, params: WorktreeOpParams<'sync-remote'>, author: string[], credential: PreparedGitCredential | null): Promise<void> {
+    const remote = { network: true, credential, timeoutMs: NETWORK_TIMEOUT_MS };
+    for (let attempt = 1; attempt <= SYNC_PUSH_ATTEMPTS; attempt++) {
+        const pushed = await runGit(dir, ['push', '--quiet', 'origin', `HEAD:refs/heads/${params.branch}`], remote);
+        if (pushed.code === 0) return;
+        const error = gitError(pushed);
+        if (AUTH_FAILURE.test(error)) throw new OpFailure('WORKTREE_AUTH_REQUIRED', error);
+        const fetched = await runGit(dir, ['fetch', '--quiet', '--unshallow', 'origin', params.branch], remote).then((result) => result.code === 0
+            ? result
+            : runGit(dir, ['fetch', '--quiet', 'origin', params.branch], remote));
+        if (fetched.code !== 0) throw new OpFailure('WORKSPACE_PUSH_FAILED', gitError(fetched), { attempt });
+        if ((await runGit(dir, [...author, 'rebase', '--quiet', `origin/${params.branch}`])).code !== 0) {
+            await runGit(dir, ['rebase', '--abort']);
+            throw new OpFailure('WORKSPACE_REBASE_CONFLICT', '저장하는 사이 온라인 저장소에 다른 변경이 올라와 합칠 수 없습니다.', { attempt });
+        }
+    }
+    throw new OpFailure('WORKSPACE_PUSH_FAILED', `push was rejected ${SYNC_PUSH_ATTEMPTS} times`);
+}
+
+/**
+ * The server's `align_workspace_git_to_remote`: the workspace becomes a repository whose `origin` is
+ * the tokenless address and whose HEAD and index are the saved commit. Files are not touched. A
+ * failure here leaves the save itself standing, as on the server.
+ */
+async function alignWorkspaceGit(dir: string, params: WorktreeOpParams<'sync-remote'>, isRepo: boolean, credential: PreparedGitCredential | null): Promise<void> {
+    try {
+        if (!isRepo) await gitOk(dir, ['init', '--quiet', `--initial-branch=${params.branch}`], 'WORKSPACE_SYNC_FAILED');
+        const origin = (await runGit(dir, ['remote', 'get-url', 'origin'], { readOnly: true })).code === 0;
+        await gitOk(dir, ['remote', origin ? 'set-url' : 'add', 'origin', params.remoteUrl], 'WORKSPACE_SYNC_FAILED');
+        const saved = await fetchBranch(dir, 'origin', params.branch, credential, false);
+        await gitOk(dir, ['reset', '--mixed', '--quiet', saved!], 'WORKSPACE_SYNC_FAILED');
+    } catch (error) {
+        logger.debug('[workspace-sync] workspace git not aligned after the save', { error: error instanceof Error ? error.message : String(error) });
+    }
+}
+
+/** The repository `origin` names, every address agreeing; null without one. Only a workspace save reads it. */
+async function originIdentity(dir: string): Promise<string | null> {
+    const identities = new Set((await originAddresses(dir)).map((address) => repositoryIdentity(address)));
+    if (identities.size === 0) return null;
+    const [identity] = [...identities];
+    if (identities.size !== 1 || !identity) throw new OpFailure('WORKTREE_REMOTE_MISMATCH', 'origin의 주소들이 서로 다른 저장소를 가리킵니다.');
+    return identity;
+}
+
+async function syncWorkspaceRemote(
+    guard: PathGuard,
+    pins: WorkspaceRemotePins,
+    ticket: WorktreeTicket & { op: 'sync-remote' },
+    credential: PreparedGitCredential | null,
+): Promise<WorktreeOpResult<'sync-remote'>> {
+    const params: WorktreeOpParams<'sync-remote'> = ticket.params;
+    const dir = await guard.directory(params.workspaceDir);
+    const identity = repositoryIdentity(params.remoteUrl);
+    if (!identity) throw new OpFailure('WORKSPACE_REMOTE_INVALID', 'The repository address names no repository');
+    const workspaceSave = params.kind === 'workspace';
+    return serialized(dir, async () => {
+        const isRepo = await isRepositoryRoot(dir);
+        // The deploy repository is never `origin`: only its pin guards it.
+        const origin = workspaceSave && isRepo ? await originIdentity(dir) : null;
+        const pinned = await pins.pinned(slashed(dir), params.kind);
+        const dirty = async () => isRepo ? dirtyCount(dir) : 0;
+        if (params.dryRun) return { status: 'checked', commitSha: null, filesChanged: 0, sizeBytes: 0, origin, pinned, dirtyCount: await dirty() };
+
+        if (origin !== null && origin !== identity) {
+            throw new OpFailure('WORKTREE_REMOTE_MISMATCH', '연결된 온라인 저장소가 이 작업 공간의 origin과 다른 저장소입니다.');
+        }
+        if (pinned !== null && pinned !== identity) {
+            throw new OpFailure('WORKSPACE_REMOTE_NOT_PINNED', '이 작업 공간이 처음 연결한 온라인 저장소와 다른 저장소입니다.', { pinned });
+        }
+        if (pinned === null && origin === null && !params.confirmFirstRemote) {
+            throw new OpFailure('WORKSPACE_REMOTE_CONFIRM_REQUIRED', '처음 연결하는 온라인 저장소는 사용자의 확인이 필요합니다.', { remote: identity });
+        }
+        if (!await hasSourceFile(dir)) throw new OpFailure('WORKSPACE_EMPTY', '저장할 소스 파일이 없습니다.');
+        // Written before anything is sent: `origin` is this machine's fact, the confirmation the user's.
+        if (pinned === null) await pins.pin(slashed(dir), params.kind, identity);
+
+        if (workspaceSave && isRepo && await headCommit(dir)) {
+            const online = await fetchBranch(dir, params.remoteUrl, params.branch, credential, true);
+            if (online) {
+                // Clean tracked files on the saved branch move up first, so the save keeps the other change.
+                const clean = (await runGit(dir, ['diff', '--quiet'], { readOnly: true })).code === 0
+                    && (await runGit(dir, ['diff', '--cached', '--quiet'], { readOnly: true })).code === 0;
+                if (clean && await currentBranch(dir) === params.branch) await runGit(dir, ['merge', '--ff-only', '--quiet', online]);
+                // The snapshot replaces the online tree: from behind or diverged, it would undo what only online has.
+                const head = (await headCommit(dir))!;
+                if (head !== online && (await runGit(dir, ['merge-base', '--is-ancestor', online, head], { readOnly: true })).code !== 0) {
+                    throw new OpFailure('WORKSPACE_REMOTE_AHEAD', '온라인 저장소에 작업 공간에 없는 변경이 있습니다. 최신 코드를 먼저 받아 주세요.', {
+                        branch: params.branch, workspaceSha: head, remoteSha: online,
+                    });
+                }
+            }
+        }
+
+        const scratch = await mkdtemp(join(tmpdir(), 'happy-workspace-sync-'));
+        try {
+            const snapshot = join(scratch, 'r');
+            await cloneForSnapshot(snapshot, params, credential);
+            for (const entry of await readdir(snapshot)) {
+                if (entry !== '.git') await rm(join(snapshot, entry), { recursive: true, force: true });
+            }
+            // A deploy snapshot must not change the workspace; there the filter goes into the copy only.
+            if (workspaceSave) await ensureSecretFilters(dir);
+            const capBytes = Math.min(params.sizeCapBytes, SYNC_SIZE_CAP_BYTES);
+            const copied = await copySnapshot(dir, snapshot, capBytes);
+            if (copied.over) {
+                throw new OpFailure('WORKSPACE_SNAPSHOT_TOO_LARGE', '저장할 파일이 크기 상한을 넘습니다.', { sizeBytes: copied.sizeBytes, capBytes });
+            }
+            // The deploy writer owns its start script; an unchanged source must not drop and re-add it.
+            if (!workspaceSave && (await runGit(snapshot, ['cat-file', '-e', `HEAD:${DEPLOY_START_SCRIPT}`], { readOnly: true })).code === 0) {
+                await gitOk(snapshot, ['checkout', 'HEAD', '--', DEPLOY_START_SCRIPT], 'WORKSPACE_SYNC_FAILED');
+            }
+            await ensureSecretFilters(snapshot);
+            await gitOk(snapshot, ['add', '-A'], 'WORKSPACE_SYNC_FAILED');
+
+            // A code save never turns filtered, still-existing source into a deletion; a deploy snapshot prunes it.
+            if (workspaceSave) {
+                const filtered = await filteredTrackedFiles(snapshot, dir);
+                if (filtered.length > 0) {
+                    throw new OpFailure('WORKSPACE_SNAPSHOT_FILTERED_TRACKED_FILES', '저장에서 제외되는 파일이 온라인 저장소에 있어 지워질 수 있습니다.', {
+                        files: filtered.slice(0, SYNC_DETAIL_FILES), count: filtered.length,
+                    });
+                }
+            }
+            const markers = await runGit(snapshot, ['-c', 'core.quotePath=false', 'grep', '--cached', '-lE', '^<{7} '], { readOnly: true });
+            const markerFiles = markers.stdout.split('\n').filter(Boolean);
+            if (markerFiles.length > 0) {
+                throw new OpFailure('WORKSPACE_CONFLICT_MARKERS', '해결하지 않은 충돌 표식이 있는 파일이 있습니다.', { files: markerFiles.slice(0, SYNC_DETAIL_FILES) });
+            }
+
+            const unchanged = (await runGit(snapshot, ['diff', '--cached', '--quiet'], { readOnly: true })).code === 0;
+            let filesChanged = 0;
+            if (!unchanged) {
+                const author = ['-c', `user.name=${params.authorName}`, '-c', `user.email=${params.authorEmail}`];
+                await gitOk(snapshot, [...author, 'commit', '--quiet', '-m', params.commitMessage], 'WORKSPACE_SYNC_FAILED');
+                filesChanged = (await gitOk(snapshot, ['diff', '--cached', '--name-only', 'HEAD~1'], 'WORKSPACE_SYNC_FAILED', { readOnly: true })
+                    .catch(() => gitOk(snapshot, ['ls-files'], 'WORKSPACE_SYNC_FAILED', { readOnly: true })))
+                    .split('\n').filter(Boolean).length;
+                await pushSnapshot(snapshot, params, author, credential);
+            }
+            if (workspaceSave) await alignWorkspaceGit(dir, params, isRepo, credential);
+            return {
+                status: unchanged ? 'noop-up-to-date' : 'pushed',
+                commitSha: await headCommit(snapshot),
+                filesChanged,
+                sizeBytes: copied.sizeBytes,
+                origin: workspaceSave ? identity : null,
+                pinned: identity,
+                dirtyCount: workspaceSave ? await dirtyCount(dir) : await dirty(),
+            };
+        } finally {
+            await rm(scratch, { recursive: true, force: true });
+        }
+    });
+}
+
 // ── Handlers ───────────────────────────────────────────────────────────────────────────────────
 
 // Process-wide, and on disk: a daemon that reconnects builds new handlers, one that restarts starts
@@ -1119,9 +1682,58 @@ function usedTickets(happyHomeDir: string): DurableTicketGuard {
     return guard;
 }
 
+const remotePinStores = new Map<string, WorkspaceRemotePins>();
+function remotePins(happyHomeDir: string): WorkspaceRemotePins {
+    const file = join(happyHomeDir, 'workspace-remotes.json');
+    let pins = remotePinStores.get(file);
+    if (!pins) {
+        pins = workspaceRemotePins(file);
+        remotePinStores.set(file, pins);
+    }
+    return pins;
+}
+
 export function createWorktreeOpsHandlers(deps: WorktreeOpsDeps): Record<WorktreeOpsMethod, (request: unknown) => Promise<WorktreeOpAnswer>> {
     const now = deps.now ?? Date.now;
-    const guard = pathGuard(deps.allowedRoot, deps.happyHomeDir);
+    repositoryLockWaitMs = deps.repositoryLockWaitMs ?? REPOSITORY_LOCK_WAIT_MS;
+    const guard = pathGuard(deps.allowedRoot, deps.happyHomeDir, deps.approvedRoots);
+    const pins = remotePins(deps.happyHomeDir);
+
+    async function admissionRoots(ticket: WorktreeTicket): Promise<{ candidates: string[]; writers: string[] }> {
+        if ('workspaceDir' in ticket.params) {
+            const requested = resolve(ticket.params.workspaceDir);
+            if (ticket.op === 'clone') {
+                if (!isManagedProjectFolder(requested, ticket.projectId)) throw new OpFailure('PATH_DENIED', "Not this project's managed workspace folder");
+                if (!repositoryIdentity(ticket.params.remoteUrl)) throw new OpFailure('WORKSPACE_REMOTE_INVALID', 'The repository address names no repository');
+                await requireUnlinkedPath(requested);
+            }
+            let dir: string;
+            try { dir = await guard.directory(requested); }
+            catch (error) {
+                if ((ticket.op !== 'clone' && ticket.op !== 'purge-project') || !(error instanceof OpFailure) || error.errorCode !== 'WORKSPACE_MISSING') throw error;
+                await guard.missing(requested);
+                dir = requested;
+            }
+            if (ticket.op === 'purge-project' && dir !== requested) throw new OpFailure('PATH_DENIED', 'The folder is reached through a link');
+            if (ticket.op === 'create' || ticket.op === 'adopt-check') {
+                const repo = await repositoryRoot(dir);
+                if (!repo) throw new OpFailure('WORKTREE_REPO_NOT_FOUND', 'git repository root not found');
+                if (repo !== slashed(dir) && repo !== ticket.params.expectedRepoRoot) throw new OpFailure('WORKTREE_NOT_REPO_ROOT', 'workspace dir is not the repository root');
+                const root = await guard.directory(repo);
+                if (ticket.op === 'create') {
+                    const target = managedWorktreePath(root, ticket.projectId, ticket.params.name);
+                    await requireUnlinkedLanding(root, target);
+                    return { candidates: [root, target], writers: [root] };
+                }
+                const target = await resolveWorktreeTarget(guard, ticket.params.worktreePath, ticket.projectId);
+                if (target.repoRoot !== root) throw new OpFailure('PATH_DENIED', 'path is outside this repository managed worktree directory');
+                return { candidates: [root, target.path], writers: [root] };
+            }
+            return { candidates: [dir], writers: [dir] };
+        }
+        const target = await resolveWorktreeTarget(guard, ticket.params.worktreePath, ticket.projectId);
+        return { candidates: [target.repoRoot, target.path], writers: [target.repoRoot] };
+    }
 
     const run = (ticket: WorktreeTicket, credential: PreparedGitCredential | null): Promise<Record<string, unknown>> => {
         switch (ticket.op) {
@@ -1139,6 +1751,10 @@ export function createWorktreeOpsHandlers(deps: WorktreeOpsDeps): Record<Worktre
             case 'create-branch': return createBranch(guard, ticket);
             case 'prepare-conversation': return prepareConversation(guard, ticket, credential);
             case 'purge-project': return purgeProject(guard, ticket, deps.machine().id, deps.purge ?? {});
+            case 'remote-status': return workspaceRemoteStatus(guard, pins, ticket, credential);
+            case 'pull-remote': return pullWorkspaceRemote(guard, pins, ticket, credential);
+            case 'clone': return cloneWorkspace(guard, pins, ticket, credential);
+            case 'sync-remote': return syncWorkspaceRemote(guard, pins, ticket, credential);
         }
     };
 
@@ -1146,7 +1762,7 @@ export function createWorktreeOpsHandlers(deps: WorktreeOpsDeps): Record<Worktre
         const read = readWorktreeTicket(request && typeof request === 'object' ? (request as { ticket?: unknown }).ticket : undefined);
         if (!read.ok) return refused('TICKET_INVALID', read.error);
         const ticket = read.ticket;
-        if (ticket.op !== op) return refused('TICKET_WRONG_OPERATION', `This ticket is for worktree:${ticket.op}`);
+        if (ticket.op !== op) return refused('TICKET_WRONG_OPERATION', `This ticket is for ${worktreeOpMethod(ticket.op)}`);
         const machine = deps.machine();
         if (machine.encryptionVariant !== 'dataKey') return refused('WORKTREE_OPS_UNSUPPORTED', 'This machine has no machine key to sign results with');
         if (ticket.machineId !== machine.id) return refused('TICKET_WRONG_MACHINE', 'This ticket is for another machine');
@@ -1155,19 +1771,36 @@ export function createWorktreeOpsHandlers(deps: WorktreeOpsDeps): Record<Worktre
         const sealed = request && typeof request === 'object' ? (request as { sealedCredential?: unknown }).sealedCredential : undefined;
         let credential: { username: string; token: string } | null = null;
         if (sealed !== undefined && sealed !== null) {
-            if (!REMOTE_OPS.has(op)) return refused('GIT_CREDENTIAL_UNEXPECTED', `worktree:${op} does not reach a remote`);
+            if (!REMOTE_OPS.has(op)) return refused('GIT_CREDENTIAL_UNEXPECTED', `${worktreeOpMethod(op)} does not reach a remote`);
             const opened = typeof sealed === 'string' ? openSealedForMachine(machine.encryptionKey, GIT_CREDENTIAL_SEAL_KEY_LABEL, sealed) : null;
             const read = readSealedGitCredential(opened, { machineId: machine.id, opId: ticket.opId });
             if (!read.ok) return refused('GIT_CREDENTIAL_INVALID', 'The credential was not sealed for this machine and ticket');
             credential = { username: read.username, token: read.token };
         }
-        const admission = await usedTickets(deps.happyHomeDir).admit(ticket.opId, ticket.issuedAt, at);
-        if (admission === 'replayed') return refused('TICKET_REPLAYED', 'This ticket was already used');
-        if (admission === 'full') return refused('TICKET_BUSY', 'Too many worktree operations in the window');
-
-        const prepared = credential ? await prepareGitCredential(credential) : null;
+        let reservation: Extract<LegacyDispatchReservation, { acquired: true }> | undefined;
+        let prepared: PreparedGitCredential | null = null;
         try {
-            const result = await run(ticket, prepared);
+            if (!!deps.reserveLegacyDispatch !== !!deps.admitSubprocess) throw new OpFailure('WORKSPACE_ADMISSION_UNAVAILABLE', 'Host process reservation is unavailable');
+            let context: NonNullable<Parameters<typeof operationAdmission.run>[0]> = { roots: [], assertTicketFresh: () => {
+                const freshAt = now();
+                if (freshAt > ticket.expiresAt || ticket.issuedAt > freshAt + ISSUE_SKEW_MS) {
+                    throw new OpFailure('TICKET_EXPIRED', 'This ticket is not valid now');
+                }
+            } };
+            if (deps.reserveLegacyDispatch && deps.admitSubprocess) {
+                const roots = await admissionRoots(ticket);
+                const admitted = await deps.reserveLegacyDispatch(roots.candidates);
+                if (!admitted.acquired) throw new OpFailure({ 'workspace-busy': 'WORKSPACE_BUSY', 'workspace-owner-unconfirmed': 'WORKSPACE_OWNER_UNCONFIRMED', 'registry-busy': 'WORKSPACE_REGISTRY_BUSY' }[admitted.reason], admitted.reason);
+                reservation = admitted;
+                context = { ...context, roots: roots.writers, admitSubprocess: deps.admitSubprocess };
+            }
+            const freshAt = now();
+            if (freshAt > ticket.expiresAt || ticket.issuedAt > freshAt + ISSUE_SKEW_MS) return refused('TICKET_EXPIRED', 'This ticket is not valid now');
+            const admission = await usedTickets(deps.happyHomeDir).admit(ticket.opId, ticket.issuedAt, freshAt);
+            if (admission === 'replayed') return refused('TICKET_REPLAYED', 'This ticket was already used');
+            if (admission === 'full') return refused('TICKET_BUSY', 'Too many worktree operations in the window');
+            prepared = credential ? await prepareGitCredential(credential) : null;
+            const result = await operationAdmission.run(context, () => run(ticket, prepared));
             const finishedAt = now();
             logger.debug('[worktree-ops] done', { op, opId: ticket.opId });
             return { success: true, result, finishedAt, attestation: attestWorktreeResult(machine.encryptionKey, ticket, result, finishedAt) };
@@ -1176,7 +1809,11 @@ export function createWorktreeOpsHandlers(deps: WorktreeOpsDeps): Record<Worktre
             logger.debug('[worktree-ops] failed', { op, error: error instanceof Error ? error.message : String(error) });
             return refused('WORKTREE_OP_FAILED', error instanceof Error ? error.message : 'Worktree operation failed');
         } finally {
-            await prepared?.dispose();
+            try { await prepared?.dispose(); }
+            finally {
+                try { await reservation?.finish(); }
+                catch { logger.debug('[worktree-ops] Workspace handoff unconfirmed; temporary ownership retained'); }
+            }
         }
     };
 

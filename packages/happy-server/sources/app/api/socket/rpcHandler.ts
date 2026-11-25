@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { dispatchManagedRpc, managedRpcServer } from '@/app/api/socket/managed/managedDelivery';
 import { isManagedSessionId, splitRpcMethod } from '@/app/api/socket/managed/managedRpcTarget';
 import { dispatchDaemonRpc } from '@/app/api/socket/managedDaemonRpcRelay';
-import { newestMachineSocket } from '@/app/events/findMachineSockets';
+import { newestMachineSocket, workMachineSocketCandidates } from '@/app/events/findMachineSockets';
 
 // RPC routing uses Socket.IO rooms. A daemon registering method M for user U
 // joins room `rpc:U:M`. Callers look the daemon up cross-replica via
@@ -42,11 +42,13 @@ const RPC_RECONNECT_GRACE_MS = 15_000;
 const RPC_RECONNECT_POLL_MS = 200;
 const MAX_RPC_RELAY_TIMEOUT_MS = 10 * 60 * 1000;
 
-function resolveRpcRelayTimeoutMs(value: unknown): number {
+function resolveRpcRelayTimeoutMs(value: unknown, method: unknown): number {
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
         return RPC_CALL_TIMEOUT_MS;
     }
-    return Math.min(Math.floor(value), MAX_RPC_RELAY_TIMEOUT_MS);
+    // The endpoint coordinator has one 620s absolute budget; its caller observes for 650s. Other methods keep their existing ceiling.
+    const endpointCreation = typeof method === 'string' && ['spawn-org-endpoint-subagent', 'org-endpoint-subagent-root-start'].includes(baseMethodName(method));
+    return Math.min(Math.floor(value), endpointCreation ? 630_000 : MAX_RPC_RELAY_TIMEOUT_MS);
 }
 
 const rpcCallCounter = new Counter({
@@ -239,7 +241,7 @@ export function rpcHandler(userId: string, socket: Socket, io: Server) {
         };
 
         try {
-            const timeoutMs = resolveRpcRelayTimeoutMs(data?.timeoutMs);
+            const timeoutMs = resolveRpcRelayTimeoutMs(data?.timeoutMs, method);
 
             if (!method || typeof method !== 'string') {
                 finish('invalid_params');
@@ -256,7 +258,7 @@ export function rpcHandler(userId: string, socket: Socket, io: Server) {
             const parsed = splitRpcMethod(method);
             const session = parsed ? await db.session.findFirst({
                 where: { id: parsed.sessionId, accountId: userId },
-                select: { piiProtection: true },
+                select: { piiProtection: true, workMachineId: true },
             }) : null;
             const protectedSession = session?.piiProtection === true;
             if (protectedSession && socket.data?.piiProtectionVersion !== 1) {
@@ -314,6 +316,12 @@ export function rpcHandler(userId: string, socket: Socket, io: Server) {
                 targets = waited.sockets;
                 anyLookupOk = anyLookupOk || waited.ok;
             }
+            if (parsed && targets.length > 0) {
+                targets = await workMachineSocketCandidates(
+                    db, userId, session?.workMachineId ?? parsed.sessionId, targets, Date.now(),
+                    session?.workMachineId ? parsed.sessionId : undefined,
+                );
+            }
 
             if (targets.length === 0) {
                 // 조회가 한 번도 성공하지 못했으면 daemon 이 없는지 **모른다**.
@@ -369,7 +377,7 @@ export function rpcHandler(userId: string, socket: Socket, io: Server) {
              * the replica that actually emits, immediately before it does, with
              * the socket id fixed and no re-selection anywhere.
              */
-            if (target.data?.managedDaemon) {
+            if (target.data?.managedDaemon || target.data?.workMachineExecution) {
                 const outcome = await dispatchDaemonRpc({
                     io,
                     request: {

@@ -1,4 +1,7 @@
+import { PERSONAL_ENDPOINT_BINDING_ENV, personalEndpointMarker } from '@/daemon/personalLlmEndpoint';
 import type { TurnAttendanceState } from '@/api/turnAttendance';
+import type { NativeAutomationContextExitEvidence } from '@/utils/automationContextExit';
+import type { ClaudeOrgRequirements } from './claudeOrgRequirements';
 import type { ScopeClaudeSandbox } from '@/daemon/sessionWriteScopeClaude';
 import type { ClaudeStandaloneDrain } from './claudeStandaloneDrain';
 import type { LessonProposalTurn } from '@/utils/lessonProposalTurn';
@@ -7,6 +10,10 @@ import { ApiClient, ApiSessionClient } from "@/lib";
 import { MessageQueue2 } from "@/utils/MessageQueue2";
 import { EnhancedMode } from "./loop";
 import { logger } from "@/ui/logger";
+import { orgEndpointMarker } from "@/daemon/orgEndpointSessionMarker";
+import { ORG_ENDPOINT_BINDING_ENV } from "@/utils/childEnv";
+import { markOrgEndpointConversation } from "./utils/orgEndpointConversation";
+import { getProjectPath } from "./utils/path";
 import type { JsRuntime } from "./runClaude";
 import type { SandboxConfig } from "@/persistence";
 import type { SandboxPolicyMode } from "@/sandbox/sandboxPolicy";
@@ -19,6 +26,7 @@ import type { ClaudeTitleBridge } from './claudeOffTurnTitle';
 import type { PolicyApprover } from '@/toolPolicy/policyGate';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import type { QueryOptions } from './sdk/types';
+import type { ClaudeAppProfile } from './appProfile';
 
 /** Survives SDK generations, but is reset with the actual conversation. */
 export interface ClaudeLessonReviewLifecycle {
@@ -72,6 +80,7 @@ export class Session {
     readonly _onModeChange: (mode: 'local' | 'remote') => void;
     readonly _onAbort?: () => void;
     readonly onActiveUserInputAccepted?: (text: string) => void;
+    readonly onUserInputDelivered?: (texts: string[]) => void;
     readonly onSessionReset?: () => void;
     readonly onModeResolved?: (requestIds: string[] | undefined) => { model: string; effort: string | null } | null;
     readonly onModeApplied?: (requestIds: string[] | undefined, executionId: string) => { model: string; effort: string | null } | null;
@@ -83,12 +92,15 @@ export class Session {
     readonly exitAfterFirstTurn: boolean;
     /** Session-scoped structured output (specs/claude-cli-benchmark-followups R2), fixed for the process. */
     readonly outputFormat?: ClaudeOutputFormat;
+    /** aplus-dev-studio specs/agent-app-api T5 — fixed for the process. */
+    readonly appProfile?: ClaudeAppProfile;
 
     sessionId: string | null;
     /** Always assigned from opts.startingMode in the constructor — the single
      *  place the default lives — before the first keepalive is sent. */
     mode: 'local' | 'remote';
     thinking: boolean = false;
+    automationContextExitEvidence: NativeAutomationContextExitEvidence | null = null;
     /**
      * Who answers a tool policy `ask` (aplus-dev-studio specs/agent-tool-policy R11). Set by the
      * remote launcher while it runs; `null` in local (terminal) mode, where the hook cannot reach a
@@ -101,6 +113,9 @@ export class Session {
      * by the run, which also feeds the tool policy gate from it; the remote launcher sets each turn.
      */
     readonly turnAttendance: TurnAttendanceState | null;
+
+    /** codexcli-org-requirements: the organization gate's turn, prompt and terminal hooks; null outside any organization. */
+    readonly orgRequirements: ClaudeOrgRequirements | null;
 
     /** Tool policy R9: the MCP tool names of Claude's init message, for the coverage audit. */
     policyToolsSeen: ((tools: string[]) => void) | null = null;
@@ -133,6 +148,7 @@ export class Session {
         onModeChange: (mode: 'local' | 'remote') => void,
         onAbort?: () => void,
         onActiveUserInputAccepted?: (text: string) => void,
+        onUserInputDelivered?: (texts: string[]) => void,
         onSessionReset?: () => void,
         onModeResolved?: (requestIds: string[] | undefined) => { model: string; effort: string | null } | null,
         onModeApplied?: (requestIds: string[] | undefined, executionId: string) => { model: string; effort: string | null } | null,
@@ -151,9 +167,12 @@ export class Session {
         startingMode?: 'local' | 'remote',
         exitAfterFirstTurn?: boolean,
         outputFormat?: ClaudeOutputFormat,
+        appProfile?: ClaudeAppProfile,
         turnAttendance?: TurnAttendanceState,
+        orgRequirements?: ClaudeOrgRequirements,
     }) {
         this.turnAttendance = opts.turnAttendance ?? null;
+        this.orgRequirements = opts.orgRequirements ?? null;
         this.scopeProcessSandbox = opts.scopeProcessSandbox;
         this.path = opts.path;
         this.api = opts.api;
@@ -179,6 +198,7 @@ export class Session {
         this._onModeChange = opts.onModeChange;
         this._onAbort = opts.onAbort;
         this.onActiveUserInputAccepted = opts.onActiveUserInputAccepted;
+        this.onUserInputDelivered = opts.onUserInputDelivered;
         this.onModeResolved = opts.onModeResolved;
         this.onModeApplied = opts.onModeApplied;
         this.onSessionReset = opts.onSessionReset;
@@ -188,6 +208,7 @@ export class Session {
         this.mode = opts.startingMode ?? 'local';
         this.exitAfterFirstTurn = opts.exitAfterFirstTurn === true;
         this.outputFormat = opts.outputFormat;
+        this.appProfile = opts.appProfile;
 
         // Start keep alive
         this.client.keepAlive(this.thinking, this.mode);
@@ -250,6 +271,9 @@ export class Session {
         // The first id, the same id again, and the id after a /clear (already reset) are not a change.
         if (this.sessionId !== null && this.sessionId !== sessionId) this.client.resetContextUsage();
         this.sessionId = sessionId;
+        // Before anything could continue it elsewhere: the conversation is marked as an endpoint one (orgEndpointConversation).
+        const endpointMarker = process.env.HAPPY_AI_AUTH_SOURCE === 'personal-endpoint' ? personalEndpointMarker(process.env[PERSONAL_ENDPOINT_BINDING_ENV]) : process.env.HAPPY_AI_AUTH_SOURCE === 'org-endpoint' ? orgEndpointMarker(process.env[ORG_ENDPOINT_BINDING_ENV]) ?? {} : undefined;
+        if (endpointMarker) markOrgEndpointConversation(getProjectPath(this.path), sessionId, endpointMarker);
         
         // Update metadata with Claude Code session ID
         this.client.updateMetadata((metadata) => ({

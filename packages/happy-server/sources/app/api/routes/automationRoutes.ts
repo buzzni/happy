@@ -28,13 +28,16 @@ import {
     type AutomationServiceError,
 } from '@/app/automation/automationService';
 import { resolveAutomationRunMcpContext } from '@/app/automation/automationExecutionService';
+import { automationExecutionRoutes } from './automationExecutionRoutes';
 import { listAutomationPage } from '@/app/automation/automationPageService';
+import { serializeScriptAutomation } from './scriptAutomationRoutes';
 import { readChatAutomationImpact, transitionChatAutomations } from '@/app/automation/automationChatLifecycle';
 import { verifyChatAutomationLifecycle } from '@slopus/happy-wire/chatAutomationLifecycleToken';
 import { inTx } from '@/storage/inTx';
 import { db } from '@/storage/db';
 import { isServerBackedAutomationEnabled } from '@/app/automation/automationRollout';
 import { emitAutomationUpdate, emitProjectAutomationUpdate } from '@/app/automation/automationUpdate';
+import { requireWorkMachineDaemonReadAuth } from '@/app/api/utils/enableAuthentication';
 import type { Fastify } from '../types';
 
 const paramsSchema = z.object({ projectId: z.string().min(1) });
@@ -44,6 +47,8 @@ const mcpContextSchema = z.object({
     machineId: z.string().min(1),
     claimToken: z.string().min(1).max(256),
     sessionId: z.string().min(1).optional(),
+    executionAdmission: z.literal(true).optional(),
+    questionProtocol: z.literal(1).optional(),
 });
 
 function decode(value: string): Uint8Array<ArrayBuffer> {
@@ -87,7 +92,9 @@ function serializeRun(row: AutomationRun) {
         outcome: row.outcome,
         detailCiphertext: row.detailCiphertext ? Buffer.from(row.detailCiphertext).toString('base64') : null,
         failureCode: row.failureCode,
+        holdCode: row.holdCode ?? null,
         degradedCode: row.degradedCode,
+        missedCount: row.missedCount,
         queueDepth: row.queueDepth,
         queuePosition: row.queuePosition,
         queueTotal: row.queueTotal,
@@ -123,6 +130,7 @@ function rejectWhenDisabled(reply: FastifyReply): boolean {
 }
 
 export function automationRoutes(app: Fastify) {
+    automationExecutionRoutes(app);
     const lifecycleProof = (authorization: unknown, proof: unknown, projectId: string, state: 'impact' | 'active' | 'archived' | 'deleted') => typeof authorization === 'string' && typeof proof === 'string' && verifyChatAutomationLifecycle({
         token: proof, bearer: authorization.replace(/^Bearer /i, ''), projectId, state, now: Date.now(),
         secret: process.env.SCRIPT_AUTOMATION_ADMISSION_SECRET || (process.env.HAPPY_STANDALONE_CONTROL === 'stdin-v1' ? process.env.HANDY_MASTER_SECRET : '') || '',
@@ -144,7 +152,8 @@ export function automationRoutes(app: Fastify) {
         }
     });
     app.post('/v1/automation-runs/:runId/mcp-context', {
-        preHandler: app.authenticate,
+        // A protected machine's daemon asks with its device credential for its own machine.
+        preHandler: requireWorkMachineDaemonReadAuth(app, request => (request.body as { machineId?: string }).machineId),
         schema: { params: runParamsSchema, body: mcpContextSchema },
     }, async (request, reply) => {
         if (rejectWhenDisabled(reply)) return;
@@ -156,6 +165,8 @@ export function automationRoutes(app: Fastify) {
                 runId: request.params.runId,
                 claimToken: request.body.claimToken,
                 ...(request.body.sessionId ? { sessionId: request.body.sessionId } : {}),
+                ...(request.body.executionAdmission ? { executionAdmission: request.body.executionAdmission } : {}),
+                ...(request.body.questionProtocol ? { questionProtocol: request.body.questionProtocol } : {}),
             },
         ));
         if (!result.ok) {
@@ -234,12 +245,26 @@ export function automationRoutes(app: Fastify) {
     app.post('/v1/automations/page', {
         preHandler: app.authenticate,
         schema: { body: z.object({ projectIds: z.array(z.string().min(1).max(256)).max(10000),
-            limit: z.number().int().min(1).max(50).default(20), cursor: z.string().min(1).max(1024).nullable().default(null) }) },
+            limit: z.number().int().min(1).max(50).default(20), cursor: z.string().min(1).max(1024).nullable().default(null),
+            reservationExtensions: z.boolean().optional() }) },
     }, async (request, reply) => {
         if (rejectWhenDisabled(reply)) return;
         try {
             const page = await listAutomationPage(db, request.userId, request.body);
-            return reply.send({ automations: page.automations.map(row => ({ ...serializeAutomation(row), runs: row.runs.map(serializeRun) })), nextCursor: page.nextCursor });
+            return reply.send({
+                ...(request.body.reservationExtensions ? { reservationVersion: 1 } : {}),
+                automations: page.automations.map(row => {
+                    const serialize = () => row.payloadVersion === 3 && request.body.reservationExtensions
+                        ? { kind: 'script', script: serializeScriptAutomation(row), id: row.id, projectId: row.projectId, createdAt: row.createdAt.getTime() }
+                        : { ...serializeAutomation(row), runs: row.runs.map(serializeRun) };
+                    if (!request.body.reservationExtensions) return serialize();
+                    try { return serialize(); } catch {
+                        return { kind: 'unavailable', id: row.id, projectId: row.projectId,
+                            createdAt: row.createdAt.getTime(), failureCode: 'RESERVATION_ROW_INVALID' };
+                    }
+                }),
+                nextCursor: page.nextCursor,
+            });
         } catch (error) {
             if (error instanceof Error && error.message === 'invalid-automation-cursor') return reply.code(400).send({ error: error.message });
             throw error;
@@ -305,7 +330,7 @@ export function automationRoutes(app: Fastify) {
         return reply.send({ automation: result.value ? serializeAutomation(result.value) : null });
     });
     app.put('/v1/projects/:projectId/automations/registrations/:registrationKey', {
-        preHandler: app.authenticate, schema: { params: registrationParams, body: createSchema.extend({ payloadVersion: z.literal(4), paused: z.literal(true) }).strict() },
+        preHandler: app.authenticate, schema: { params: registrationParams, body: createSchema.extend({ payloadVersion: z.union([z.literal(4), z.literal(6)]), paused: z.literal(true) }).strict() },
     }, async (request, reply) => {
         if (rejectWhenDisabled(reply)) return;
         const body = request.body;

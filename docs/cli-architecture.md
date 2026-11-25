@@ -93,6 +93,59 @@ mandatory isolation rejects host setup before any copy or gateway is created.
 The public creation/receive rollout remains closed; protected point truncation is unsupported.
 Revisit the lineage protocol when the official binary supports changing saved provider identity.
 
+## Existing Desktop login for a personal browser
+
+A compatible Desktop main can attach an execution-scoped login relay to its local
+personal/dedicated daemon. The personal bearer stays in Desktop main; the runtime
+receives only the scoped descriptor through inherited fd3. Each API admission
+checks the current login, and changed login epochs retire their registrations.
+Shared/protected runtimes and Linux retain the existing authentication path.
+The authenticated `browser-session-prepare` RPC reconnects only an idle child owned
+by this daemon, proves its exit, and relies on normal resume for new session grants;
+it never replays a prompt. A daemon-owned per-session coordinator serializes
+concurrent prepares and retains the stopped PID/start identity after timeouts or
+tracking removal until exit is proven; a retry cannot assume the process ended.
+Windows relay pipes use Desktop's same-user/SYSTEM DACL.
+Revisit this boundary if the relay moves outside Desktop main or the supported
+runtime tenancy changes. Formal release and install acceptance remain separate
+from a source build or synthetic issuer test.
+
+## Personal browser native-command dispatch
+
+The personal Desktop runtime prepares its broker and private profile without
+launching Chrome. Only a newly authorized browser task starts an owned native
+session; registration, readiness, listing and duplicate task requests do not.
+Concurrent starts share one launch. Chrome's own Quit ends that browser lifetime
+without exiting the broker or triggering the daemon's restart supervisor. The
+runtime fences disconnected tasks before a later new task may start another
+native session; it never adopts the previous tabs or replays their actions.
+Unconfirmed termination or fencing blocks further admission and readiness. Each
+start rechecks the signed executable and keeps the existing UID/SID, process
+incarnation, dedicated profile and private-pipe checks. Protected/shared runtimes
+retain their existing lifecycle. Revisit this boundary if browser start gains a
+second caller or the runtime exposes a public lifecycle command.
+
+A Mac Chrome started with `--no-startup-window` under a debugging pipe ignores
+the user's Quit (Dock, ⌘Q), so on macOS the personal browser opens its startup
+window and the session closes it before any tab is owned; Windows keeps opening
+none. A finished task leaves no window, so the runtime also ends a browser that
+stayed unused for 60 seconds (no open task space and no page, checked every 10
+seconds) through the same fencing path as the user's Quit; the next new task
+starts a fresh lifetime. Revisit the period if agents commonly leave a gap of
+more than a minute between closing one space and opening the next.
+
+`daemon/personalBrowserRuntime` verifies the issuer envelope against the installed
+runtime's public trust and waits until its signed issuance time before returning
+the command for dispatch. This tolerates an issuer slightly ahead of the local
+clock without changing the broker's strict admission checks. The wait is bounded
+to 30 seconds; untrusted envelopes and larger differences fail closed. The broker
+still owns scope, generation, exact request bytes, expiry and single-use checks.
+There is no automatic issuance/dispatch retry. Revisit this scheduling boundary if
+the issuer exposes a separate not-before contract or other runtime modes adopt it.
+Attention polling passes its lifetime signal through command issuance and the
+clock wait, so shutdown cancels both before a command can be dispatched. Issuance
+retains its own 10-second timeout alongside that signal.
+
 ## GitHub automation artifact lifecycle
 
 The journal-driven worktree discard path retains dirty source while
@@ -105,6 +158,22 @@ across restarts; the existing automation tick owns retries. Clean worktree delet
 and tombstone-based Chat resume keep their existing lifecycle.
 The policy and reconsideration boundaries are in
 [the implementation plan](plans/github-automation-artifact-reclaim.md).
+
+## Native Codex project grouping
+
+After a new native Codex thread's first user turn is accepted, `codexProjectBinding.ts` optionally
+assigns it to one existing native project whose canonical root exactly matches
+the SayCode launch's `SAYCODE_AGENT_SCOPE`. The canonical cwd must remain inside
+that scope. This background enrichment uses bounded `project/list` pagination
+and `thread/metadata/update` on the creating app-server connection. It does not
+change cwd, sandbox, Happy metadata, transcript, resume or thread/start arguments.
+Unsupported APIs, ambiguity, lookup/update failure, shutdown or a replaced process
+skip the assignment and preserve the successfully created thread. It never
+creates projects or moves older conversations. Revisit the scope source when
+external worktrees receive an explicit original-project identity; do not infer
+membership from folder names or broaden execution scope for display grouping.
+These disposable display RPCs do not hold the explicit authentication-recovery
+busy gate; turn, approval and goal-control operations keep their existing guards.
 
 ## Worktree Git write ownership
 
@@ -129,6 +198,10 @@ the command's `--model` overrides `HAPPY_INITIAL_MODEL`, which overrides the
 stored model pin. The one-shot environment seed is consumed even when the
 command model wins, preventing inheritance by child processes. Revisit the
 zero-sequence proof if session creation begins writing durable messages.
+Claude follows the same zero-sequence proof (without `--resume`) when it has no
+Claude session ID, e.g. its first send was refused before it reached the server.
+A machine setup-token execution instead proves an unused session only through
+its launch journal (`startSubmitted`), so it is not given the zero-sequence proof.
 
 This document describes the Happy CLI (`packages/happy-cli`) and its daemon. The CLI is both an interactive tool and a background session manager that keeps machine state in sync with the server.
 
@@ -202,6 +275,13 @@ launchers with an intermediate parent retain normal health verification and
 automatic daemon startup. Revisit this shortcut if spawning stops preserving
 direct OS parentage; an intermediary must use the verified fallback rather than
 an environment flag that bypasses ownership checks.
+
+When that verification only reports `DAEMON_HEALTH_UNCONFIRMED` (the recorded
+owner is alive but its control server missed one two-second probe), the launch
+checks again for up to 15 seconds before failing. A busy daemon then still gets
+the session report inside its 60-second session-start wait. The retry never
+starts or replaces a daemon and keeps every ownership check; an owner that stays
+unverified still blocks the launch.
 
 ```mermaid
 graph TB
@@ -1010,7 +1090,7 @@ The daemon owns trusted viewer-scoped browser setup, single-use operation IDs, p
 
 The same extension is also published on the Chrome Web Store (`oonefemjapkafdiibkllemkjdlmmblbc`). The native host allows both the bundled and store extension origins, the loopback setup exchange accepts either origin, and `begin` takes an optional `extensionId` (bundled or store only) so the setup page opens in the install the user actually has. The daemon cannot read the installed store version, so the caller owns that gate: Desktop sends the store `extensionId` only when the profile has store version 0.2.0 or newer (earlier store builds cannot complete setup pairing), and otherwise sends the user to the store listing. A daemon-side constant would need a Happy release every time the store listing changes. Setup pairings use a credential derived from the shared bridge token, viewer key and pairing id (`deriveBrowserSetupPairingToken`). A scope with a setup policy entry admits only that live pairing; a daemon whose home has no entry (another `HAPPY_HOME_DIR`, a lost policy file) falls back to the plain viewer credential, which a revoked pairing token never matches. Setup is offered only while this daemon owns the bridge port. A consumed pairing whose Chrome is offline reports `waiting`, not `expired`. An unreadable policy disables the bridge with a `BROWSER_SETUP_POLICY_CORRUPT` warning; writes fsync before rename. The session MCP availability probe is bounded to 2s. A revoke whose durable write fails is denied in memory but reloads after a daemon restart until Desktop's journal retry succeeds.
 
-`localToolAgentRelay` discovers the running Desktop broker through authenticated daemon control routes with a 30-second lease and rejects takeover of a live relay. Discovery grants no caller authority. Happy MCP advertises `local_tool_capabilities` and `local_tool_control` only when available at session startup, outside mandatory sandbox/browser-task runtimes. Each invocation fixes launcher machine/session/caller context, carries MCP cancellation, and asks Desktop to verify the live caller and separate computer-control consent. Cloud requires a signed Studio caller grant; only the trusted loopback Standalone configuration may use local Happy credentials. No arbitrary executable/argv or raw CUA MCP is exposed. Revisit this boundary when adding another provider or headless host; keep custody and permission enforcement with the trusted broker.
+`localToolAgentRelay` discovers the running Desktop broker through authenticated daemon control routes with a 30-second lease and rejects takeover of a live relay. Discovery grants no caller authority. Happy MCP advertises `local_tool_capabilities` and `local_tool_control` only when available at session startup, outside mandatory sandbox runtimes and installer-managed browser hosts (`HAPPY_BROWSER_TASK_TENANCY=shared` or `HAPPY_BROWSER_TASK_HOST_MODE=browser-only`); beside the personal Desktop browser runtime its description points web pages to `browser_task_*`. A refused browser session registration hands the session only a native issuer code (`NATIVE_*`, e.g. `NATIVE_DEVICE_APPROVAL_REQUIRED`) for its tool error. Each invocation fixes launcher machine/session/caller context, carries MCP cancellation, and asks Desktop to verify the live caller and separate computer-control consent. Cloud requires a signed Studio caller grant; only the trusted loopback Standalone configuration may use local Happy credentials. No arbitrary executable/argv or raw CUA MCP is exposed. Revisit this boundary when adding another provider or headless host; keep custody and permission enforcement with the trusted broker.
 
 ## Setup-token rotation persistence acknowledgement
 
@@ -1070,5 +1150,57 @@ Every new SDK query snapshots the token selected for that session generation, in
 resume and off-turn titles. API-key/gateway routes without a selected OAuth token and ordinary
 personal logins retain their existing route. Organization verification failures use
 `CLAUDE_ORGANIZATION_AUTH_NOT_VERIFIED`, independently of the personal failure code.
+Initialization (which waits for SessionStart hooks, before any input exists) has a 60 s budget;
+every later control call keeps 10 s. Refusals carry only a fixed stage/reason so the daemon log and
+the user notice can tell a slow start or check from an account or policy mismatch
+(`specs/claude-init-timeout-split/`).
 The pinned SDK/CLI must prove the control/settings contract; a missing or incompatible
 contract fails closed. Revisit this boundary when upgrading the pinned Claude runtime.
+
+## Native browser host portability (development only)
+
+`browserRuntime/nativeHostPrimitives` lazy-loads the platform Node-API module for
+macOS/Windows kernel locks and process creation/boot identities. The daemon keeps
+Linux procfs semantics (including explicit fixture roots); unavailable identity is
+unknown, never proof of exit. The lock descriptor stays in the runtime process,
+not a short-lived helper. Builds require explicit Node headers and, on Windows,
+the matching import library; there is no runtime compiler/download fallback.
+
+`drivers/cdpConnection.fromPipe` accepts supervisor-owned Chromium debugging pipes.
+It does not open a CDP TCP listener. A lost/oversized/timed-out pipe closes both
+ends and fails pending operations; the existing Linux WebSocket path remains.
+`CdpDriver` accepts a supervisor-issued pipe/instance pair as an exclusive alternative
+to WebSocket discovery, coalesces concurrent connections, and discards late connections
+after close. `nativeBrowserSession` binds one such lifetime to the exact OS process and
+the actual macOS effective UID. Explicit `nativeService.networkProtection=basic`
+keeps process/identity checks without requiring OS network protection. `guard` (also
+used for legacy configs missing the field) additionally requires fresh independent
+protection snapshots. The mode is pinned for the session lifetime; loss of protection
+never downgrades it. Basic mode's proxy policy is not an OS network isolation guarantee.
+Process lifetime is checked around the principal query. Windows token SID validation
+is still a required service integration gate and fails closed until implemented.
+Identity/policy/generation/counter changes or
+unknown protection close admission and request service-owned process-tree termination;
+an unconfirmed stop is reported as such and is never automatically reconnected.
+`macNativeBrowserProtection` verifies every ancestor and the fixed helper executable
+(root ownership, non-writable modes, no ACL/symlinks), then its exact code signature,
+before reading the Network Guard XPC status. Descriptor-based `fstatx_np` metadata
+must explicitly prove ACL absence. These are service integration modules; their unit
+fixtures do not prove deployed service or network enforcement readiness.
+
+`macNativeRuntime` now provides the explicit production bootstrap: verify the
+fixed protected configuration/directories, retain a kernel writer lock, verify the
+signed guardian (and Network Guard in guard mode), start Chrome under a distinct UID/GID, then
+irreversibly drop the runtime identity before CDP/HTTP/SOCKS input. The root
+`macBrowserGuardian` owns the original process group; a root-only durable crash
+latch prevents restarting after unconfirmed termination or guardian SIGKILL.
+Origin allowlists belong to the service's SOCKS proxy and are revoked on close.
+The existing Linux production flock and daemon-token paths are unchanged.
+
+Native service integration is still not accepted or enabled. Signed request
+issuance/daemon transport, launchd/SCM installation, full independent network
+containment, OS packaging and Windows worker admission remain required.
+A source-checkout build produces a platform-checked self-contained runtime bundle
+and file hash manifest, not an OS installer or a published CLI/native release.
+Reconsider this boundary only with real separate-identity access tests and
+upgrade/rollback evidence. Build/verification details: [native host](../packages/happy-cli/native/README.md).

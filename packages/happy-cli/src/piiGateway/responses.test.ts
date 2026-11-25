@@ -139,7 +139,7 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
         const record = (event: any) => { output += JSON.stringify(event); if (event.type === 'task_complete') statuses.push(event.status); };
         if (mode === 'host-app-server' || mode === 'host-fork' || mode.startsWith('host-oauth')) {
             const { CodexAppServerClient } = await import('../codex/codexAppServerClient');
-            client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, execution!);
+            client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, undefined, false, false, execution!);
             client.setEventHandler(record);
             await client.connect();
             await client.startThread({ model: 'gpt-5.1-codex-mini', cwd: root, approvalPolicy: 'never', sandbox: 'danger-full-access' });
@@ -157,7 +157,7 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
                 await execution.close(); await store.release('p', 's');
                 // Resume only the independently encrypted child after deleting the parent's key/table.
                 execution = await startCodexHostExecution({ store, sessionId: 'child', providerId: 'c', state: { kind: 'resume' }, environment, gateway: { upstream } });
-                client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, execution);
+                client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, undefined, false, false, execution);
                 client.setEventHandler(record); await client.connect();
                 await client.resumeThread({ threadId: child.threadId, cwd: root, model: 'gpt-5.1-codex-mini', approvalPolicy: 'never', sandbox: 'danger-full-access' });
                 expect(await client.sendTurnAndWait('Repeat the same fixture contents.', { turnTimeoutMs: 15000 })).toEqual({ aborted: false });
@@ -169,7 +169,7 @@ it.skipIf(!process.env.HAPPY_PII_CODEX_BINARY).each(['prompt', 'read', 'host-rea
                     state: { kind: 'resume' }, environment,
                     oauth: { accessToken: 'synthetic-refreshed-token', accountId: 'synthetic-account', expiresAt: Date.now() + 60000 },
                     gateway: { upstream } });
-                client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, execution);
+                client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, undefined, false, false, execution);
                 client.setEventHandler(record);
                 await client.connect();
                 await client.resumeThread({ threadId, cwd: root, model: 'gpt-5.1-codex-mini', approvalPolicy: 'never', sandbox: 'danger-full-access' });

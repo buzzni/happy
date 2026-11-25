@@ -1,3 +1,4 @@
+import { withSessionPiiModeMigration } from '@/testing/pgliteSessionModeFixture';
 import { afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { PrismaPGlite } from 'pglite-prisma-adapter';
@@ -7,6 +8,7 @@ import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
+import { listAutomations } from './automationService';
 import { deliverAutomationConversationMessage } from './automationConversationDelivery';
 let sql: string, db: PGlite, client: PrismaClient;
 const now = new Date('2026-10-14T00:00:00Z');
@@ -15,6 +17,7 @@ beforeAll(async () => {
   const require = createRequire(resolve('package.json'));
   sql = (await promisify(execFile)(process.execPath, [require.resolve('prisma/build/index.js'), 'migrate', 'diff', '--from-empty', '--to-schema-datamodel', 'prisma/schema.prisma', '--script'],
     { env: { ...process.env, DATABASE_URL: 'postgresql://unused:unused@localhost:5432/unused' }, maxBuffer: 1024 * 1024 })).stdout;
+  sql = await withSessionPiiModeMigration(sql);
 });
 
 beforeEach(async () => {
@@ -68,8 +71,16 @@ it('reports an inactive resumed target separately and delivers after its heartbe
   expect(await client.sessionMessage.count()).toBe(1);
 });
 
+it('keeps supported reservations visible while retaining unsupported v5 ciphertext in storage', async () => {
+  await client.automation.create({ data: { id: 'native', projectId: 'chat:c1', ownerAccountId: 'owner', machineAccountId: 'owner', machineId: 'm1', payloadVersion: 5, payloadCiphertext: new Uint8Array([1]), viewerKeyId: 'k', viewerKeyVersion: 1, viewerKeyEnvelope: new Uint8Array([1]), machineKeyVersion: 1, machineKeyEnvelope: new Uint8Array([1]) } });
+  const result = await client.$transaction(tx => listAutomations(tx, 'owner', 'chat:c1'));
+  expect(result).toMatchObject({ ok: true, value: [expect.objectContaining({ id: 'a1' })] });
+  if (result.ok) expect(result.value).toHaveLength(1);
+  expect(await client.automation.count()).toBe(2);
+});
+
 it('refuses protected targets before returning replay data or writing a conversation message', async () => {
-  await db.exec(`UPDATE "Session" SET "piiProtection"=true WHERE id='s1'`);
-  expect(await deliver()).toEqual({ ok: false, error: 'target-mismatch' });
-  expect(await client.sessionMessage.count({ where: { sessionId: 's1' } })).toBe(0);
+  await client.session.create({ data: { id: 'protected', accountId: 'owner', tag: 'protected', metadata: '', piiProtection: true } });
+  expect(await deliver({ sessionId: 'protected' })).toEqual({ ok: false, error: 'target-mismatch' });
+  expect(await client.sessionMessage.count({ where: { sessionId: 'protected' } })).toBe(0);
 });

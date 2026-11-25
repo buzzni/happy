@@ -8,6 +8,30 @@ export default defineConfig({
         globalSetup: ['./src/test-setup.ts'],
         projects: [
             {
+                extends: true,
+                test: {
+                    name: 'integration-automation-context',
+                    include: ['src/daemon/automations/automationContext.native.integration.test.ts',
+                        'src/daemon/automations/automationContext.runtime.integration.test.ts'],
+                    setupFiles: ['./src/testing/unit.setup.ts'],
+                    fileParallelism: false,
+                    maxWorkers: 1,
+                    testTimeout: 180_000,
+                    hookTimeout: 30_000,
+                },
+            },
+            {
+                extends: true,
+                test: {
+                    name: 'browser-native-host',
+                    include: ['src/browserRuntime/**/*.native.test.ts'],
+                    setupFiles: ['./src/testing/unit.setup.ts'],
+                    fileParallelism: false,
+                    maxWorkers: 1,
+                    testTimeout: 15_000,
+                },
+            },
+            {
                 resolve: { alias: { '@': resolve('./src') } },
                 test: {
                     name: 'integration-claude-auth-pin',
@@ -46,10 +70,62 @@ export default defineConfig({
                 },
             },
             {
+                // aplus specs/terminal-survive-runner-restart HR9 — detached terminal workers, real processes.
+                extends: true,
+                test: {
+                    name: 'integration-terminal-worker',
+                    include: ['src/daemon/terminalWorker/*.integration.test.ts'],
+                    setupFiles: ['./src/testing/unit.setup.ts'],
+                    fileParallelism: false,
+                    maxWorkers: 1,
+                    testTimeout: 120_000,
+                    hookTimeout: 60_000,
+                },
+            },
+            {
                 extends: true,
                 test: {
                     name: 'integration-write-scope',
-                    include: ['src/daemon/sessionWriteScope.integration.test.ts'],
+                    include: ['src/daemon/sessionWriteScope.integration.test.ts', 'src/daemon/workMachineNativeResume.integration.test.ts'],
+                    setupFiles: ['./src/testing/unit.setup.ts'],
+                    fileParallelism: false,
+                    maxWorkers: 1,
+                    testTimeout: 180_000,
+                    hookTimeout: 60_000,
+                },
+            },
+            {
+                // aplus specs/work-machine-migration 5.5 — opt-in; scripts/work-machine-rehearsal-linux.sh runs it on Linux.
+                extends: true,
+                test: {
+                    name: 'integration-work-machine-rehearsal',
+                    include: ['src/daemon/workMachineRehearsal.integration.test.ts'],
+                    setupFiles: ['./src/testing/unit.setup.ts'],
+                    fileParallelism: false,
+                    maxWorkers: 1,
+                    testTimeout: 600_000,
+                    hookTimeout: 120_000,
+                },
+            },
+            {
+                extends: true,
+                test: {
+                    name: 'integration-provider-usage',
+                    include: ['src/usage/providerUsageFinal.integration.test.ts',
+                        'src/usage/providerUsageRecovery.integration.test.ts'],
+                    setupFiles: ['./src/testing/unit.setup.ts'],
+                    fileParallelism: false,
+                    maxWorkers: 1,
+                    testTimeout: 180_000,
+                    hookTimeout: 60_000,
+                },
+            },
+            {
+                extends: true,
+                test: {
+                    name: 'integration-provider-usage-live',
+                    include: ['src/usage/providerUsageLive.integration.test.ts',
+                        'src/codex/codexUsageLive.integration.test.ts'],
                     setupFiles: ['./src/testing/unit.setup.ts'],
                     fileParallelism: false,
                     maxWorkers: 1,
@@ -62,7 +138,7 @@ export default defineConfig({
                 test: {
                     name: 'unit',
                     include: ['src/**/*.test.ts', 'scripts/**/*.test.ts'],
-                    exclude: ['src/**/*.integration.test.ts', 'src/**/*.poc.test.ts'],
+                    exclude: ['src/**/*.integration.test.ts', 'src/**/*.poc.test.ts', 'src/**/*.native.test.ts'],
                     setupFiles: ['./src/testing/unit.setup.ts'],
                     sequence: {
                         groupOrder: 0,
@@ -121,6 +197,7 @@ export default defineConfig({
                         'src/claude/planMode.integration.test.ts',
                         'src/toolPolicy/claudeHook.integration.test.ts',
                         'src/toolPolicy/codexShadow.integration.test.ts',
+                        'src/claude/orgRequirements.integration.test.ts',
                     ],
                     sequence: {
                         groupOrder: 1,

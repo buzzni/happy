@@ -1,6 +1,8 @@
+import { isManagedEndpointSource } from '@/utils/managedEndpointSource'
+import type { SessionOwnerContact } from '@/daemon/sessionOwnerContact'
 import { configuration } from '@/configuration'
 import { runAgentHostProcess } from './agentHostProcess'
-import { createAgentIdentityAuthority, type AgentIdentityAuthority } from '@/daemon/agentIdentityDescriptor'
+import { unavailableAgentIdentityAuthority, type AgentIdentityAuthority } from '@/daemon/agentIdentityDescriptor'
 import { readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
@@ -16,6 +18,7 @@ export function createAgentHostExecutor(input: {
    * know the variable ignores it, and its children wait as before.
    */
   delegatedAttendance?: () => DelegatedAttendance | null
+  ownerContact?: SessionOwnerContact
   identityAuthority?: AgentIdentityAuthority
 }) {
   const directory = realpathSync(input.directory)
@@ -25,16 +28,33 @@ export function createAgentHostExecutor(input: {
   delete env.SAYCODE_AGENT_BROKER_CAPABILITY
   // Only ever this session's own value, set per call below — never one inherited from a parent.
   delete env[DELEGATED_ATTENDANCE_ENV]
+  // Tells the bundled CLI this broker's IPC carries owner contact (D2-R4-01): the socket address is set
+  // only after the broker starts, so this copy never has it. Only this host's own value, never inherited.
+  delete env.SAYCODE_OWNER_CONTACT_BROKER_IPC
+  if (input.ownerContact) env.SAYCODE_OWNER_CONTACT_BROKER_IPC = '1'
   const manifestPath = input.entrypoint ? null : createRequire(import.meta.url).resolve('@buzzni/saycode-cli/package.json')
   const manifest = manifestPath ? JSON.parse(readFileSync(manifestPath, 'utf8')) : null
   if (!input.entrypoint && typeof manifest?.bin?.saycode !== 'string') throw new Error('Missing bundled agent CLI')
   const entrypoint = input.entrypoint ?? resolve(dirname(manifestPath!), manifest.bin.saycode)
-  const identityAuthority = input.identityAuthority ?? createAgentIdentityAuthority()
+  let supportsOrgSubagent = false
+  try {
+    const bundle = manifest ?? JSON.parse(readFileSync(resolve(dirname(entrypoint), 'package.json'), 'utf8'))
+    supportsOrgSubagent = bundle.saycodeAgentBrokerProtocol === 1 && bundle.orgEndpointSubagentVersion === 1
+  } catch { /* A legacy or test entrypoint has no separate capability. */ }
+  delete env.SAYCODE_ORG_ENDPOINT_SUBAGENT_HOST
+  if (supportsOrgSubagent) env.SAYCODE_ORG_ENDPOINT_SUBAGENT_HOST = '1'
+  const identityAuthority = input.identityAuthority ?? unavailableAgentIdentityAuthority
   return (argv: string[], signal: AbortSignal): Promise<AgentBrokerResult> => {
+    // Personal endpoints have no child authority. Org children require the separate compatible bundle capability.
+    // Reading and steering existing sessions stay available to both sources.
+    if (argv[0] === 'spawn' && isManagedEndpointSource(env) && (env.HAPPY_AI_AUTH_SOURCE === 'personal-endpoint' || !supportsOrgSubagent)) {
+      return Promise.resolve({ exitCode: 3, stdout: JSON.stringify({ ok: false, error: 'org_endpoint_spawn_refused',
+        detail: 'This conversation runs on an organization LLM endpoint; a new session would start on another source. Do the work in this session.' }) + '\n' })
+    }
     const attendance = input.delegatedAttendance?.() ?? null
     const callEnv = attendance ? { ...env, [DELEGATED_ATTENDANCE_ENV]: attendance } : env
     return runAgentHostProcess({ entrypoint, argv, directory, env: callEnv, signal,
-      sourceSessionId: input.sessionId, identityAuthority })
+      sourceSessionId: input.sessionId, identityAuthority, ownerContact: input.ownerContact })
   }
 }
 
@@ -52,11 +72,11 @@ export async function startSessionAgentBroker(sessionId: string, env: NodeJS.Pro
   admit: <T>(work: () => Promise<T>) => Promise<T> = work => work(),
   entrypoint: string | null = compatibleAgentHostEntrypoint(),
   delegatedAttendance?: () => DelegatedAttendance | null,
-  identityAuthority?: AgentIdentityAuthority) {
+  identityAuthority?: AgentIdentityAuthority, ownerContact?: SessionOwnerContact) {
   if (!entrypoint || env.SAYCODE_AGENT_ENV !== '1' || !env.SAYCODE_AGENT_ROOT || !sessionId) return null
   const trustedEnv: NodeJS.ProcessEnv = { ...env, HAPPY_HOME_DIR: configuration.happyHomeDir, HAPPY_SERVER_URL: configuration.serverUrl, SAYCODE_SERVER_URL: configuration.serverUrl }
   delete trustedEnv.SAYCODE_HAPPY_HOME
-  const execute = createAgentHostExecutor({ sessionId, directory: process.cwd(), env: trustedEnv, entrypoint, delegatedAttendance, identityAuthority })
+  const execute = createAgentHostExecutor({ sessionId, directory: process.cwd(), env: trustedEnv, entrypoint, delegatedAttendance, identityAuthority, ownerContact })
   const broker = await startAgentBroker({ execute: (argv, signal) => admit(() => execute(argv, signal)) })
   // A Happy host owns one provider session. Resume starts a new host and mints a fresh capability.
   const previous = { url: env.SAYCODE_AGENT_BROKER_URL, token: env.SAYCODE_AGENT_BROKER_CAPABILITY }

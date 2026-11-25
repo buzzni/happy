@@ -1,4 +1,5 @@
 /** Durable task state, grants, approvals and journal storage. */
+import { syncDirectory } from './syncDirectory'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -8,6 +9,7 @@ import {
     SCHEMA_VERSION,
     TERMINAL_STATUSES,
     type ActionId,
+    type SpaceQuotaPreference,
     type ActionState,
     type AgentGrant,
     type ApprovalId,
@@ -124,6 +126,25 @@ export interface SpaceRecord {
     assignmentId?: string
     /** Tabs a reclamation could not close (beforeunload); reported, retried. */
     reclaimBlockedTabs?: TabId[]
+    /** What the Runtime knows about each of `tabs` beyond its target and lease (absent in records from before 2026-10-29). */
+    tabDispositions?: Record<string, TabDisposition>
+}
+/** Where a space tab came from and whether it is kept for the user. */
+export interface TabDisposition {
+    /** openPage created it: the only way a tab becomes the Runtime's. */
+    createdBy: 'agent'
+    /** Last re-taken by its persisted targetId after a Runtime restart (adoption is not creation). */
+    adoptedAtMs?: number
+    /**
+     * Handed to the user (a hand-off, login or captcha wait) or taken over by them: from then on no
+     * automatic cleanup closes it, whatever happens to its task or the user's input control.
+     */
+    retained?: { reason: 'handoff' | 'login' | 'captcha' | 'user-control'; taskId: TaskId; atMs: number }
+    /**
+     * Written by a Runtime from before dispositions and not shown to be a hand-off: whether it was
+     * ever handed to the user is not known, so it is kept like a retained tab (not a proven hand-off).
+     */
+    retentionUnknown?: true
 }
 /**
  * Spaces being reclaimed do not count against maxSpacesPerProfile, except those beyond
@@ -149,6 +170,7 @@ export class TaskStore {
     private lockHandle?: Awaited<ReturnType<typeof open>>
     private readonly tasks = new Map<TaskId, StoredTask>()
     private readonly spaces = new Map<TaskSpaceId, SpaceRecord>()
+    private spaceQuotas: Record<string, SpaceQuotaPreference> = {}
     private readonly revocations = new Set<string>()
     /** Profile assignments whose start-up cleanup completed (assignments.json); undefined before the first. */
     private appliedAssignments?: Record<string, string>
@@ -200,13 +222,30 @@ export class TaskStore {
             heartbeatAtMs: this.now(),
         }, 'metadata')
     }
-    async createSpace(record: SpaceRecord, maxSpacesPerProfile: number = POC_LIMITS.maxSpacesPerProfile): Promise<void> {
+    getSpaceQuota(key: string): SpaceQuotaPreference {
+        return { ...(this.spaceQuotas[key] ?? { ceiling:null, revision:0 }) }
+    }
+    async setSpaceQuota(key: string, ceiling: number | null, expectedRevision: number, validate: () => void): Promise<SpaceQuotaPreference> {
+        return this.withMetadataQueue(async () => {
+            await this.assertWriter(); validate()
+            const previous = this.spaceQuotas[key]
+            if ((previous?.revision ?? 0) !== expectedRevision) throw new BrowserRuntimeError('CONFLICT', 'Quota preference changed; refresh first')
+            const next = { ceiling, revision: expectedRevision + 1 }
+            this.spaceQuotas[key] = next
+            try { await this.writeMetadata() } catch (error) {
+                if (previous) this.spaceQuotas[key] = previous; else delete this.spaceQuotas[key]
+                throw error
+            }
+            return { ...next }
+        })
+    }
+    async createSpace(record: SpaceRecord, maxSpacesPerProfile: number | (() => number) = POC_LIMITS.maxSpacesPerProfile): Promise<void> {
         await this.withMetadataQueue(async () => {
             await this.assertWriter()
             const open = [...this.spaces.values()].filter((space) => space.profileId === record.profileId && !space.closed)
             const reclaiming = open.filter((space) => space.reclaimingSinceMs !== undefined).length
-            if (open.length - reclaiming + Math.max(0, reclaiming - RECLAIMING_SPACE_RESERVE) >= maxSpacesPerProfile)
-                throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Profile has reached its space limit')
+            if (open.length - reclaiming + Math.max(0, reclaiming - RECLAIMING_SPACE_RESERVE) >= (typeof maxSpacesPerProfile === 'function' ? maxSpacesPerProfile() : maxSpacesPerProfile))
+                throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Profile has reached its space limit', true, false, 'spaces')
             this.spaces.set(record.taskSpaceId, structuredClone(record))
             try {
                 await this.writeMetadata()
@@ -453,9 +492,9 @@ export class TaskStore {
         const eventCount = body.seq
         if (business && (bytes > POC_LIMITS.journalMaxBytesPerTask
             || eventCount > POC_LIMITS.journalMaxEventsPerTask - POC_LIMITS.journalControlReserveEvents))
-            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Task journal business quota reached')
+            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Task journal business quota reached', false, false, 'journal')
         if (!business && eventCount > POC_LIMITS.journalMaxEventsPerTask)
-            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Task journal control reserve is exhausted')
+            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Task journal control reserve is exhausted', false, false, 'journal')
         let previousEventSize: number | undefined
         let eventAppended = false
         try {
@@ -596,9 +635,17 @@ export class TaskStore {
             const metadata = JSON.parse(await readFile(join(this.stateDir, 'spaces.json'), 'utf8')) as {
                 schemaVersion: number
                 spaces: SpaceRecord[]
+                spaceQuotas?: Record<string, SpaceQuotaPreference>
             }
             if (metadata.schemaVersion !== SCHEMA_VERSION)
                 throw journalError('Unknown metadata schema')
+            if (metadata.spaceQuotas !== undefined) {
+                if (!metadata.spaceQuotas || typeof metadata.spaceQuotas !== 'object' || Array.isArray(metadata.spaceQuotas)
+                    || Object.values(metadata.spaceQuotas).some(q => !q || !Number.isSafeInteger(q.revision) || q.revision < 0
+                        || (q.ceiling !== null && (!Number.isInteger(q.ceiling) || q.ceiling < 1 || q.ceiling > 16))))
+                    throw journalError('Invalid quota preferences')
+                this.spaceQuotas = metadata.spaceQuotas
+            }
             for (const space of metadata.spaces)
                 this.spaces.set(space.taskSpaceId, space)
         }
@@ -642,7 +689,7 @@ export class TaskStore {
         await this.assertWriter()
         try {
             await this.atomicWrite(join(this.stateDir, 'spaces.json'), { schemaVersion: SCHEMA_VERSION,
-                spaces: [...this.spaces.values()] }, 'metadata')
+                spaces: [...this.spaces.values()], spaceQuotas: this.spaceQuotas }, 'metadata')
         }
         catch {
             throw journalError()
@@ -771,10 +818,5 @@ export class TaskStore {
         await rename(temporary, file)
         await this.syncDirectory(dir)
     }
-    private async syncDirectory(dir: string): Promise<void> { const handle = await open(dir, 'r'); try {
-        await handle.sync()
-    }
-    finally {
-        await handle.close()
-    } }
+    private async syncDirectory(dir: string): Promise<void> { await syncDirectory(dir) }
 }

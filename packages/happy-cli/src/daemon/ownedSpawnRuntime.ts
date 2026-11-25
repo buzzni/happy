@@ -3,6 +3,8 @@ import type { PiiChildLaunch } from './piiChildBootstrap';
 /** Production T4rt adapter. Credentials stay in daemon custody; only creation POST carries proofs. */
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { rotationIsFresh, verifyOwnership, rotationDecodeBinary, sessionCreateBodyHash, OwnershipCallerBindingSchema,
     OwnershipConfirmedReceiptSchema, ownershipFresh, ownershipDigest } from '@slopus/happy-wire';
 import { ApiClient } from '@/api/api';
@@ -15,9 +17,15 @@ import { createOwnedSpawnJournal } from './ownedSpawnJournal';
 import { createAgentCallerBindings } from './agentCallerBinding';
 import type { MachineSetupTokenRuntime } from './machineSetupTokenRuntime';
 import { readSetupTokenResumeSelection, isMachineSetupTokenBinding, parseAiAuthSelection } from './sessionEnv';
+import { parseAgentPlanSpawnParam } from './agentPlanGrantEnvelope';
+import { normalizeSessionSource } from '@/utils/sessionSource';
 import { buildReconnectSessionEnvironment, RECONNECT_FRESH_LAUNCH_ENV } from './reconnectSessionEnv';
 import type { TrackedSession } from './types';
 import type { OwnedSpawnRpc } from './ownedSpawnRpc';
+import { logger } from '@/ui/logger';
+import type { OwnedLaunchLineage } from './agentCallerLaunches';
+
+type Caller = z.infer<typeof OwnershipCallerBindingSchema>;
 
 const spawnSchema = z.object({ directory: z.string().min(1), agent: z.enum(['claude', 'codex']), model: z.string().optional(),
     effort: z.string().optional(), initialPrompt: z.string().optional(), initialPromptLocalId: z.string().optional(),
@@ -25,10 +33,36 @@ const spawnSchema = z.object({ directory: z.string().min(1), agent: z.enum(['cla
     additionalDirectories: z.array(z.string()).optional(), environmentVariables: z.record(z.string(), z.string()).optional(),
     mcpConfigProjectId: z.string().optional(), mcpCallerGrantEnvelope: z.string().optional(), expectedConnectors: z.array(z.string()).optional(),
     approvedNewDirectoryCreation: z.boolean().optional(), aiAuthSelection: z.object({ kind: z.enum(['machine-personal', 'org-bundle']) }).strict().optional(),
-    createdByAccountId: z.string().min(1).max(128).optional(), createdByDisplayName: z.string().max(256).optional(),
+    // T4RT-03 (aplus-dev-studio specs/reason-network-adoption/t4rt-03-creation-contract.md): what Desktop sends for a project
+    // session. Validated as the legacy spawn RPC does (apiMachine 'spawn-happy-session'). Credentials, continuations and
+    // extension MCP servers (whose values may be secrets this journal would keep) stay on the legacy path.
+    createdByAccountId: z.string().min(1).max(128).optional(), createdByDisplayName: z.string().max(200).optional(),
+    sessionSource: z.unknown().optional(), axStep: z.enum(['plan', 'design', 'free']).optional(),
+    browserAttestation: z.string().min(1).max(4096).optional(), agentPlan: z.unknown().optional(),
+    exitAfterFirstTurn: z.boolean().optional(), filesystemScope: z.unknown().optional(),
     fork: z.object({ kind: z.literal('copy') }).strict().optional(),
-    sessionSource: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/).optional(),
 }).strict();
+
+/** The legacy spawn RPC's cross-field checks; a spawn that fails one is not offered as owned. */
+function parseOwnedSpawn(raw: unknown): SpawnSessionOptions {
+    const parsed = spawnSchema.parse(raw), aiAuthSelection = parseAiAuthSelection(parsed.aiAuthSelection);
+    if (parsed.aiAuthSelection !== undefined && !aiAuthSelection) throw new Error('invalid-ai-selection');
+    const agentPlan = parseAgentPlanSpawnParam(parsed.agentPlan);
+    if (agentPlan && aiAuthSelection) throw new Error('Agent plan grant rejected (agent_plan_conflicting_selection)');
+    if (parsed.initialPrompt !== undefined && !parsed.initialPrompt.trim()) throw new Error('Initial prompt must be a non-empty string');
+    if (parsed.exitAfterFirstTurn && parsed.initialPrompt === undefined) throw new Error('Run-once session requires a non-empty initial prompt');
+    const { sessionSource: rawSource, ...rest } = parsed;
+    const sessionSource = normalizeSessionSource(rawSource);
+    return { ...rest, aiAuthSelection, ...(agentPlan ? { agentPlan } : {}), ...(sessionSource ? { sessionSource } : {}) } as SpawnSessionOptions;
+}
+
+/** Who asked for an owned session, written into the metadata the daemon creates, as a legacy child writes it. */
+export function ownedSessionAuthorship(options: SpawnSessionOptions): Partial<Metadata> {
+    return {
+        ...(options.createdByAccountId ? { createdBy: { accountId: options.createdByAccountId, ...(options.createdByDisplayName ? { displayName: options.createdByDisplayName } : {}) } } : {}),
+        ...(options.sessionSource ? { source: options.sessionSource } : {}),
+    } as Partial<Metadata>;
+}
 const rawSessionSchema = z.object({ piiMode: z.enum(['none', 'host-masking', 'isolated']).optional(), piiProtection: z.boolean().optional(), id: z.string(), seq: z.number().int().nonnegative(), metadata: z.string(), metadataVersion: z.number().int().nonnegative(),
     agentState: z.string().nullable(), agentStateVersion: z.number().int().nonnegative(), dataEncryptionKey: z.string().nullable().optional() });
 type RawSession = z.infer<typeof rawSessionSchema>;
@@ -44,27 +78,103 @@ export interface OwnedSpawnRuntimeDependencies {
     live(session: TrackedSession): boolean;
     persist(session: Session): Promise<SessionPersistenceResult>;
     fetch?: typeof fetch;
+    /** T1c-b2 H2: daemon-vouched bindings of other daemon launches (agentCallerLaunches). */
+    launchCallers?: { query(raw: unknown): Promise<unknown>;
+        /** H3 host custody: owner contact on and trusted, so an owned child host holds its own key. */
+        available?(): boolean;
+        currentCaller?(sessionId: string): Promise<Caller | null> };
+    /** How long an owned start waits for the child host's own binding before answering `starting` (H3). */
+    hostBindingWaitMs?: number;
+    realpath?(path: string): string;
 }
+export type OwnedSpawnRuntime = OwnedSpawnRpc & {
+    /** Daemon-internal, never an RPC: the lineage a launch of this owned session must bind (H3). */
+    launchLineage(sessionId: string): Promise<OwnedLaunchLineage | 'unknown' | null>;
+    /** Daemon-internal: this launch must carry the owner-contact pipe, so it may not go through tmux (H3). */
+    pipeOnlyLaunch(options: SpawnSessionOptions): boolean;
+};
 /** Private daemon dispatch evidence; never accepted from RPC, argv, or provider environment. */
 export function createOwnedStartGuard() {
-    const active = new WeakSet<SpawnSessionOptions>(), submitted = new WeakSet<SpawnSessionOptions>();
+    const active = new WeakMap<SpawnSessionOptions, { observers: number; submitted: boolean }>();
+    function observeSubmission(options: SpawnSessionOptions) {
+        const state = active.get(options) ?? { observers: 0, submitted: false };
+        state.observers += 1; active.set(options, state);
+        let closed = false;
+        return () => {
+            if (closed) return;
+            closed = true; state.observers -= 1;
+            if (state.observers === 0 && active.get(options) === state) active.delete(options);
+        };
+    }
+    const wasSubmitted = (options: SpawnSessionOptions) => active.get(options)?.submitted === true;
     return {
-        submitted(options: SpawnSessionOptions) { if (active.has(options)) submitted.add(options); },
-        wasSubmitted(options: SpawnSessionOptions) { return submitted.has(options); },
+        observeSubmission,
+        submitted(options: SpawnSessionOptions) { const state = active.get(options); if (state) state.submitted = true; },
+        wasSubmitted,
         async start(options: SpawnSessionOptions, launch: () => Promise<SpawnSessionResult>) {
-            active.add(options);
+            const stop = observeSubmission(options);
             try {
                 const result = await launch();
-                if (result.type !== 'success' && !submitted.has(options)) {
+                if (result.type !== 'success' && !wasSubmitted(options)) {
                     throw new OwnedStartRefused(result.type === 'requestToApproveDirectoryCreation' ? 'directory-approval-required'
                         : result.code === 'daemon-restarting' ? 'daemon-restarting' : 'validation-error');
                 }
                 return result;
-            } finally { active.delete(options); submitted.delete(options); }
+            } finally { stop(); }
         },
     };
 }
-export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): OwnedSpawnRpc & {
+const accountIdSchema = z.string().min(1).max(128);
+const registeredMachineSchema = z.object({ machine: z.object({ id: accountIdSchema, accountId: accountIdSchema }) });
+const accountProfileSchema = z.object({ id: accountIdSchema });
+
+/** Verify the runtime home's machine against the same account bearer used for owned creation. */
+export async function readOwnedSpawnPrincipal(
+    happyOrigin: string, registration: OwnedSpawnRuntimeDependencies['registration'], fetcher: typeof fetch = fetch,
+): Promise<{ machineId: string; happyAccountId: string; epoch: string }> {
+    const state = await registration();
+    const credentials = structuredClone(state.credentials);
+    const read = async (path: string): Promise<unknown> => {
+        let response: Response;
+        try {
+            response = await fetcher(happyOrigin + path, {
+                headers: { Authorization: `Bearer ${credentials.token}`, 'Cache-Control': 'no-cache' },
+                redirect: 'error', signal: AbortSignal.timeout(15_000),
+            });
+        } catch { throw new Error('owned-spawn-transport-unavailable'); }
+        if ([401, 403, 404].includes(response.status)) throw new Error('identity-changed');
+        if (!response.ok) throw new Error('owned-spawn-transport-unavailable');
+        return response.json().catch(() => { throw new Error('owned-spawn-transport-unavailable'); });
+    };
+    const [rawMachine, rawProfile] = await Promise.all([
+        read('/v1/machines/' + encodeURIComponent(state.machineId)), read('/v1/account/profile'),
+    ]);
+    const registered = registeredMachineSchema.safeParse(rawMachine), profile = accountProfileSchema.safeParse(rawProfile);
+    if (!registered.success || !profile.success) throw new Error('owned-spawn-transport-unavailable');
+    const machine = registered.data.machine, accountId = profile.data.id;
+    const latest = await registration();
+    if (machine.id !== state.machineId || machine.accountId !== accountId || latest.epoch !== state.epoch
+        || latest.machineId !== state.machineId || !isDeepStrictEqual(latest.credentials, credentials)) throw new Error('identity-changed');
+    return { machineId: state.machineId, happyAccountId: accountId, epoch: state.epoch };
+}
+
+/** Owner contact rechecks identity before each signature and reply, and a null answer revokes a child's binding for good.
+ * So the server confirms a registration once; later checks re-read only the local registration. A failure is never remembered. */
+export function createOwnedContactIdentity(
+    happyOrigin: string, registration: OwnedSpawnRuntimeDependencies['registration'], fetcher: typeof fetch = fetch,
+): () => Promise<{ machineId: string; happyAccountId: string; epoch: string } | null> {
+    const confirmed = new Map<string, { machineId: string; happyAccountId: string; epoch: string }>();
+    return async () => {
+        try {
+            const state = await registration(), key = JSON.stringify([state.credentials.token, state.machineId, state.epoch]);
+            const principal = confirmed.get(key) ?? await readOwnedSpawnPrincipal(happyOrigin, registration, fetcher);
+            confirmed.set(key, principal);
+            return principal;
+        } catch { return null; }
+    };
+}
+
+export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): OwnedSpawnRuntime & {
     /** Daemon-internal resolver. Never registered as a caller-supplied launch descriptor RPC. */
     preparePiiResume(sessionId: string, receipt?: unknown): Promise<{ launch: PiiChildLaunch; personalSelected: boolean; authSelection?: 'machine-personal' | 'org-bundle'; oneShotPolicyCompatible?: boolean } | undefined>;
 } {
@@ -80,10 +190,19 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
         const session = deps.tracked(binding.sessionId), bound = running.get(binding.sessionId);
         return !!session && deps.live(session) && bound?.stamp === stamp(session) && bound.binding.callerBindingId === binding.callerBindingId;
     } });
+    /** Host custody (H3): the child host binds itself at provider start; the daemon keeps no key for it. */
+    const hostCallers = () => {
+        const launches = deps.launchCallers, currentCaller = launches?.currentCaller;
+        return launches?.available?.() === true && currentCaller ? { currentCaller: currentCaller.bind(launches), query: launches.query.bind(launches) } : null;
+    };
+    /** Lineages fixed for owned starts in flight, until the child host's binding is adopted. */
+    const lineages = new Map<string, OwnedLaunchLineage>();
+    /** Recovery follows the custody the journal fixed at start, never today's trust (H3-R1-01). */
+    const hostCustody = (record: OwnedSpawnRecord) => record.callerCustody === 'host';
+    const pipeLaunches = new WeakSet<SpawnSessionOptions>();
+    const realpath = (path: string) => { try { return (deps.realpath ?? realpathSync)(path); } catch { return path; } };
     function options(record: OwnedSpawnRecord): SpawnSessionOptions & { fork?: { kind: 'copy' } } {
-        const parsed = spawnSchema.parse(record.spawn), aiAuthSelection = parseAiAuthSelection(parsed.aiAuthSelection);
-        if (parsed.aiAuthSelection !== undefined && !aiAuthSelection) throw new Error('invalid-ai-selection');
-        return { ...parsed, aiAuthSelection } as SpawnSessionOptions & { fork?: { kind: 'copy' } };
+        return parseOwnedSpawn(record.spawn) as SpawnSessionOptions & { fork?: { kind: 'copy' } };
     }
     async function json(path: string, body?: unknown, receiveProtection = false) {
         const state = await deps.registration();
@@ -99,12 +218,9 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
         return response.json();
     }
     async function scope() {
-        const state = await deps.registration();
-        const account = z.object({ id: z.string().min(1) }).parse(await json('/v1/account/profile'));
-        const latest = await deps.registration();
-        if (latest.epoch !== state.epoch || latest.machineId !== state.machineId) throw new Error('identity-changed');
-        local = { machineId: state.machineId, happyAccountId: account.id, epoch: state.epoch };
-        return { machineId: state.machineId, machineAccountId: account.id, sessionAccountId: account.id };
+        const verified = await readOwnedSpawnPrincipal(deps.happyOrigin, deps.registration, fetcher);
+        local = verified;
+        return { machineId: verified.machineId, machineAccountId: verified.happyAccountId, sessionAccountId: verified.happyAccountId };
     }
     async function verify(raw: unknown) {
         try {
@@ -224,6 +340,33 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
         const tracked = deps.tracked(sessionId);
         running.set(sessionId, { stamp: tracked ? stamp(tracked) : '', binding }); return binding;
     }
+    /** Depth and scope come from the journal and the parent's current binding, never from the parent's contact. */
+    async function lineageOf(record: OwnedSpawnRecord): Promise<OwnedLaunchLineage> {
+        const sessionId = record.created!.sessionId, parentId = record.intent.parentHubSessionId, directory = realpath(options(record).directory);
+        if (!parentId) return { sessionId, scope: directory, depth: 0 };
+        const parent = await hostCallers()?.currentCaller(parentId)
+            ?? (await caller.query({ sessionId: parentId, nonce: randomUUID() }).catch(() => null))?.caller;
+        if (!parent) throw new Error('caller-unavailable');
+        // Existing launch scope cannot widen while adding owner inheritance.
+        if (parent.scope !== directory) throw new Error('caller-scope-mismatch');
+        return { sessionId, scope: parent.scope, depth: parent.depth + 1, parentCallerPublicKey: parent.callerPublicKey };
+    }
+    /** The child host's own binding for its live launch, matching the fixed lineage; waits up to waitMs. */
+    async function hostStarted(record: OwnedSpawnRecord, waitMs = 0) {
+        const sessionId = record.created!.sessionId, hosts = hostCallers();
+        const lineage = hosts && (lineages.get(sessionId) ?? await lineageOf(record).catch(() => null));
+        if (!hosts || !lineage) return null;
+        for (const deadline = Date.now() + waitMs; ;) {
+            const tracked = deps.tracked(sessionId);
+            const bound = tracked && deps.live(tracked) ? await hosts.currentCaller(sessionId) : null;
+            if (bound && bound.depth === lineage.depth && bound.scope === lineage.scope && bound.callerPublicKey !== lineage.parentCallerPublicKey) {
+                lineages.delete(sessionId);
+                return { providerRuntimeId: bound.runtimeId, caller: bound };
+            }
+            if (Date.now() >= deadline) return null;
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+    }
     const coordinator = createOwnedSpawn({ journal, now: Date.now, verify, scope,
         async prepare(record, publish) {
             const opts = options(record);
@@ -291,7 +434,11 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             await complete(record, raw);
             return { sessionId: raw.id, createDigest: await sessionCreateBodyHash(record.snapshot!.body) };
         },
-        caller: bind,
+        async caller(record) {
+            if (!hostCallers()) return bind(record);
+            lineages.set(record.created!.sessionId, await lineageOf(record));
+            return null;
+        },
         async prepareStart(record) {
             const raw = await find(record); if (!raw) throw new Error('created-session-unavailable');
             const created = session(record.snapshot!, raw), opts = options(record);
@@ -309,21 +456,32 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             } : undefined;
             startPrepared.set(record.preparationId, { options: { ...opts, reconnectEnvironment }, launch, pii });
         },
-        async start(record) {
+        async start(record, reported) {
             const prepared = startPrepared.get(record.preparationId); if (!prepared) throw new Error('start-not-prepared');
             startPrepared.delete(record.preparationId); forkParents.delete(record.preparationId);
+            if (hostCustody(record)) pipeLaunches.add(prepared.options);
             const result = await deps.start(prepared.options, prepared.launch, prepared.pii);
             launchFlights.delete(record.preparationId);
             const created = { id: record.created!.sessionId };
             if (result.type !== 'success' || result.sessionId !== created.id) throw new Error('provider-start-unknown');
+            if (result.additionalDirectories) await reported(result.additionalDirectories);
+            if (hostCustody(record)) {
+                // Unconfirmed until the child host binds itself; status recovers it without another launch.
+                // Short: main's start RPC has a 20s deadline and the webhook wait already spent part of it.
+                const found = await hostStarted(record, deps.hostBindingWaitMs ?? 5_000);
+                if (!found) throw new Error('provider-start-unknown');
+                return found;
+            }
             const tracked = deps.tracked(created.id), entry = running.get(created.id);
             if (!tracked || !deps.live(tracked) || !entry) throw new Error('provider-start-unknown');
             entry.stamp = stamp(tracked);
-            return { providerRuntimeId: entry.binding.runtimeId };
+            return { providerRuntimeId: entry.binding.runtimeId, caller: entry.binding };
         },
         async observeStart(record) {
             const tracked = deps.tracked(record.created!.sessionId); if (!tracked || !deps.live(tracked)) return null;
-            const binding = await bind(record); return { providerRuntimeId: binding.runtimeId };
+            // Host custody never falls back to a daemon key, whatever the trust is now.
+            if (hostCustody(record)) return hostStarted(record);
+            const binding = await bind(record); return { providerRuntimeId: binding.runtimeId, caller: binding };
         },
     });
     return { ...coordinator,
@@ -369,11 +527,38 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
             } };
         },
         async capabilities(raw) {
-            const parsed = z.object({ spawn: spawnSchema }).strict().safeParse(raw);
+            const parsed = z.object({ spawn: z.unknown() }).strict().safeParse(raw);
+            const spawnOk = parsed.success && (() => { try { parseOwnedSpawn(parsed.data.spawn); return true; } catch { return false; } })();
             const configured = deps.env.HAPPY_SESSION_OWNERSHIP_ENABLED === '1' && !!deps.env.HAPPY_SESSION_OWNERSHIP_PUBLIC_KEYS
                 && !!deps.env.HAPPY_SESSION_OWNERSHIP_ISSUER && deps.env.HAPPY_SESSION_OWNERSHIP_AUDIENCE === deps.happyOrigin;
-            return { ownedSpawnPrepareV1: parsed.success && configured };
+            const supported = spawnOk && configured;
+            // Capability discovery says which registration check is implemented. Authorization is checked on each operation.
+            return { ownedSpawnPrepareV1: supported, ...(supported ? { ownedSpawnRegistrationV1: true as const } : {}),
+                ...(hostCallers() ? { ownedChildOwnerContactV1: supported } : {}) };
         },
+        async launchLineage(sessionId) {
+            if (!hostCallers()) return null;
+            const reserved = lineages.get(sessionId); if (reserved) return { ...reserved };
+            let mayBeThis = false;
+            // One damaged file must not take the binding from every resume: skip it unless it may be this session.
+            for (const entry of await journal.entries()) {
+                if ('error' in entry) {
+                    const mine = entry.sessionId === null || entry.sessionId === sessionId;
+                    logger.debug(`[owned-spawn] unreadable journal entry skipped${mine ? '; it may be this session, no owner-contact binding' : ''}`);
+                    mayBeThis ||= mine;
+                    continue;
+                }
+                const record = entry.record;
+                if (record.created?.sessionId !== sessionId) continue;
+                // A daemon-custody session already has its binding; its host gets no second one.
+                if (!hostCustody(record)) return 'unknown';
+                if (record.caller) return { sessionId, scope: record.caller.scope, depth: record.caller.depth };
+                // An owned session whose lineage cannot be read is never launched as depth 0.
+                return lineageOf(record).catch(() => 'unknown' as const);
+            }
+            return mayBeThis ? 'unknown' : null;
+        },
+        pipeOnlyLaunch: options => pipeLaunches.has(options),
         async callerBinding(raw) {
             const input = z.object({ sessionId: z.string().min(1).max(128), nonce: z.string().min(16).max(256) }).strict().parse(raw);
             await scope();
@@ -382,10 +567,16 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
                 if (record.created?.sessionId !== input.sessionId) continue;
                 if (record.intent.machineId !== local?.machineId || record.intent.sessionAccountId !== local?.happyAccountId) throw new Error('identity-changed');
                 const tracked = deps.tracked(input.sessionId); if (!tracked || !deps.live(tracked)) throw new Error('caller-not-running');
+                // Host custody: only the binding the child host holds the key for, never a daemon-made replacement.
+                if (hostCustody(record)) {
+                    if (!deps.launchCallers) throw new Error('caller-unavailable');
+                    return deps.launchCallers.query(input);
+                }
                 const known = running.get(input.sessionId);
                 if (!known || known.stamp !== stamp(tracked)) await bind(record);
                 return caller.query(input);
             }
+            if (deps.launchCallers) return deps.launchCallers.query(input);
             throw new Error('caller-unavailable');
         },
     };

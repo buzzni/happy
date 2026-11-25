@@ -1,3 +1,4 @@
+import { browserQuotaFailure } from '../../utils/browserQuotaFailure';
 import { logger } from '@/ui/logger';
 import { BACKGROUND_HISTORY_LIMIT, BackgroundCompletionTracker } from './backgroundCompletionTracker';
 import { createId } from '@paralleldrive/cuid2';
@@ -15,6 +16,7 @@ import {
 import { BASH_STREAM_AGENT_TOOL_NAME } from './startHappyServer';
 import { recordToolUse, getToolNameById, shouldRedact } from '@/redact/redactGate';
 import { backgroundTaskNoticeId, sdkBackgroundTaskCompletion, stoppedBackgroundTaskCompletion } from './backgroundTaskCompletion';
+import { toolResultText } from './toolResultText';
 
 type BackgroundEvidenceLaunch = {
     taskId: string;
@@ -827,11 +829,14 @@ export function missingStructuredOutputBeforeClose(
     return [createEnvelope('agent', { t: 'structured-output', v: 1, status: 'missing', reason }, { turn: turnId })];
 }
 
+/** `opensTurn` closes a turn even if nothing opened it: a `/compact` turn may emit no assistant message. */
 export function closeClaudeTurnWithStatus(
     state: ClaudeSessionProtocolState,
     status: SessionTurnEndStatus,
+    opensTurn = false,
 ): ClaudeMapperResult {
     const envelopes: SessionEnvelope[] = [];
+    if (opensTurn) ensureTurn(state, envelopes);
     closeTurn(state, status, envelopes);
     return {
         currentTurnId: state.currentTurnId,
@@ -907,6 +912,9 @@ function mapClaudeLogMessageToSessionEnvelopesInternal(
     }
 
     if ((message as any).isCompactSummary) {
+        // A /compact turn answers with nothing but this summary (claudeRemote marks it). Open the
+        // turn without its text so the result closes it: no turn-end leaves clients "responding".
+        if (message.type === 'assistant') ensureTurn(state, envelopes);
         return {
             currentTurnId: state.currentTurnId,
             envelopes,
@@ -1105,11 +1113,17 @@ function mapClaudeLogMessageToSessionEnvelopesInternal(
                 const images = redacted
                     ? undefined
                     : extractToolResultImages((block as { content?: unknown }).content);
+                // Fail closed: without the tool_use (e.g. a CLI attached mid-call) the redact policy cannot be checked.
+                const result = redacted || getToolNameById(block.tool_use_id) === undefined
+                    ? undefined
+                    : toolResultText((block as { content?: unknown }).content, (block as { is_error?: unknown }).is_error);
                 envelopes.push(createEnvelope('agent', {
                     t: 'tool-call-end',
                     call: block.tool_use_id,
                     ...(images ? { images } : {}),
+                    ...(!redacted ? { browserQuotaKind: browserQuotaFailure(block.content) } : {}),
                     ...(backgroundTaskId ? { backgroundTaskId } : {}),
+                    ...(result ? { result } : {}),
                 }, { turn: turnId, subagent }));
                 const completion = redacted || message.isSidechain || subagent ? null
                     : stoppedBackgroundTaskCompletion(getToolNameById(block.tool_use_id), block);

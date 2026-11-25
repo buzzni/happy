@@ -5,7 +5,7 @@ import type { SandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import type { ClaudeLessonReviewLifecycle } from './session';
 import type { LessonProposalTurn } from '@/utils/lessonProposalTurn';
 import type { TurnCardSwitch } from './utils/turnCardTools';
-import { isSaycodePromptBlockEnabled } from '@/prompt/promptProvenance';
+import { clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
 import { EnhancedMode } from "./loop";
 import { endManagedTurnInput } from '@/managed/managedGracefulStop';
 
@@ -21,7 +21,9 @@ const MANAGED_TURN_END_INPUT_BUDGET_MS = 30_000;
  * that never ends also keeps its automation from ever running again.
  */
 const RUN_ONCE_BACKGROUND_WAIT_BUDGET_MS = 60 * 60_000;
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { probeProcessGroup } from '@/daemon/managedProcessGroup';
+import type { NativeAutomationContextExitEvidence } from '@/utils/automationContextExit';
 import { bindManagedQueryOptions } from '@/launcher/managedClaudeOptions'
 import type { ClaudeTitleBridge } from './claudeOffTurnTitle'
 import { sideQuestionRequestOf, type ClaudeSideQuestionChannel } from './claudeSideQuestion'
@@ -29,6 +31,9 @@ import { query, type QueryOptions, type SDKMessage, type SDKSystemMessage, Abort
 import type { MessageParam } from '@anthropic-ai/sdk/resources'
 import { mapToClaudeMode } from "./utils/permissionMode";
 import { claudeCheckSession } from "./utils/claudeCheckSession";
+import { pluginsFromArgs } from "./utils/pluginsFromArgs";
+import { createUsageLimitsCollector, usageReaderOf } from "./utils/usageLimitsCollector";
+import type { UsageLimitsPatch } from "./utils/usageLimits";
 import { join } from 'node:path';
 import { parseSpecialCommand } from "@/parsers/specialCommands";
 import { logger } from "@/lib";
@@ -42,6 +47,7 @@ import { ORCHESTRATOR_SYSTEM_PROMPT } from "@/orchestrator/workerMcp";
 import { McpRuntimeRecovery } from './mcpRuntimeRecovery';
 import { McpConfigSynchronizer, type McpConfigSource } from './mcpConfigSynchronizer';
 import type { McpRuntimeServerStatus } from '@slopus/happy-wire';
+import { isAutomationExecutionSessionId } from '@slopus/happy-wire';
 import { buildWorkerAgents, readWorkerConfigFromEnv } from "@/orchestrator/workerAgents";
 import { buildSkillGovernanceOptions, readSkillGovernanceConfigFromEnv } from "@/orchestrator/skillGovernance";
 import { isConnectorPlatformConfigured, readExpectedConnectors, readExpectedMcpServices } from '@/aplus/fetchAplusMcpServers';
@@ -56,6 +62,8 @@ import { randomUUID } from 'node:crypto';
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources';
 import { managedSettingSources } from '@/managed/managedStartup';
 import { observeClaudeQueryAuth, type ClaudeAuthObservation } from './aiAuthObservation';
+import { observeClaudeQueryPlanTier } from './aiPlanTierObservation';
+import type { AiPlanTierSource } from '@/usage/aiPlanTier';
 import type { LessonReviewWorker } from '@/memory/lessonReviewWorker';
 import type { LessonTurnKind } from '@/memory/lessonTurnEvidence';
 import {
@@ -65,6 +73,7 @@ import {
 import type { LessonDeliveryTicket, LessonTurnHost } from '@/memory/lessonTurnHost';
 import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import type { ClaudeOutputFormat } from './structuredOutput';
+import { applyAppProfile, type ClaudeAppProfile } from './appProfile';
 
 export type ClaudeActiveInputSender = (text: string) => Promise<boolean>;
 
@@ -155,6 +164,10 @@ export async function claudeRemote(opts: {
      */
     /** Called when this turn's input ended by exhaustion rather than a kill. */
     onInputExhausted?: () => void,
+    onAutomationContextExit?: (evidence: NativeAutomationContextExitEvidence) => void,
+    /** Observe a manual workspace without changing its memory, hooks, or resume policy. */
+    workspaceExitObservation?: boolean,
+    onWorkspaceReadinessReady?: (reader: (() => boolean) | null) => void,
     /** How long the provider gets to leave on its own after its input ends. */
     turnEndInputBudgetMs?: number,
     providerExitObserver?: {
@@ -169,7 +182,7 @@ export async function claudeRemote(opts: {
     signal?: AbortSignal,
     canCallTool: (toolName: string, input: unknown, mode: EnhancedMode, options: { signal: AbortSignal; toolUseID: string }) => Promise<PermissionResult>,
     /** Called when the Query object is ready — allows permission handler to call setPermissionMode */
-    onQueryReady?: (query: { setPermissionMode: (mode: string) => Promise<void>; interrupt: () => Promise<unknown> }) => void,
+    onQueryReady?: (query: { setPermissionMode: (mode: string) => Promise<void>; interrupt: () => Promise<unknown>; stopTask: (taskId: string) => Promise<void> }) => void,
     /** Path to temporary settings file with SessionStart hook (required for session tracking) */
     hookSettingsPath: string,
     /**
@@ -232,6 +245,8 @@ export async function claudeRemote(opts: {
     onSessionFound: (id: string) => void,
     onThinkingChange?: (thinking: boolean) => void,
     onMessage: (message: SDKMessage) => void,
+    /** Actual provider transcript location, including the config root of an isolated run. */
+    onUsageTranscriptLocation?: (projectDir: string, sessionId: string) => void,
     /** Token-level partials. Never persisted — see streamDeltaRelay. */
     onStreamEvent?: (message: Extract<SDKMessage, { type: 'stream_event' }>) => void,
     onTurnLatency?: (diagnostic: ClaudeTurnLatencyDiagnostic) => void,
@@ -249,13 +264,22 @@ export async function claudeRemote(opts: {
      * source the envelope already decided.
      */
     onAiAuthObservationReady?: (observation: ClaudeAuthObservation | null) => void,
+    /**
+     * This run's login plan tier (src/claude/aiPlanTierObservation.ts), then `null` once the
+     * run is over. Not started for a managed run, like the auth observation.
+     */
+    onAiPlanTierSourceReady?: (source: AiPlanTierSource | null) => void,
     exitAfterFirstTurn?: boolean,
     /** Session-scoped structured output (specs/claude-cli-benchmark-followups R2); every query of the session carries it. */
     outputFormat?: ClaudeOutputFormat,
+    /** aplus-dev-studio specs/agent-app-api T5 — fixed at spawn; applied last, over every option and the message mode. */
+    appProfile?: ClaudeAppProfile,
     /** Receives this query's launch options so an off-turn title runs with the same payer and sandbox. */
     offTurnTitle?: ClaudeTitleBridge,
     /** The live query's `/btw` side-question channel, then `null` once the query ends. */
     onSideQuestionChannelReady?: (channel: ClaudeSideQuestionChannel | null) => void,
+    /** specs/cli-usage-limits-snapshot R8 — at most one plan rate-limit change per turn, for the session's agent state. */
+    onUsageLimits?: (patch: UsageLimitsPatch) => void,
     /** How long a run-once result may wait on background work before ending anyway. */
     backgroundWaitBudgetMs?: number,
 }) {
@@ -276,8 +300,11 @@ async function runClaudeRemote(
     prepareSandbox: typeof prepareClaudeProcessSandbox,
 ) {
     // Check if session is valid
+    const canCheckTranscript = opts.sandboxPolicyMode !== 'mandatory' && !opts.completeTurn;
+    // Claude reads transcripts from the config dir it is started with, including one set by --claude-env.
+    const transcriptConfigDirectory = opts.claudeEnvVars?.CLAUDE_CONFIG_DIR;
     let startFrom = opts.sessionId;
-    if (opts.sandboxPolicyMode !== 'mandatory' && opts.sessionId && !opts.completeTurn && !claudeCheckSession(opts.sessionId, opts.path)) {
+    if (canCheckTranscript && opts.sessionId && !claudeCheckSession(opts.sessionId, opts.path, transcriptConfigDirectory)) {
         startFrom = null;
     }
     
@@ -290,6 +317,11 @@ async function runClaudeRemote(
                     const nextArg = opts.claudeArgs[i + 1];
                     // If next arg doesn't start with dash and contains dashes, it's likely a UUID
                     if (!nextArg.startsWith('-') && nextArg.includes('-')) {
+                        // Claude refuses to resume a transcript it no longer has (e.g. removed by cleanupPeriodDays).
+                        if (canCheckTranscript && !claudeCheckSession(nextArg, opts.path, transcriptConfigDirectory)) {
+                            logger.debug(`[claudeRemote] --resume ${nextArg} has no transcript on this machine - starting a new Claude session`);
+                            break;
+                        }
                         startFrom = nextArg;
                         logger.debug(`[claudeRemote] Found --resume with session ID: ${startFrom}`);
                         break;
@@ -424,6 +456,10 @@ async function runClaudeRemote(
         return;
     }
 
+    // After the first message, before any turn preparation: a malformed `--plugin-dir` fails this one
+    // turn and the launcher waits for the next message. Parsed earlier, it relaunched without waiting.
+    const plugins = pluginsFromArgs(opts.claudeArgs, opts.path);
+
     const preparation = preparationFor(initial.latency);
     const initialTurn = opts.beforeTurn ? await measurePreparation(preparation, 'before-turn', opts.beforeTurn) : undefined;
     const providerPath = initialTurn?.providerPath ?? opts.path;
@@ -491,9 +527,13 @@ async function runClaudeRemote(
     const turnCardsDrawn = Boolean(opts.turnCards)
         && isSaycodePromptBlockEnabled('nextSteps', initial.mode.saycodePromptBlocks, initial.mode.saycodeSystemPromptEnabled);
     opts.turnCards?.set(turnCardsDrawn);
+    // A capability of this turn's client, not under the Saycode instructions switch.
+    opts.turnCards?.setArchives(initial.mode.saycodePromptBlocks?.archiveRequest === true);
+    // A block marked for one turn goes with that turn's input, never into the prompt this provider keeps.
+    const launchedPrompt = splitTurnOnlyPromptBlocks(initial.mode.appendSystemPrompt, initial.mode.turnOnlyPromptTokens);
     const promptOptions = buildClaudeSystemPromptOptions({
         customSystemPrompt: initial.mode.customSystemPrompt,
-        appendSystemPrompt: initial.mode.appendSystemPrompt,
+        appendSystemPrompt: launchedPrompt.provider,
         chatTitlePrompt: CHAT_TITLE_SYSTEM_PROMPT,
         saycodeSystemPrompt: saycodeOwnedSystemPrompt,
         agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
@@ -507,14 +547,34 @@ async function runClaudeRemote(
     });
 
     const hasMcpServers = Object.keys(mergedMcpServers).length > 0;
+    const isolatedAutomation = isAutomationExecutionSessionId(opts.lessons?.sessionId);
+    const observeWorkspaceExit = isolatedAutomation || opts.workspaceExitObservation === true;
+    const automationProcesses: ChildProcess[] = [];
+    let automationBackgroundTasks: Set<string> | null = null;
+    let automationBackgroundLevelSeen = false;
+    let automationResultReceived = false, automationInputExhausted = false;
+    let automationExitDeadline: number | null = null;
+    const awaitAutomationGroups = async () => {
+        if (!automationExitDeadline || !automationProcesses.length || !opts.providerExitObserver) return false;
+        while (true) {
+            if (automationProcesses.some(child => child.exitCode !== null && child.exitCode !== 0 || child.signalCode !== null || child.killed)) return false;
+            const allExited = automationProcesses.every(child => child.exitCode === 0);
+            if (allExited && !opts.providerExitObserver.exitedCleanly()) return false;
+            if (allExited && automationProcesses.every(child => child.pid && probeProcessGroup(child.pid).kind === 'no-local-trace')) return true;
+            if (performance.now() >= automationExitDeadline || opts.signal?.aborted) return false;
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+    };
     const writerProcessTree = opts.completeTurn ? new CheckpointWriterProcessTree() : null;
     const assembledOptions: QueryOptions = {
+        isolatedAutomationContext: isolatedAutomation || undefined,
         personalClaudeAuth: opts.personalClaudeAuth,
         piiExecution: opts.piiExecution,
         cwd: providerPath,
         additionalDirectories: readAdditionalDirectoriesEnvironment(process.env),
         resume: startFrom ?? undefined,
         mcpServers: hasMcpServers ? mergedMcpServers : undefined,
+        plugins,
         permissionMode: mapToClaudeMode(initial.mode.permissionMode),
         model: initial.mode.model,
         fallbackModel: initial.mode.fallbackModel,
@@ -531,7 +591,7 @@ async function runClaudeRemote(
         abort: opts.signal,
         settingsPath: processSandbox ? undefined : opts.hookSettingsPath,
         promptSuggestions: true,
-        emitSessionStateEvents: opts.exitAfterFirstTurn || undefined,
+        emitSessionStateEvents: opts.exitAfterFirstTurn || observeWorkspaceExit || undefined,
         // The outer UID and OS boundary already covers Bash and every other tool.
         sandbox: processSandbox ? { enabled: false } : providerSandbox,
         permissionsDeny: opts.permissionsDeny,
@@ -554,6 +614,12 @@ async function runClaudeRemote(
                     stdio: ['pipe', 'pipe', 'inherit'],
                 });
                 writerProcessTree?.track(child);
+                if (observeWorkspaceExit) {
+                    automationProcesses.push(child);
+                    // SDKBackgroundTasksChangedMessage is per-process: a new process starts empty, including resume.
+                    // Existing writers from another root remain protected by that root's workspace ownership.
+                    automationBackgroundTasks ??= new Set();
+                }
                 // Per process, not per session: a restart is a different
                 // process, and the exit that matters is the one this run's
                 // provider actually had.
@@ -589,8 +655,9 @@ async function runClaudeRemote(
      * overwritten by the next recall — so a late result cannot be attached to
      * a turn it did not belong to.
      */
-    const lessonTurn = opts.lessons?.sessionId ? (opts.lessons.turn ?? null) : null;
-    const lessonReview = opts.lessons?.sessionId ? (opts.lessons.review ?? null) : null;
+    // An app session answers a public service's end user: no project lesson reaches its input or is reviewed from it (T5).
+    const lessonTurn = opts.lessons?.sessionId && !opts.appProfile ? (opts.lessons.turn ?? null) : null;
+    const lessonReview = opts.lessons?.sessionId && !opts.appProfile ? (opts.lessons.review ?? null) : null;
     // Unknown means automation: a session this host cannot classify must not
     // be allowed to teach the project.
     const cancelProposal = () => opts.lessonProposalTurn?.cancel();
@@ -691,6 +758,7 @@ function readTurnText(content: unknown): string {
     const isCommandInput = (content: unknown) => /^\/\S/.test(readTurnText(content).trimStart());
     let queryClosed = false;
     const withLessons = async (content: string | ContentBlockParam[], spans?: PreparationSpan[]) => {
+        if (opts.appProfile) return content;
         // Native slash commands must remain the first provider input token. The transient retry note
         // joins the failed request, which already carries its lessons (specs/claude-transient-retry D2).
         if (isCommandInput(content) || content === CLAUDE_TRANSIENT_CONTINUE_PROMPT) {
@@ -715,7 +783,21 @@ function readTurnText(content: unknown): string {
 
     // Push initial message
     let messages = new PushableAsyncIterable<SDKUserMessage>();
-    const initialContent = await withLessons(initial.message, preparation);
+    /*
+     * The client-turn blocks of a turn that this provider's system prompt does not hold, in front of
+     * that turn: the ones marked for one turn, and the ones it was not started with — the launcher no
+     * longer restarts for those. In front of the lessons, which are reference for the request rather
+     * than instructions for the turn. A slash command stays the first input token (the launcher
+     * restarts rather than keep a provider for a block such a turn adds), and the transient retry note
+     * joins a request that already carried its blocks.
+     */
+    const withTurnPrompt = (raw: string | ContentBlockParam[], content: string | ContentBlockParam[], turnMode: EnhancedMode) => {
+        if (isCommandInput(raw) || raw === CLAUDE_TRANSIENT_CONTINUE_PROMPT) return content;
+        const turnPrompt = clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added;
+        if (!turnPrompt) return content;
+        return typeof content === 'string' ? `${turnPrompt}\n\n${content}` : [{ type: 'text' as const, text: turnPrompt }, ...content];
+    };
+    const initialContent = withTurnPrompt(initial.message, await withLessons(initial.message, preparation), initial.mode);
     activateTurnLatency(initial.latency, preparation);
     messages.push({
         type: 'user',
@@ -736,10 +818,11 @@ function readTurnText(content: unknown): string {
      * 검증된 계획이 없으면 기존 동작으로 돌아가지 않고 여기서 멈춘다.
      */
     if (opts.piiExecution && (opts.managedRun || (opts.mcpConfig && opts.piiExecution.mode !== 'host-masking'))) throw new Error('pii-provider-runtime-conflict');
-    const sdkOptions = bindManagedQueryOptions(assembledOptions, {
+    const boundOptions = bindManagedQueryOptions(assembledOptions, {
         managed: opts.managedRun === true,
         env: process.env,
     });
+    const sdkOptions = opts.appProfile ? applyAppProfile(boundOptions, opts.appProfile) : boundOptions;
 
     // A channel batch can already be outside MessageQueue2 while checkpoint preparation awaits.
     // Only this last synchronous boundary may claim it started; absent authority fails closed.
@@ -758,10 +841,12 @@ function readTurnText(content: unknown): string {
     // A scoped process sandbox and a managed run keep the in-turn title: their
     // boundary is the outer process wrapper or the approved plan, which a
     // second query would not share.
-    if (!processSandbox && opts.managedRun !== true) opts.offTurnTitle?.provide(sdkOptions);
+    // An app session has no chat to title; the side query would also run outside its profile.
+    if (!processSandbox && opts.managedRun !== true && !opts.appProfile) opts.offTurnTitle?.provide(sdkOptions);
     // A managed run answers only the prompt its envelope admitted; a side question would be a second one.
     const sideQuestionRequest = opts.managedRun === true ? null : sideQuestionRequestOf(response);
     if (sideQuestionRequest) opts.onSideQuestionChannelReady?.({ request: sideQuestionRequest, isTurnInProgress: () => thinking });
+    const usageLimits = opts.onUsageLimits ? createUsageLimitsCollector({ readUsage: usageReaderOf(response), publish: opts.onUsageLimits }) : null;
     const mcpRecovery = new McpRuntimeRecovery(response, { onStatus: opts.onMcpStatus });
     opts.onMcpStatusReaderReady?.(mcpRecovery);
     const mcpConfigSynchronizer = opts.mcpConfig
@@ -774,11 +859,15 @@ function readTurnText(content: unknown): string {
             setPermissionMode: (mode: string) => response.setPermissionMode(mode as any),
             // Ends the running turn through the SDK without killing its process.
             interrupt: () => response.interrupt(),
+            // One background task (specs/agent-background-work-panel R2); its end arrives as a new task list.
+            stopTask: (taskId: string) => response.stopTask(taskId),
         });
     }
 
     updateThinking(true);
     let acceptsActiveInput = true;
+    /** The next primary prompt is being prepared; a steer must not overtake it. */
+    let preparingInput = false;
     const sendActiveInput: ClaudeActiveInputSender = async (text) => {
         if (!acceptsActiveInput || messages.done || !text.trim()) {
             return false;
@@ -851,14 +940,31 @@ function readTurnText(content: unknown): string {
      */
     let providerIdle: boolean | null = null;
     let backgroundWaitTimer: ReturnType<typeof setTimeout> | undefined;
+    opts.onWorkspaceReadinessReady?.(observeWorkspaceExit ? () => !queryClosed && automationProcesses.length > 0
+        && automationResultReceived && !thinking && !acceptsActiveInput && providerIdle === true
+        && automationBackgroundTasks?.size === 0 : null);
     const aiAuthObservation = opts.onAiAuthObservationReady && opts.managedRun !== true
         ? observeClaudeQueryAuth(response)
         : null;
     if (aiAuthObservation) opts.onAiAuthObservationReady?.(aiAuthObservation);
+    const aiPlanTierSource = opts.onAiPlanTierSourceReady && opts.managedRun !== true
+        ? observeClaudeQueryPlanTier(response)
+        : null;
+    if (aiPlanTierSource) opts.onAiPlanTierSourceReady?.(aiPlanTierSource);
     try {
         logger.debug(`[claudeRemote] Starting to iterate over response`);
 
         for await (const message of releasableMessages(response, () => backgroundWaitExpiry)) {
+            if (observeWorkspaceExit && message.type === 'system') {
+                if (message.subtype === 'background_tasks_changed') {
+                    automationBackgroundLevelSeen = true;
+                    automationBackgroundTasks = new Set(message.tasks.map(task => task.task_id));
+                } else if (!automationBackgroundLevelSeen && message.subtype === 'task_started') {
+                    automationBackgroundTasks?.add(message.task_id);
+                } else if (!automationBackgroundLevelSeen && message.subtype === 'task_notification') {
+                    automationBackgroundTasks?.delete(message.task_id);
+                }
+            }
             // The held result again, its wait over: already forwarded once.
             const released = message === heldResult;
             if (released) backgroundWaitExpiry = null;
@@ -943,6 +1049,8 @@ function readTurnText(content: unknown): string {
                 ? { ...message, isCompactSummary: true } as SDKMessage
                 : message;
             if (!released) opts.onMessage(outboundMessage);
+            // The account switcher reads the same event from `onMessage`; the collector only reads it.
+            usageLimits?.observe(message);
 
             if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
                 awaitedBackgroundTaskIds.clear();
@@ -960,8 +1068,18 @@ function readTurnText(content: unknown): string {
             if (message.type === 'system' && message.subtype === 'init') {
                 // Start thinking when session initializes
                 updateThinking(true);
+                // A turn the provider opened itself, its background work having reported, takes
+                // steering as a prompted one does; the turn's result closes it again.
+                if (!acceptsActiveInput && !preparingInput && !messages.done && !opts.signal?.aborted) {
+                    acceptsActiveInput = true;
+                    opts.onActiveInputReady?.(sendActiveInput);
+                }
 
                 const systemInit = message as SDKSystemMessage;
+                opts.onUsageTranscriptLocation?.(
+                    getProjectPath(providerPath, processSandbox?.claudeConfigDir ?? transcriptConfigDirectory),
+                    systemInit.session_id,
+                );
                 aiAuthObservation?.noteTurnApiKeySource(systemInit.apiKeySource);
                 // Provider executable start until it is ready to work (first run pays any endpoint scan).
                 logger.debug(`[timing] claude system-init ${Date.now() - queryStartedAt}ms`);
@@ -1006,6 +1124,7 @@ function readTurnText(content: unknown): string {
 
             // Handle result messages
             if (message.type === 'result') {
+                automationResultReceived = true;
                 finishTurnLatency('no-text');
                 const awaitsProvider = providerIdle === null
                     ? awaitedBackgroundTaskIds.size > 0
@@ -1031,6 +1150,8 @@ function readTurnText(content: unknown): string {
                 opts.onActiveInputReady?.(null);
                 updateThinking(false);
                 logger.debug('[claudeRemote] Result received');
+                // Not awaited: the first result's usage seed must not hold up the turn.
+                void usageLimits?.turnEnded();
 
                 /*
                  * A turn that reached a result ended normally. The worker
@@ -1067,7 +1188,8 @@ function readTurnText(content: unknown): string {
                 };
                 opts.onMcpControllerReady?.(mcpRecovery);
 
-                await mcpRecovery.recoverFailedServers();
+                // An ended input answers no control request, and no turn of ours will need the servers again.
+                if (!messages.done) await mcpRecovery.recoverFailedServers();
 
                 // Send completion messages
                 if (isCompactCommand) {
@@ -1096,6 +1218,7 @@ function readTurnText(content: unknown): string {
                          */
                         const observer = opts.providerExitObserver;
                         if (!observer) {
+                            if (observeWorkspaceExit) throw new Error('AUTOMATION_WORKSPACE_EXIT_UNCONFIRMED');
                             /*
                              * Ordinary checkpoint protection, unchanged: end
                              * the input and close. Waiting for an exit here
@@ -1106,10 +1229,12 @@ function readTurnText(content: unknown): string {
                             await writerProcessTree.quiesce(() => response.close());
                             return;
                         }
+                        if (observeWorkspaceExit) automationExitDeadline = performance.now() + (opts.turnEndInputBudgetMs ?? MANAGED_TURN_END_INPUT_BUDGET_MS);
                         const ended = await endManagedTurnInput({
                             endInput: () => { messages.end(); },
                             exitedCleanly: () => observer.exitedCleanly(),
                             forceClose: async () => {
+                                if (observeWorkspaceExit) throw new Error('AUTOMATION_WORKSPACE_EXIT_UNCONFIRMED');
                                 // Recorded before the kill, not after.
                                 observer.markForced();
                                 await writerProcessTree.quiesce(() => response.close());
@@ -1117,7 +1242,12 @@ function readTurnText(content: unknown): string {
                             budgetMs: opts.turnEndInputBudgetMs ?? MANAGED_TURN_END_INPUT_BUDGET_MS,
                         });
                         if (ended.exhausted) opts.onInputExhausted?.();
+                        automationInputExhausted = ended.exhausted;
                         if (ended.forced) return;
+                        if (observeWorkspaceExit) {
+                            if (!await awaitAutomationGroups() || automationBackgroundTasks?.size !== 0) throw new Error('AUTOMATION_WORKSPACE_EXIT_UNCONFIRMED');
+                            return;
+                        }
                         /*
                          * The provider left on its own, but its descendants
                          * may not have. The writers still have to be
@@ -1167,6 +1297,7 @@ function readTurnText(content: unknown): string {
                      * proven.
                      */
                     if (opts.providerExitObserver) {
+                        if (observeWorkspaceExit) automationExitDeadline = performance.now() + (opts.turnEndInputBudgetMs ?? MANAGED_TURN_END_INPUT_BUDGET_MS);
                         const ended = await endManagedTurnInput({
                             endInput: () => { messages.end(); },
                             exitedCleanly: () => opts.providerExitObserver?.exitedCleanly() ?? false,
@@ -1177,6 +1308,7 @@ function readTurnText(content: unknown): string {
                             budgetMs: opts.turnEndInputBudgetMs ?? MANAGED_TURN_END_INPUT_BUDGET_MS,
                         });
                         if (ended.exhausted) opts.onInputExhausted?.();
+                        automationInputExhausted = ended.exhausted;
                     }
                     return 'turn-complete' as const;
                 }
@@ -1184,11 +1316,28 @@ function readTurnText(content: unknown): string {
                 // Wait for next user message without blocking the message loop.
                 // Background task messages (task_started, task_progress, task_notification)
                 // continue flowing through while we wait for user input.
+                // An ended input asks for nothing, and its end was handled when it came: this
+                // provider can take no message, and the one held back for the next provider would
+                // be taken and dropped here. Turns the provider opens itself still flow through this
+                // loop until it exits.
+                if (messages.done) continue;
                 opts.nextMessage().then(async (next) => {
                     if (queryClosed) return;
                     if (!next) {
+                        if (observeWorkspaceExit) {
+                            automationInputExhausted = true;
+                            automationExitDeadline = performance.now() + (opts.turnEndInputBudgetMs ?? MANAGED_TURN_END_INPUT_BUDGET_MS);
+                            opts.onInputExhausted?.();
+                        }
                         messages.end();
                     } else {
+                        // Left set on the exits below: each one ends the input or the query.
+                        preparingInput = true;
+                        // A turn the provider opened itself may have opened steering: the prompt goes first.
+                        if (acceptsActiveInput) {
+                            acceptsActiveInput = false;
+                            opts.onActiveInputReady?.(null);
+                        }
                         preemptReview();
                         const preparation = preparationFor(next.latency);
                         if (mcpConfigSynchronizer) await measurePreparation(preparation, 'mcp-sync', () => mcpConfigSynchronizer.sync(preparation ? (stage, action) => measurePreparation(preparation, stage, action) : undefined));
@@ -1238,11 +1387,12 @@ function readTurnText(content: unknown): string {
                          * result that arrives from the previous turn must not
                          * be attached to this one.
                          */
-                        const withBlock = await withLessons(next.message, preparation);
+                        const withBlock = withTurnPrompt(next.message, await withLessons(next.message, preparation), next.mode);
                         if (queryClosed || messages.done || opts.signal?.aborted) return;
                         if (next.commitInput?.() === false) { messages.end(); return; }
                         activateTurnLatency(next.latency, preparation);
                         messages.push({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: withBlock } });
+                        preparingInput = false;
                         // Steering may only follow the primary input, never overtake its recall.
                         acceptsActiveInput = true;
                         opts.onActiveInputReady?.(sendActiveInput);
@@ -1292,9 +1442,11 @@ function readTurnText(content: unknown): string {
             aiAuthObservation.dispose();
             opts.onAiAuthObservationReady?.(null);
         }
+        if (aiPlanTierSource) opts.onAiPlanTierSourceReady?.(null);
         opts.lessonProposalTurn?.cancel();
         opts.signal?.removeEventListener('abort', cancelProposal);
         queryClosed = true;
+        opts.onWorkspaceReadinessReady?.(null);
         acceptsActiveInput = false;
         opts.onActiveInputReady?.(null);
         opts.onSideQuestionChannelReady?.(null);
@@ -1303,6 +1455,11 @@ function readTurnText(content: unknown): string {
         updateThinking(false);
         claudeTurnObservations.take();
         proposalToolCallIds.clear();
+        if (observeWorkspaceExit && (automationProcesses.length || automationResultReceived)) {
+            opts.onAutomationContextExit?.({ foregroundDrained: automationProcesses.length > 0 && automationResultReceived && automationInputExhausted,
+                backgroundDrained: automationProcesses.length > 0 && automationBackgroundTasks?.size === 0,
+                providerExitedCleanly: await awaitAutomationGroups() });
+        }
     }
     return undefined;
 }

@@ -1,17 +1,29 @@
+import { consumeAgentPlanLaunch, startAgentPlanSession } from '@/launcher/agentPlanSession';
+import { AgentPlanLaunchError, agentPlanAgent } from '@/launcher/agentPlanLaunch';
+import { agentPlanThreadsDir, hasClaudeAgentPlanThread, readAgentPlanThread, recordAgentPlanThreadSync } from '@/launcher/agentPlanThreads';
+import { configureClaudePlanEnvironment, claudePlanResumeThread } from './agentPlanClaude';
+import { readClaudeHostServers } from '@/toolPolicy/hostToolCatalog';
 import { readSetupTokenResumeSelection, isMachineSetupTokenBinding, SETUP_TOKEN_BINDING_ENV } from '@/daemon/sessionEnv';
 import { initializeScopeReportSigner, takeScopeLaunchBootstrap } from '@/daemon/sessionWriteScopeReports';
 import { takeScopeConfirmation } from '@/daemon/sessionWriteScopeConfirmation';
 import { prepareSessionWriteScopeClaude } from '@/daemon/sessionWriteScopeClaude';
 /** Orchestrates Claude sessions, initial prompts, MCP tools and session lifecycle. */
 import { createLessonProposalTurn } from '@/utils/lessonProposalTurn';
+import { reportAutomationContextExit } from '@/utils/automationContextExit';
+import { createFilesystemWriteAdmission, createSubprocessWriteAdmission } from '@/utils/workspaceTurnAdmission';
+import { takeWorkspaceContextControl } from '@/utils/workspaceContextControl';
 import { createTurnCardSwitch } from './utils/turnCardTools';
 import { randomUUID } from 'node:crypto';
 import { consumePiiChildBootstrap } from '@/daemon/piiChildBootstrap';
 import { piiPersonalCredential, startPiiHostExecution } from '@/piiGateway/hostExecution';
 import { PiiProtectionStore } from '@/pii/protectionStore';
 import { PiiKeyCustody } from '@/pii/keyCustody';
+import { readSetupTokenCapacityActor } from './setupTokenUserCapacity';
+import { describeClaudeLaunchFailure } from './utils/launchFailureMessage';
 
 import { ApiClient } from '@/api/api';
+import { openWorkMachineSessionCredentials } from '@/daemon/workMachineCredential';
+import { startsNewWorkMachineConversation } from '@/daemon/workMachineNewSession';
 import { consumeInputEvidenceOption, inputEvidenceMetadata, resolveInputEvidenceOption } from '@/utils/inputEvidenceSettings';
 import { logger } from '@/ui/logger';
 import { loop } from '@/claude/loop';
@@ -29,6 +41,7 @@ import { configuration } from '@/configuration';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { initialMachineMetadata } from '@/daemon/run';
 import { createChangeTitleHandler, startHappyServer } from '@/claude/utils/startHappyServer';
+import { linkedPullRequestToolsAllowed } from '@/claude/utils/linkedPullRequestTools';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile } from '@/claude/utils/generateHookSettings';
 import { handOffCuaToShadowProxy, isToolPolicyEnabled } from '@/toolPolicy/claudeHook';
@@ -80,12 +93,14 @@ import { encodeBase64 } from '@/api/encryption';
 import type { Session as ApiSession, UserMessage } from '@/api/types';
 import { getProjectPath } from './utils/path';
 import { forkSession } from './utils/claudeSessionFork';
+import { claudeCheckSession } from './utils/claudeCheckSession';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { projectPath } from '@/projectPath';
 import { RawJSONLinesSchema, type RawJSONLines } from './types';
 import { installBroadKillShims } from '@/utils/broadKillShims';
+import { installHappyCommandShim } from '@/utils/happyCommandShim';
 import { consumeReconnectFreshLaunch, consumeReconnectSessionEnvironment } from '@/daemon/reconnectSessionEnv';
 import {
     assertClaudeConfirmedDeliveryPossible,
@@ -94,18 +109,21 @@ import {
 } from './initialPrompt';
 import { mergeReconnectSessionMetadata } from '@/utils/reconnectSessionMetadata';
 import { createSessionMetadata } from '@/utils/createSessionMetadata';
+import { BASH_PREFIX_MATCHER_CAPABILITY } from './utils/bashPrefixMatcher';
 import { takeSessionSourceFromEnv } from '@/utils/sessionSource';
 import { consumeAutomationRunOnce } from '@/utils/automationRunOnce';
 import { createManagedFollowUpHandler } from '@/managed/managedFollowUp';
 import { consumeOutputFormatSeed } from './structuredOutput';
-import { consumePendingInitialAppendSystemPrompt, consumePendingInitialEffort, consumePendingInitialModel, consumePendingInitialSaycodePromptBlocks, consumePendingInitialSaycodeSystemPromptEnabled, defaultClaudeModelForRuntime, normalizeClaudeModelForRuntime, resolveInitialPromptPermissionMode } from '@/utils/initialPrompt';
+import { consumeAppProfileSeed } from './appProfile';
+import { claudeLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside, readClaudeMcpServerNames } from '@/aplus/launchMcpServers';
+import { consumePendingInitialAppendSystemPrompt, consumePendingInitialEffort, consumePendingInitialModel, consumePendingInitialSaycodePromptBlocks, consumePendingInitialSaycodeSystemPromptEnabled, defaultClaudeModelForRuntime, normalizeClaudeModelForRuntime, resolveClaudeModelForRuntime, resolveInitialPromptPermissionMode } from '@/utils/initialPrompt';
 import {
     createSessionModelPinPublisher,
     publishedSessionModelPin,
     type SessionModelPin,
 } from '@/utils/sessionModelPin';
 import { createSessionPermissionModePublisher, publishedSessionPermissionMode } from '@/utils/sessionPermissionMode';
-import { createEnvelope } from '@slopus/happy-wire';
+import { createEnvelope, isAutomationExecutionSessionId } from '@slopus/happy-wire';
 import {
     resolveInitialSaycodeAppendSystemPrompt,
     resolveSaycodeAppendSystemPromptForMessage,
@@ -127,13 +145,19 @@ import {
 import { DifficultyRoutingCommitter } from '@/difficultyRoutingCommit';
 import { createSerialAsyncHandler } from '@/codex/utils/serialAsyncHandler';
 import { isDelegatedDifficultyRoutingMessage } from '@/difficultyRouting';
-import { createLazyLessonSessionHost } from '@/memory/lessonSessionHost';
+import { createLazyLessonSessionHost, lessonStateRoot } from '@/memory/lessonSessionHost';
 import { readLessonOwner } from '@/memory/lessonOwnerMarker';
 import type { StandaloneLaunchBootstrap } from '@/daemon/standaloneLaunchProtocol';
 import { SessionLaunchControl } from '@/sessionDrain/sessionLaunchControl';
 import { RuntimeProducerGate } from '@/sessionDrain/runtimeProducerGate';
 import { ClaudeStandaloneDrain } from './claudeStandaloneDrain';
 import { createClaudeDrainProvider } from './claudeDrainProvider';
+import { createSessionOrgRequirementsGate } from '@/orgRequirements/sessionGate';
+import { orgRequirementsDirectory } from '@/orgRequirements/store';
+import { createClaudeOrgRequirements, orgTitleModel, stripModelSelectionEnv, type OrgModelRequest } from './claudeOrgRequirements';
+import { messageModelOrigin } from '@/orgRequirements/resolve';
+import { assertRemoteOnlyForOrgEndpoint, orgEndpointContinuationRefusal } from './utils/orgEndpointLocalMode';
+import { claudeFindLastSession } from './utils/claudeFindLastSession';
 
 /**
  * How long a confirmed initial prompt waits for its acknowledgement before the
@@ -226,6 +250,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         if (piiExecution && !await piiExecution.close()) throw new Error('pii-execution-close-unproven');
     };
     try {
+    // Desktop extension MCP servers for this launch (aplus/launchMcpServers.ts): first, before anything copies
+    // the environment or starts a subprocess; usually the CLI bootstrap already took them into memory.
+    const launchMcpServers = consumeLaunchMcpServersSeed(process.env);
     const inputEvidenceOption = consumeInputEvidenceOption(process.env);
     await initializeScopeReportSigner();
     const scopeLaunch = takeScopeLaunchBootstrap();
@@ -267,15 +294,36 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // Shield killall/pkill against broad kills before anything is spawned —
     // everything this session launches inherits the shimmed PATH.
     installBroadKillShims();
+    // The prompt's `happy agent` must reach this CLI however the daemon was launched.
+    installHappyCommandShim();
     // Authenticated before any API client or server session exists: a launch the
     // daemon did not reserve must not create one.
     if (standaloneLaunch && (managedStartup || options.startedBy !== 'daemon')) {
         throw new Error('Standalone launch requires a daemon-started account session');
     }
+    const workspaceControl = takeWorkspaceContextControl();
+    if (workspaceControl && (standaloneLaunch || managedStartup || options.startedBy !== 'daemon' || options.startingMode !== 'remote')) {
+        workspaceControl.close(); throw new Error('WORKSPACE_CONTROL_UNAVAILABLE');
+    }
     const launchControl = standaloneLaunch ? await SessionLaunchControl.connect(standaloneLaunch) : undefined;
     const automationRunOnceRequested = consumeAutomationRunOnce(process.env);
     const deferredContinuation = createDeferredContinuationContextConsumer(process.env);
 
+    const planLaunch = consumeAgentPlanLaunch(process.env);
+    if (planLaunch && agentPlanAgent(planLaunch.descriptor.model) !== 'claude') throw new AgentPlanLaunchError('agent_plan_managed_conflict');
+    const planThreadsDir = planLaunch?.threadsDir ?? agentPlanThreadsDir(configuration.happyHomeDir);
+    const planMarkerDirs = [...new Set([planThreadsDir, agentPlanThreadsDir(configuration.happyHomeDir)])];
+    const readPlanMarker = (id: string) => {
+        for (const dir of planMarkerDirs) {
+            const marker = readAgentPlanThread(dir, id);
+            if (marker) return marker;
+        }
+        return null;
+    };
+    const planResumeId = claudePlanResumeThread(options.claudeArgs, () => claudeFindLastSession(process.cwd()), () => !!planLaunch || planMarkerDirs.some(hasClaudeAgentPlanThread));
+    let planParent = planResumeId ? readPlanMarker(planResumeId) : null;
+    if (planParent && !planLaunch) throw new AgentPlanLaunchError('agent_plan_resume_requires_grant');
+    if (planLaunch && (options.startingMode ?? 'local') !== 'remote') throw new AgentPlanLaunchError('agent_plan_managed_conflict', 'plan requires remote mode');
     const workingDirectory = process.cwd();
     const sessionTag = randomUUID();
 
@@ -288,6 +336,15 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         throw new Error('Daemon-spawned sessions cannot use local/interactive mode. Use --happy-starting-mode remote or spawn sessions directly from terminal.');
     }
 
+    // An organization LLM endpoint session cannot be handed to the terminal's Claude (aplus specs/org-llm-endpoints r3),
+    // nor its conversation continued by a launch that is not that session.
+    assertRemoteOnlyForOrgEndpoint(process.env, options.startingMode ?? 'local');
+    const continuationRefusal = orgEndpointContinuationRefusal({
+        env: process.env, claudeArgs: options.claudeArgs, projectDir: getProjectPath(workingDirectory),
+        lastConversation: () => claudeFindLastSession(workingDirectory),
+    });
+    if (continuationRefusal) throw new Error(continuationRefusal);
+
     // Set backend for offline warnings (before any API calls)
     connectionState.setBackend('Claude');
 
@@ -295,7 +352,12 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // A managed client cannot create a session, register a machine, or reach
     // the account push endpoints — the refusals live in the client itself
     // rather than in every caller.
-    const api = principal.kind === 'managed'
+    const reconnectSession = consumeReconnectSessionEnvironment(process.env);
+    const reconnectSessionId = reconnectSession?.id;
+    const workMachine = principal.kind === 'account' && await openWorkMachineSessionCredentials(
+        configuration.happyHomeDir, configuration.serverUrl, reconnectSessionId,
+    );
+    const api = workMachine ? ApiClient.workMachineSession(workMachine) : principal.kind === 'managed'
         ? ApiClient.managed(principal.startup.attachment)
         : await ApiClient.create(principal.credentials);
 
@@ -309,6 +371,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // 물러나지 않고 던진다. settings.json 은 세션별 staged 홈 상대라 정책 소스가
     // 될 수 없다 — sandboxPolicy.ts 의 주석 참조.
     const sandboxPolicyMode = resolveSessionSandboxPolicyMode(process.env);
+    // Registration and advertisement follow the same decision (specs/linked-pull-requests R2-3).
+    const linkedPullRequestTools = linkedPullRequestToolsAllowed(process.env);
     const sandboxConfig = resolveSessionSandboxConfig({
         noSandbox: Boolean(options.noSandbox),
         env: process.env,
@@ -338,7 +402,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
 
     // Create machine if it doesn't exist. A managed child has no machine of
     // its own: the runtime it runs inside is the registered thing.
-    if (!managedStartup) {
+    if (!managedStartup && !workMachine) {
         await api.getOrCreateMachine({
             machineId: requireAccountMachineId(machineId),
             metadata: initialMachineMetadata
@@ -369,17 +433,26 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         createdBy: createdByAccountId ? { accountId: createdByAccountId, displayName: createdByDisplayName } : undefined,
         source,
         approvalLifecycle: true,
+        permissionGrants: BASH_PREFIX_MATCHER_CAPABILITY,
+        linkedPullRequestTools,
     });
 
     // Resume-in-place must use the latest server document as its metadata
     // base. A fresh local document paired with the latest server version can
     // otherwise pass CAS while deleting the existing summary/title.
-    const reconnectSession = consumeReconnectSessionEnvironment(process.env);
-    const reconnectSessionId = reconnectSession?.id;
+    for (const id of [process.env.HAPPY_FORK_CLAUDE_SESSION_ID, reconnectSession?.metadata?.claudeSessionId]) {
+        if (!id) continue;
+        const marker = readPlanMarker(id);
+        if (marker && !planLaunch) throw new AgentPlanLaunchError('agent_plan_resume_requires_grant');
+        if (marker) {
+            if (planParent && marker.grantId !== planParent.grantId) throw new AgentPlanLaunchError('agent_plan_managed_conflict');
+            planParent = marker;
+        }
+    }
     const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'claude', directory: workingDirectory }, launchControl?.takePiiLaunch?.());
     let piiForkNativeId: string | undefined;
     if (piiLaunch) {
-        if (managedStartup || scopeLaunch || options.startedBy !== 'daemon' || options.startingMode !== 'remote'
+        if (managedStartup || planLaunch || scopeLaunch || options.startedBy !== 'daemon' || options.startingMode !== 'remote'
             || options.claudeArgs?.length || options.claudeEnvVars && Object.keys(options.claudeEnvVars).length
             || sandboxPolicyMode === 'mandatory' || forkedFromSessionId || forkedFromMessageId) throw new Error('pii-execution-unavailable');
         if (process.env.ANTHROPIC_BASE_URL && process.env.ANTHROPIC_BASE_URL !== 'https://api.anthropic.com') throw new Error('pii-provider-route');
@@ -402,14 +475,26 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const metadata = inputEvidenceMetadata(mergeReconnectSessionMetadata(reconnectSession?.metadata, freshMetadata), inputEvidenceEnabled);
     const allowAutomationReconnectPrompt = process.env.HAPPY_AUTOMATION_RESUME_PROMPT === '1';
     delete process.env.HAPPY_AUTOMATION_RESUME_PROMPT;
+    const freshLaunch = consumeReconnectFreshLaunch(process.env);
     const preparedInitialPrompt = prepareClaudeInitialPrompt({
         env: process.env,
         reconnectSessionId,
         automationRunOnceRequested,
         allowAutomationReconnectPrompt,
-        freshLaunch: consumeReconnectFreshLaunch(process.env),
+        freshLaunch,
     });
     const exitAfterFirstTurn = preparedInitialPrompt.exitAfterFirstTurn;
+
+    if (workMachine) {
+        const nativeId = reconnectSession?.metadata?.claudeSessionId;
+        // A conversation the daemon just created has no transcript yet; every other one resumes its own.
+        if (!startsNewWorkMachineConversation(freshLaunch, nativeId) && (!nativeId || !/^[a-f0-9-]{36}$/i.test(nativeId)
+            || !claudeCheckSession(nativeId, workingDirectory, options.claudeEnvVars?.CLAUDE_CONFIG_DIR))) {
+            throw new Error('WORK_MACHINE_CLAUDE_TRANSCRIPT_UNAVAILABLE');
+        }
+        // Without a prompt to run now, the first turn asks for its own permit (ApiSessionClient).
+        await api.permitWorkMachineSessionExecution(preparedInitialPrompt.prompt === null ? { start: true } : {});
+    }
 
     let response: ApiSession | null;
     if (managedStartup) {
@@ -440,6 +525,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // Note: connectionState.notifyOffline() was already called by api.ts with error details
     if (!response) {
         if (piiLaunch) throw new Error('pii-execution-unavailable');
+        if (planLaunch) throw new AgentPlanLaunchError('agent_plan_session_unavailable');
         // The drain proves storage on the server; an offline local run cannot.
         if (launchControl) throw new Error('Standalone launch requires an online session');
         if (sandboxConfig?.checkpointProtection) {
@@ -539,13 +625,19 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const stage = (code: string) => {
         if (managedStartup) logger.debug(`[managed] startup-stage ${code}`);
     };
+    const planSession = planLaunch ? await startAgentPlanSession({ launch: planLaunch, sessionId: response.id, env: process.env, expectedParentGrantId: planParent?.grantId }) : null;
+    if (planLaunch && planSession) {
+        configureClaudePlanEnvironment(process.env, planLaunch.descriptor, planSession.proxyBaseUrl, planSession.clientKey);
+        process.once('exit', () => { void planSession.close(); });
+    }
     stage('session-created');
     if (sandboxConfig?.checkpointProtection && (options.startingMode ?? 'local') !== 'remote') {
         throw new Error('checkpoint protection supports Claude remote mode only');
     }
     const checkpointEvents = sandboxConfig?.checkpointProtection
         ? createCheckpointEventPublisher({
-            token: requireAccountToken(accountToken),
+            // A protected conversation posts with its own session credential; the server refuses the account token there.
+            token: api.workMachineMcpProof()?.token ?? requireAccountToken(accountToken),
             sessionId: response.id,
             encryption: {
                 encryptionKey: response.encryptionKey,
@@ -569,11 +661,31 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // system.init message in claudeRemote.ts via onSDKMetadata callback
 
     stage('checkpoint-composition');
-    // Create realtime session
-    const session = launchControl ? api.sessionSyncClient(response, { trackShutdownStorage: true }) : api.sessionSyncClient(response);
-    stage('session-client');
     // Created with the message queue below; MCP tools admitted before then are refused by the gate itself.
     let runtimeGate: RuntimeProducerGate | undefined;
+    const automationExecution = isAutomationExecutionSessionId(response.id);
+    const filesystemAdmission = workspaceControl ? createFilesystemWriteAdmission({ home: configuration.happyHomeDir }) : undefined;
+    const subprocessAdmission = workspaceControl ? createSubprocessWriteAdmission({ home: configuration.happyHomeDir }) : undefined;
+    const admitSubprocess = subprocessAdmission ? (roots: readonly string[]) => runtimeGate
+        ? runtimeGate.admit(() => subprocessAdmission(roots), 'writer')
+        : Promise.reject(new Error('Runtime input is not open')) : undefined;
+    // Internal executions have no interactive file editor. Legacy RPC paths follow symlinks and
+    // cannot inherit the native actor's narrower workspace authority.
+    const withFilesystemMutation = automationExecution ? <T,>(_operation: () => Promise<T>): Promise<T> =>
+        Promise.reject(new Error('AUTOMATION_FILESYSTEM_RPC_UNSUPPORTED'))
+        : workspaceControl ? <T,>(operation: () => Promise<T>): Promise<T> => runtimeGate
+        ? runtimeGate.admit(() => filesystemAdmission ? filesystemAdmission(operation) : operation(), 'writer')
+        : Promise.reject(new Error('Runtime input is not open')) : undefined;
+    // Create realtime session
+    const session = launchControl || workspaceControl || automationExecution ? api.sessionSyncClient(response, {
+        trackShutdownStorage: true, ...(withFilesystemMutation ? { withFilesystemMutation } : {}),
+        ...(admitSubprocess ? { admitSubprocess } : {}),
+    }) : api.sessionSyncClient(response);
+    // Persist the running process's matcher even when attaching to existing metadata.
+    session.updateMetadata((meta) => ({ ...meta, runtimeCapabilities: {
+        ...meta.runtimeCapabilities, permissionGrants: BASH_PREFIX_MATCHER_CAPABILITY,
+    } }));
+    stage('session-client');
     let standaloneDrain: ClaudeStandaloneDrain | undefined;
     /**
      * Owns the routing floor across accept → engine-apply. Accepting a turn only
@@ -631,9 +743,12 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 try { parsed = JSON.parse(line); } catch { continue; }
                 const result = RawJSONLinesSchema.safeParse(parsed);
                 if (!result.success) continue;
-                await session.sendClaudeSessionMessageFromLocalTranscript(result.data as RawJSONLines);
+                await session.sendClaudeSessionMessageFromLocalTranscript(result.data as RawJSONLines, { historical: true });
                 backfilled += 1;
             }
+            // Only a later user line closes the mapper's turn, so a transcript that ends on the
+            // assistant's answer would leave the fork showing "responding" with nothing running.
+            session.closeClaudeSessionTurn('completed');
             logger.debug(`[FORK BACKFILL] Replayed ${backfilled} historical messages from ${jsonlPath}`);
             // Bind the new Happy session to the forked Claude UUID up
             // front so the metadata is consistent the moment the app
@@ -696,6 +811,15 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         shownFollowUps.splice(at, 1);
         return true;
     };
+
+    /*
+     * App prompts queued for Claude and not handed to it yet. `recentAppPrompts` times
+     * a prompt from its arrival, so one held in the queue past that window came back
+     * from the JSONL as a second row; delivery renews its record. Only these: a
+     * continuation the launcher queues itself reaches the transcript through the
+     * scanner, and a follow-up has its own record. Each is consumed once.
+     */
+    const queuedAppPrompts: string[] = [];
 
     let currentRunMode: 'local' | 'remote' = options.startingMode ?? 'local';
     let latestClaudeGoalStatus: AgentGoalStatus | null = null;
@@ -797,8 +921,27 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // children this session delegates to all read it. A spawned child learns its parent's from env.
     const delegatedAttendance = consumeDelegatedAttendance(process.env);
     const turnAttendance = new TurnAttendanceState(exitAfterFirstTurn);
+    /*
+     * Organization requirements (aplus-dev-studio-desktop specs/codexcli-org-requirements R10): read from the
+     * mcp-config answers this session already gets, enforced at the turn boundary, the permission prompt,
+     * the terminal launch and the tool policy gate. Account sessions only: a managed run fetches no config.
+     * Kept under the state root the daemon names for every spawn (as lessons are), so a staged per-session
+     * home does not lose the last known good; a runner started outside a daemon uses its own home.
+     */
+    const orgRequirementsHome = lessonStateRoot(process.env) ?? configuration.happyHomeDir;
+    const orgGate = createSessionOrgRequirementsGate({
+        agent: 'claude',
+        planModel: planSession ? planLaunch?.descriptor.model : undefined,
+        credentials: principal.kind === 'account' ? principal.credentials : null,
+        machineId,
+        session,
+    })?.gate ?? null;
     // Start Happy MCP server
     const happyServer = await startHappyServer(session, {
+        protectedToolAccess: () => toolPolicy?.protectedAccess,
+        hostToolsAllowed: principal.kind === 'account',
+        hostMcpServers: async () => principal.kind === 'account' ? { ...claudeLaunchMcpServers(launchMcpServers),
+            ...await readClaudeHostServers(process.env.CLAUDE_CONFIG_DIR || homedir(), workingDirectory, buildSkillGovernanceOptions(readSkillGovernanceConfigFromEnv(process.env)).settingSources) } : {},
         browserClientApprover: () => currentSession?.policyApprover ?? null,
         // A mandatory scope launch needs the broker most: its trust floor denies access.key (#898). The
         // agent-sbx launcher drops SAYCODE_AGENT_* from the provider env, so it gets none.
@@ -807,6 +950,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         delegatedAttendance: () => delegatedAttendanceFor(turnAttendance.current()),
         browserHostContinues: process.env.HAPPY_AUTOMATION_BROWSER_CONTINUATION === '1',
         mandatorySandbox: sandboxPolicyMode === 'mandatory',
+        linkedPullRequestTools,
         sameUidSandbox: Boolean(scopeLaunch),
         // claudeLocal wraps Claude (and so the bridge) with sandbox-runtime; the session may switch to local mode.
         wrappedSandbox: checkpointComposition.sandboxConfig?.enabled === true && process.platform !== 'win32',
@@ -817,14 +961,14 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         trackProtectedBashProcess: checkpointComposition.trackProtectedWriter,
         currentTurnId: () => session.currentTurnId?.() ?? null,
         // A tool call in flight finishes across a drain freeze; none starts after it.
-        ...(launchControl ? { admitTool: <T,>(work: () => Promise<T>) => (runtimeGate ? runtimeGate.admit(work, 'writer') : Promise.reject(new Error('Runtime input is not open'))) } : {}),
+        ...(launchControl || workspaceControl || automationExecution ? { admitTool: <T,>(work: () => Promise<T>) => (runtimeGate ? runtimeGate.admit(work, 'writer') : Promise.reject(new Error('Runtime input is not open'))) } : {}),
     });
     logger.debug(`[START] Happy MCP server started at ${happyServer.url}`);
 
     // Tool policy (aplus-dev-studio specs/agent-tool-policy I1a): every `mcp__*` call goes through
     // the PreToolUse hook to this gate. The daemon cannot yet tell whether a session was started on
     // this PC, so every conversation grant gets the remote-session TTL until Desktop reports it.
-    const toolPolicy = isToolPolicyEnabled(process.env)
+    const toolPolicy = (isToolPolicyEnabled(process.env) || sandboxPolicyMode === 'mandatory' || process.env.HAPPY_WRITE_SCOPE_SESSION === '1')
         ? createToolPolicyRuntime({
             happyHomeDir: configuration.happyHomeDir,
             sessionId: () => session.sessionId,
@@ -832,6 +976,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             approver: () => currentSession?.policyApprover ?? null,
             unattended: () => turnAttendance.policyUnattended(),
             terminalPrompt: () => currentSession?.mode === 'local',
+            ...(orgGate ? { orgRules: () => orgGate.toolRules(), orgAudit: (entry) => orgGate.auditToolRule(entry) } : {}),
             grantTtlMs: REMOTE_GRANT_TTL_MS,
             rpc: session.rpcHandlerManager,
         })
@@ -855,7 +1000,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
 
     // Start Hook server for receiving Claude session notifications
     const hookServer = await startHookServer({
-        ...(toolPolicy && toolPolicyGate ? { preToolUse: { secret: toolPolicy.secret, decide: toolPolicyGate.decide, toolsListed: toolPolicyGate.toolsListed } } : {}),
+        ...(toolPolicy && toolPolicyGate ? { preToolUse: { secret: toolPolicy.secret, decide: toolPolicyGate.decide, toolsListed: toolPolicyGate.toolsListed, unattended: () => turnAttendance.policyUnattended() } } : {}),
         onSessionHook: (sessionId, data) => {
             logger.debug(`[START] Session hook received: ${sessionId}`, data);
 
@@ -886,14 +1031,25 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     });
     logger.debug(`[START] Hook server started on port ${hookServer.port}`);
 
-    // Generate hook settings file for Claude
-    const hookSettingsPath = generateHookSettingsFile(hookServer.port, toolPolicy ? { secretFile: toolPolicy.secretFile, policyFile: toolPolicy.policyFile } : undefined);
+    // Generate hook settings file for Claude. Rewritten when the organization requirements in force change:
+    // a ceiling below bypass locks bypass out, and the requirements cache joins the protected paths.
+    const writeHookSettings = () => generateHookSettingsFile(
+        hookServer.port,
+        toolPolicy ? {
+            secretFile: toolPolicy.secretFile,
+            policyFile: toolPolicy.policyFile,
+            ...(orgGate?.toolRules() ? { protectedDirs: [orgRequirementsDirectory(orgRequirementsHome)] } : {}),
+        } : undefined,
+        orgGate && !orgGate.bypassAllowed() ? { disableBypassPermissions: true } : {},
+    );
+    const hookSettingsPath = writeHookSettings();
 
     // Titles a new chat outside the user's turn with claudeRemote's own launch
     // options (see claudeOffTurnTitle). Managed runs, process sandboxes (scoped
     // or mandatory policy) and run-once hosts keep the in-turn instruction.
-    const offTurnTitleBridge = createClaudeTitleBridge();
-    const offTurnTitleEligible = !piiLaunch && managedStartup === null && !scopeLaunch && !exitAfterFirstTurn
+    const offTurnTitleBridge = createClaudeTitleBridge({ titleModel: (requested, launched) => orgTitleModel(orgGate, requested, launched) });
+    let workspaceTitleObserved = false;
+    const offTurnTitleEligible = !piiLaunch && process.env.HAPPY_AI_AUTH_SOURCE !== 'personal-endpoint' && managedStartup === null && !scopeLaunch && !exitAfterFirstTurn
         && sandboxPolicyMode !== 'mandatory';
     const offTurnTitle = createOffTurnTitleJob({
         run: offTurnTitleBridge.run,
@@ -917,6 +1073,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
 
     // Import MessageQueue2 and create message queue
     const messageQueue = new MessageQueue2<EnhancedMode>(mode => hashObject({
+        setupTokenCapacityActor: mode.setupTokenCapacityActor,
         isPlan: mode.permissionMode === 'plan',
         model: mode.model,
         fallbackModel: mode.fallbackModel,
@@ -927,9 +1084,11 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         allowedTools: mode.allowedTools,
         disallowedTools: mode.disallowedTools,
         effort: mode.effort,
+        // Two batches that run the same runtime model may still differ in what they asked for (Z.AI aliases).
+        ...(orgGate?.restrictsModels() ? { orgModel: mode.orgModel } : {}),
     }));
     session.configureInputQueue(messageQueue, options.startingMode === 'remote' ? 'remote' : 'local', inputEvidenceEnabled);
-    if (launchControl) {
+    if (launchControl || workspaceControl || automationExecution) {
         // Only the launch-bound local channel can drain this runtime; never a session RPC.
         const gate = new RuntimeProducerGate({
             hasUndeliveredInput: () => messageQueue.size() > 0 || Boolean(standaloneDrain?.hasHeldBackInput()),
@@ -938,13 +1097,21 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             stopLoop: () => { standaloneDrain?.providerDeps().requestEndInput(); },
         });
         runtimeGate = gate;
-        standaloneDrain = new ClaudeStandaloneDrain(gate);
+        standaloneDrain = new ClaudeStandaloneDrain(gate, workspaceControl !== undefined);
         const provider = createClaudeDrainProvider(standaloneDrain.providerDeps());
-        const guardedProvider = scopeLaunch ? { ...provider,
+        const guardedProvider = scopeLaunch || workspaceControl ? { ...provider,
             freezeInputForShutdown: () => !currentSession?.thinking && messageQueue.size() === 0
-                && !standaloneDrain!.hasHeldBackInput() && provider.freezeInputForShutdown(),
+                && !standaloneDrain!.hasHeldBackInput() && (!workspaceControl || standaloneDrain!.canDrainWorkspace()) && provider.freezeInputForShutdown(),
+            endInputAndAwaitExit: async (budget: number, signal?: AbortSignal) => {
+                const exited = await provider.endInputAndAwaitExit(budget, signal);
+                if (!workspaceControl) return exited;
+                await provider.waitForOutputDrain();
+                const native = (currentSession as Session | null)?.automationContextExitEvidence;
+                return native?.foregroundDrained && native.backgroundDrained && native.providerExitedCleanly
+                    ? exited : { exited: false, code: null, signal: null };
+            },
         } : provider;
-        const storage = scopeLaunch ? {
+        const storage = scopeLaunch || workspaceControl ? {
             tracksShutdownStorage: session.tracksShutdownStorage,
             flushForShutdown: async (budget: number, signal?: AbortSignal) => {
                 const proof = await session.flushForShutdown(budget, signal);
@@ -953,7 +1120,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             },
             isStorageConfirmationCurrent: (proof: Parameters<typeof session.isStorageConfirmationCurrent>[0]) => session.isStorageConfirmationCurrent(proof),
         } : session;
-        launchControl.bind(guardedProvider, storage, gate);
+        if (workspaceControl) workspaceControl.bind({ provider: guardedProvider, storage, runtime: gate,
+            prepareWorkspaceDrain: async signal => !signal.aborted && standaloneDrain!.canDrainWorkspace() });
+        else if (launchControl) launchControl.bind(guardedProvider, storage, gate);
     }
     const admitRpc = <T,>(work: () => Promise<T>): Promise<T> => runtimeGate ? runtimeGate.admit(work) : work();
 
@@ -971,6 +1140,12 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const requestedInitialModel = consumePendingInitialModel(process.env) ?? options.model;
     const explicitInitialModel = normalizeClaudeModelForRuntime(requestedInitialModel, process.env);
     const initialModelSeed = explicitInitialModel ?? defaultClaudeModelForRuntime(process.env, DEFAULT_CLAUDE_MODEL);
+    // What the organization gate judges (R10.2, R10.2a): the model asked for, not the runtime default, and a
+    // model a resumed conversation brought along is not this turn's choice.
+    const initialOrgModel: OrgModelRequest = requestedInitialModel
+        ? { requested: requestedInitialModel, origin: reconnectSession ? 'resume' : 'explicit' }
+        : { requested: null, origin: 'none' };
+    let currentOrgModel: OrgModelRequest = initialOrgModel;
     const rawInitialEffortSeed = consumePendingInitialEffort(process.env);
     if (rawInitialEffortSeed && !VALID_CLAUDE_EFFORTS.has(rawInitialEffortSeed)) {
         logger.debug(`[START] Ignoring invalid initial effort seed: ${rawInitialEffortSeed}`);
@@ -978,11 +1153,14 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const explicitInitialEffort = rawInitialEffortSeed && VALID_CLAUDE_EFFORTS.has(rawInitialEffortSeed)
         ? rawInitialEffortSeed as 'low' | 'medium' | 'high' | 'xhigh' | 'max'
         : undefined;
-    const initialEffortSeed = explicitInitialEffort ?? DEFAULT_CLAUDE_EFFORT;
+    const initialEffortSeed = planLaunch ? 'medium' : explicitInitialEffort ?? DEFAULT_CLAUDE_EFFORT;
     // Session-scoped structured output (specs/claude-cli-benchmark-followups R2). The daemon already
     // validated it; a seed that does not parse is dropped, and the session runs without a format.
     const outputFormat = consumeOutputFormatSeed(process.env) ?? undefined;
     if (outputFormat) logger.debug('[START] Structured output requested for this session');
+    // aplus-dev-studio specs/agent-app-api T5 — throws on a malformed seed: running unrestricted is what it prevents.
+    const appProfile = consumeAppProfileSeed(process.env) ?? undefined;
+    if (appProfile) logger.debug(`[START] App profile: MCP servers ${appProfile.mcpServers.join(', ')}`);
     const initialSaycodeSystemPromptEnabled = consumePendingInitialSaycodeSystemPromptEnabled(
         process.env,
     );
@@ -1032,16 +1210,23 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // the one that loses the pin.
     sessionModelPinPublisher.publish({ specifiesModel: false, specifiesEffort: false });
     // The session's current permission mode, readable by every client (aplus-dev-studio-desktop #2187).
-    const permissionModePublisher = createSessionPermissionModePublisher({
+    const sessionPermissionModePublisher = createSessionPermissionModePublisher({
         published: publishedSessionPermissionMode(metadata),
         updateMetadata: (update) => session.updateMetadata(update),
     });
+    // The mode a turn runs is clipped at the turn boundary; what the session advertises is the clipped one too.
+    const permissionModePublisher = {
+        publish: (mode: PermissionMode | undefined) => sessionPermissionModePublisher.publish(
+            mode && orgGate ? orgGate.displayPermissionMode(mode) as PermissionMode : mode,
+        ),
+    };
     permissionModePublisher.publish(currentPermissionMode);
 
     const resetTurnScopedOptions = () => {
         currentPermissionMode = initialPermissionMode;
         permissionModePublisher.publish(currentPermissionMode);
         currentModel = initialModelSeed;
+        currentOrgModel = initialOrgModel;
         currentFallbackModel = undefined;
         currentCustomSystemPrompt = undefined;
         // Cached append prompt and account preference survive turn-scoped abort resets.
@@ -1062,6 +1247,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         allowedTools: currentAllowedTools,
         disallowedTools: currentDisallowedTools,
         effort: currentEffort,
+        orgModel: currentOrgModel,
     });
 
     /**
@@ -1286,6 +1472,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     });
 
     const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ message, attachmentsPromise }) => {
+        const capacityActor = readSetupTokenCapacityActor(message.meta?.setupTokenCapacityActor, message.content.text);
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe
         // it later — the SDK is about to write this same text to disk
@@ -1325,16 +1512,15 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
 
         // Resolve model - use message.meta.model if provided, otherwise use current model
         let messageModel = currentModel;
+        let messageOrgModel = currentOrgModel;
         if (message.meta?.hasOwnProperty('model')) {
-            messageModel = normalizeClaudeModelForRuntime(
-                message.meta.model || undefined,
-                process.env,
-            ); // null and Z.AI-incompatible Fable become undefined
-            // A cleared model means "the default" — and on Z.AI the default is
-            // the flash model, not the SDK's own sonnet tier (= glm-4.7 there).
-            // happy-app sends exactly this for a Default selection, so without
-            // it the first mobile turn silently changes the session's model.
-            messageModel = defaultClaudeModelForRuntime(process.env, messageModel);
+            messageOrgModel = { requested: message.meta.model || null, origin: messageModelOrigin(message.meta.model, message.meta.modelSource) };
+            if (!delegatedDifficultyRoutingMessage) currentOrgModel = messageOrgModel;
+            // null and Z.AI-incompatible Fable become undefined, and a cleared model means "the default" — and on
+            // Z.AI the default is the flash model, not the SDK's own sonnet tier (= glm-4.7 there). happy-app sends
+            // exactly this for a Default selection, so without it the first mobile turn silently changes the
+            // session's model. One call, so an endpoint's tier mapping is not replaced by its plain model.
+            messageModel = resolveClaudeModelForRuntime(message.meta.model || undefined, process.env);
             if (!delegatedDifficultyRoutingMessage) {
                 currentModel = messageModel;
                 logger.debug(`[loop] Model updated from user message: ${messageModel || 'reset to default'}`);
@@ -1445,6 +1631,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             logger.debug(`[loop] User message received with no effort override, using current: ${currentEffort ?? 'default'}`);
         }
 
+        if (planLaunch) messageEffort = currentEffort = 'medium';
+
         sessionModelPinPublisher.publish({
             specifiesModel: message.meta?.hasOwnProperty('model') ?? false,
             // Publish what the user asked for, never the runtime substitution.
@@ -1467,7 +1655,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             // Whatever this flushed will never run, so its routing decisions are
             // dead. The floor never moved for them — they were only ever pending.
             difficultyRoutingCommitter.discardPending(
-                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, currentEnhancedMode(), attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
+                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, { ...currentEnhancedMode(), ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}) }, attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
                 'superseded',
             );
             logger.debugLargeJson('[start] /compact command pushed to queue:', safeUserMessageDebugPayload(message));
@@ -1485,7 +1673,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             difficultyRoutingCommitter.requestEpoch();
             deferredContinuation.prepare(message.content.text);
             difficultyRoutingCommitter.discardPending(
-                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, currentEnhancedMode(), attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
+                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, { ...currentEnhancedMode(), ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}) }, attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
                 'superseded',
             );
             logger.debugLargeJson('[start] /clear command pushed to queue:', safeUserMessageDebugPayload(message));
@@ -1554,7 +1742,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             logger.debug(`[ax] orchestration failed, falling through: ${(err as Error).message}`);
         }
 
-        const outcome = delegatedDifficultyRoutingMessage
+        const outcome = delegatedDifficultyRoutingMessage && process.env.HAPPY_AI_AUTH_SOURCE !== 'personal-endpoint'
             ? await resolveDifficultyRouting({
                 agent: 'claude',
                 sourceMachineId: machineId ?? '',
@@ -1577,6 +1765,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         if (outcome && isRoutingProtect(outcome)) {
             logger.debug(`[loop] Auto-route declined protectively (${outcome.reason}); keeping current model`);
             messageModel = currentModel;
+            messageOrgModel = currentOrgModel;
             messageEffort = currentEffort;
             // Visible to the client, not just to a debug log: the turn runs, but
             // the user should be able to see that routing had no say in it and
@@ -1624,10 +1813,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
 
         if (routed) {
             if (routed.route.model) {
-                messageModel = defaultClaudeModelForRuntime(
-                    process.env,
-                    normalizeClaudeModelForRuntime(routed.route.model, process.env),
-                );
+                messageOrgModel = { requested: routed.route.model, origin: 'auto' };
+                messageModel = resolveClaudeModelForRuntime(routed.route.model, process.env);
                 routed.route.model = messageModel;
             }
             if (routed.route.effort && VALID_CLAUDE_EFFORTS.has(routed.route.effort)) {
@@ -1643,16 +1830,19 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         }
 
         enhancedModeForThisMessage = {
+            ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
             permissionMode: messagePermissionMode || 'default',
             model: messageModel,
             fallbackModel: messageFallbackModel,
             customSystemPrompt: messageCustomSystemPrompt,
             appendSystemPrompt: messageAppendSystemPrompt,
+            turnOnlyPromptTokens: message.meta?.turnOnlyPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
             saycodePromptBlocks: messagePromptBlocks.turn,
             allowedTools: messageAllowedTools,
             disallowedTools: messageDisallowedTools,
             effort: messageEffort,
+            orgModel: messageOrgModel,
         };
 
         // Until the chat has a title, nudge the model to call `change_title`
@@ -1666,13 +1856,19 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Only the model's copy changes; the app renders its own user bubble.
         // recordAppPrompt() de-dupes the modified turn so the remote-mode JSONL
         // scanner doesn't forward it back to the app as a second message.
-        if (!titleCoveredForTurn({
+        const coveredTitle = titleCoveredForTurn({
             hasTitle: session.hasTitle(),
             job: offTurnTitle,
             eligible: offTurnTitleEligible,
             message: pushText,
             model: messageModel,
-        })) {
+        });
+        if ((workspaceControl || automationExecution) && runtimeGate && !workspaceTitleObserved && offTurnTitle.covers()) {
+            workspaceTitleObserved = true;
+            void runtimeGate.admit(() => offTurnTitle.settled(), 'writer').catch(() => logger.warn('[workspace-context] Title writer unconfirmed'));
+        }
+        // An app session (aplus agent-app-api T5) has no chat to title: the nudge would reach the end user's answer.
+        if (!coveredTitle && !appProfile) {
             const withTitle = appendTitleInstruction(pushText);
             if (withTitle !== pushText) {
                 pushText = withTitle;
@@ -1702,6 +1898,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 inputAttendanceFromMeta(message.meta, session.getMetadata()?.source),
                 session.queueInput(message),
             );
+            queuedAppPrompts.push(queuedText);
             deferredTurn?.commit();
             if (routed) {
                 /*
@@ -1739,6 +1936,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         }
         logger.debugLargeJson('User message pushed to queue:', safeUserMessageDebugPayload(message))
     }, (error) => {
+        if (error instanceof Error && error.message.startsWith('CAPACITY_')) session.sendSessionEvent({ type: 'message', message: describeClaudeLaunchFailure(error) });
         logger.warn('[loop] Failed to handle user message', {
             errorName: error instanceof Error ? error.name : typeof error,
         });
@@ -1793,7 +1991,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             : {}),
         sink: {
             sessionId: session.sessionId,
-            hasTitle: () => session.hasTitle(),
+            // An app session has no chat to title, so its first prompt gets no title nudge either (aplus agent-app-api T5).
+            hasTitle: () => appProfile !== undefined || session.hasTitle(),
             sendClaudeSessionMessage: (record, localId) => session.sendClaudeSessionMessage(record, localId),
             recordAppPrompt,
             pushPrompt: (text) => {
@@ -1912,6 +2111,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 }
 
                 await session.flush();
+                await planSession?.close();
                 await session.close();
             }
 
@@ -1980,11 +2180,38 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // 'happy' MCP 옆에 머지한다. 실패는 silent (graceful degrade).
     // Account-only: the aplus MCP config belongs to a user, and a managed run
     // has none. Skipped rather than attempted with a scoped bearer.
+    const workMachineExecution = workMachine ? api.workMachineMcpProof() : undefined;
     const initialAplusMcpSnapshot = accountToken === null ? null : await fetchAplusMcpConfigSnapshot(
         accountToken,
         requireAccountMachineId(machineId),
-        { sessionId: session.sessionId },
+        { sessionId: session.sessionId, workMachineExecution, ...(orgGate ? { onRequirements: orgGate.onRequirements } : {}) },
     );
+    /*
+     * R10.1: before the first turn, with what the same answer said. The session's first mode is clipped
+     * at the turn boundary like every other; here the session stops advertising bypass, the terminal and
+     * the SDK lose the way into it, and a request's model variables go when models are restricted (R10.8).
+     */
+    const claudeOrgRequirements = orgGate ? createClaudeOrgRequirements(orgGate, {
+        normalizeModel: (model) => resolveClaudeModelForRuntime(model, process.env),
+        attendance: () => turnAttendance.current(),
+        initialPermissionMode: () => initialPermissionMode ?? 'default',
+    }) : undefined;
+    const applyOrgRequirements = () => {
+        if (!orgGate) return;
+        orgGate.prepare(initialPermissionMode ?? 'default');
+        permissionModePublisher.publish(currentPermissionMode);
+        const skip = dangerouslySkipPermissions && orgGate.bypassAllowed();
+        if ((session.getMetadata()?.dangerouslySkipPermissions ?? false) !== skip) {
+            session.updateMetadata((current) => ({ ...current, dangerouslySkipPermissions: skip }));
+        }
+        if (orgGate.restrictsModels() && !planLaunch) {
+            const removed = stripModelSelectionEnv(process.env, options.claudeEnvVars);
+            if (removed.length > 0) logger.debug(`[org-requirements] Model variables removed while models are restricted: ${removed.join(', ')}`);
+        }
+        writeHookSettings();
+    };
+    if (orgGate?.toolRules()) applyOrgRequirements();
+    orgGate?.onChange(applyOrgRequirements);
     const initialAplusMcpResult = initialAplusMcpSnapshot?.result ?? null;
     for (const status of initialAplusMcpResult ? mcpConfigFailureStatuses(initialAplusMcpResult) : []) {
         session.updateMetadata((currentMetadata) => ({
@@ -2004,7 +2231,17 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // While the shadow runs, the hook steps aside for `cua-driver`: an org server of that name must not displace it.
     const shadowSafe = <T,>(servers: Record<string, T>): Record<string, T> => (cuaUpstream ? withoutCuaDriver(servers) : servers);
     const aplusMcpServers = shadowSafe(initialAplusMcpSnapshot?.servers ?? {});
+    // Under every server this session already has — the organization's (one that arrives later wins the name too)
+    // and the user's own user/local/project servers, which an `--mcp-config` entry of the same name would replace.
+    const sessionLaunchMcpServers = launchMcpServersBeside(launchMcpServers, [
+        ...Object.keys(aplusMcpServers),
+        ...readClaudeMcpServerNames({ configDir: process.env.CLAUDE_CONFIG_DIR || homedir(), cwd: workingDirectory }),
+    ]);
+    if (Object.keys(launchMcpServers).length > 0) {
+        logger.debug(`[launch-mcp] Claude adds ${Object.keys(sessionLaunchMcpServers).join(',') || '(none)'} of ${Object.keys(launchMcpServers).length}`);
+    }
     const baseMcpServers = {
+        ...claudeLaunchMcpServers(sessionLaunchMcpServers),
         'happy': happyServer.mcpConfig,
         ...(toolPolicy && cuaUpstream ? {
             [CUA_DRIVER_SERVER]: claudeCuaShadowEntry({
@@ -2024,6 +2261,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         ? () => {}
         : startMcpCallerGrantRefreshTimer(() => refreshMcpCallerGrantIfExpiring(accountToken, grantMachineId, {
             sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined,
+            workMachineExecution,
         }));
     // 체인 상한(7일) 등으로 더는 교환할 수 없게 되면 한 번 알린다. 대화를 다시 시작하면 새 grant 를 받는다.
     const stopCallerGrantExpiryNotice = onMcpCallerGrantExpired(() => {
@@ -2066,10 +2304,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Run the revision through the same runtime normalization an
         // accepted turn gets, or a Z.AI-style substitution would be skipped
         // for exactly the turns the boundary repaired.
-        const model = defaultClaudeModelForRuntime(
-            process.env,
-            normalizeClaudeModelForRuntime(revised.model, process.env),
-        );
+        const model = resolveClaudeModelForRuntime(revised.model, process.env);
         if (!model) return null;
         const effort = revised.effort && VALID_CLAUDE_EFFORTS.has(revised.effort)
             ? revised.effort
@@ -2112,6 +2347,11 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         onSessionReady: (sessionInstance) => {
             // Store reference for hook server callback
             currentSession = sessionInstance;
+            if (planLaunch) {
+                const mark = (id: string) => { for (const dir of planMarkerDirs) recordAgentPlanThreadSync(dir, id, { sessionId: response.id, grantId: planLaunch.descriptor.grantId, agent: 'claude' }); };
+                sessionInstance.addSessionFoundCallback(mark);
+                if (sessionInstance.sessionId) mark(sessionInstance.sessionId);
+            }
             // R9: Claude's init message names every MCP tool it loaded (no annotations).
             sessionInstance.policyToolsSeen = toolPolicyGate ? (tools) => toolPolicyGate.toolsListed(tools.map((name) => ({ name }))) : null;
             sessionInstance.prepareChannelExecution = (requestId) => channelAcceptance.prepareExecution(requestId);
@@ -2136,6 +2376,30 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             recordAppPrompt(text);
             session.sendSessionProtocolMessage(createEnvelope('user', { t: 'text', text }));
         },
+        onUserInputDelivered: (texts) => {
+            // Only a batch of the app's own prompts: a continuation the launcher queued reaches the transcript itself.
+            const remaining = [...queuedAppPrompts];
+            for (const part of texts) {
+                const at = remaining.indexOf(part);
+                if (at < 0) return;
+                remaining.splice(at, 1);
+            }
+            queuedAppPrompts.splice(0, queuedAppPrompts.length, ...remaining);
+            // Inputs queued together run as one turn, and Claude writes them joined as MessageQueue2 joins them.
+            // That copy matches no part's arrival record, so the parts' records give way to one for the whole.
+            const text = texts.join('\n');
+            if (texts.length > 1) {
+                for (const part of texts) {
+                    const record = recentAppPrompts.findIndex(entry => entry.text === part);
+                    if (record >= 0) recentAppPrompts.splice(record, 1);
+                }
+            }
+            // The arrival record answers while it is in its window; only a lapsed or dropped one is made again.
+            const lapsed = recentAppPrompts.findIndex(entry => entry.text === text && entry.addedAt < Date.now() - recentAppPromptsMaxAgeMs);
+            if (lapsed >= 0) recentAppPrompts.splice(lapsed, 1);
+            else if (recentAppPrompts.some(entry => entry.text === text)) return;
+            recordAppPrompt(text);
+        },
         mcpServers: mergeAplusMcpServers(baseMcpServers, aplusMcpServers),
         mcpConfig: {
             baseServers: baseMcpServers,
@@ -2146,9 +2410,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 // 세션이 403 으로 마지막 정상 설정에 갇히는 것을 막는다.
                 const token = requireAccountToken(accountToken);
                 const account = requireAccountMachineId(machineId);
-                const refresh = () => refreshMcpCallerGrantIfExpiring(token, account, { sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined });
+                const refresh = () => refreshMcpCallerGrantIfExpiring(token, account, { sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined, workMachineExecution });
                 await (measure ? measure('mcp-grant', refresh) : refresh());
-                const fetchConfig = () => fetchAplusMcpServersResult(token, account, { sessionId: session.sessionId, lifecycle: 'turn' });
+                const fetchConfig = () => fetchAplusMcpServersResult(token, account, { sessionId: session.sessionId, lifecycle: 'turn', workMachineExecution, ...(orgGate ? { onRequirements: orgGate.onRequirements } : {}) });
                 const fetched = await (measure ? measure('mcp-fetch', fetchConfig) : fetchConfig());
                 return fetched.ok ? { ...fetched, servers: shadowSafe(fetched.servers) } : fetched;
             },
@@ -2166,10 +2430,13 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         jsRuntime: options.jsRuntime,
         exitAfterFirstTurn,
         outputFormat,
+        appProfile,
+        ...(claudeOrgRequirements ? { orgRequirements: claudeOrgRequirements } : {}),
         getSaycodeSystemPromptEnabled: () => currentSaycodeSystemPromptEnabled,
         getSaycodePromptBlocks: () => currentSaycodePromptBlocks,
     });
     } finally {
+        await planSession?.close();
         stopCallerGrantRefresh();
         stopCallerGrantExpiryNotice();
         await scopeProcessSandbox?.close();
@@ -2201,12 +2468,22 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // Note: currentSession is set by onSessionReady callback during loop()
     (currentSession as Session | null)?.cleanup();
 
+    // Join the last transcript read while storage is still open. Process exit
+    // alone would discard an in-flight callback after claiming writers drained.
+    if (isAutomationExecutionSessionId(session.sessionId) || workspaceControl) await remoteScanner.cleanup();
+
     // Send session death message
     session.sendSessionDeath();
 
     // Wait for socket to flush
     logger.debug('Waiting for socket to flush...');
     await session.flush();
+
+    let automationStorageConfirmed = false;
+    if (automationExecution) {
+        const proof = await session.flushForShutdown(10_000);
+        automationStorageConfirmed = proof.stored && session.isStorageConfirmationCurrent(proof);
+    }
 
     // Close session
     logger.debug('Closing session...');
@@ -2225,6 +2502,18 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     logger.debug('Stopped Hook server and cleaned up settings file');
 
     launchControl?.close();
+    await reportAutomationContextExit({ sessionId: session.sessionId, provider: 'claude', evidence: {
+        ...((currentSession as Session | null)?.automationContextExitEvidence
+            ?? { providerExitedCleanly: false, foregroundDrained: false, backgroundDrained: false }),
+        writeProducersDrained: automationStorageConfirmed && !!runtimeGate
+            && !runtimeGate.hasLiveProducers() && !runtimeGate.isShutdownBlocked(),
+    } });
+    if (workspaceControl) {
+        try { await workspaceControl.reportExit({ ...((currentSession as Session | null)?.automationContextExitEvidence
+            ?? { providerExitedCleanly: false, foregroundDrained: false, backgroundDrained: false }),
+            writeProducersDrained: !!runtimeGate && !runtimeGate.hasLiveProducers() && !runtimeGate.isShutdownBlocked() }); }
+        finally { workspaceControl.close(); }
+    }
     // Exit with the code from Claude
     await closePiiExecution();
     process.exit(exitCode);

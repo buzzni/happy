@@ -1,4 +1,7 @@
 /** Claude startup, reconnect, run-once context and lifecycle regression contracts. */
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TITLE_INSTRUCTION } from '@/utils/titlePrompt';
 import * as axIntegration from '@/orchestrator/prompts/integrate';
@@ -18,6 +21,7 @@ const {
     mockPrepareScopeClaude,
     mockPiiBootstrap,
     mockPiiHostExecution,
+    mockReportAutomationContextExit,
 } = vi.hoisted(() => ({
     mockApiClientCreate: vi.fn(),
     mockCreateSessionScanner: vi.fn(),
@@ -33,6 +37,11 @@ const {
     mockPrepareScopeClaude: vi.fn(),
     mockPiiBootstrap: vi.fn(),
     mockPiiHostExecution: vi.fn(),
+    mockReportAutomationContextExit: vi.fn(async () => true),
+}));
+
+vi.mock('@/utils/automationContextExit', () => ({
+    reportAutomationContextExit: mockReportAutomationContextExit,
 }));
 
 vi.mock('@/daemon/piiChildBootstrap', () => ({ consumePiiChildBootstrap: mockPiiBootstrap }));
@@ -141,6 +150,7 @@ async function expectPromptRejectsFast(promise: Promise<unknown>, pattern: RegEx
 }
 
 async function startRemoteRunClaudeHarness(opts: {
+    sessionId?: string;
     metadata?: Record<string, unknown>;
     updateAgentState?: ReturnType<typeof vi.fn>;
     registerHandler?: ReturnType<typeof vi.fn>;
@@ -163,8 +173,12 @@ async function startRemoteRunClaudeHarness(opts: {
     const sessionClient = {
         configureInputQueue: vi.fn(),
         queueInput: vi.fn(() => ({ ref: { kind: 'unidentified', runtimeInputId: 'test-input' } })),
-        sessionId: 'happy-session-1',
+        sessionId: opts.sessionId ?? 'happy-session-1',
         tracksShutdownStorage: true,
+        canFreezeInboundMessagesForShutdown: () => true,
+        freezeInboundMessagesForShutdown: vi.fn(() => true),
+        flushForShutdown: vi.fn(async (): Promise<import('@/api/sessionStorageBarrier').StorageConfirmation> => ({ stored: true, revision: 1 })),
+        isStorageConfirmationCurrent: vi.fn(() => true),
         confirmShutdownCursor: vi.fn(async () => true),
         suppressNextArchiveSignal: vi.fn(),
         skipExistingMessages: vi.fn(),
@@ -173,6 +187,8 @@ async function startRemoteRunClaudeHarness(opts: {
             metadata = updater(metadata);
         }),
         setClaudeRuntimeAccount: vi.fn(), sendClaudeSessionMessage: vi.fn(),
+        sendClaudeSessionMessageFromLocalTranscript: vi.fn(async () => {}),
+        closeClaudeSessionTurn: vi.fn(),
         sendSessionProtocolMessage: vi.fn(),
         hasTitle: vi.fn(() => false),
         onUserMessage: vi.fn(),
@@ -194,7 +210,7 @@ async function startRemoteRunClaudeHarness(opts: {
     const api = {
         getOrCreateMachine: vi.fn(async () => ({})),
         getOrCreateSession: vi.fn(async () => ({
-            id: 'happy-session-1',
+            id: opts.sessionId ?? 'happy-session-1',
             seq: 0,
             metadata: {},
             metadataVersion: 0,
@@ -205,6 +221,8 @@ async function startRemoteRunClaudeHarness(opts: {
         })),
         sessionSyncClient: vi.fn(() => sessionClient),
         deactivateSession: vi.fn(async () => {}),
+        // An account-token conversation, as ApiClient answers outside a work machine.
+        workMachineMcpProof: vi.fn(() => undefined),
     };
     mockApiClientCreate.mockResolvedValue(api);
 
@@ -493,6 +511,60 @@ describe('runClaude remote JSONL scanner', () => {
         expect(mockPiiHostExecution).not.toHaveBeenCalled();
     });
 
+    it('joins the isolated scanner before flushing storage and reporting drained writers', async () => {
+        const drained = createDeferred<void>();
+        const cleanup = vi.fn(async () => drained.promise);
+        mockCreateSessionScanner.mockResolvedValueOnce({ onNewSession: vi.fn(), cleanup });
+        const harness = await startRemoteRunClaudeHarness({ sessionId: 'automation-run:scanner-drain' });
+        const finish = harness.finish();
+        try {
+            await vi.waitFor(() => expect(cleanup).toHaveBeenCalledOnce());
+            expect(harness.sessionClient.flush).not.toHaveBeenCalled();
+            expect(harness.sessionClient.close).not.toHaveBeenCalled();
+            expect(mockReportAutomationContextExit).not.toHaveBeenCalled();
+        } finally {
+            drained.resolve();
+            await finish;
+        }
+        expect(harness.sessionClient.flush).toHaveBeenCalledOnce();
+        expect(mockReportAutomationContextExit).toHaveBeenCalledWith(expect.objectContaining({
+            sessionId: 'automation-run:scanner-drain',
+            evidence: expect.objectContaining({ writeProducersDrained: true }),
+        }));
+    });
+
+    it.each(['stored', 'unconfirmed', 'stale'] as const)('joins isolated MCP writers, refuses legacy file RPCs and requires current storage (%s)', async storage => {
+        const harness = await startRemoteRunClaudeHarness({ sessionId: 'automation-run:filesystem-drain' });
+        const pending = createDeferred<void>();
+        let writing: Promise<unknown> | undefined, finishing: Promise<void> | undefined;
+        if (storage === 'unconfirmed') harness.sessionClient.flushForShutdown.mockResolvedValueOnce({ stored: false, reason: 'unconfirmed-write' });
+        if (storage === 'stale') harness.sessionClient.isStorageConfirmationCurrent.mockReturnValue(false);
+        try {
+            const options = (harness.api.sessionSyncClient.mock.calls[0] as any)?.[1];
+            expect(options?.trackShutdownStorage).toBe(true);
+            expect(options?.withFilesystemMutation).toBeTypeOf('function');
+            const unsafeWrite = vi.fn(async () => 'outside the owned workspace');
+            await expect(options.withFilesystemMutation(unsafeWrite)).rejects.toThrow('AUTOMATION_FILESYSTEM_RPC_UNSUPPORTED');
+            expect(unsafeWrite).not.toHaveBeenCalled();
+            const admitTool = mockStartHappyServer.mock.calls.at(-1)?.[1].admitTool;
+            expect(admitTool).toBeTypeOf('function');
+            writing = admitTool(async () => { await pending.promise; return 'stored'; });
+            finishing = harness.finish();
+            await vi.waitFor(() => expect(harness.loopOptions.standaloneDrain?.gate.isClosed()).toBe(true));
+            expect(harness.sessionClient.close).not.toHaveBeenCalled();
+            expect(mockReportAutomationContextExit).not.toHaveBeenCalled();
+            const lateWrite = vi.fn(async () => {});
+            await expect(admitTool(lateWrite)).rejects.toThrow('Runtime input is closed');
+            expect(lateWrite).not.toHaveBeenCalled();
+            pending.resolve(); await writing; await finishing;
+            expect(harness.sessionClient.flushForShutdown).toHaveBeenCalledOnce();
+            expect(mockReportAutomationContextExit).toHaveBeenCalledWith(expect.objectContaining({
+                sessionId: 'automation-run:filesystem-drain',
+                evidence: expect.objectContaining({ writeProducersDrained: storage === 'stored' }),
+            }));
+        } finally { pending.resolve(); await writing; await (finishing ?? harness.finish()); }
+    });
+
     it.each([undefined, '0', 'true', '1'])('T2RT-23 requires explicit evidence opt-in (%s)', async optIn => {
         if (optIn === undefined) delete process.env.HAPPY_INPUT_EVIDENCE;
         else process.env.HAPPY_INPUT_EVIDENCE = optIn;
@@ -567,6 +639,109 @@ describe('runClaude remote JSONL scanner', () => {
         await harness.finish();
     });
 
+    it('does not forward an app prompt Claude received long after it arrived', async () => {
+        // Held in the runtime queue behind a busy provider for 8-42 minutes, each reply came back from the JSONL as
+        // a second row: the dedupe window had started when the prompt arrived, not when Claude got it.
+        const harness = await startRemoteRunClaudeHarness();
+        const now = vi.spyOn(Date, 'now');
+        try {
+            const arrivedAt = Date.now();
+            now.mockReturnValue(arrivedAt);
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: 'held reply' }, meta: {} });
+            // What the queue hands Claude, as the launcher reports it on delivery.
+            const delivered = harness.loopOptions.messageQueue.queue.at(-1).message;
+
+            now.mockReturnValue(arrivedAt + 42 * 60_000);
+            harness.loopOptions.onUserInputDelivered([delivered]);
+            harness.scannerOptions.onMessage({ type: 'user', message: { content: delivered } });
+            expect(harness.sessionClient.sendClaudeSessionMessage).not.toHaveBeenCalled();
+        } finally {
+            now.mockRestore();
+            await harness.finish();
+        }
+    });
+
+    it('does not forward a held app prompt whose record a later prompt dropped', async () => {
+        // 11:28 "했어" was held; the 11:44 question recorded after it dropped the expired record, and 12:10 delivery
+        // still had to find it the app's own.
+        const harness = await startRemoteRunClaudeHarness();
+        const now = vi.spyOn(Date, 'now');
+        try {
+            const arrivedAt = Date.now();
+            now.mockReturnValue(arrivedAt);
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: 'held reply' }, meta: {} });
+            const delivered = harness.loopOptions.messageQueue.queue.at(-1).message;
+            now.mockReturnValue(arrivedAt + 16 * 60_000);
+            await userMessageHandler({ content: { text: 'a later question' }, meta: {} });
+
+            now.mockReturnValue(arrivedAt + 42 * 60_000);
+            harness.loopOptions.onUserInputDelivered([delivered]);
+            harness.scannerOptions.onMessage({ type: 'user', message: { content: delivered } });
+            expect(harness.sessionClient.sendClaudeSessionMessage).not.toHaveBeenCalled();
+        } finally {
+            now.mockRestore();
+            await harness.finish();
+        }
+    });
+
+    it('adds no second record for an app prompt Claude received in time', async () => {
+        // The record made on arrival still answers for a prompt delivered within its window. One more made on delivery
+        // would outlive the prompt's own JSONL copy and hide the same text arriving from a terminal on this session.
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: 'run it again' }, meta: {} });
+            const delivered = harness.loopOptions.messageQueue.queue.at(-1).message;
+            expect(delivered.startsWith('run it again')).toBe(true);
+            harness.loopOptions.onUserInputDelivered([delivered]);
+            const copy = { type: 'user', message: { content: delivered } };
+            harness.scannerOptions.onMessage(copy);
+            expect(harness.sessionClient.sendClaudeSessionMessage).not.toHaveBeenCalled();
+            harness.scannerOptions.onMessage(copy);
+            expect(harness.sessionClient.sendClaudeSessionMessage).toHaveBeenCalledWith(copy);
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it('does not forward app prompts the queue joined into one turn', async () => {
+        // Two messages queued behind a running turn run as one ("A\nB"); the JSONL holds that joined text, which matched
+        // neither arrival record, so the scanner showed the input a second time.
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: 'first queued' }, meta: {} });
+            await userMessageHandler({ content: { text: 'second queued' }, meta: {} });
+            const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(batch.items).toHaveLength(2);
+            harness.loopOptions.onUserInputDelivered(batch.items.map((item: { message: string }) => item.message));
+            harness.scannerOptions.onMessage({ type: 'user', message: { content: batch.message } });
+            expect(harness.sessionClient.sendClaudeSessionMessage).not.toHaveBeenCalled();
+            // Each part was consumed with the turn: the same text typed in a terminal later still shows.
+            const terminalPrompt = { type: 'user', message: { content: batch.items[0].message } };
+            harness.scannerOptions.onMessage(terminalPrompt);
+            expect(harness.sessionClient.sendClaudeSessionMessage).toHaveBeenCalledWith(terminalPrompt);
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it('still forwards a delivered prompt the app never sent', async () => {
+        // A continuation the launcher queues itself (an account switch, an authentication retry) reaches the transcript
+        // through the scanner; its delivery must not mark it as the app's own.
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const continuation = { type: 'user', message: { content: 'The previous request stopped; continue from where you stopped.' } };
+            harness.loopOptions.onUserInputDelivered([continuation.message.content]);
+            harness.scannerOptions.onMessage(continuation);
+            expect(harness.sessionClient.sendClaudeSessionMessage).toHaveBeenCalledWith(continuation);
+        } finally {
+            await harness.finish();
+        }
+    });
+
     it('injects the protected composition into Claude remote before its loop starts', async () => {
         const checkpointProtection = {
             secretPatterns: ['.env*'],
@@ -615,6 +790,48 @@ describe('runClaude remote JSONL scanner', () => {
         await harness.finish();
     });
 
+    it('publishes the live matcher on persisted session metadata without replacing unrelated capabilities', async () => {
+        const harness = await startRemoteRunClaudeHarness({ metadata: {
+            claudeSessionId: 'claude-session-1',
+            summary: { text: 'Existing title', updatedAt: 1 },
+            runtimeCapabilities: { approvalLifecycle: 1, saycodeSystemPromptPreference: true },
+        } });
+        try {
+            expect(harness.api.getOrCreateSession).toHaveBeenCalledWith(expect.objectContaining({
+                metadata: expect.objectContaining({ runtimeCapabilities: expect.objectContaining({
+                    permissionGrants: { bashPrefixMatcher: 'plain-v1' },
+                }) }),
+            }));
+            expect(harness.sessionClient.getMetadata()).toMatchObject({
+                summary: { text: 'Existing title', updatedAt: 1 },
+                runtimeCapabilities: {
+                    approvalLifecycle: 1,
+                    saycodeSystemPromptPreference: true,
+                    permissionGrants: { bashPrefixMatcher: 'plain-v1' },
+                },
+            });
+            // aplus-dev-studio-desktop specs/linked-pull-requests R1-3 — startHappyServer corrects kept metadata from this value.
+            expect(mockStartHappyServer).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ linkedPullRequestTools: true }));
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it('neither registers nor advertises the PR tools under a mandatory sandbox policy', async () => {
+        process.env.HAPPY_SANDBOX_POLICY_MODE = 'mandatory';
+        process.env.HAPPY_PROJECT_SANDBOX_CONFIG = JSON.stringify({ enabled: true });
+        const harness = await startRemoteRunClaudeHarness({ metadata: {
+            runtimeCapabilities: { saycodeSystemPromptPreference: true, linkedPullRequests: 1 },
+        } });
+        try {
+            const [{ metadata }] = harness.api.getOrCreateSession.mock.calls[0] as unknown as [{ metadata: { runtimeCapabilities?: object } }];
+            expect(metadata.runtimeCapabilities).not.toHaveProperty('linkedPullRequests');
+            expect(mockStartHappyServer).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ mandatorySandbox: true, linkedPullRequestTools: false }));
+        } finally {
+            await harness.finish();
+        }
+    });
+
     it('passes reconnect seq and refreshes runtime metadata without losing server fields', async () => {
         process.env.HAPPY_RECONNECT_SESSION_ID = 'happy-session-1';
         process.env.HAPPY_RECONNECT_ENCRYPTION_KEY = Buffer.from(new Uint8Array(32)).toString('base64');
@@ -647,6 +864,9 @@ describe('runClaude remote JSONL scanner', () => {
 
         expect(harness.sessionClient.suppressNextArchiveSignal).toHaveBeenCalledTimes(1);
         expect(harness.sessionClient.skipExistingMessages).toHaveBeenCalledWith(42);
+        expect(harness.sessionClient.getMetadata()).toMatchObject({
+            runtimeCapabilities: { permissionGrants: { bashPrefixMatcher: 'plain-v1' } },
+        });
         expect(harness.api.sessionSyncClient).toHaveBeenCalledWith(expect.objectContaining({
             metadata: expect.objectContaining({
                 hostPid: process.pid,
@@ -717,6 +937,37 @@ describe('runClaude remote JSONL scanner', () => {
         expect(process.env.HAPPY_RECONNECT_FRESH_LAUNCH).toBeUndefined();
 
         await harness.finish();
+    });
+
+    // The mapper opens a turn on an assistant line and only a later user line closes it. A copied
+    // transcript that ends on the assistant's answer would otherwise leave the fork "responding"
+    // with nothing running until the user sends something.
+    it('closes the turn left open by the last replayed line of a fork backfill', async () => {
+        const configDir = await mkdtemp(join(tmpdir(), 'fork-backfill-'));
+        process.env.CLAUDE_CONFIG_DIR = configDir;
+        process.env.HAPPY_FORK_CLAUDE_SESSION_ID = 'forked-claude-session';
+        const projectDir = join(configDir, 'projects', process.cwd().replace(/[^a-zA-Z0-9-]/g, '-'));
+        await mkdir(projectDir, { recursive: true });
+        await writeFile(join(projectDir, 'forked-claude-session.jsonl'), [
+            { type: 'user', uuid: 'u1', message: { role: 'user', content: 'question' } },
+            { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
+        ].map((line) => JSON.stringify(line)).join('\n'));
+
+        try {
+            const harness = await startRemoteRunClaudeHarness();
+            const { sendClaudeSessionMessageFromLocalTranscript, closeClaudeSessionTurn } = harness.sessionClient;
+
+            expect(sendClaudeSessionMessageFromLocalTranscript).toHaveBeenCalledTimes(2);
+            expect(sendClaudeSessionMessageFromLocalTranscript).toHaveBeenNthCalledWith(1, expect.anything(), { historical: true });
+            expect(sendClaudeSessionMessageFromLocalTranscript).toHaveBeenNthCalledWith(2, expect.anything(), { historical: true });
+            expect(closeClaudeSessionTurn).toHaveBeenCalledWith('completed');
+            expect(closeClaudeSessionTurn.mock.invocationCallOrder[0])
+                .toBeGreaterThan(sendClaudeSessionMessageFromLocalTranscript.mock.invocationCallOrder[1]);
+
+            await harness.finish();
+        } finally {
+            await rm(configDir, { recursive: true, force: true });
+        }
     });
 
     it('includes createdBy in fresh session metadata when the daemon supplies it', async () => {
@@ -1272,13 +1523,13 @@ describe('runClaude remote JSONL scanner', () => {
             met: false,
             condition: 'finish rpc test',
         });
-        expect(harness.updateAgentState).toHaveBeenCalledTimes(2);
+        const stateWritesBeforeGoalAction = harness.updateAgentState.mock.calls.length;
 
         const promise = handler({ action: 'clear' });
         expect(harness.loopOptions.messageQueue.queue).toEqual([
             expect.objectContaining({ message: '/goal clear', isolate: true }),
         ]);
-        expect(harness.updateAgentState).toHaveBeenCalledTimes(2);
+        expect(harness.updateAgentState).toHaveBeenCalledTimes(stateWritesBeforeGoalAction);
 
         emitClaudeGoalStatus(harness.scannerOptions, {
             uuid: 'goal-att-cleared',
@@ -1430,13 +1681,14 @@ describe('runClaude remote JSONL scanner', () => {
         });
 
         let settled = false;
+        const stateWritesBeforeGoalAction = harness.updateAgentState.mock.calls.length;
         const promise = handler({ action: 'edit', objective: '  revised rpc goal  ' });
         promise.then(() => { settled = true; });
 
         expect(harness.loopOptions.messageQueue.queue).toEqual([
             expect.objectContaining({ message: '/goal revised rpc goal', isolate: true }),
         ]);
-        expect(harness.updateAgentState).toHaveBeenCalledTimes(2);
+        expect(harness.updateAgentState).toHaveBeenCalledTimes(stateWritesBeforeGoalAction);
 
         emitClaudeGoalStatus(harness.scannerOptions, {
             uuid: 'goal-att-not-matching',
@@ -2077,6 +2329,28 @@ describe('runClaude remote JSONL scanner', () => {
         const userTurn = queued.find((entry: any) => entry.message.includes('use my own harness'));
         expect(userTurn.message).toContain(TITLE_INSTRUCTION);
         expect(userTurn.mode.saycodeSystemPromptEnabled).toBe(false);
+        await harness.finish();
+    });
+
+    // aplus-dev-studio specs/agent-app-api T5 — an app session answers a public end user and has no chat to title;
+    // the nudge is user-turn text, so the profile's system prompt does not cover it.
+    it('appends no change_title instruction to an app-profile session and hands the profile to the loop', async () => {
+        process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
+        process.env.HAPPY_INITIAL_PROMPT = '운동화 추천해줘';
+        process.env.HAPPY_INITIAL_APP_PROFILE = JSON.stringify({ version: 1, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' });
+        const harness = await startRemoteRunClaudeHarness();
+        expect(harness.loopOptions.appProfile).toEqual({ version: 1, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' });
+        harness.sessionClient.hasTitle.mockReturnValue(false);
+        await vi.waitFor(() => {
+            expect(harness.sessionClient.onUserMessage).toHaveBeenCalled();
+        });
+        const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+
+        await userMessageHandler({ content: { text: '러닝화 추천해줘' }, meta: {} });
+
+        const queued = harness.loopOptions.messageQueue.queue;
+        expect(queued.length).toBeGreaterThan(0);
+        for (const entry of queued) expect(entry.message).not.toContain(TITLE_INSTRUCTION);
         await harness.finish();
     });
 

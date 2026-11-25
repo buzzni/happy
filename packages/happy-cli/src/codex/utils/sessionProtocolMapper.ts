@@ -1,3 +1,5 @@
+import { browserQuotaFailure } from '../../utils/browserQuotaFailure';
+import { isSessionDigestMcpInvocation } from './sessionDigestMcpInvocation';
 import { randomUUID } from 'node:crypto';
 import { createId } from '@paralleldrive/cuid2';
 import type { ReasoningOutput } from './reasoningProcessor';
@@ -280,6 +282,7 @@ function emitHistoricalToolCall(
     envelopes.push(createEnvelope('agent', {
         t: 'tool-call-end',
         call: item.id,
+        browserQuotaKind: browserQuotaFailure(output),
     }, {
         ...opts,
         id: `${item.id}:end`,
@@ -365,7 +368,7 @@ export function mapCodexThreadItemToSessionEnvelopes(
             const title = `${item.server}.${item.tool}`;
             const output = item.error !== undefined && item.error !== null
                 ? String(item.error)
-                : (item.result !== undefined && item.result !== null ? String(item.result) : null);
+                : (item.result !== undefined && item.result !== null ? (typeof item.result === 'string' ? item.result : JSON.stringify(item.result)) : null);
             emitHistoricalToolCall(
                 envelopes,
                 turn,
@@ -453,7 +456,7 @@ function pickTurnEndStatus(message: Record<string, unknown>, type: unknown): Tur
     return 'completed';
 }
 
-export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unknown>, state: CodexTurnState, inputEvidence = false): CodexMapperResult {
+export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unknown>, state: CodexTurnState, inputEvidence = false, recordAutomationFinal = false): CodexMapperResult {
     const type = message.type;
     const rawProviderTurnId = message.turn_id ?? message.turnId;
     const providerTurnId = typeof rawProviderTurnId === 'string' && rawProviderTurnId.length > 0
@@ -582,6 +585,43 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
         };
     }
 
+    /*
+     * A sub-agent the main thread spawned in this turn: one `CodexAgent` row whose call id is the child
+     * thread, so a client shows it running while the runtime lists that thread (metadata
+     * `codexSubagentTasks`). No `backgroundTaskId`: clients read that as a Claude background launch whose
+     * completion answers a request again, which a Codex child never does. It belongs to the main
+     * transcript, never to a session sub-agent, and it never opens or revives a turn: with none open there
+     * is nothing to add.
+     */
+    if (type === 'collab_agent_spawned') {
+        const envelopes: SessionEnvelope[] = [];
+        if (state.currentTurnId) {
+            const label = typeof message.label === 'string' && message.label.trim().length > 0 ? message.label : 'Agent';
+            const childThreadId = typeof message.thread_id === 'string' && message.thread_id.length > 0 ? message.thread_id : null;
+            const call = childThreadId ?? pickCallId(message);
+            const spawnOpts = { turn: state.currentTurnId } satisfies CreateEnvelopeOptions;
+            envelopes.push(
+                createEnvelope('agent', {
+                    t: 'tool-call-start',
+                    call,
+                    name: 'CodexAgent',
+                    title: label,
+                    description: label,
+                    args: { agent: label },
+                }, spawnOpts),
+                createEnvelope('agent', { t: 'tool-call-end', call }, spawnOpts),
+            );
+        }
+        return {
+            currentTurnId: state.currentTurnId,
+            currentProviderTurnId: state.currentProviderTurnId ?? null,
+            startedSubagents,
+            activeSubagents,
+            providerSubagentToSessionSubagent,
+            envelopes,
+        };
+    }
+
     const subagent = resolveSessionSubagent(message, providerSubagentToSessionSubagent);
     const opts = buildEnvelopeOptions(state.currentTurnId, subagent);
 
@@ -609,7 +649,7 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
          * Opted-in REST input witnesses add the same candidate for mapped turns.
          * The channel predicate remains main's, independently of that opt-in.
          */
-        if (message.phase === 'final_answer' && !subagent && (state.currentRequestId || (inputEvidence && state.currentTurnId))) {
+        if (message.phase === 'final_answer' && !subagent && (state.currentRequestId || ((inputEvidence || recordAutomationFinal) && state.currentTurnId))) {
             envelopes.push(createEnvelope(
                 'agent',
                 { t: 'final-answer', text: message.message, ...(state.currentRequestId ? { requestId: state.currentRequestId } : {}) },
@@ -653,6 +693,29 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
             providerSubagentToSessionSubagent,
             envelopes,
         };
+    }
+
+    const invocation = message.invocation as { tool?: unknown; arguments?: unknown; server?: unknown } | undefined;
+    if ((type === 'mcp_tool_call_begin' || type === 'mcp_tool_call_end')
+        && typeof invocation?.tool === 'string'
+        && (invocation.tool.startsWith('browser_task_') || isSessionDigestMcpInvocation(invocation))) {
+        const call = pickCallId(message), envelopes: SessionEnvelope[] = [];
+        const browser = invocation.tool.startsWith('browser_task_');
+        if (type === 'mcp_tool_call_begin') envelopes.push(createEnvelope('agent', {
+            t: 'tool-call-start', call, name: browser ? invocation.tool : 'McpTool',
+            title: browser ? invocation.tool : `${invocation.server}.${invocation.tool}`, description: invocation.tool,
+            args: browser
+                ? (invocation.arguments && typeof invocation.arguments === 'object' && !Array.isArray(invocation.arguments) ? invocation.arguments as Record<string, unknown> : {})
+                : { server: invocation.server, tool: invocation.tool, arguments: invocation.arguments },
+        }, opts));
+        else {
+            const result = message.result as { Ok?: unknown } | undefined;
+            envelopes.push(createEnvelope('agent', { t: 'tool-call-end', call,
+                ...(browser ? { browserQuotaKind: browserQuotaFailure(result?.Ok ?? result) } : {}),
+            }, opts));
+        }
+        return { currentTurnId: state.currentTurnId, currentProviderTurnId: state.currentProviderTurnId ?? null,
+            startedSubagents, activeSubagents, providerSubagentToSessionSubagent, envelopes };
     }
 
     // exec_approval_request is intentionally NOT mapped here — the permission
@@ -804,6 +867,7 @@ export function mapCodexProcessorMessageToSessionEnvelopes(
         envelopes.push(createEnvelope('agent', {
             t: 'tool-call-end',
             call: toolLikeMessage.callId,
+            browserQuotaKind: browserQuotaFailure(content),
         }, opts));
         return envelopes;
     }

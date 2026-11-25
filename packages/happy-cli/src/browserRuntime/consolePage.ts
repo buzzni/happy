@@ -1,3 +1,5 @@
+import { spaceStyles, spaceMarkup, spaceScript } from './consoleSpaces'
+import { pageViewerScript } from './pageViewer'
 /**
  * Client console served at GET /console: find the principal's open tasks on the
  * capability's profile, watch a task's events, answer approvals, take/release
@@ -9,7 +11,9 @@
  * token in memory only. About a minute before expiry it asks its host with
  * `postMessage({ type: 'abp-capability-request' }, location.origin)` (every 10 s
  * until answered) and accepts `{ type: 'abp-capability', token, expiresAtMs }`
- * only from `window.parent` on its own origin. Desktop hosts the page in a
+ * only from `window.parent` on its own origin. The same host may post
+ * `{ type: 'abp-session-titles', titles: { [agentSessionId]: title } }` so the Spaces
+ * panel names a space after its conversation. Desktop hosts the page in a
  * `<webview>` without preload, so `window.parent === window` and the answer is
  * posted into the page by the host. A load without a fragment (reload, back
  * navigation, restored panel) asks the host at once and every 10 s until answered;
@@ -24,6 +28,9 @@
  * on the Studio origin: requests go to it addressed to each configured
  * `hostOrigins` entry (so another opener never hears them), and an answer is
  * accepted only from `window.opener` on one of those origins.
+ * Web protocol v1 also supports an allowlisted cross-origin parent: ready → scope → scoped → capability.
+ * Each document has a fresh connectionId; scope arrives over postMessage because the relay removes queries.
+ * The session is a display filter only. Runtime capability/profile checks remain the authority boundary.
  *
  * Look and language follow Saycode Desktop (docs/STYLEGUIDE.md): the same semantic colour
  * tokens, type scale, radii and shadows, light or dark by `?theme=` or the system scheme, and
@@ -41,8 +48,14 @@
  * `__abpViewerControl` (whether this console's own capability holds the shown task's lease), so without control a wheel over an
  * actual-size screen pans the frame instead of being swallowed by the canvas. Activity and Advanced are
  * buttons on that line whose panels open under the screen, closed by default.
+ *
+ * Personal PC page view (`pageView`, native-window only): a conversation console of a Runtime that serves page views
+ * shows the selected task's page in the screen area. It publishes `__abpPageView`; a pageViewInfo-only bootstrap from the
+ * host only learns the runtime binding (`__abpPageViewBinding`, then a new request), and only a capability scoped to this
+ * conversation and binding opens the page. Such a capability cannot manage spaces; their entry navigates to a separate management document. Any other
+ * capability keeps the Chrome window guidance.
  */
-export function renderConsolePage(opts: { hostOrigins?: readonly string[] } = {}): string {
+export function renderConsolePage(opts: { hostOrigins?: readonly string[]; screenMode?: 'native-window'; pageView?: boolean } = {}): string {
     // JSON in an inline script: escape '<' so an origin can never close the tag.
     const hostOrigins = JSON.stringify(opts.hostOrigins ?? []).replace(/</g, '\\u003c')
     return `<!doctype html>
@@ -207,6 +220,17 @@ padding:10px 12px;border-radius:var(--radius-md);line-height:1.35;font-weight:40
 #screenState{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;margin:0;font-size:12px;color:#A1A1AA;pointer-events:none}
 #screenState[hidden]{display:none}
 #screenEmpty{flex:1 1 auto;min-height:160px;display:flex;align-items:center;justify-content:center}
+.native-window #openScreen,.native-window #viewGroup{display:none}
+.native-window #screenEmpty{flex:0 0 auto;min-height:0}
+/* Personal PC page view: the page image in the screen area (hidden until a frame arrives), fit or actual size, dimmed when stale. */
+.native-window.page-view #viewGroup{display:inline-flex}
+#pageBox{position:relative;flex:1 1 auto;min-height:240px;border-radius:var(--radius-md);overflow:auto;border:1px solid var(--border);background:var(--canvas);display:flex;align-items:center;justify-content:center}
+#pageBox:has(#page[hidden]){display:none}
+#page{display:block;max-width:100%;max-height:100%;object-fit:contain;touch-action:none;user-select:none}
+body:has(#pageInput:focus-visible) #pageBox,#page:focus-visible{outline:2px solid var(--ring);outline-offset:-2px}
+#pageBox.actual{display:block}#pageBox.actual #page{max-width:none;max-height:none}#pageBox.stale #page{opacity:.45}
+/* Outside the box: hiding the box between views must not blur the input (a blur ends the view's input). */
+#pageInput{position:fixed;left:0;top:0;opacity:.01;width:1px;height:1px;resize:none;border:0;padding:0;pointer-events:none}
 /* Folds: Activity and Advanced are buttons in the screen's head line; their panels open under the screen, closed by default. */
 button.fold{height:30px;padding:0 10px;font-size:12px;color:var(--muted-foreground);border-color:transparent;background:transparent}
 button.fold:hover{background:var(--surface-hover);color:var(--foreground);border-color:transparent}
@@ -238,6 +262,7 @@ dialog .row{justify-content:flex-end;margin-top:24px}dialog button{height:36px;b
 dialog label{display:flex;align-items:flex-start;gap:8px;font-size:14px;font-weight:400;color:var(--foreground);overflow-wrap:anywhere;margin:8px 0}
 dialog input[type="checkbox"]{width:16px;height:16px;flex:none;padding:0;margin:3px 0;accent-color:var(--primary)}
 #modeError{font-size:12px;color:var(--danger-text);overflow-wrap:anywhere}#modeError:empty{display:none}
+${spaceStyles}
 </style></head><body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
 <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></symbol>
@@ -256,7 +281,8 @@ dialog input[type="checkbox"]{width:16px;height:16px;flex:none;padding:0;margin:
 <button id="refreshTasks" class="icon" type="button" data-tt="refresh" title="Refresh"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
 <div id="tasks" class="muted">not connected</div></div></details>
 <span class="spacer"></span>
-<span id="capState" class="pill"><i></i><span>not connected</span></span></header>
+<button id="consoleBack" type="button" hidden></button><button id="spaceToggle" type="button" aria-expanded="false" aria-controls="spacePanel">Spaces</button><span id="capState" class="pill"><i></i><span>not connected</span></span></header>
+${spaceMarkup}
 <main>
 <div class="card notice" id="notice" role="alert" hidden><svg aria-hidden="true"><use href="#i-shield"/></svg><span id="noticeText"></span><button id="noticeRetry" type="button" data-t="retry">Retry</button></div>
 <section class="card" id="placeholder"><div class="empty"><svg aria-hidden="true"><use href="#i-inbox"/></svg><b data-t="pickTitle">Pick a task</b><span data-t="pickBody">Tasks that need you are in the task menu above. Pick one to change its approval mode (Auto).</span></div></section>
@@ -271,11 +297,13 @@ dialog input[type="checkbox"]{width:16px;height:16px;flex:none;padding:0;margin:
 <div id="actionResult"></div></section>
 </div>
 <div class="screen-head"><h2><svg aria-hidden="true"><use href="#i-monitor"/></svg><span data-t="screen">Screen</span></h2>
-<p class="screen-hint" data-t="screenHint">input reaches the page only while you hold take over</p>
+<p class="screen-hint" id="screenHintText" role="status" data-t="screenHint">input reaches the page only while you hold take over</p>
 <div class="row"><button id="eventsToggle" class="fold" type="button" aria-expanded="false" aria-controls="eventsPanel" data-t="events">Activity</button><button id="advancedToggle" class="fold" type="button" aria-expanded="false" aria-controls="advanced" data-t="advanced">Advanced</button>
 <span class="seg" id="viewGroup" role="group" aria-label="Screen size"><button id="fitToggle" type="button" aria-pressed="true" data-t="fit">Fit to screen</button><button id="actualSize" type="button" aria-pressed="false" data-t="actual">Actual size</button></span>
-<button id="openScreen" type="button" data-t="openScreen">Open screen</button></div></div>
+<button id="pageRetry" type="button" data-t="pageRetry" hidden>Reconnect</button><button id="openScreen" type="button" data-t="openScreen">Open screen</button></div></div>
 <div id="screenBox" hidden><iframe id="screen" title="Browser screen" referrerpolicy="no-referrer"></iframe><p id="screenState" role="status" data-t="reconnecting" hidden>Reconnecting…</p></div>
+<div id="pageBox"><img id="page" alt="" tabindex="0" draggable="false" hidden></div>
+<textarea id="pageInput" autocomplete="off" spellcheck="false"></textarea>
 <section class="card" id="screenEmpty"><div class="empty"><svg aria-hidden="true"><use href="#i-monitor"/></svg><b data-t="screenEmptyTitle">The screen is not open</b><span data-t="screenEmptyBody">Open screen shows the agent's browser here. Take over to use the page yourself (login, verification); release it and the agent continues.</span></div></section>
 <section class="card fold-panel" id="eventsPanel" hidden><h2><svg aria-hidden="true"><use href="#i-activity"/></svg><span data-t="events">Activity</span></h2><div id="events"></div></section>
 <section class="card fold-panel" id="advanced" hidden><h2><svg aria-hidden="true"><use href="#i-settings"/></svg><span data-t="advanced">Advanced</span></h2>
@@ -291,9 +319,11 @@ dialog input[type="checkbox"]{width:16px;height:16px;flex:none;padding:0;margin:
 <p data-t="autoExplanation">Disclosures and tab changes continue automatically. Sending, deleting and unclear actions still need you.</p>
 <p id="autoTask" class="mono small"></p><div id="autoOrigins"></div><p data-t="autoExpiry">Only this task and the selected sites, until this connection expires. Restarting clears Auto.</p>
 <div class="row"><button id="autoCancel" type="button" data-t="autoCancel">Cancel</button><button id="autoConfirm" type="button" class="primary" data-t="autoConfirm">Enable Auto</button></div></dialog>
+<script>${pageViewerScript}</script>
 <script>
 (function(){
 var $=function(i){return document.getElementById(i)};
+var NATIVE_SCREEN=${opts.screenMode === 'native-window'};
 var S={cursor:0,seen:{},task:null,tasks:[],pendingTasks:null,listSeq:0,gen:0,token:'',expiresAtMs:0,profileId:'',principalId:'',viewerSessionId:'',renewTimer:0,screenOpen:false,screenSeq:0,fit:true};
 var RENEW_BEFORE_MS=60000,RENEW_RETRY_MS=10000,HOST_ORIGINS=${hostOrigins};
 var Q=new URLSearchParams(location.search),THEME=Q.get('theme');
@@ -312,7 +342,10 @@ var M={en:{title:'Agent Browser',subtitle:'Runtime console',tasks:'Tasks',refres
  needApproval:'Needs your approval',needLogin:'Login needed',needCaptcha:'Human verification needed',needHandoff:'Waiting for you',userControl:'You have control',
  running:'Running',paused:'Paused',awaitingUser:'Needs you',awaitingAgent:'Waiting for the agent',released:'Released',succeeded:'Finished',failed:'Failed',cancelled:'Cancelled',releaseNeeded:'Release control',
  rLogin:'Take over, sign in on the screen, then release.',rCaptcha:'Take over and complete the verification on the screen, then release.',
- rHandoff:'The agent handed the page to you. Take over to continue.',rApproval:'The agent wants to do something that needs your approval.',
+ rHandoff:'The agent handed the page to you. Take over to continue.',
+ rHandoffFile:'The page opened a file chooser, which the agent cannot answer. Take over, choose the file (or cancel) on the screen, then release.',
+ rHandoffPermission:'The site policy does not let the agent do this step. Take over and do it yourself if you want it done, then release.',
+ rHandoffManual:'The agent cannot verify this step safely, so it is yours to do. Take over, do it on the screen, then release.',rApproval:'The agent wants to do something that needs your approval.',
  rControl:'Your input reaches the page. Release when you are done so the agent continues.',rRunning:'The agent is working on it.',
  rReleased:'Resume to hand the page back to the agent, or wait for it to continue.',rLeaseAfterEnd:'This task is over, but the input control is still with this console: release it so the agent can use the browser again.',
  origin:'Site',expires:'Expires',ok:'Done'},
@@ -328,7 +361,10 @@ var M={en:{title:'Agent Browser',subtitle:'Runtime console',tasks:'Tasks',refres
  needApproval:'승인 필요',needLogin:'로그인 필요',needCaptcha:'사람 확인 필요',needHandoff:'직접 조작 대기',userControl:'내가 제어 중',
  running:'진행 중',paused:'일시 정지',awaitingUser:'확인 필요',awaitingAgent:'에이전트 대기',released:'제어권 반납됨',succeeded:'완료됨',failed:'실패',cancelled:'취소됨',releaseNeeded:'제어권 반납 필요',
  rLogin:'제어권을 가져와 화면에서 로그인한 뒤 반납하세요.',rCaptcha:'제어권을 가져와 화면에서 확인을 마친 뒤 반납하세요.',
- rHandoff:'에이전트가 화면을 넘겼어요. 제어권을 가져와 이어서 진행하세요.',rApproval:'에이전트가 승인이 필요한 작업을 하려고 해요.',
+ rHandoff:'에이전트가 화면을 넘겼어요. 제어권을 가져와 이어서 진행하세요.',
+ rHandoffFile:'페이지가 파일 선택 창을 열었고, 에이전트는 여기에 답할 수 없어요. 제어권을 가져와 화면에서 파일을 고르거나 취소한 뒤 반납하세요.',
+ rHandoffPermission:'사이트 정책상 에이전트가 이 단계를 할 수 없어요. 필요하면 제어권을 가져와 직접 한 뒤 반납하세요.',
+ rHandoffManual:'에이전트가 이 단계를 안전하게 확인할 수 없어 직접 해야 해요. 제어권을 가져와 화면에서 한 뒤 반납하세요.',rApproval:'에이전트가 승인이 필요한 작업을 하려고 해요.',
  rControl:'입력이 화면에 전달되고 있어요. 다 하면 반납해야 에이전트가 이어서 진행해요.',rRunning:'에이전트가 작업하고 있어요.',
  rReleased:'계속 진행을 눌러 에이전트에게 넘기거나, 에이전트가 이어서 진행하기를 기다리세요.',rLeaseAfterEnd:'이 작업은 끝났지만 입력 제어권이 아직 이 콘솔에 있어요. 반납해야 에이전트가 브라우저를 다시 쓸 수 있어요.',
  origin:'사이트',expires:'만료',ok:'완료했어요'}};
@@ -336,7 +372,42 @@ Object.assign(M.en,{modeLabel:'Approval mode',manualMode:'Manual',autoOff:'Turn 
 Object.assign(M.ko,{modeLabel:'승인 방식',manualMode:'수동',autoOff:'Auto 끄기',autoTitle:'이 작업에서 Auto를 켤까요?',autoExplanation:'접기·펼치기와 탭 전환은 자동으로 진행해요. 전송·삭제·불명확한 조작은 계속 확인하고, 이미 대기 중인 승인은 그대로 둬요.',autoExpiry:'현재 작업과 선택한 사이트에만 연결 만료까지 적용해요. 런타임을 다시 시작하면 꺼져요.',autoCancel:'취소',autoConfirm:'Auto 켜기',autoUnavailable:'이 런타임에서는 Auto를 사용할 수 없어요.',autoNoSites:'이 작업에서 페이지를 먼저 확인한 뒤 Auto를 켜세요.',autoFailed:'Auto를 바꾸지 못했어요. 작업을 확인하고 다시 시도하세요.',autoScope:'사이트',autoTaskEntry:'이 작업에서 Auto 켜기'});
 var modeBusy=false,modeDialogTask=null,modeTimer=null,modeTrigger='autoMode';
 var taskSession=new URLSearchParams(location.search).get('agentSessionId');
+// Web relay removes query parameters before this script runs. Bind scope explicitly before handing off authority.
+var hostConnectionId=crypto.randomUUID(),hostScope=null;
+function webHost(event){return HOST_ORIGINS.indexOf(event.origin)>=0&&
+ ((window.parent!==window&&event.source===window.parent)||(!!window.opener&&event.source===window.opener))}
+function announceWebHost(){HOST_ORIGINS.forEach(function(origin){var msg={type:'abp-console-ready',protocolVersion:1,connectionId:hostConnectionId};
+ if(window.parent!==window)window.parent.postMessage(msg,origin);
+ if(window.opener)window.opener.postMessage(msg,origin)})}
+window.addEventListener('message',function(event){var d=event.data;
+ if(!webHost(event)||!d||d.type!=='abp-console-scope'||d.protocolVersion!==1||d.connectionId!==hostConnectionId
+ ||typeof d.agentSessionId!=='string'||!d.agentSessionId.trim()||d.agentSessionId.length>256)return;
+ if(hostScope&&hostScope!==d.agentSessionId)return;
+ hostScope=d.agentSessionId;taskSession=hostScope;
+ event.source.postMessage({type:'abp-console-scoped',protocolVersion:1,connectionId:hostConnectionId,agentSessionId:hostScope},event.origin)
+});
 var T=M[LANG];document.documentElement.lang=LANG;
+if(NATIVE_SCREEN){document.body.classList.add('native-window');$('openScreen').hidden=true;$('viewGroup').hidden=true;
+ Object.assign(T,LANG==='ko'?{screenHint:'직접 조작하기 전 제어권을 가져오세요.',screenEmptyTitle:'작업 PC의 Chrome 창에서 확인하세요',
+ screenEmptyBody:'에이전트가 페이지를 열면 Saycode가 연 전용 Chrome 창이 생겨요. 작업 PC에서 Chrome으로 전환해 해당 창을 선택하세요. 직접 조작하기 전 제어권을 가져오고, 마친 뒤 반납하고 계속 진행하세요.'}:
+ {screenHint:'Take over before using the page yourself.',screenEmptyTitle:'View in Chrome on the task PC',
+ screenEmptyBody:'When the agent opens a page, find the dedicated Chrome window opened by Saycode on the task PC. Switch to Chrome and select that window. Take over before using it yourself, then release control and resume when finished.'})}
+/** Personal PC page view (see renderConsolePage): only in a conversation console of a Runtime that serves it. */
+var PAGE_VIEW=NATIVE_SCREEN&&${opts.pageView === true}&&!!taskSession;
+var PT=LANG==='ko'?{connecting:'페이지 화면에 연결 중…',observe:'페이지를 보고 있어요. 직접 조작하려면 제어권을 가져오세요.',control:'직접 조작 중이에요. 입력이 페이지에 전달돼요.',
+ stale:'화면 갱신이 늦어지고 있어요. 입력을 멈췄어요.',unresolved:'입력 결과를 확인할 수 없어 에이전트 계속 진행을 막았어요.',confirmed:'입력 처리 상태를 확인했어요. 다시 연결을 눌러 이어가세요.',discarded:'화면이 바뀌어 마지막 입력은 보내지 않았어요.',
+ unknown:'입력 결과를 확인 중이에요. 같은 입력을 다시 보내지 마세요.',expired:'접근 권한이 만료됐어요. Saycode가 갱신하기를 기다리고 있어요.',forbidden:'이 대화의 페이지에 접근할 수 없어요.',
+ offline:'연결이 끊겼어요. 이전 화면에서는 입력할 수 없어요.',unsupported:'이 런타임은 여기서 페이지를 보여줄 수 없어요. 작업 PC의 Chrome 창을 사용하세요.',
+ emptyTitle:'페이지를 기다리고 있어요',emptyBody:'에이전트가 이 대화에서 페이지를 열면 여기에 보여요. 작업 PC의 전용 Chrome 창에서도 같은 페이지를 볼 수 있어요. 창에서 직접 조작할 때도 먼저 제어권을 가져오고, 마친 뒤 반납하고 계속 진행하세요.',
+ image:'현재 대화의 브라우저 페이지',input:'페이지 텍스트 입력'}
+ :{connecting:'Connecting to the page…',observe:'Observing the page. Take over to use it.',control:'You have control. Input reaches the page.',
+ stale:'Page updates are delayed. Input is stopped.',unresolved:'Input outcome is unknown. Resuming the agent is blocked.',confirmed:'Input receipt checked. Press Reconnect to continue.',discarded:'The page changed, so your last input was not sent.',
+ unknown:'Checking input receipt. Do not repeat the input.',expired:'Access expired. Waiting for Saycode to renew it.',forbidden:'This conversation cannot access the page.',
+ offline:'Disconnected. Input on the previous image is stopped.',unsupported:'This runtime cannot show the page here. Use the Chrome window on the task PC.',
+ emptyTitle:'Waiting for the page',emptyBody:'When the agent opens a page in this conversation, it shows here. The dedicated Chrome window on the task PC shows the same page; take over before using it there too, then release control and resume when finished.',
+ image:'Browser page for this conversation',input:'Page text input'};
+T.pageRetry=LANG==='ko'?'다시 연결':'Reconnect';$('page').alt=PT.image;$('pageInput').setAttribute('aria-label',PT.input);
+if(PAGE_VIEW){Object.defineProperty(window,'__abpPageView',{value:1});window.__abpPageViewBinding=null}
 document.querySelectorAll('[data-t]').forEach(function(el){var v=T[el.getAttribute('data-t')];if(typeof v==='string')el.textContent=v});
 document.querySelectorAll('[data-tt]').forEach(function(el){var v=T[el.getAttribute('data-tt')];if(typeof v==='string'){el.title=v;el.setAttribute('aria-label',v)}});
 document.title=T.title;$('events').setAttribute('data-empty',T.noEvents);
@@ -367,14 +438,14 @@ menuName();
 capPill(T.notConnected);$('tasks').textContent=T.notConnected;$('task').textContent=T.notConnected;
 function rid(){return (crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random())}
 function decodePart(p){try{return JSON.parse(atob(p.replace(/-/g,'+').replace(/_/g,'/')))}catch(e){return null}}
-function askHost(){clearTimeout(S.renewTimer);window.parent.postMessage({type:'abp-capability-request'},location.origin);
+function askHost(){clearTimeout(S.renewTimer);announceWebHost();window.parent.postMessage({type:'abp-capability-request'},location.origin);
  if(window.opener)HOST_ORIGINS.forEach(function(o){try{window.opener.postMessage({type:'abp-capability-request'},o)}catch(e){}});
  if(!S.token)capPill(T.waitingHost);
  S.renewTimer=setTimeout(askHost,RENEW_RETRY_MS)}
-function fromHost(event){return (event.source===window.parent&&event.origin===location.origin)
+function fromHost(event){return (webHost(event)&&!!hostScope)||(event.source===window.parent&&event.origin===location.origin)
  ||(!!window.opener&&event.source===window.opener&&HOST_ORIGINS.indexOf(event.origin)>=0)}
 function hhmm(ms){var d=new Date(ms);return isFinite(d.getTime())?d.toLocaleTimeString(LANG==='ko'?'ko-KR':'en-US',{hour:'2-digit',minute:'2-digit'}):''}
-function setCapability(token,expiresAtMs){var renewal=!!S.token;
+function setCapability(token,expiresAtMs){var renewal=!!S.token&&S.token!==token;
  var parts=String(token||'').split('.');var payload=parts.length>=3?decodePart(parts[parts.length===4?2:1]):null;
  if(!payload||typeof payload.profileId!=='string'){capPill(T.unreadable,'bad');return false}
  S.token=token;S.profileId=payload.profileId;S.expiresAtMs=Number(expiresAtMs)||Number(payload.expiresAtMs)||0;
@@ -382,6 +453,8 @@ function setCapability(token,expiresAtMs){var renewal=!!S.token;
  S.principalId=typeof payload.principalId==='string'?payload.principalId:'';S.viewerSessionId=typeof payload.viewerSessionId==='string'?payload.viewerSessionId:'';
  capPill(T.connected+(S.expiresAtMs?' · '+(LANG==='ko'?hhmm(S.expiresAtMs)+' '+T.until:T.until+' '+hhmm(S.expiresAtMs)):''),'on');
  $('capState').title='profile '+S.profileId;
+ // A view lives only as long as the capability that opened it: a renewal reopens it under the new one.
+ spaceCapabilityChanged(payload);S.pageScope=PAGE_VIEW&&payload.pageViewScope?payload.pageViewScope:null;pageMode(renewal);
  scheduleRenewal();if(renewal&&S.screenOpen)openScreen();return true}
 function scheduleRenewal(){clearTimeout(S.renewTimer);if(!S.expiresAtMs)return;
  var wait=Math.max(0,S.expiresAtMs-RENEW_BEFORE_MS-Date.now());
@@ -389,9 +462,13 @@ function scheduleRenewal(){clearTimeout(S.renewTimer);if(!S.expiresAtMs)return;
 window.addEventListener('message',function(event){
  if(!fromHost(event))return;
  var d=event.data;if(!d||d.type!=='abp-capability'||typeof d.token!=='string'||typeof d.expiresAtMs!=='number')return;
+ if(webHost(event)&&hostScope&&(d.protocolVersion!==1||d.connectionId!==hostConnectionId||d.agentSessionId!==hostScope))return;
  // The first capability lists the tasks; a renewal lists them again only when the last attempt failed (the alert is up).
+ if(PAGE_VIEW&&pageViewer&&pageViewer.inputBusy())return; // Host retries renewal; pending input keeps its original authority.
+ if(PAGE_VIEW&&pageCapability(d.token))return;
  var first=!S.token;if(setCapability(d.token,d.expiresAtMs)&&(first||!$('notice').hidden))listTasks()});
 /** The fragment is read on load and again on a later change (the host reopens the same page with a new capability). */
+${spaceScript}
 function readFragment(){var h=location.hash.replace(/^#/,'');if(!h)return false;var q=new URLSearchParams(h);
  var token=q.get('abp-cap'),used=!!token&&token!==S.token&&setCapability(token,Number(q.get('abp-exp')));
  history.replaceState(null,'',location.pathname+location.search);return used}
@@ -415,16 +492,21 @@ function describe(t){
  var waiting=t.status==='awaiting-user'||t.pauseReason==='grant-expired';
  if(waiting&&t.waitReason==='login')return {label:T.needLogin,tone:'warn',reason:T.rLogin,icon:'i-hand'};
  if(waiting&&t.waitReason==='captcha')return {label:T.needCaptcha,tone:'warn',reason:T.rCaptcha,icon:'i-hand'};
- if(waiting&&t.waitReason==='handoff')return {label:T.needHandoff,tone:'warn',reason:T.rHandoff,icon:'i-hand'};
+ if(waiting&&t.waitReason==='handoff')return {label:T.needHandoff,tone:'warn',reason:handoffText(t.handoff),icon:'i-hand'};
  if(t.status==='awaiting-user')return {label:T.awaitingUser,tone:'warn',reason:'',icon:'i-hand'};
  if(t.status==='running')return {label:T.running,tone:'run',reason:T.rRunning,icon:'i-activity'};
  if(t.pauseReason==='awaiting-agent')return {label:T.awaitingAgent,tone:'',reason:'',icon:'i-activity'};
  if(t.status==='paused')return {label:T.paused,tone:'',reason:'',icon:'i-globe'};
  return {label:t.status||'',tone:'',reason:'',icon:'i-globe'}}
+/**
+ * The Runtime's reason for a hand-off, in the user's words. A reason this console does not know, or none (an older
+ * Runtime), reads as the general hand-off. It only explains the wait; what the buttons may do follows the task state.
+ */
+function handoffText(h){var r=h&&h.reason;return r==='file-chooser'?T.rHandoffFile:r==='permission'?T.rHandoffPermission:r==='manual-control'?T.rHandoffManual:T.rHandoff}
 /** The Runtime's terminal statuses: listTasks leaves them out, so the menu does too. */
 function finished(t){return t.status==='succeeded'||t.status==='failed'||t.status==='cancelled'}
 function chip(el,d){el.className='chip'+(d.tone?' '+d.tone:'');el.textContent=d.label}
-function showTask(t){if(taskSession&&t.agentSessionId!==taskSession)return;if(modeDialogTask&&modeDialogTask.taskId!==t.taskId)closeAutoDialog();S.task=t;$('task').textContent=JSON.stringify({status:t.status,pauseReason:t.pauseReason,waitReason:t.waitReason,stateVersion:t.stateVersion,tabs:t.tabs,cancelRequested:t.cancelRequested,uncertainActions:t.uncertainActions},null,2);
+function showTask(t){if(taskSession&&t.agentSessionId!==taskSession)return;if(modeDialogTask&&modeDialogTask.taskId!==t.taskId)closeAutoDialog();S.task=t;$('task').textContent=JSON.stringify({status:t.status,pauseReason:t.pauseReason,waitReason:t.waitReason,handoff:t.handoff,stateVersion:t.stateVersion,tabs:t.tabs,cancelRequested:t.cancelRequested,uncertainActions:t.uncertainActions},null,2);
  // The tab the controls name must be this task's: coming back from another task (or a typed id) must not send
  // the other task's tab (SCOPE_DENIED) — an empty or foreign id falls back to the task's first tab.
  if(t.tabs&&t.tabs.length&&t.tabs.indexOf($('tabId').value.trim())<0)$('tabId').value=t.tabs[0];
@@ -439,7 +521,7 @@ function showTask(t){if(taskSession&&t.agentSessionId!==taskSession)return;if(mo
  ['takeOver','resume','stop'].forEach(function(id){$(id).disabled=done});$('release').disabled=done&&!mine;
  renderMode(t);syncTask(t);markSelected(t.taskId);applyControl();
  // An approval left on a stopped task is nothing to decide (the Runtime answers CONFLICT): the card goes with the task.
- var a=!done&&t.pendingApproval;$('approvalBox').hidden=!a;if(a)renderApproval(a)}
+ var a=!done&&t.pendingApproval;$('approvalBox').hidden=!a;if(a)renderApproval(a);syncPage();if(pageViewer)renderPage()}
 /**
  * Whether this user holds the shown task's control decides what the viewer does with the wheel and the keys: without
  * control noVNC is view-only, so a wheel over an actual-size screen pans the frame (and keys are not grabbed); with
@@ -477,7 +559,7 @@ function listTasks(quiet){if(!S.token)return;quiet=quiet===true;var seq=++S.list
  * was answered a moment ago: its own state wins unless the list carries a newer version. A quiet answer landing while
  * the menu is open waits for it to close — the cards under the user's keyboard or pointer stay put.
  */
-function clearScopedTask(){if(modeDialogTask)closeAutoDialog();S.task=null;++S.gen;$('taskId').value='';$('tabId').value='';$('detail').hidden=true;$('placeholder').hidden=false;menuLabel();applyControl()}
+function clearScopedTask(){if(modeDialogTask)closeAutoDialog();S.task=null;++S.gen;$('taskId').value='';$('tabId').value='';$('detail').hidden=true;$('placeholder').hidden=false;menuLabel();applyControl();syncPage()}
 function applyTasks(tasks,quiet){if(taskSession)tasks=tasks.filter(function(t){return t.agentSessionId===taskSession});var shown=S.task;
  if(shown)tasks=tasks.map(function(t){return t.taskId===shown.taskId&&(Number(shown.stateVersion)||0)>=(Number(t.stateVersion)||0)?shown:t});
  tasks=tasks.filter(function(t){return !finished(t)||ownLease(t)});
@@ -600,12 +682,15 @@ $('autoConfirm').onclick=function(){var t=modeDialogTask;if(!t||!S.task||t.taskI
  closeAutoDialog();if(origins.length)changeMode(t,'auto',origins)};
 $('approve').onclick=function(){decide('approve')};$('reject').onclick=function(){decide('reject')};
 $('takeOver').onclick=function(){act(op('takeOver',{taskId:$('taskId').value.trim(),tabId:$('tabId').value.trim(),expectedEpoch:tabEpoch(),requestId:rid()}))};
-$('release').onclick=function(){act(op('releaseControl',{taskId:$('taskId').value.trim(),tabId:$('tabId').value.trim(),expectedEpoch:tabEpoch(),requestId:rid()}))};
-$('resume').onclick=function(){if(S.task)act(op('resume',{taskId:S.task.taskId,expectedVersion:S.task.stateVersion,requestId:rid()}))};
+$('release').onclick=function(){var p=op('releaseControl',{taskId:$('taskId').value.trim(),tabId:$('tabId').value.trim(),expectedEpoch:tabEpoch(),requestId:rid()});
+ // A view read under the released control is not shown: the view is invalidated first and reopened by the task's answer.
+ if(pageViewer&&S.pageScope){pageBusy=true;pageViewer.invalidate();pageStatus(LANG==='ko'?'입력을 정리하는 중…':'Draining page input…');p=p.then(function(r){pageKey='';return r}).finally(function(){pageBusy=false})}
+ act(p)};
+$('resume').onclick=function(){if(pageViewer&&(pageViewer.lost()||pageViewer.inputBusy()))return;if(S.task)act(op('resume',{taskId:S.task.taskId,expectedVersion:S.task.stateVersion,requestId:rid()}))};
 $('stop').onclick=function(){act(op('cancel',{taskId:$('taskId').value.trim(),requestId:rid()}))};
 /** A viewer connection is bound to the capability it was ticketed with: renewal reconnects it. */
 /** The screen counts as open from the click, so a renewal during the first ticket request reopens it; only the latest reply is shown. */
-function openScreen(){S.screenOpen=true;var n=++S.screenSeq;op('viewerTicket',{profileId:S.profileId}).then(function(r){if(n!==S.screenSeq)return;
+function openScreen(){if(NATIVE_SCREEN)return;S.screenOpen=true;var n=++S.screenSeq;op('viewerTicket',{profileId:S.profileId}).then(function(r){if(n!==S.screenSeq)return;
  var path='v1/viewer/websockify?ticket='+encodeURIComponent(r.ticket);window.__abpViewerPath=path;window.__abpViewerFit=S.fit;window.__abpViewerControl=holding();
  // scale=1 only as a fallback for a client without the Runtime's hook: the hook reads the choice from __abpViewerFit.
  $('screen').src='/viewer/vnc_lite.html?path='+encodeURIComponent(path)+(S.fit?'&scale=1':'');$('screenBox').hidden=false;$('screenEmpty').hidden=true
@@ -625,12 +710,77 @@ $('screen').onload=function(){$('screenState').hidden=true};
  * resizeSession: the remote display keeps its size whatever the frame is.
  */
 function applyFit(){$('fitToggle').setAttribute('aria-pressed',S.fit?'true':'false');$('actualSize').setAttribute('aria-pressed',S.fit?'false':'true');window.__abpViewerFit=S.fit;
+ if(pageViewer&&pageFitted!==S.fit)pageFitted=pageViewer.toggleFit();
  try{var w=$('screen').contentWindow;if(w&&w.__abpRfb)w.__abpRfb.scaleViewport=S.fit}catch(e){}}
 $('fitToggle').onclick=function(){S.fit=true;applyFit()};$('actualSize').onclick=function(){S.fit=false;applyFit()};
 $('fitToggle').title=T.fitHint;$('actualSize').title=T.actualHint;$('viewGroup').setAttribute('aria-label',T.viewMode);
 applyFit();
 function fold(btn){btn.onclick=function(){var panel=$(btn.getAttribute('aria-controls'));panel.hidden=!panel.hidden;btn.setAttribute('aria-expanded',panel.hidden?'false':'true')}}
 fold($('eventsToggle'));fold($('advancedToggle'));
+/**
+ * Page view wiring. The engine reads frames and sends input for the shown task's tab; this console keeps the capability,
+ * the task and its controls. A view is (re)opened when the shown task or tab changes, or after it closed (at most every
+ * 1.5 s); an unknown input outcome waits for Reconnect, never a silent retry.
+ */
+var pageViewer=null,pageGen=0,pageBusy=false,pageKey='',pageOpenedAt=-Infinity,pageFitted=true;
+/** The screen line says what the view is doing; Reconnect is offered only after a failure or an input receipt check. */
+function pageStatus(text,error){var h=$('screenHintText');h.textContent=text;h.classList.toggle('warn-text',!!error);
+ $('pageRetry').hidden=!S.pageScope||!(error||pageViewer&&pageViewer.lost())}
+function renderPage(){pageViewer.paint();if(!S.pageScope)return;$('resume').disabled=!S.task||finished(S.task)||S.task.pauseReason!=='user-input-complete'||!!S.task.uncertainActions.length||pageBusy||pageViewer.lost()||pageViewer.inputBusy()}
+function pageFail(e){var c=e&&e.code;pageViewer.halt();renderPage();
+ pageStatus(c==='UNAUTHORIZED'?PT.expired:c==='SCOPE_DENIED'||c==='ORIGIN_DENIED'?PT.forbidden:c==='UNSUPPORTED_OPERATION'?PT.unsupported:c==='OUTCOME_UNKNOWN'?PT.unresolved:PT.offline,true)}
+function pageOp(name,body){var ctl=new AbortController(),timer=setTimeout(function(){ctl.abort()},6000);
+ return fetch('/v1/ops/'+name,{method:'POST',cache:'no-store',signal:ctl.signal,headers:{'content-type':'application/json',authorization:'Bearer '+S.token},body:JSON.stringify(body)})
+ .then(function(r){return r.json().then(function(j){if(!r.ok||j.ok!==true)throw Object.assign(new Error('Page request refused'),{code:j.error&&j.error.code,known:true});return j.result})})
+ .finally(function(){clearTimeout(timer)})}
+/**
+ * A host answer this console handles itself (true): the pageViewInfo-only bootstrap, which only learns the binding and
+ * asks again, and a page capability for another conversation or binding, which is refused. Anything else goes on.
+ */
+function pageCapability(token){var parts=token.split('.'),c=parts.length===4?decodePart(parts[2]):null;if(!c)return false;
+ if(c.pageViewScope){var v=c.pageViewScope;if(v.schemaVersion===1&&v.agentSessionId===taskSession&&!!S.pageBinding&&v.runtimeBindingId===S.pageBinding)return false;
+  pageFail({code:'SCOPE_DENIED'});return true}
+ if(!c.operations||c.operations.length!==1||c.operations[0]!=='pageViewInfo')return false;
+ fetch('/v1/ops/pageViewInfo',{method:'POST',cache:'no-store',headers:{'content-type':'application/json',authorization:'Bearer '+token},body:JSON.stringify({schemaVersion:1,profileId:c.profileId})})
+ .then(function(r){return r.json().then(function(j){if(!r.ok||j.ok!==true)throw {code:j.error&&j.error.code};return j.result})}).then(function(info){
+  if(info&&info.schemaVersion===1&&info.supported===false)throw {code:'UNSUPPORTED_OPERATION'};
+  if(!info||info.schemaVersion!==1||info.supported!==true||typeof info.runtimeBindingId!=='string'||!info.runtimeBindingId.trim()||info.runtimeBindingId.length>256)throw {code:'SCOPE_DENIED'};
+  S.pageBinding=info.runtimeBindingId;window.__abpPageViewBinding=S.pageBinding;askHost()})
+ .catch(function(e){if(e&&e.code==='UNSUPPORTED_OPERATION'){S.pageBinding='';window.__abpPageViewBinding=null;window.__abpPageViewUnsupported=1;pageStatus(PT.unsupported,true);askHost()}
+  else pageFail(e)});
+ return true}
+/** The screen area follows the capability: the page view with a page capability, the Chrome window guidance otherwise. */
+function pageMode(renewal){var on=!!S.pageScope;document.body.classList.toggle('page-view',on);$('viewGroup').hidden=!on&&NATIVE_SCREEN;$('pageRetry').hidden=true;
+ $('spaceToggle').hidden=!$('consoleBack').hidden;if(on&&!$('spacePanel').hidden)spaceToggle(false);
+ var b=$('screenEmpty').querySelector('b'),span=$('screenEmpty').querySelector('span');b.textContent=on?PT.emptyTitle:T.screenEmptyTitle;span.textContent=on?PT.emptyBody:T.screenEmptyBody;
+ if(!on){pageStatus(T.screenHint,false);if(pageViewer){++pageGen;pageKey='';void pageViewer.close().catch(function(){})}}else syncPage(renewal&&!pageViewer.lost())}
+/** Opens the view of the shown task's tab when it changed (force: also when unchanged), closing the previous one first. */
+function syncPage(force){if(!pageViewer||!S.pageScope||!S.pageBinding||pageViewer.lost()&&!force)return;var t=S.task,typed=$('tabId').value.trim();
+ var tab=t&&!finished(t)&&t.tabs&&t.tabs.length?(t.tabs.indexOf(typed)>=0?typed:t.tabs[0]):'';
+ var key=tab?t.taskId+'|'+tab:'',v=pageViewer.view();
+ if(!force&&key===pageKey&&(!key||v&&!v.closed))return;
+ if(!force&&key===pageKey&&performance.now()-pageOpenedAt<1500)return;
+ pageKey=key;pageOpenedAt=performance.now();var gen=++pageGen;pageBusy=true;pageViewer.paint();
+ pageViewer.close().then(function(){if(gen!==pageGen)return;
+  if(!key){pageStatus(t&&finished(t)?T[t.status]:PT.emptyTitle,false);return}
+  return pageViewer.open({agentSessionId:taskSession,runtimeBindingId:S.pageBinding,taskId:t.taskId},tab,function(){return gen===pageGen})})
+ .catch(function(e){if(gen===pageGen)pageFail(e)}).finally(function(){if(gen===pageGen){pageBusy=false;pageViewer.paint()}})}
+if(PAGE_VIEW){
+ pageViewer=createPageViewer({request:pageOp,image:$('page'),input:$('pageInput'),viewport:$('pageBox'),empty:$('screenEmpty'),text:PT,status:pageStatus,fail:pageFail,
+  render:renderPage,task:function(){return S.task},ended:function(){return !!S.task&&finished(S.task)},
+  identity:function(){return {viewerSessionId:S.viewerSessionId,principalId:S.principalId}},busy:function(){return pageBusy},generation:function(){return pageGen},token:function(){return S.token}});
+ setInterval(function(){pageViewer.checkStale();void pageViewer.poll(function(){if(S.pageScope&&Date.now()>=S.expiresAtMs){pageFail({code:'UNAUTHORIZED'});return false}return !!(S.token&&S.pageScope)},function(){var v=pageViewer.view();if(!v||v.closed){syncPage();return false}})},220);
+ // Reconnect starts over from the bootstrap: a relaunched browser has a new binding, which only pageViewInfo tells.
+ $('pageRetry').onclick=function(){if(pageViewer.inputBusy()||pageBusy)return;++pageGen;pageKey='';pageBusy=true;
+  pageViewer.close().catch(function(){}).finally(function(){S.token='';S.pageBinding='';window.__abpPageViewBinding=null;pageViewer.clearLost();pageBusy=false;pageStatus(PT.connecting,false);askHost()})};
+ document.addEventListener('visibilitychange',function(){pageViewer.clearQueue();if(document.hidden){++pageGen;pageKey='';void pageViewer.close().catch(function(){})}else syncPage(true)});
+ window.addEventListener('pagehide',function(){++pageGen;pageViewer.clearQueue();void pageViewer.close().catch(function(){})})}
+// Management gets its own document and host-issued token; the conversation view never receives management authority.
+var ordinarySpaces=$('spaceToggle').onclick;
+$('spaceToggle').onclick=function(){if(!S.pageScope)return ordinarySpaces();var u=new URL(location.href);u.searchParams.delete('agentSessionId');u.searchParams.delete('remotePage');u.searchParams.set('spaces','1');u.searchParams.set('returnToSession',taskSession);var theme=document.documentElement.dataset.theme;if(theme==='light'||theme==='dark')u.searchParams.set('theme',theme);u.hash='';location.href=u.href};
+var returnSession=Q.get('returnToSession');
+if(!taskSession&&Q.get('spaces')==='1'){spaceToggle(true);if(returnSession&&returnSession.length<=256){$('consoleBack').hidden=false;menu.hidden=true;$('spaceToggle').hidden=true;$('consoleBack').textContent=LANG==='ko'?'대화 화면으로':'Back to conversation';
+ $('consoleBack').onclick=function(){var u=new URL(location.href);u.searchParams.delete('spaces');u.searchParams.delete('returnToSession');u.searchParams.set('agentSessionId',returnSession);u.hash='';location.href=u.href}}}
 // Reload, back navigation or a restored panel arrive without a fragment: ask the host now.
 if(S.token)listTasks();else askHost();
 })();

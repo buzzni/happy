@@ -10,8 +10,14 @@ import { spawnSync } from 'node:child_process'
 export async function setup() {
     process.env.VITEST_POOL_TIMEOUT = '60000'
     process.env.HAPPY_RUN_SANDBOX_NETWORK_TESTS = '1'
+    // The daemon's state root (lessons, organization requirements). A shell inside a Saycode session
+    // exports the real one; every project's workers inherit this environment, so none writes there. A
+    // test that needs a state root sets its own.
+    delete process.env.HAPPY_LESSON_DAEMON_HOME
 
-    const buildResult = spawnSync('pnpm', ['build'], { stdio: 'pipe' })
+    // Windows resolves the installed pnpm.cmd through its command shell.
+    // This is a fixed build command, never test or caller input.
+    const buildResult = spawnSync('pnpm', ['build'], { stdio: 'pipe', shell: process.platform === 'win32' })
     const buildStdout = buildResult.stdout ? buildResult.stdout.toString() : ''
     const buildStderr = buildResult.stderr ? buildResult.stderr.toString() : ''
     // The exit code is the only reliable signal. `tsc` writes its diagnostics

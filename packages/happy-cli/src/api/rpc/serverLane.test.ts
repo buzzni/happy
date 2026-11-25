@@ -11,7 +11,7 @@ import { machineServerLane, SERVER_LANE_METHODS } from './serverLane';
 
 const CONTENT_CAPABLE = [
     'bash', 'readFile', 'readFileChunk', 'writeFile', 'deleteFile', 'renameFile', 'copyFile', 'ensureDirectory',
-    'listDirectory', 'getDirectoryTree', 'listWorkspaceDirectory', 'readWorkspaceFile', 'writeWorkspaceFile', 'ripgrep', 'difftastic',
+    'listDirectory', 'getDirectoryTree', 'listWorkspaceDirectory', 'readWorkspaceFile', 'writeWorkspaceFile', 'listWorkspaceDownloadDirectory', 'closeWorkspaceDownloadDirectory', 'readWorkspaceFileChunk', 'ripgrep', 'difftastic',
     'file-discovery', 'worktree-dependencies:reclaim', 'spawn-with-sealed-env',
     'worktree:capability', 'worktree:prepare', 'worktree:create', 'worktree:status', 'worktree:remove',
     'worktree:apply', 'worktree:update', 'worktree:recover', 'worktree:adopt-check', 'worktree:publish', 'worktree:reconcile',
@@ -19,7 +19,7 @@ const CONTENT_CAPABLE = [
     'spawn-happy-session', 'resume-happy-session', 'recover-happy-session', 'stop-daemon',
     'claude-session-transfer', 'codex-thread-transfer', 'claude-fork-session', 'claude-list-rewind-points',
     'claude-duplicate-session', 'codex-fork-thread', 'codex-list-rewind-points', 'codex-duplicate-thread',
-    'ai-credential:group-sync', 'ai-credential:export', 'ai-credential:apply', 'ai-credential:purge', 'ai-credential:rotation', 'ai-credential:verify',
+    'ai-credential:group-sync', 'ai-credential:org-llm-endpoint-sync', 'ai-credential:export', 'ai-credential:apply', 'ai-credential:purge', 'ai-credential:rotation', 'ai-credential:verify',
     'start-server', 'stop-server', 'automation-upsert', 'automation-remove', 'automation-list',
     'checkpoint:execute', 'checkpoint:restart', 'browser-setup:install-chrome', 'browser-setup:launch',
     'browser-viewer:install', 'browser-viewer:start', 'gui-display:ensure', 'lesson-host-v1', 'channel-host:call',

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { APPLY_REQUIRED_NOTICE, createSetupTokenAccountSwitching, FORBIDDEN_NOTICE, NO_ACCOUNT_NOTICE, type SetupTokenAccountSwitchingDeps } from './setupTokenAccountSwitching'
+import { APPLY_REQUIRED_NOTICE, AUTHENTICATION_STOPPED_NOTICE, createSetupTokenAccountSwitching, FORBIDDEN_NOTICE, NO_ACCOUNT_NOTICE, START_BUDGET_SWITCHED_NOTICE, USAGE_LIMIT_STOPPED_NOTICE, type SetupTokenAccountSwitchingDeps } from './setupTokenAccountSwitching'
 
 const NOW = 1_800_000_000_000
 const reset = Math.floor((NOW + 3_600_000) / 1000)
@@ -332,4 +332,144 @@ it('primary review: proactive warning failure does not consume a later refused-t
  switching.onRateLimitEvent(refused);await switching.switchIfWanted()
  expect(switching.backgroundSignal()).not.toBeNull()
  switching.dispose()
+})
+
+ it('rotates revoked credentials, preserves the refusal across unrelated quota events, and continues once', async () => {
+  const { switching, deps } = setup();
+  switching.onAuthenticationFailure(true);
+  switching.onRateLimitEvent(fine);
+  expect(await switching.switchIfWanted()).toEqual({ switched: true, continueAfter: true });
+  expect(deps.rebind).toHaveBeenCalledWith('session-a', 'binding-a', { observedAt: NOW, windows: [], reason: 'authentication-failed', retryAt: null }, expect.any(AbortSignal));
+  expect(await switching.switchIfWanted()).toEqual({ switched: false, continueAfter: false });
+  expect(deps.rebind).toHaveBeenCalledTimes(1);
+ });
+ it('says why a refused turn stopped: the usage limit, or an authentication failure', () => {
+  const limited = setup().switching;
+  limited.onRateLimitEvent(refused);
+  expect(limited.refusalNotice()).toBe(USAGE_LIMIT_STOPPED_NOTICE);
+  const unauthenticated = setup().switching;
+  unauthenticated.onAuthenticationFailure(false);
+  expect(unauthenticated.refusalNotice()).toBe(AUTHENTICATION_STOPPED_NOTICE);
+ });
+ it('never resumes an authentication refusal after user stop', async () => {
+  const { switching, deps } = setup();
+  switching.onAuthenticationFailure(true); switching.cancelForStop();
+  expect(await switching.switchIfWanted()).toEqual({ switched: false, continueAfter: false });
+  expect(deps.rebind).not.toHaveBeenCalled();
+ });
+
+it('retries the same auth refusal when the user sends again without refreshing its evidence', async () => {
+ const { switching, deps, advance } = setup({ rebind: vi.fn().mockResolvedValueOnce({ ok: false, reason: 'NO_ACCOUNT' }).mockResolvedValue({ ok: true, environment: { CLAUDE_CODE_OAUTH_TOKEN: 'next' } }) })
+ switching.onAuthenticationFailure(true); await switching.switchIfWanted();
+ advance(1000); switching.userTurnStarted(); switching.onAuthenticationFailure(true);
+ expect(await switching.switchIfWanted()).toEqual({ switched: true, continueAfter: true });
+ expect(deps.rebind).toHaveBeenLastCalledWith('session-a', 'binding-a', expect.objectContaining({ observedAt: NOW, reason: 'authentication-failed' }), expect.any(AbortSignal));
+ switching.dispose();
+})
+
+it('announces the automatic rotation limit instead of silently retrying revoked accounts forever', async () => {
+ const { switching, deps } = setup();
+ for (let i = 0; i < 7; i++) { switching.onAuthenticationFailure(true); await switching.switchIfWanted(); }
+ expect(deps.rebind).toHaveBeenCalledTimes(5);
+ expect(vi.mocked(deps.notify).mock.calls.filter(([message]) => message.includes('automatic switching limit'))).toHaveLength(1);
+})
+
+it('rotates a recoverable authentication failure without permanently rejecting its credential generation', async () => {
+ const { switching, deps } = setup();
+ switching.onAuthenticationFailure(false);
+ switching.onRateLimitEvent(fine);
+ expect(await switching.switchIfWanted()).toEqual({ switched: true, continueAfter: true });
+ expect(deps.rebind).toHaveBeenCalledWith('session-a', 'binding-a', undefined, expect.any(AbortSignal));
+});
+
+// Saycode specs/claude-setup-token-account-selection — start budget: another account may start this turn now.
+describe('switching for start budget', () => {
+  it('moves onto an account with start budget left without spending the usage-limit switch allowance', async () => {
+    const notifyState = vi.fn()
+    const { deps, switching } = setup({ notifyState })
+    for (let i = 0; i < 6; i++) expect(await switching.switchForStartBudget()).toBe(true)
+    expect(deps.rebind).toHaveBeenLastCalledWith('session-a', 'binding-a', undefined, expect.any(AbortSignal), { startBudget: true })
+    expect(deps.applyEnvironment).toHaveBeenCalledTimes(6)
+    expect(notifyState).toHaveBeenLastCalledWith(START_BUDGET_SWITCHED_NOTICE, 'switched')
+    expect(switching.canSwitch()).toBe(true)
+  })
+
+  it('stays quiet and keeps the account when none has start budget left', async () => {
+    const notifyState = vi.fn()
+    const { deps, switching } = setup({ notifyState, rebind: vi.fn(async () => ({ ok: false as const, reason: 'NO_ACCOUNT' })) })
+    expect(await switching.switchForStartBudget()).toBe(false)
+    expect(deps.applyEnvironment).not.toHaveBeenCalled()
+    expect(notifyState).not.toHaveBeenCalled()
+    expect(switching.lastFailure()).toBeNull()
+  })
+
+  it('does not move a stopped session', async () => {
+    const { deps, switching } = setup()
+    switching.dispose()
+    expect(await switching.switchForStartBudget()).toBe(false)
+    expect(deps.rebind).not.toHaveBeenCalled()
+  })
+})
+
+it('counts start-exhausted moves against the same five usage switches without auto-continuing an unstarted input',async()=>{
+ const {deps,switching}=setup()
+ for(let i=0;i<5;i++)expect(await switching.switchForExhaustedStart()).toBe(true)
+ expect(await switching.switchForExhaustedStart()).toBe(false)
+ expect(deps.notify).toHaveBeenLastCalledWith('This conversation reached its automatic switching limit. Check the organization Claude accounts before retrying.')
+ expect(deps.rebind).toHaveBeenCalledTimes(5)
+ expect(deps.rebind).toHaveBeenLastCalledWith('session-a','binding-a',undefined,expect.any(AbortSignal),{startExhausted:true})
+ switching.onRateLimitEvent(near)
+ expect(await switching.switchIfWanted()).toEqual({switched:false,continueAfter:false})
+ expect(deps.rebind).toHaveBeenCalledTimes(5)
+})
+it('does not retry a failed start-exhausted move in the background',async()=>{
+ const {deps,switching}=setup({rebind:vi.fn(async()=>({ok:false as const,reason:'NO_ACCOUNT'}))})
+ expect(await switching.switchForExhaustedStart()).toBe(false)
+ expect(deps.rebind).toHaveBeenCalledOnce()
+ switching.dispose()
+})
+
+describe('switching to the account the member chose', () => {
+  const CHOSEN = '11111111-1111-4111-8111-111111111111'
+
+  it('moves onto that account and says so as a switch', async () => {
+    const notifyState = vi.fn()
+    const { deps, switching } = setup({ notifyState })
+    expect(await switching.switchTo(CHOSEN, ['22222222-2222-4222-8222-222222222222'])).toEqual({ switched: true })
+    expect(deps.rebind).toHaveBeenCalledWith('session-a', 'binding-a', undefined, undefined, { managedAccountId: CHOSEN, excludeManagedAccountIds: ['22222222-2222-4222-8222-222222222222'] })
+    expect(deps.applyEnvironment).toHaveBeenCalledWith({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-next' })
+    expect(notifyState).toHaveBeenCalledOnce()
+    expect(notifyState).toHaveBeenCalledWith(expect.any(String), 'switched')
+  })
+
+  it('does not spend the automatic switch allowance', async () => {
+    const { deps, switching } = setup()
+    for (let i = 0; i < 6; i++) expect(await switching.switchTo(CHOSEN)).toEqual({ switched: true })
+    switching.onRateLimitEvent(near)
+    expect(await switching.switchIfWanted()).toEqual({ switched: true, continueAfter: false })
+    expect(deps.rebind).toHaveBeenCalledTimes(7)
+  })
+
+  it('answers why the chosen account could not be bound, and keeps the session as it was', async () => {
+    const notifyState = vi.fn()
+    const { deps, switching } = setup({ notifyState, rebind: vi.fn(async () => ({ ok: false as const, reason: 'NO_ACCOUNT' })) })
+    expect(await switching.switchTo(CHOSEN)).toEqual({ switched: false, reason: 'NO_ACCOUNT' })
+    expect(deps.applyEnvironment).not.toHaveBeenCalled()
+    expect(notifyState).not.toHaveBeenCalled()
+    expect(switching.backgroundSignal()).toBeNull()
+  })
+
+  it('still moves after the member stopped a response', async () => {
+    const { deps, switching } = setup()
+    switching.cancelForStop()
+    expect(await switching.switchTo(CHOSEN)).toEqual({ switched: true })
+    expect(deps.applyEnvironment).toHaveBeenCalledOnce()
+  })
+
+  it('does not move an ended session', async () => {
+    const { deps, switching } = setup()
+    switching.dispose()
+    expect(await switching.switchTo(CHOSEN)).toEqual({ switched: false, reason: 'UNAVAILABLE' })
+    expect(deps.rebind).not.toHaveBeenCalled()
+  })
 })

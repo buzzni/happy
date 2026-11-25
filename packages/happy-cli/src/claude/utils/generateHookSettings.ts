@@ -5,7 +5,7 @@
  * to notify our HTTP server when sessions change (new session, resume, compact, etc.)
  */
 
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { writeFileSync, mkdirSync, unlinkSync, existsSync } from 'node:fs';
 import { configuration } from '@/configuration';
@@ -16,7 +16,8 @@ import {
     resolveMachineLockdownPolicy,
     type MachineLockdownPolicy,
 } from '@/daemon/machineLockdownPolicy';
-import { buildToolPolicyHookEntries } from '@/toolPolicy/claudeHook';
+import { buildToolPolicyHookEntries, skillLocksFilePath } from '@/toolPolicy/claudeHook';
+import { orgEndpointRoutingSettingsEnv } from './orgEndpointEnvKeys';
 
 /**
  * Pure settings document. `permissions.deny` always guards broad kills; under
@@ -31,13 +32,22 @@ export function buildHookSettings(input: {
     homeDir: string;
     /** aplus-dev-studio specs/agent-tool-policy — absent when `HAPPY_TOOL_POLICY=off`. */
     toolPolicy?: { forwarderCommand: string; fileGuardCommand: string };
+    /**
+     * An organization permission ceiling below bypass (aplus-dev-studio-desktop specs/codexcli-org-requirements
+     * R10.10): Claude refuses bypass from the command line and from its own mode cycling in the terminal.
+     */
+    disableBypassPermissions?: boolean;
+    /** An organization LLM endpoint session's routing (`orgEndpointRoutingSettingsEnv`), above the settings files. */
+    env?: Record<string, string>;
 }): Record<string, unknown> {
     return {
+        ...(input.env ? { env: input.env } : {}),
         permissions: {
             deny: [
                 "Bash(killall:*)",
                 ...(input.policy.protectManagedCredentials ? managedCredentialDenyRules(input.homeDir) : []),
-            ]
+            ],
+            ...(input.disableBypassPermissions ? { disableBypassPermissionsMode: 'disable' } : {}),
         },
         hooks: {
             SessionStart: [
@@ -72,10 +82,13 @@ export function buildHookSettings(input: {
  * being on the hook shell's PATH: a hook that cannot start is a non-blocking error to Claude, i.e.
  * the call runs unchecked — so the daemon's own executable is quoted in.
  */
-export function toolPolicyHookCommands(input: { execPath: string; scriptsDir: string; port: number; secretFile: string; policyFile: string }): { forwarderCommand: string; fileGuardCommand: string } {
+export function toolPolicyHookCommands(input: { execPath: string; scriptsDir: string; port: number; secretFile: string; policyFile: string; protectedDirs?: string[] }): { forwarderCommand: string; fileGuardCommand: string } {
+    const dirs = (input.protectedDirs ?? []).map((dir) => ` --dir "${dir}"`).join('');
+    // aplus-dev-studio-desktop specs/skill-lock: the lock file sits beside the policy file Desktop writes.
+    const skillLocks = ` --skill-locks "${skillLocksFilePath(dirname(input.policyFile))}" --hook ${input.port} "${input.secretFile}"`;
     return {
         forwarderCommand: `"${input.execPath}" "${join(input.scriptsDir, 'policy_hook_forwarder.cjs')}" ${input.port} "${input.secretFile}"`,
-        fileGuardCommand: `"${input.execPath}" "${join(input.scriptsDir, 'tool_policy_file_guard.cjs')}" "${input.policyFile}"`,
+        fileGuardCommand: `"${input.execPath}" "${join(input.scriptsDir, 'tool_policy_file_guard.cjs')}" "${input.policyFile}"${dirs}${skillLocks}`,
     };
 }
 
@@ -85,7 +98,11 @@ export function toolPolicyHookCommands(input: { execPath: string; scriptsDir: st
  * @param port - The port where Happy server is listening
  * @returns Path to the generated settings file
  */
-export function generateHookSettingsFile(port: number, toolPolicy?: { secretFile: string; policyFile: string }): string {
+export function generateHookSettingsFile(
+    port: number,
+    toolPolicy?: { secretFile: string; policyFile: string; protectedDirs?: string[] },
+    options: { disableBypassPermissions?: boolean } = {},
+): string {
     const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks');
     mkdirSync(hooksDir, { recursive: true });
 
@@ -102,6 +119,7 @@ export function generateHookSettingsFile(port: number, toolPolicy?: { secretFile
     const broadKillGuardScript = resolve(projectPath(), 'scripts', 'broad_kill_guard.cjs');
     const broadKillGuardCommand = `node "${broadKillGuardScript}"`;
 
+    const endpointEnv = orgEndpointRoutingSettingsEnv(process.env);
     const settings = buildHookSettings({
         hookCommand,
         broadKillGuardCommand,
@@ -114,8 +132,11 @@ export function generateHookSettingsFile(port: number, toolPolicy?: { secretFile
                 port,
                 secretFile: toolPolicy.secretFile,
                 policyFile: toolPolicy.policyFile,
+                ...(toolPolicy.protectedDirs ? { protectedDirs: toolPolicy.protectedDirs } : {}),
             }),
         } : {}),
+        ...(options.disableBypassPermissions ? { disableBypassPermissions: true } : {}),
+        ...(endpointEnv ? { env: endpointEnv } : {}),
     });
 
     writeFileSync(filepath, JSON.stringify(settings, null, 2), { mode: 0o600 });

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import tweetnacl from 'tweetnacl'
@@ -52,6 +52,61 @@ describe('serverAutomationCache', () => {
   })
   afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
+  it('keeps isolated v6 deltas in a separate cache format without reinterpreting or overwriting the legacy cache', () => {
+    const key = tweetnacl.box.keyPair()
+    const payload = { name: 'Task', prompt: 'Independent occurrence', directory: '/work', agent: 'codex',
+      scriptCommand: null, suppressSilent: false, schedule: { kind: 'interval', minutes: 60 }, conversation: { sessionId: 'manual' },
+      contextPolicy: { kind: 'isolated', reference: null } }
+    const encrypted = bundle(payload, key.publicKey)
+    const delta = (payloadVersion: number, seq: string) => ({ serverTime: 1000, nextSeq: seq, changes: [{
+      seq, automationId: 'a1', revision: 2, generation: 2, kind: 'UPSERT', payloadVersion, ...encrypted,
+      machineKeyVersion: 1, paused: false, enabledAt: 1,
+    }] })
+    const legacy = createServerAutomationCache({ filePath: file })
+    legacy.applySync(delta(4, '1'))
+    const beforeLegacy = readFileSync(file, 'utf8')
+    expect(() => legacy.applySync(delta(6, '2'))).toThrow('automation-sync-invalid')
+    const contextFile = path.join(dir, 'server-automations.context-v6.json')
+    const isolated = createServerAutomationCache({ filePath: contextFile, format: 'isolated-v6' })
+    expect(isolated.read().cursor).toBe(0n)
+    isolated.applySync(delta(6, '2'))
+    isolated.markAcknowledged([{ automationId: 'a1', revision: 2 }])
+    const afterContext = readFileSync(contextFile, 'utf8')
+    const restored = createServerAutomationCache({ filePath: contextFile, format: 'isolated-v6' }).read()
+    expect(restored.automations[0]).toHaveProperty('payloadVersion', 6)
+    expect(openServerAutomationPayload(restored.automations[0], key.secretKey)).toMatchObject({ ok: true, payload })
+    expect(restored.pendingAcknowledgements).toEqual([])
+    expect(() => createServerAutomationCache({ filePath: contextFile }).read()).toThrow('automation-cache-invalid')
+    expect(() => createServerAutomationCache({ filePath: file, format: 'isolated-v6' }).applySync(delta(6, '2'))).toThrow('automation-cache-invalid')
+    expect(readFileSync(file, 'utf8')).toBe(beforeLegacy)
+    expect(readFileSync(contextFile, 'utf8')).toBe(afterContext)
+    expect(afterContext).not.toContain(payload.prompt)
+  })
+
+  it('retains isolated deletion targets until the original cancellation is acknowledged', () => {
+    const key = tweetnacl.box.keyPair(), encrypted = bundle({ name: 'sealed target' }, key.publicKey)
+    const cache = createServerAutomationCache({ filePath: file, format: 'isolated-v6' })
+    cache.applySync({ serverTime: 1000, nextSeq: '1', changes: [{ seq: '1', automationId: 'a1', revision: 2,
+      generation: 2, kind: 'TOMBSTONE', chatDeleted: true, payloadVersion: 6, ...encrypted, machineKeyVersion: 1, paused: true, enabledAt: 1 }] })
+    expect(createServerAutomationCache({ filePath: file, format: 'isolated-v6' }).read().pendingCancellations)
+      .toEqual([expect.objectContaining({ automationId: 'a1', payloadVersion: 6 })])
+    cache.markCancelled!([{ automationId: 'a1', revision: 1 }]); expect(cache.read().pendingCancellations).toHaveLength(1)
+    cache.markCancelled!([{ automationId: 'a1', revision: 2 }]); expect(cache.read().pendingCancellations).toEqual([])
+  })
+
+  it('durably resets only the isolated sync cursor while preserving pending cancellation and acknowledgement', () => {
+    const key = tweetnacl.box.keyPair(), encrypted = bundle({ name: 'sealed target' }, key.publicKey)
+    const cache = createServerAutomationCache({ filePath: file, format: 'isolated-v6' })
+    cache.applySync({ serverTime: 1000, nextSeq: '2', changes: [
+      { seq: '1', automationId: 'a1', revision: 2, generation: 2, kind: 'UPSERT', payloadVersion: 6, ...encrypted, machineKeyVersion: 1, paused: false, enabledAt: 1 },
+      { seq: '2', automationId: 'a2', revision: 2, generation: 2, kind: 'TOMBSTONE', chatDeleted: true, payloadVersion: 6, ...encrypted, machineKeyVersion: 1, paused: true, enabledAt: 1 },
+    ] })
+    const before = cache.read()
+    ;(cache as any).resetCursor()
+    expect(createServerAutomationCache({ filePath: file, format: 'isolated-v6' }).read()).toEqual({ ...before, cursor: 0n })
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+  })
+
   it('atomically stores only encrypted deltas and advances the durable cursor', () => {
     const keyPair = tweetnacl.box.keyPair()
     const encrypted = bundle({
@@ -87,6 +142,35 @@ describe('serverAutomationCache', () => {
       },
       authentication: { kind: 'anonymous' },
     })
+  })
+
+  it('remembers whether the last sync came from a server that records missed runs', () => {
+    // scheduled-missed-run-policy: an old server never acks automation-missed-record, so the
+    // daemon only waits on that event after the server said it understands it.
+    const cache = createServerAutomationCache({ filePath: file })
+    expect(cache.read().missedRunRecord).toBe(false)
+
+    cache.applySync({ serverTime: 1_000, nextSeq: '1', changes: [], missedRunRecord: 1 })
+    expect(cache.read().missedRunRecord).toBe(true)
+    cache.markAcknowledged([])
+    expect(createServerAutomationCache({ filePath: file }).read().missedRunRecord).toBe(true)
+
+    // A rolled-back server stops advertising it on the next sync.
+    cache.applySync({ serverTime: 2_000, nextSeq: '1', changes: [] })
+    expect(cache.read().missedRunRecord).toBe(false)
+  })
+
+  it('remembers whether the last sync came from a server that accepts late catch-up claims', () => {
+    // scheduled-missed-run-policy R11·R14: an old server ignores catchUp and denies the late slot.
+    const cache = createServerAutomationCache({ filePath: file })
+    expect(cache.read().catchUpClaim).toBe(false)
+
+    cache.applySync({ serverTime: 1_000, nextSeq: '1', changes: [], missedRunRecord: 1, catchUpClaim: 1 })
+    expect(cache.read().catchUpClaim).toBe(true)
+    expect(createServerAutomationCache({ filePath: file }).read().catchUpClaim).toBe(true)
+
+    cache.applySync({ serverTime: 2_000, nextSeq: '1', changes: [], missedRunRecord: 1 })
+    expect(cache.read().catchUpClaim).toBe(false)
   })
 
   it('durably keeps the sealed deletion target until its session stop is acknowledged', () => {
@@ -131,6 +215,36 @@ describe('serverAutomationCache', () => {
     expect(() => cache.applySync({ serverTime: 2, nextSeq: '1', changes: [] })).toThrow('automation-sync-invalid')
     expect(() => cache.applySync({ serverTime: 2, nextSeq: '3', changes: [{ kind: 'UPSERT' }] })).toThrow('automation-sync-invalid')
     expect(readFileSync(file, 'utf8')).toBe(before)
+  })
+
+  it('quarantines a previous v5 cache without losing supported work, cancellation targets or acknowledgements', () => {
+    const encrypted = bundle({ name: 'task' }, tweetnacl.box.keyPair().publicKey)
+    const supported = { automationId: 'legacy', revision: 2, generation: 1, payloadVersion: 4, ...encrypted, machineKeyVersion: 1, paused: false, enabledAt: 1 }
+    const native = { ...supported, automationId: 'native', payloadVersion: 5 }
+    const original = JSON.stringify({ version: 1, conversationSync: true, chatLifecycleSync: true, cursor: '99', serverTime: 100, syncedAt: 100,
+      automations: [supported, native], pendingAcknowledgements: [{ automationId: 'legacy', revision: 2 }, { automationId: 'native', revision: 2 }],
+      pendingCancellations: [{ ...supported, automationId: 'cancel' }, { ...native, automationId: 'native-cancel' }] })
+    writeFileSync(file, original)
+    const cache = createServerAutomationCache({ filePath: file })
+    expect(cache.read()).toMatchObject({ cursor: 0n, automations: [supported], pendingAcknowledgements: [{ automationId: 'legacy', revision: 2 }], pendingCancellations: [{ ...supported, automationId: 'cancel' }] })
+    const backups = readdirSync(dir).filter(name => name.includes('unsupported-v5'))
+    expect(backups).toHaveLength(1)
+    expect(readFileSync(path.join(dir, backups[0]), 'utf8')).toBe(original)
+    if (process.platform !== 'win32') expect(statSync(path.join(dir, backups[0])).mode & 0o777).toBe(0o600)
+    expect(createServerAutomationCache({ filePath: file }).read().cursor).toBe(0n)
+    cache.applySync({ serverTime: 101, nextSeq: '100', changes: [{ seq: '100', kind: 'TOMBSTONE', automationId: 'native', revision: 3, generation: 1 }] })
+    expect(cache.read().automations).toMatchObject([supported])
+    expect(cache.read().cursor).toBe(100n)
+  })
+
+  it('resyncs a previous reservation-aware cache once even when only v4 rows remain', () => {
+    const cache = createServerAutomationCache({ filePath: file })
+    cache.applySync({ serverTime: 100, nextSeq: '99', changes: [] })
+    const disk = JSON.parse(readFileSync(file, 'utf8'))
+    writeFileSync(file, JSON.stringify({ ...disk, reservationSync: true }))
+    expect(cache.read().cursor).toBe(0n)
+    cache.applySync({ serverTime: 101, nextSeq: '100', changes: [] })
+    expect(cache.read().cursor).toBe(100n)
   })
 
   it('fails closed on a corrupt cache instead of silently resetting its cursor', () => {
@@ -210,6 +324,21 @@ describe('client-sealed payloads on the daemon', () => {
       return (error as Error).message
     }
   }
+
+  it('opens a sealed question only for its exact one-off request and source, never as an ordinary scheduled payload', async () => {
+    const questionIdentity = { requestId: '9cc41d26-562e-4b48-8e2f-a38dc2c85a78', sourceRunId: 'selected-source' }
+    const payload = { ...automationPayload, scriptCommand: null, conversation: { sessionId: 'manual' },
+      contextPolicy: { kind: 'isolated' as const, reference: { kind: 'previous-result' as const, maxBytes: 16_384 } }, executionQuestion: questionIdentity, seal: automationSeal }
+    const encrypted = await encryptAutomationPayload({ payload, viewer: { publicKey: viewer.publicKey, keyVersion: 1 },
+      machine: { publicKey: machine.publicKey, keyVersion: 1 }, sender: company, crypto: naclCrypto })
+    const row = { ...encrypted, automationId: 'automation-1', generation: 1, revision: 1, paused: true, enabledAt: 1 }
+    const original = { machineSecretKey: machine.secretKey, trust: trust('strict'), machineId: 'machine-1' }
+    expect(() => trustedServerAutomationPayload(row, original)).toThrow('PAYLOAD_UNREADABLE')
+    const bound = { ...original, questionIdentity }
+    expect(trustedServerAutomationPayload(row, bound)).toEqual(payload)
+    const other = { ...original, questionIdentity: { ...questionIdentity, sourceRunId: 'other-source' } }
+    expect(() => trustedServerAutomationPayload(row, other)).toThrow('PAYLOAD_UNREADABLE')
+  })
 
   it('syncs a v3 automation and runs it in strict when the customer sealed it for this machine', async () => {
     await expect(judgeAutomation('strict', { sender: company, seal: automationSeal }))

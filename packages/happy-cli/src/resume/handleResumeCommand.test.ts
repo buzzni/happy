@@ -7,7 +7,7 @@ import { consumeInputEvidenceOption, resolveInputEvidenceOption } from '@/utils/
 import { buildManagedSessionSpawnEnvironment, buildSpawnRequestEnvironment } from '@/daemon/sessionEnv';
 import { spawnHappyCLI } from '@/utils/spawnHappyCLI';
 
-import { buildResumeLaunch, formatResumeHelp, handleResumeCommand, parseResumeCommandArgs } from './handleResumeCommand';
+import { buildResumeLaunch, formatResumeHelp, handleResumeCommand, parseResumeCommandArgs, resumeLaunchAgent } from './handleResumeCommand';
 import { resolveHappySession } from './resolveHappySession';
 
 vi.mock('@/persistence', () => ({ readPersistedSessions: vi.fn(() => ({})) }));
@@ -42,6 +42,34 @@ describe('handleResumeCommand', () => {
         expect(env).not.toHaveProperty('SAYCODE_AGENT_ROOT');
         expect(env).not.toHaveProperty('HAPPY_CHECKPOINT_SPAWN_CONTEXT');
         expect(env).not.toHaveProperty('HAPPY_APLUS_MCP_CALLER_GRANT');
+    });
+});
+
+// aplus specs/org-llm-endpoints r3 — the resumed runner would carry no endpoint env and run on this machine's own login.
+describe('happy resume of an organization LLM endpoint conversation', () => {
+    beforeEach(() => { vi.clearAllMocks(); });
+
+    const metadata = { path: tmpdir(), flavor: 'claude', claudeSessionId: 'native-endpoint' };
+    const record = (agentEnvironment: Record<string, string>): PersistedSession => ({
+        encryptionKey: Buffer.alloc(32).toString('base64'), encryptionVariant: 'dataKey',
+        seq: 20, metadataVersion: 1, agentStateVersion: 1, savedAt: 1, metadata: metadata as never, agentEnvironment,
+    });
+
+    it('is refused when the session metadata carries the endpoint marker, even with no local record', async () => {
+        vi.mocked(resolveHappySession).mockResolvedValue({ id: 'endpoint', active: false,
+            metadata: { ...metadata, orgLlmEndpoint: { version: 1, bindingId: 'b', endpointId: 'e' } } as never });
+        vi.mocked(readPersistedSessions).mockReturnValue({});
+
+        await expect(handleResumeCommand(['endpoint'])).rejects.toThrow(/사내 LLM.*터미널/);
+        expect(spawnHappyCLI).not.toHaveBeenCalled();
+    });
+
+    it.each(['b:e:t:1', ''])('is refused when this machine recorded a binding (%j), even with no marker', async binding => {
+        vi.mocked(resolveHappySession).mockResolvedValue({ id: 'endpoint', active: false, metadata: metadata as never });
+        vi.mocked(readPersistedSessions).mockReturnValue({ endpoint: record({ HAPPY_AI_AUTH_ORG_ENDPOINT_BINDING: binding }) });
+
+        await expect(handleResumeCommand(['endpoint'])).rejects.toThrow(/사내 LLM.*터미널/);
+        expect(spawnHappyCLI).not.toHaveBeenCalled();
     });
 });
 
@@ -149,6 +177,25 @@ describe('buildResumeLaunch', () => {
         expect(() => buildResumeLaunch(session, { startedBy: 'daemon', emptyMachineClaudeSession: { sessionId: 'another-session', serverSeq: 0, processedSeq: 0, startNeverSubmitted: true } })).toThrow();
     });
 
+    // 2026-11-09: a first send blocked before reaching the server left a Claude session
+    // with no messages and no Claude session ID; every later send refused to reconnect.
+    it('starts Claude without a provider resume for a daemon-confirmed unused Happy session', () => {
+        const options = { startedBy: 'daemon' as const, emptyClaudeSession: { serverSeq: 0, processedSeq: 0 } };
+        expect(buildResumeLaunch({ id: 'unused', active: false, metadata: { path: '/chat', flavor: 'claude' } as never }, options)).toEqual({
+            cwd: '/chat', args: ['claude', '--started-by', 'daemon'],
+        });
+    });
+
+    it.each([{ serverSeq: 1, processedSeq: 0 }, { serverSeq: 0, processedSeq: 1 }, { serverSeq: -1, processedSeq: 0 }, { serverSeq: undefined, processedSeq: 0 }, { serverSeq: 0, processedSeq: Number.NaN }])('refuses a missing Claude session ID when the session is not proven unused (%j)', emptyClaudeSession => {
+        const options = { startedBy: 'daemon' as const, emptyClaudeSession };
+        expect(() => buildResumeLaunch({ id: 'used', active: false, metadata: { path: '/chat', flavor: 'claude' } as never }, options)).toThrow('missing its Claude session ID');
+    });
+
+    it('does not accept unused Claude session evidence for a terminal launch', () => {
+        const options = { startedBy: 'terminal' as const, emptyClaudeSession: { serverSeq: 0, processedSeq: 0 } };
+        expect(() => buildResumeLaunch({ id: 'unused', active: false, metadata: { path: '/chat', flavor: 'claude' } as never }, options)).toThrow('missing its Claude session ID');
+    });
+
     it('starts Codex without a provider resume only for a daemon-confirmed unused Happy session', () => {
         const options = { startedBy: 'daemon' as const, emptyCodexSession: { serverSeq: 0, processedSeq: 0 } };
         expect(buildResumeLaunch({ id: 'unused', active: false, metadata: { path: '/chat', flavor: 'codex' } as never }, options)).toEqual({
@@ -222,6 +269,44 @@ describe('buildResumeLaunch', () => {
                 happyToolsDir: '/tmp/happy/tools',
             },
         })).toThrow('Happy session session-4 has no Codex thread to resume (Codex never started a thread in it, or its context was reset). Start a new conversation.');
+    });
+
+    // 2026-11-07: an ended OpenCode conversation refused every new message with this error.
+    it('reattaches an OpenCode session through the ACP runner', () => {
+        expect(buildResumeLaunch(
+            { id: 'session-5', active: true, metadata: { path: '/tmp/repo', flavor: 'opencode' } as never },
+            { startedBy: 'daemon', claudeStartingMode: 'remote' },
+        )).toEqual({
+            cwd: '/tmp/repo',
+            args: ['acp', 'opencode', '--started-by', 'daemon'],
+        });
+    });
+
+    // Only the daemon hands the runner the session to reattach to; a terminal launch
+    // would silently start a new conversation under the name of resuming one.
+    it('refuses to resume an OpenCode session outside the daemon', () => {
+        const session = { id: 'session-6', active: false, metadata: { path: '/tmp/repo', flavor: 'opencode' } as never };
+        expect(() => buildResumeLaunch(session)).toThrow('Happy session session-6 uses unsupported flavor "opencode".');
+        expect(() => buildResumeLaunch(session, { startedBy: 'terminal' })).toThrow('unsupported flavor "opencode"');
+    });
+
+    // An automation resume hands the child its prompt and run-once flag, which the ACP
+    // runner reads neither of: the resume would "succeed", drop the prompt and never exit,
+    // where a refusal lets review_apply fall back to a new worker.
+    it('refuses an automation resume of an OpenCode session', () => {
+        const session = { id: 'session-7', active: false, metadata: { path: '/tmp/repo', flavor: 'opencode' } as never };
+        expect(() => buildResumeLaunch(session, { startedBy: 'daemon', automationPrompt: true }))
+            .toThrow('Happy session session-7 cannot take an automation prompt: the OpenCode runner does not support one.');
+        const claude = { id: 'c', active: false, metadata: { path: '/tmp/repo', flavor: 'claude', claudeSessionId: 'c1' } as never };
+        expect(buildResumeLaunch(claude, { startedBy: 'daemon', automationPrompt: true }).args[0]).toBe('claude');
+    });
+
+    it.each([
+        [['claude', '--resume', 'c1'], 'claude'],
+        [['codex', '--resume', 't1'], 'codex'],
+        [['acp', 'opencode', '--started-by', 'daemon'], 'opencode'],
+    ] as const)('names the agent whose credentials a resumed %j receives', (args, agent) => {
+        expect(resumeLaunchAgent({ cwd: '/tmp/repo', args: [...args] })).toBe(agent);
     });
 
     it('rejects unsupported flavors', () => {

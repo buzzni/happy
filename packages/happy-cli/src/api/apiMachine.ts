@@ -1,12 +1,19 @@
+import { testPersonalEndpoint } from '@/daemon/personalEndpointProbe';
+import { callPersonalEndpointBroker, parsePersonalEndpointSelection, type PersonalEndpointSelection } from '@/daemon/personalLlmEndpoint';
+import { readPersonalClaudeCredentials } from '@/claude/personalClaudeCredential';
 import { registerOwnedSpawnRpc, type OwnedSpawnRpc } from '@/daemon/ownedSpawnRpc';
 import { registerPiiOneShotRpc, type PiiOneShotRpc } from '@/daemon/piiOneShotRpc';
+import { registerOrgSubagentRpc } from '@/daemon/orgEndpointSubagentRpc';
+import type { createOrgSubagentRuntime } from '@/daemon/orgEndpointSubagentRuntime';
 import { z } from 'zod';
 import type { createDeviceEnrollment } from '@/daemon/deviceEnrollment';
 import type { DeviceKeys } from '@/daemon/deviceKeys';
-import type { AutomationConversationDeliverRequest } from '@slopus/happy-wire';
+import type { AutomationConversationDeliverRequest, AutomationRunHeartbeatRequest } from '@slopus/happy-wire';
 import type { RpcRequest, RpcResponseCallback } from './rpc/types';
 import { createWorktreeReclaimHandler } from '@/daemon/worktreeDependencyReclaimRpc';
 import { createSealedSpawnEnvHandler } from '@/modules/common/sealedSpawnEnv';
+import type { LegacyDispatchReservation } from '@/utils/workspaceTurnAdmission';
+import { createSerialLock } from '@/utils/refreshRecovery';
 import { createWorktreeOpsHandlers } from '@/daemon/worktreeOps';
 /**
  * WebSocket client for machine/daemon communication with Happy server
@@ -16,32 +23,41 @@ import { createWorktreeOpsHandlers } from '@/daemon/worktreeOps';
 import { io, Socket } from 'socket.io-client';
 import { logger } from '@/ui/logger';
 import { configuration } from '@/configuration';
-import { MachineMetadata, DaemonState, Machine, Update, UpdateMachineBody } from './types';
+import { MachineMetadata, DaemonState, Machine, Update, UpdateMachineBody, SPAWN_SESSION_KEY_CAPABILITY } from './types';
 import type { DaemonRestartLifecycle } from './types';
-import { DAEMON_RESTARTING_CODE, withRestartLifecycle } from '@/daemon/restartDrainLifecycle';
+import { DAEMON_RESTARTING_CODE, withRestartLifecycle, withTerminalSurvival } from '@/daemon/restartDrainLifecycle';
+import type { TerminalSurvivalState } from '@/daemon/terminalWorker/workerHost';
 import type { DaemonSessionStateResponse } from '@/daemon/daemonSessionState';
 import {
     registerCommonHandlers,
+    type CommonHandlerOptions,
     type RecoverSessionOptions,
     type RecoverSessionResult,
     type ResumeSessionResult,
     type SpawnSessionOptions,
     type SpawnSessionResult,
 } from '../modules/common/registerCommonHandlers';
+import { LIST_FILES_PAGE_CAPABILITY } from '../modules/common/listFilesPageCapability';
+import { BASH_PREFIX_MATCHER_CAPABILITY } from '../claude/utils/bashPrefixMatcher';
 import { createManagedProjectWriteScopePolicy, TRUSTED_MACHINE_RUN_PROFILE_REGISTRY } from '../modules/common/machineRunProfile';
 import { hostManagedMachineTools } from '../modules/common/moaiMachineRunProfiles';
-import { resolveDaemonAllowedRoot } from '../modules/common/resolveAllowedRoot';
+import { resolveDaemonAllowedRoot, resolveDaemonApprovedRoots } from '../modules/common/resolveAllowedRoot';
 import { REMOTE_TERMINAL_DISABLED_ERROR, resolveMachineLockdownPolicy } from '../daemon/machineLockdownPolicy';
 import { homedir } from 'node:os';
 import { encodeBase64, decodeBase64, encrypt, decrypt, tryDecrypt } from './encryption';
+import { machineKeyTerminalCipher } from '@/daemon/terminalCipher';
+import { bindTerminal, createTerminalOpenNonceGuard, inspectTerminalOpen, receiveBoundTerminalFrame, type BoundTerminal } from '@/daemon/terminalBindingSession';
+import { prepareTerminalOpen, type TerminalOpenPreparation } from '@/daemon/terminalOpenAdmission';
 import { createTerminalOutputCoalescer } from '@/daemon/terminalOutputCoalescer';
 import {
     MACHINE_RESOURCE_METRICS_RPC,
     createMachineResourceService,
 } from '@/daemon/machineResourceService';
 import { AI_AUTH_SELECTION_CAPABILITY, parseAiAuthSelection } from '@/daemon/sessionEnv';
+import { agentPlanCapabilityForPlatform, parseAgentPlanSpawnParam } from '@/daemon/agentPlanGrantEnvelope';
 import { parseResumeAuthRequirement, type ResumeAuthRequirement } from '@/daemon/resumeSetupTokenRebind';
 import { parseOutputFormat, STRUCTURED_OUTPUT_CAPABILITY } from '@/claude/structuredOutput';
+import { APP_PROFILE_CAPABILITY, parseAppProfile } from '@/claude/appProfile';
 import { WRITE_FILE_ATTEMPT_CAPABILITY } from '@/modules/common/writeFileAttempts';
 import { backoff } from '@/utils/time';
 import { applyManagedRpcRestrictions, registerManagedRpcHandlers, type ManagedRpcHandlers } from '@/daemon/managedRpcHandlers';
@@ -49,7 +65,14 @@ import type { ByosOfflineRpcHandlers } from '@/daemon/byosOfflineReceive';
 import type { DifficultyRoutingClassifierHost } from '@/daemon/difficultyRoutingClassifierHost';
 import { RpcHandlerManager } from './rpc/RpcHandlerManager';
 import { machineServerLane } from './rpc/serverLane';
+import { machineDelegationLane } from './rpc/delegationLane';
+import { AGENT_DELEGATION_CAPABILITY, delegationLaneAdmission, registerAgentDelegationRpc, type AgentDelegationHost } from '@/daemon/agentDelegationMethods';
 import { createMachineMetadataHandlers, probeLocalHttp, runFileWithoutShell } from '@/daemon/machineMetadataMethods';
+import { createWorkspaceCurrentPrHandler, createWorkspaceGitStatusHandler, WORKSPACE_CURRENT_PR_METHOD, WORKSPACE_GIT_STATUS_METHOD } from '@/daemon/workspaceGitStatus';
+import { createMachineAiUsageHandler, MACHINE_AI_USAGE_METHOD } from '@/daemon/machineAiUsage';
+import { AGENT_LOGIN_STATUS_METHOD, CODEX_CLI_STATUS_METHOD, createAgentLoginStatusHandler, createCodexCliStatusHandler } from '@/daemon/agentCliProbes';
+import { FIXED_READ_RPCS_CAPABILITY } from '@/daemon/fixedReadRpcsCapability';
+import { isStrictlyGuardedPath } from '@/modules/common/happyHomeGuard';
 import { createRpcRequestListener } from './rpc/rpcRequestListener';
 import { detectCLIAvailability, CLIAvailability } from '@/utils/detectCLI';
 import { detectResumeSupport, type ResumeSupport } from '@/resume/localHappyAgentAuth';
@@ -66,6 +89,7 @@ import {
     type SessionExitVerification,
 } from '@/daemon/sessionExitVerification';
 import { proxyHttp, PreviewProxyError } from '@/daemon/previewProxy';
+import { AGENT_BROWSER_CONSOLE_METHOD, forwardSealedConsoleRequest, sealedConsoleRuntimeUrl } from '@/daemon/agentBrowserSealedConsole';
 /**
  * Bound preview requests travel on their own Socket.IO event. Kept as a
  * constant so the daemon and happy-server cannot drift apart silently — a
@@ -87,8 +111,21 @@ const STRICT_UNBOUND_RELAY_REFUSAL = {
 const STRICT_VIEWER_REFUSAL = {
     outcome: 'rejected' as const,
     code: 'STRICT_VIEWER_UNAVAILABLE',
-    message: 'The remote screen is not available on a machine in strict mode',
+    message: 'A machine in strict mode carries its remote screen only over the sealed viewer channel',
 };
+/**
+ * viewer-channel-strict-design.md H0. A project binding is built from what happy-server sends — its
+ * workspace paths included — so on a strict machine it cannot keep the server off the daemon's own
+ * remote-screen stack (STRICT_RESERVED_RELAY_PORTS). Those ports are never a project's, so the
+ * project relay refuses them before it looks at the binding.
+ */
+const STRICT_RESERVED_PORT_REFUSAL = {
+    outcome: 'rejected' as const,
+    code: 'STRICT_RESERVED_PORT',
+    message: 'This machine runs in strict mode and does not relay its remote-screen or browser-debugging ports',
+};
+/** What a relay terminal's open ack advertises (specs/desktop-terminal-reliability/ Phase 3). */
+const RELAY_TERMINAL_CAPS = { resume: true, snapshot: true, pagedResume: true };
 /** Upgrade counterpart of PREVIEW_BOUND_PROXY_EVENT — see openPreviewWsTunnelBound. */
 export const PREVIEW_BOUND_WS_OPEN_EVENT = 'preview-proxy-ws-open-bound';
 /**
@@ -140,13 +177,22 @@ import {
     type ViewerProofFn,
 } from '@/daemon/previewViewerEvidenceGate';
 import { PreviewWsProxy } from '@/daemon/previewWsProxy';
+import { createBoundOpenNonceGuard } from '@/daemon/boundOpen';
+import {
+    createViewerChannelEndpoint,
+    type ViewerChannelEndpoint,
+    type ViewerChannelTarget,
+    type ViewerTunnelBinding,
+} from '@/daemon/viewerChannelEndpoint';
 import { startServerProcess, StartServerError } from '@/daemon/startServer';
 import packageJson from '../../package.json';
-import { AUTOMATION_PROTOCOL_VERSION, AUTOMATION_SCHEDULE_KINDS, PROJECT_PURGE_CAPABILITY, RPC_BINDING_CAPABILITY, SEALED_SPAWN_ENV_CAPABILITY, WORKTREE_OPS_CAPABILITY, type AuthenticatedEnvelopesCapability } from '@slopus/happy-wire';
+import { AUTOMATION_PROTOCOL_VERSION, AUTOMATION_SCHEDULE_KINDS, COMPANY_KEY_RESEED_CAPABILITY, COMPANY_KEY_RESEED_METHOD, PROJECT_PURGE_CAPABILITY, RPC_BINDING_CAPABILITY, SEALED_SPAWN_ENV_CAPABILITY, TERMINAL_BINDING_CAPABILITY, VIEWER_CHANNEL_CAPABILITY, WORKSPACE_SYNC_CAPABILITY, WORKTREE_OPS_CAPABILITY, type AuthenticatedEnvelopesCapability } from '@slopus/happy-wire';
 import { stopServerProcess, StopServerError } from '@/daemon/stopServer';
 import { createPtySession } from '@/daemon/remoteTerminal';
-import { decideTerminalCwd, formatCwdFallbackBanner } from '@/daemon/decideTerminalCwd';
+import { formatCwdFallbackBanner } from '@/daemon/decideTerminalCwd';
 import { validatePath } from '@/modules/common/pathSecurity';
+import { createMachineTypeMarker } from '@/daemon/machineTypeMarker';
+import { createCodexSkillListHandler } from '@/codex/codexSkillCatalog';
 import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -229,6 +275,7 @@ import {
     removeDaemonTerminalSession,
 } from '@/daemon/daemonTerminalSessions';
 import { replyToTerminalResume, sendExitAfterReplay } from '@/daemon/terminalResumeReply';
+import type { DaemonTerminalEntry } from '@/daemon/daemonTerminalSessions';
 import type { ChildProcess } from 'node:child_process';
 import type { BrowserCdpPipe } from '@/daemon/browserCdpPipe';
 import { shouldReconnect } from '@/utils/lidState';
@@ -267,6 +314,7 @@ import { createSignedSetupTokenVerifier } from '@/daemon/signedSetupTokenAssignm
 import type { AutonomousQualityGateRpcHandlers } from '@/daemon/autonomousQualityGateRpc';
 import type { CheckpointRpcHandlers } from '@/checkpoint/checkpointRpc';
 import { normalizeSessionSource } from '@/utils/sessionSource';
+import { LAUNCH_MCP_SERVERS_CAPABILITY, parseLaunchMcpServers, type LaunchMcpRequest } from '@/aplus/launchMcpServers';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BROKER_ACTIVITY_TOUCH_INTERVAL_MS = 60_000;
@@ -403,9 +451,10 @@ interface DaemonToServerEvents {
         expectedKeyVersion: number;
         publicKey: string;
         protocolVersion: number;
+        contextIsolationVersion: 0 | 1;
     }, cb: (answer: {
         ok: boolean;
-        value?: { keyVersion: number };
+        value?: { keyVersion: number; contextIsolationVersion?: 1; syncFromStart?: true };
         error?: string;
     }) => void) => void;
     'automation-sync': (data: { afterSeq: string; limit: number; payloadVersions?: number[] }, cb: (answer: {
@@ -424,15 +473,20 @@ interface DaemonToServerEvents {
         automationId: string;
         generation: number;
         scheduledFor: number;
+        catchUp?: true;
     }, cb: (answer: { ok: boolean; value?: unknown; error?: string }) => void) => void;
     'automation-run-start': (data: {
         runId: string;
         claimToken: string;
     }, cb: (answer: { ok: boolean; value?: unknown; error?: string }) => void) => void;
-    'automation-run-heartbeat': (data: {
-        runId: string;
-        claimToken: string;
+    'automation-missed-record': (data: {
+        automationId: string;
+        generation: number;
+        firstMissedAt: number;
+        missedCount: number;
+        failureCode: 'MISSED_OFFLINE' | 'MISSED_COLLAPSED';
     }, cb: (answer: { ok: boolean; value?: unknown; error?: string }) => void) => void;
+    'automation-run-heartbeat': (data: AutomationRunHeartbeatRequest, cb: (answer: { ok: boolean; value?: unknown; error?: string }) => void) => void;
     'automation-conversation-deliver': (data: AutomationConversationDeliverRequest, cb: (answer: { ok: boolean; value?: unknown; error?: string }) => void) => void;
     'automation-run-report': (data: PendingAutomationReport, cb: (answer: {
         ok: boolean;
@@ -567,13 +621,36 @@ type IsolatedViewerStartResult = {
     reused: boolean;
 } & ViewerBrowserState;
 
+/**
+ * aplus-dev-studio specs/agent-app-api — the session key a server-started session was sealed with, handed back in the
+ * spawn reply (itself sealed to the machine key). On a dataKey account each session has its own key the server never
+ * receives otherwise; a legacy session uses the account secret the server already holds, so none is sent. No field at
+ * all when the session never reported a key: the caller treats that like an older daemon and fails rather than wait.
+ */
+function sessionKeyReply(
+    sessionId: string,
+    encryption: { encryptionKey: string; encryptionVariant: 'legacy' | 'dataKey' } | null,
+): { sessionKey?: { variant: 'dataKey'; key: string } | { variant: 'legacy' } } {
+    if (!encryption) {
+        logger.debug(`[API MACHINE] Session key requested for ${sessionId}, but the session reported none`);
+        return {};
+    }
+    return { sessionKey: encryption.encryptionVariant === 'dataKey' ? { variant: 'dataKey', key: encryption.encryptionKey } : { variant: 'legacy' } };
+}
+
 type MachineRpcHandlers = {
     refreshPiiProject?: (request: unknown) => Promise<{ synchronized: true; projectId: string; machineId: string; directory: string; changeId: string; revision: string; executionReady: false }>;
     recordPiiAdoptions?: (request: unknown) => Promise<{ recorded: true; finalized: false }>;
+    sessionRetention?: import('@/daemon/sessionRetention').SessionRetention;
+    /** aplus-dev-studio specs/cross-machine-agent-delegation. Absent = no links, no lane, no advertisement. */
+    agentDelegation?: AgentDelegationHost;
     ownedSpawn?: OwnedSpawnRpc;
     piiOneShot?: PiiOneShotRpc;
+    orgSubagent?: ReturnType<typeof createOrgSubagentRuntime>;
     daemonSessionState?: (request: unknown) => Promise<DaemonSessionStateResponse>;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
+    /** The key a session reported when it started (persisted sessions), for `returnSessionKey`. Null when it never reported one. */
+    readSessionEncryption?: (sessionId: string) => { encryptionKey: string; encryptionVariant: 'legacy' | 'dataKey' } | null;
     resumeSession?: (sessionId: string, options?: {
         piiProtection?: unknown;
         piiResumeReceipt?: unknown;
@@ -582,10 +659,14 @@ type MachineRpcHandlers = {
         environmentVariables?: Record<string, string>;
         mcpCallerGrantEnvelope?: string;
         mcpConfigProjectId?: string;
+        personalChatId?: string;
         expectedConnectors?: string[];
         /** Present = authoritative (empty withdraws every root); absent = keep the session's roots. */
         additionalDirectories?: string[];
         aiAuthRequirement?: ResumeAuthRequirement;
+        personalEndpoint?: PersonalEndpointSelection;
+        /** Checked at this boundary (launchMcpServers.ts); absent = no injected MCP servers. */
+        launchMcpServers?: LaunchMcpRequest;
     }) => Promise<ResumeSessionResult>;
     recoverSession?: (sessionId: string, options: RecoverSessionOptions) => Promise<RecoverSessionResult>;
     stopSession: (sessionId: string, context?: StopSessionContext) => StopSessionResult;
@@ -624,8 +705,10 @@ type MachineRpcHandlers = {
      * Chat(beta)) keeps the session instead of deleting it, so the attention after an approval or a login
      * can resume it. Absent on a machine without the browser runtime.
      */
+    browserSessionPrepare?: (sessionId: string) => Promise<{ supported: boolean; reconnect?: boolean }>;
     browserSessionWaiting?: (sessionId: string) => Promise<boolean>;
     aiCredentialRuntime: AiCredentialRuntime;
+    setupTokenCapacityBarrier?: (input: unknown) => Promise<unknown>;
     autonomousQualityGate?: AutonomousQualityGateRpcHandlers;
     checkpoint?: CheckpointRpcHandlers;
     /**
@@ -759,6 +842,30 @@ function setupTokenAssignmentKillSwitchEnabled(): boolean {
     return ['1', 'true', 'on'].includes((process.env.APLUS_SETUP_TOKEN_ASSIGNMENT_KILL_SWITCH ?? '').toLowerCase());
 }
 
+/**
+ * An acked event can arrive without its ack (seen in the burst delivered right after a
+ * reconnect). Answering it would throw inside an async listener, an unhandled rejection
+ * that shuts the whole daemon down, so the event is dropped before any side effect:
+ * nobody is waiting for the shell or tunnel it would open.
+ */
+function hasAck(event: string, ack: unknown): ack is (response: any) => void {
+    if (typeof ack === 'function') return true;
+    logger.debug(`[API MACHINE] Dropping ${event} — no ack callback`);
+    return false;
+}
+
+/**
+ * A provider conversation id the daemon places right after `--resume` in the child's argv. One the CLI
+ * would read as an option (`--plugin-dir=…`) would reach Claude or Codex as a flag of its own. Empty means
+ * none, as the daemon has always treated it.
+ */
+function readResumeId(value: unknown): void {
+    if (value === undefined || value === null || value === '') return;
+    if (typeof value !== 'string' || value.startsWith('-') || value.includes('\0')) {
+        throw new Error('Resume id must be a provider conversation id, not an option');
+    }
+}
+
 export class ApiMachineClient {
     private socket!: Socket<ServerToDaemonEvents, DaemonToServerEvents>;
     /** Set when the managed credential ended; suppresses every reconnect. */
@@ -771,6 +878,8 @@ export class ApiMachineClient {
     }) | null = null;
     /** aplus codexcli-daemon-restart-drain R6·R22 — current drain / pending handoff, null while running normally. */
     private restartLifecycleProvider: (() => DaemonRestartLifecycle | null) | null = null;
+    /** aplus terminal-survive-runner-restart HR4·HR10 — null while terminal workers are off. */
+    private terminalSurvivalProvider: (() => TerminalSurvivalState | null) | null = null;
     private lastKnownCLIAvailability: CLIAvailability | null = null;
     private lastKnownResumeSupport: ResumeSupport | null = null;
     // specs/20260521-happy-cli-version-republish — daemon 재시작 후 새 cli
@@ -795,8 +904,14 @@ export class ApiMachineClient {
     /** Set once the daemon can resolve projects to workspaces. */
     private lessonHosts: LessonHostSupervisor | null = null;
     private automationProtocolVersion: number = AUTOMATION_PROTOCOL_VERSION;
+    private automationContextHostReady = false;
+    private automationContextIsolationVersion: 0 | 1 = 0;
+    private automationContextReadinessEpoch = 0;
+    private readonly automationKeyRegistration = createSerialLock();
     private scriptRuntimeReadiness: ScriptRuntimeReadiness | null = null;
     private lastKnownScriptRuntimeKey: string | null = null;
+    /** specs/scheduled-missed-run-policy R14 — the last automation sync said the server honours `catchUp` claims. */
+    private automationCatchUpClaim = false;
     private persistAutomationKeyVersion: ((version: number) => void) | null = null;
     private automationServerKeyVersion: number | null = null;
     // Fail closed while server-backed ownership is unresolved. Legacy file ticks
@@ -814,8 +929,15 @@ export class ApiMachineClient {
      * unwatched daemon costs exactly one idle object (specs/machine-resource-metrics).
      */
     private readonly machineResourceService = createMachineResourceService();
+    /** Remembers bound terminal opens across reconnects, so one recorded open opens one shell. */
+    private readonly terminalOpenNonceGuard = createTerminalOpenNonceGuard();
+    private readonly openingTerminals = new Map<string, { cancelled: boolean }>();
     // Live raw-TCP tunnels for preview WebSocket upgrades (previewWsProxy.ts).
     private previewWsProxy: PreviewWsProxy | null = null;
+    /** Where a strict machine's viewer tunnels end instead of websockify (viewer-channel-strict-design.md §4-1). */
+    private viewerChannelEndpoint: ViewerChannelEndpoint | null = null;
+    /** Remembers viewer channel opens across reconnects, so one recorded open opens one channel. */
+    private readonly viewerChannelNonceGuard = createBoundOpenNonceGuard();
     /**
      * specs/runtime-isolation-hardening (H3, P2) — opens whose binding is
      * still being verified.
@@ -891,10 +1013,14 @@ export class ApiMachineClient {
         environmentVariables?: Record<string, string>;
         mcpCallerGrantEnvelope?: string;
         mcpConfigProjectId?: string;
+        personalChatId?: string;
         expectedConnectors?: string[];
         /** Present = authoritative (empty withdraws every root); absent = keep the session's roots. */
         additionalDirectories?: string[];
         aiAuthRequirement?: ResumeAuthRequirement;
+        personalEndpoint?: PersonalEndpointSelection;
+        /** Checked at this boundary (launchMcpServers.ts); absent = no injected MCP servers. */
+        launchMcpServers?: LaunchMcpRequest;
     }) => Promise<ResumeSessionResult>) | null = null;
     private recoverSessionHandler: ((sessionId: string, options: RecoverSessionOptions) => Promise<RecoverSessionResult>) | null = null;
     private linkSpawnedSessionHandler: ((input: { sessionId: string; directory: string }) => void | Promise<void>) | null = null;
@@ -902,6 +1028,8 @@ export class ApiMachineClient {
     // terminal-open-fwd handler can run validatePath against the same
     // root the rest of the RPC surface uses (Files tab / writeFile).
     private allowedRoot: string;
+    /** aplus-dev-studio specs/approved-folder-roots — folders outside allowedRoot the machine owner approved. */
+    private approvedRoots: (() => readonly string[]) | undefined;
     /**
      * The pending next dial. Non-null means "a retry cadence is running", which
      * is all `getConnectionHealth()` and the connection supervisor read it for.
@@ -944,11 +1072,13 @@ export class ApiMachineClient {
      * socket right now, and if not, is anyone trying?
      */
     private connectionSupervisorInterval: NodeJS.Timeout | null = null;
+    private companyKeyReseedAvailable = false;
+    private agentDelegationAvailable = false;
     /** When the socket was last known to be down. Null only while connected. */
     private disconnectedSince: number | null = null;
 
     /** Process identity is not replicated state: a server conflict can contain the previous daemon. */
-    private readonly processState: Readonly<Pick<DaemonState, 'pid' | 'httpPort' | 'startedAt' | 'mcpCallerGrantPublicKey'>>;
+    private readonly processState: Readonly<Pick<DaemonState, 'pid' | 'httpPort' | 'startedAt' | 'mcpCallerGrantPublicKey' | 'launchMcpServers'>>;
 
     constructor(
         private token: string,
@@ -956,6 +1086,9 @@ export class ApiMachineClient {
         private readonly deviceKeys?: DeviceKeys,
         private readonly deviceEnrollment?: ReturnType<typeof createDeviceEnrollment>,
         processState: DaemonState | null = machine.daemonState,
+        withFilesystemMutation?: CommonHandlerOptions['withFilesystemMutation'],
+        private readonly admitSubprocess?: CommonHandlerOptions['admitSubprocess'],
+        private readonly reserveLegacyDispatch?: (roots: readonly string[]) => Promise<LegacyDispatchReservation>,
     ) {
         this.setupTokenAssignmentRecipient = createSetupTokenAssignmentRecipient(deviceKeys?.recipient.secretKey);
         this.processState = Object.freeze({
@@ -963,6 +1096,7 @@ export class ApiMachineClient {
             httpPort: processState?.httpPort,
             startedAt: processState?.startedAt ?? Date.now(),
             mcpCallerGrantPublicKey: processState?.mcpCallerGrantPublicKey,
+            launchMcpServers: LAUNCH_MCP_SERVERS_CAPABILITY,
         });
         // Initialize RPC handler manager
         this.rpcHandlerManager = new RpcHandlerManager({
@@ -1006,7 +1140,17 @@ export class ApiMachineClient {
         // project's workspaceDir.
         const allowedRoot = resolveDaemonAllowedRoot(process.env, homedir());
         this.allowedRoot = allowedRoot;
+        this.approvedRoots = resolveDaemonApprovedRoots(process.env, configuration.happyHomeDir);
+        const skillMachineType = createMachineTypeMarker({ home: configuration.happyHomeDir, machineId: this.machine.id });
+        if (this.machine.encryptionVariant === 'dataKey') this.rpcHandlerManager.registerHandler('codex-skill:list', createCodexSkillListHandler({
+            machineId: this.machine.id, allowedRoot, approvedRoots: () => this.approvedRoots?.() ?? [],
+            isOrganizationMachine: async () => await skillMachineType.read() !== null,
+            createClient: () => new CodexAppServerClient(),
+        }), { customerBound: true });
         registerCommonHandlers(this.rpcHandlerManager, allowedRoot, {
+            ...(withFilesystemMutation ? { withFilesystemMutation } : {}),
+            ...(admitSubprocess ? { admitSubprocess } : {}),
+            approvedRoots: this.approvedRoots,
             // Machine scope is the Desktop machine.run path and the only one that
             // may run managed writes; its lock is per daemon process.
             machineRun: {
@@ -1017,18 +1161,29 @@ export class ApiMachineClient {
             },
         });
         this.rpcHandlerManager.registerHandler(
-            'worktree-dependencies:reclaim', createWorktreeReclaimHandler(allowedRoot),
+            'worktree-dependencies:reclaim', createWorktreeReclaimHandler(allowedRoot, {}, undefined, withFilesystemMutation),
         );
+        // aplus-dev-studio-desktop ADR-085: the AI browser console of a strict machine, sealed end to end. Read at call
+        // time: a personal runtime Desktop sets up after sign-in exports its address into this process then. Its own
+        // nonce budget: a console polls page frames, and must not refuse the machine's other control requests.
+        this.rpcHandlerManager.registerHandler(AGENT_BROWSER_CONSOLE_METHOD,
+            params => forwardSealedConsoleRequest(params, sealedConsoleRuntimeUrl(process.env)), { customerBound: true, ownNonceBudget: true });
         // aplus-dev-studio specs/e2ee-machine-control-boundary 4b-3 preview stage 2: a preview the
         // browser starts with the env the server sealed for this machine. Customer lane only.
         this.rpcHandlerManager.registerHandler(
             'spawn-with-sealed-env',
-            createSealedSpawnEnvHandler({ machine: () => this.machine, allowedRoot }),
+            createSealedSpawnEnvHandler({ machine: () => this.machine, allowedRoot,
+                ...(admitSubprocess ? { admitSubprocess } : {}),
+                ...(reserveLegacyDispatch ? { reserveLegacyDispatch } : {}),
+            }),
             { customerBound: true },
         );
         // aplus 4b-3 worktree: worktrees on a strict machine, run here from a server-issued ticket
         // and signed for the server. Customer lane only.
-        const worktreeOps = createWorktreeOpsHandlers({ machine: () => this.machine, allowedRoot, happyHomeDir: configuration.happyHomeDir });
+        const worktreeOps = createWorktreeOpsHandlers({ machine: () => this.machine, allowedRoot, approvedRoots: this.approvedRoots, happyHomeDir: configuration.happyHomeDir,
+            ...(admitSubprocess ? { admitSubprocess } : {}),
+            ...(reserveLegacyDispatch ? { reserveLegacyDispatch } : {}),
+        });
         for (const [method, handler] of Object.entries(worktreeOps)) {
             this.rpcHandlerManager.registerHandler(method, handler, { customerBound: true });
         }
@@ -1052,14 +1207,38 @@ export class ApiMachineClient {
         for (const [method, handler] of Object.entries(metadataHandlers)) {
             this.rpcHandlerManager.registerHandler(method, handler);
         }
+        // Fixed reads in place of Studio's automatic `bash` status reads, so a work machine can count
+        // them as reads (aplus-dev-studio specs/work-machine-migration). Customer lane:
+        // git status names files.
+        const approvedRoots = this.approvedRoots;
+        const workspaceGitDeps = {
+            allowedRoot,
+            approvedRoots: () => approvedRoots?.() ?? [],
+            isGuardedPath: isStrictlyGuardedPath,
+            runFile: runFileWithoutShell,
+            now: Date.now,
+        };
+        this.rpcHandlerManager.registerHandler(WORKSPACE_GIT_STATUS_METHOD, createWorkspaceGitStatusHandler(workspaceGitDeps));
+        this.rpcHandlerManager.registerHandler(WORKSPACE_CURRENT_PR_METHOD, createWorkspaceCurrentPrHandler(workspaceGitDeps));
+        this.rpcHandlerManager.registerHandler(MACHINE_AI_USAGE_METHOD, createMachineAiUsageHandler({
+            runFile: runFileWithoutShell,
+            nodePath: process.execPath,
+            platform: process.platform,
+        }));
+        this.rpcHandlerManager.registerHandler(AGENT_LOGIN_STATUS_METHOD, createAgentLoginStatusHandler({
+            runFile: runFileWithoutShell,
+            nodePath: process.execPath,
+        }));
+        this.rpcHandlerManager.registerHandler(CODEX_CLI_STATUS_METHOD, createCodexCliStatusHandler({ runFile: runFileWithoutShell }));
         this.rpcHandlerManager.registerHandler(
             'claude-session-transfer',
-            createClaudeSessionTransferHandler({ allowedRoot }),
+            createClaudeSessionTransferHandler({ allowedRoot, approvedRoots: this.approvedRoots }),
         );
         this.rpcHandlerManager.registerHandler(
             'codex-thread-transfer',
             createCodexThreadTransferHandler({
                 allowedRoot,
+                approvedRoots: this.approvedRoots,
                 codexHome: process.env.CODEX_HOME ?? join(homedir(), '.codex'),
                 readThreadPath: async (threadId) => withCodexAppServerClient(async (client) => {
                     const { thread } = await client.readThread({ threadId, includeTurns: false });
@@ -1076,6 +1255,24 @@ export class ApiMachineClient {
         );
     }
 
+    /**
+     * Registers a listener for an event the server sends with an ack. An event that
+     * arrives without one is dropped before any side effect (hasAck), and a listener
+     * that fails is logged instead of rejecting: socket.io does not await listeners,
+     * and the daemon shuts down on an unhandled rejection, so one failed request would
+     * otherwise take every session on the machine down with it.
+     */
+    private onAcked(event: string, listener: (params: any, ack: (response: any) => void) => unknown): void {
+        (this.socket as any).on(event, async (params: any, ack: unknown) => {
+            if (!hasAck(event, ack)) return;
+            try {
+                await listener(params, ack);
+            } catch (e) {
+                logger.debug(`[API MACHINE] ${event} listener failed: ${e instanceof Error ? e.message : String(e)}`);
+            }
+        });
+    }
+
     /** Internal opt-in trial policy; install before connecting the machine transport. */
     setWindowsStandaloneTrial(): void {
         this.windowsStandaloneTrial = true;
@@ -1083,8 +1280,8 @@ export class ApiMachineClient {
         // Session launch/resume use the daemon's native owner; recovery's preflight refuses separately.
         const allowed = new Set(['spawn-happy-session', 'resume-happy-session', 'recover-happy-session',
             'stop-session', 'daemon-session-state', 'readFile', 'readFileChunk', 'writeFile', 'listDirectory',
-            'renameFile', 'deleteFile', 'copyFile', 'ensureDirectory', 'getDirectoryTree', 'writeWorkspaceFile',
-            'allocate-port', 'get-port', 'release-port', 'owned-spawn-capabilities', 'prepare-owned-spawn',
+            'renameFile', 'deleteFile', 'copyFile', 'ensureDirectory', 'getDirectoryTree', 'listFilesPage',
+            'writeWorkspaceFile', 'allocate-port', 'get-port', 'release-port', 'owned-spawn-capabilities', 'prepare-owned-spawn',
             'commit-owned-spawn', 'start-created-session', 'start-owned-spawn', 'create-session-status',
             'owned-spawn-status', 'agent-caller-binding', 'pii:refresh-project', 'pii:record-adoptions', 'pii:one-shot-capabilities',
             // Protected one-shots launch their provider only through the native owner's own Job root.
@@ -1111,11 +1308,22 @@ export class ApiMachineClient {
         this.channelHostAdvertisement = advertisement;
     }
 
+    /**
+     * aplus specs/e2ee-machine-control-boundary F8: `datakey:reseed`, customer lane only. The daemon
+     * sets it on a strict machine that can pin an organization key; the capability follows it.
+     */
+    setCompanyKeyReseedHandler(handler: (params: unknown) => Promise<unknown>): void {
+        this.rpcHandlerManager.registerHandler(COMPANY_KEY_RESEED_METHOD, handler, { customerBound: true });
+        this.companyKeyReseedAvailable = true;
+    }
+
     setRPCHandlers({
         recordPiiAdoptions,
         refreshPiiProject,
+        sessionRetention,
         daemonSessionState,
         spawnSession,
+        readSessionEncryption,
         resumeSession,
         recoverSession,
         stopSession,
@@ -1125,17 +1333,26 @@ export class ApiMachineClient {
         portRegistry,
         automationStore,
         aiCredentialRuntime,
+        setupTokenCapacityBarrier,
         autonomousQualityGate,
         checkpoint,
         byosOfflineReceive,
         linkSpawnedSession,
         difficultyRouting,
         browserSessionWaiting,
+        browserSessionPrepare,
         channelHostCall,
         ownedSpawn,
         piiOneShot,
+        orgSubagent,
+        agentDelegation,
     }: MachineRpcHandlers) {
+        if (sessionRetention && !this.windowsStandaloneTrial) {
+            this.rpcHandlerManager.registerHandler('session-retention-get-v1', sessionRetention.get, { customerBound: true });
+            this.rpcHandlerManager.registerHandler('session-retention-set-v1', sessionRetention.set, { customerBound: true });
+        }
         registerOwnedSpawnRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), ownedSpawn);
+        registerOrgSubagentRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), this.windowsStandaloneTrial ? undefined : orgSubagent);
         if (!this.managedHandlers) registerPiiOneShotRpc((method, handler, policy) => this.rpcHandlerManager.registerHandler(method, handler, policy), piiOneShot);
         if (refreshPiiProject && !this.managedHandlers) this.rpcHandlerManager.registerHandler('pii:refresh-project', refreshPiiProject);
         if (recordPiiAdoptions && !this.managedHandlers) {
@@ -1144,6 +1361,13 @@ export class ApiMachineClient {
         this.daemonSessionStateRpcAvailable = !!daemonSessionState;
         if (daemonSessionState) {
             this.rpcHandlerManager.registerHandler('daemon-session-state', daemonSessionState);
+        }
+        if (browserSessionPrepare) {
+            this.rpcHandlerManager.registerHandler('browser-session-prepare', async (params: unknown) => {
+                const row = params as { sessionId?: unknown } | null;
+                if (!row || Object.keys(row).join(',') !== 'sessionId' || typeof row.sessionId !== 'string' || !row.sessionId || row.sessionId.length > 256) throw Error('Invalid browser session');
+                return browserSessionPrepare(row.sessionId);
+            });
         }
         if (browserSessionWaiting) {
             this.rpcHandlerManager.registerHandler('browser-session-waiting', async (params: unknown) => {
@@ -1218,9 +1442,12 @@ export class ApiMachineClient {
             aiCredentialRuntime.capture(params)
         ));
         this.rpcHandlerManager.registerHandler('ai-credential:token-probe', params => aiCredentialRuntime.tokenProbe(params), { customerBound: true });
+        if (setupTokenCapacityBarrier) this.rpcHandlerManager.registerHandler('ai-credential:capacity-barrier', setupTokenCapacityBarrier, { customerBound: true });
         this.rpcHandlerManager.registerHandler('ai-credential:collector-probe', params => aiCredentialRuntime.collectorProbe(params, this.machine.id), { customerBound: true });
+        this.rpcHandlerManager.registerHandler('ai-credential:personal-claude-accounts', async () => ({ version: 1, accounts: (await readPersonalClaudeCredentials()).map(({ accountRef, label, roster }) => ({ accountRef, label, roster })) }), { customerBound: true });
         this.rpcHandlerManager.registerHandler('ai-credential:capabilities', async () => {
-            const capabilities = await aiCredentialRuntime.capabilities(this.machine.id);
+            const baseCapabilities = await aiCredentialRuntime.capabilities(this.machine.id);
+            const capabilities = { ...baseCapabilities, ...(orgSubagent && !this.windowsStandaloneTrial ? { orgEndpointSubagentVersion: 1 } : this.machine.encryptionVariant !== 'dataKey' ? { orgEndpointSubagentReason: 'ORG_LLM_ENDPOINT_MACHINE_KEY_REQUIRED' } : {}), ...(setupTokenCapacityBarrier ? { setupTokenUserCapacityVersion: 1 } : {}), ...(baseCapabilities.newSessionProfileBinding ? { personalClaudeSelectionVersion: 1 } : {}) };
             if (!setupTokenAssignmentKillSwitchEnabled()
                 && capabilities.setupTokenVersion === 1 && capabilities.setupTokenStatusVersion === 1) {
                 return {
@@ -1232,17 +1459,36 @@ export class ApiMachineClient {
                     setupTokenRecipient: setupTokenRecipientCapability(this.setupTokenAssignmentRecipient),
                     ...(this.deviceKeys ? { deviceKeyVersion: 1, deviceSigningPublicKey: Buffer.from(this.deviceKeys.signing.publicKey).toString('base64url'), recipientPublicKey: Buffer.from(this.deviceKeys.recipient.publicKey).toString('base64url') } : {}),
                     ...(this.deviceKeys && this.deviceEnrollment ? { signedSetupTokenAssignmentVersion: 1 } : {}),
+                    // aplus#5876 — enrollment replaces a pin approved for another kind of PC (dedicated↔shared) under the same key.
+                    ...(this.deviceKeys && this.deviceEnrollment ? { orgRepinVersion: 1 } : {}),
                     // aplus specs/shared-machine-server-signing S6 — this daemon confirms a shared PC's server-signed approval itself.
                     ...(this.deviceKeys && this.deviceEnrollment?.autoConfirms ? { autoOrgPinVersion: 1 } : {}),
                 };
             }
             return capabilities;
         });
+        this.rpcHandlerManager.registerHandler('personal-llm:test', (params: unknown) => testPersonalEndpoint(parsePersonalEndpointSelection(params), this.machine.id));
+        this.rpcHandlerManager.registerHandler('personal-llm:endpoint', (params: unknown) => {
+            const p = params as Record<string, unknown>;
+            if (!p || p.operation !== 'enroll') throw new Error('PERSONAL_ENDPOINT_RPC_REFUSED');
+            return callPersonalEndpointBroker({ operation: 'enroll', issuer: p.issuer, userId: p.userId, machineId: this.machine.id });
+        });
+        // aplus specs/org-llm-endpoints C4 — carries the endpoint's token, so it stays off SERVER_LANE_METHODS like group-sync.
+        this.rpcHandlerManager.registerHandler('ai-credential:org-llm-model-binding-sync', (params) => aiCredentialRuntime.orgLlmModelBindingSync(params));
+        this.rpcHandlerManager.registerHandler('ai-credential:org-llm-endpoint-sync', (params) => (
+            aiCredentialRuntime.orgLlmEndpointSync(params)
+        ));
         this.rpcHandlerManager.registerHandler('ai-credential:apply', (params) => (
             aiCredentialRuntime.apply(params)
         ));
         this.rpcHandlerManager.registerHandler('ai-credential:repair-codex', (params) => (
             aiCredentialRuntime.repairCodex(params)
+        ));
+        this.rpcHandlerManager.registerHandler('ai-credential:refresh-claude-owner', (params) => (
+            aiCredentialRuntime.refreshClaudeOwner(params)
+        ));
+        this.rpcHandlerManager.registerHandler('ai-credential:refresh-codex-owner', (params) => (
+            aiCredentialRuntime.refreshCodexOwner(params)
         ));
         this.rpcHandlerManager.registerHandler('ai-credential:group-sync', (params) => {
             if (isLegacyManagedSetupTokenPayload(params)) throw new Error('AI_GROUP_SETUP_TOKEN_REQUIRES_SEALED_RPC');
@@ -1301,6 +1547,7 @@ export class ApiMachineClient {
                 happySecret,
                 mcpCallerGrantEnvelope,
                 mcpConfigProjectId,
+                personalChatId,
                 expectedConnectors,
                 resumeClaudeSessionId,
                 resumeCodexThreadId,
@@ -1317,13 +1564,19 @@ export class ApiMachineClient {
                 browserContinuation,
                 browserAttestation,
                 aiAuthSelection,
+                agentPlan,
                 outputFormat,
+                appProfile,
+                launchMcpServers,
+                returnSessionKey,
             } = params || {};
             logger.debug(`[API MACHINE] Spawning session: dir=${directory}, hasUserCreds=${!!(happyToken && happySecret)}`);
 
             if (!directory) {
                 throw new Error('Directory is required');
             }
+            readResumeId(resumeClaudeSessionId);
+            readResumeId(resumeCodexThreadId);
             if (mcpCallerGrantEnvelope !== undefined && typeof mcpCallerGrantEnvelope !== 'string') {
                 throw new Error('MCP caller grant envelope must be a string');
             }
@@ -1337,10 +1590,24 @@ export class ApiMachineClient {
             // 닫힌 집합 밖의 선택은 거절한다. 조용히 무시하면 선택이 없는 것처럼
             // 돌아 사용자가 고르지 않은 자격으로 세션이 실행된다.
             const validAiAuthSelection = parseAiAuthSelection(aiAuthSelection);
+            // aplus specs/org-agent-plan: refused, never dropped — a dropped plan runs on this machine's Codex login.
+            const validAgentPlan = parseAgentPlanSpawnParam(agentPlan);
+            if (validAgentPlan && validAiAuthSelection) {
+                throw new Error('Agent plan grant rejected (agent_plan_conflicting_selection)');
+            }
             const validAdditionalDirectories = parseAdditionalDirectories(additionalDirectories);
             // Refused rather than dropped: a caller that asked for a machine-readable result must
             // not get a session that silently runs without one (specs/claude-cli-benchmark-followups R2).
             const validOutputFormat = parseOutputFormat(outputFormat);
+            // aplus-dev-studio specs/agent-app-api T5: refused, never dropped — a dropped profile runs a public app's
+            // session with every tool and setting of this machine.
+            const validAppProfile = parseAppProfile(appProfile);
+            if (validAppProfile && (agent ?? 'claude') !== 'claude') {
+                throw new Error('An app profile is only supported for Claude');
+            }
+            if (validAppProfile && exitAfterFirstTurn !== true) {
+                throw new Error('An app profile is only for a run-once session');
+            }
             if (validOutputFormat && (agent ?? 'claude') !== 'claude') {
                 throw new Error('Structured output is only supported for Claude');
             }
@@ -1386,12 +1653,22 @@ export class ApiMachineClient {
             if (browserContinuation !== undefined && typeof browserContinuation !== 'boolean') {
                 throw new Error('Browser continuation must be a boolean');
             }
+            if (returnSessionKey !== undefined && typeof returnSessionKey !== 'boolean') {
+                throw new Error('Return-session-key must be a boolean');
+            }
+            // aplus-dev-studio specs/agent-app-api: a strict machine promises the server cannot read session content.
+            if (returnSessionKey && configuration.machineControl === 'strict') {
+                throw new Error('A strict machine does not hand a session key to the server');
+            }
             if (browserContinuation && !exitAfterFirstTurn) {
                 throw new Error('Browser continuation is only for a run-once session');
             }
             if (browserAttestation !== undefined && (typeof browserAttestation !== 'string' || !browserAttestation || browserAttestation.length > 4096)) {
                 throw new Error('Browser attestation must be a string of at most 4096 characters');
             }
+
+            // Entries are kept or dropped one by one, never thrown: values can be secrets and must not reach an error.
+            const validLaunchMcpServers = parseLaunchMcpServers(launchMcpServers);
 
             const result = await spawnSession({
                 directory,
@@ -1403,12 +1680,14 @@ export class ApiMachineClient {
                 model,
                 effort,
                 environmentVariables,
+                seedDefaultAgentGrant: true,
                 additionalDirectories: validAdditionalDirectories,
                 token,
                 happyToken,
                 happySecret,
                 mcpCallerGrantEnvelope,
                 mcpConfigProjectId,
+                personalChatId,
                 expectedConnectors: validExpectedConnectors,
                 resumeClaudeSessionId,
                 resumeCodexThreadId,
@@ -1425,7 +1704,10 @@ export class ApiMachineClient {
                 ...(browserContinuation ? { browserContinuation: true } : {}),
                 ...(browserAttestation ? { browserAttestation } : {}),
                 aiAuthSelection: validAiAuthSelection,
+                ...(validAgentPlan ? { agentPlan: validAgentPlan } : {}),
                 ...(validOutputFormat ? { outputFormat: validOutputFormat } : {}),
+                ...(validAppProfile ? { appProfile: validAppProfile } : {}),
+                ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
             });
 
             switch (result.type) {
@@ -1448,6 +1730,12 @@ export class ApiMachineClient {
                         ...(result.appliedAiAuthSource
                             ? { appliedAiAuthSource: result.appliedAiAuthSource }
                             : {}),
+                        ...(result.personalLlmEndpoint ? { personalLlmEndpoint: result.personalLlmEndpoint } : {}),
+                        ...(result.appliedOrgLlmEndpoint
+                            ? { appliedOrgLlmEndpoint: result.appliedOrgLlmEndpoint }
+                            : {}),
+                        ...(result.launchMcpDropped?.length ? { launchMcpDropped: result.launchMcpDropped } : {}),
+                        ...(returnSessionKey ? sessionKeyReply(result.sessionId, readSessionEncryption?.(result.sessionId) ?? null) : {}),
                     };
 
                 case 'requestToApproveDirectoryCreation':
@@ -1472,6 +1760,19 @@ export class ApiMachineClient {
 
         this.syncResumeSessionRpcRegistration();
         this.syncRecoverSessionRpcRegistration();
+
+        // Not on a managed runtime or the Windows trial: neither serves the spawn path a link would reach.
+        if (agentDelegation && !this.managedHandlers && !this.windowsStandaloneTrial) {
+            registerAgentDelegationRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), agentDelegation, {
+                spawn: spawnSession,
+                afterSpawn: (input) => this.linkSpawnedSessionHandler?.(input),
+            });
+            this.rpcHandlerManager.setDelegationLane(machineDelegationLane({
+                links: () => agentDelegation.store.laneLinks(),
+                admit: delegationLaneAdmission(agentDelegation.store),
+            }));
+            this.agentDelegationAvailable = true;
+        }
 
         // Register stop session handler
         this.rpcHandlerManager.registerHandler('stop-session', async (params: any) => {
@@ -2088,6 +2389,7 @@ export class ApiMachineClient {
                     { command, cwd, env },
                     {
                         fastFailDelayMs: 50,
+                        ...(this.admitSubprocess ? { admitSubprocess: this.admitSubprocess } : {}),
                         onSpawn: (child) => {
                             if (child.pid) {
                                 spawnedServers.set(child.pid, child);
@@ -2227,8 +2529,12 @@ export class ApiMachineClient {
      * Same gate as the project relay, over the viewer variant. There is no
      * `unbound` outcome: these events exist only for bound requests, so an
      * absent binding is a caller error rather than an older server.
+     *
+     * The HTTP side only: a strict machine serves no viewer page through the
+     * relay, which rewrites the pages it carries — the strict client brings its
+     * own (viewer-channel-strict-design.md §4-1).
      */
-    private enforceViewerBinding(
+    private enforceViewerHttpBinding(
         binding: unknown,
         port: number,
     ): Promise<{ outcome: 'enforced' } | { outcome: 'rejected'; code: string; message: string }> {
@@ -2236,12 +2542,12 @@ export class ApiMachineClient {
         return enforceViewerRelayBinding(binding, port, this.viewerLeaseDeps());
     }
 
-    /** Handler body of the `preview-viewer-runtime-lease` socket event. */
+    /**
+     * Handler body of the `preview-viewer-runtime-lease` socket event. Answered on a strict
+     * machine too: the relay checks a viewer tunnel's lease with it, and the answer is a lease
+     * id and an evidence kind, nothing of the screen.
+     */
     private async answerPreviewViewerRuntimeLease(params: any, ack: (response: any) => void): Promise<void> {
-        if (configuration.machineControl === 'strict') {
-            ack({ type: 'error', code: STRICT_VIEWER_REFUSAL.code, message: STRICT_VIEWER_REFUSAL.message });
-            return;
-        }
         try {
             const result = await acquireViewerLease(
                 { viewerKey: params?.viewerKey, port: params?.port },
@@ -2258,8 +2564,31 @@ export class ApiMachineClient {
         }
     }
 
+    /**
+     * viewer-channel-strict-design.md §4-2 — the screen a viewer channel open may reach, read
+     * again when it opens: the slot can have changed hands since the relay checked the lease.
+     * Native stacks only: a broker's VNC port is inside its container (§4-6).
+     */
+    private async resolveViewerChannelTarget(binding: ViewerTunnelBinding): Promise<ViewerChannelTarget | null> {
+        if (this.browserSessionBroker) return null;
+        const lease = await this.isolatedViewerRegistry.get(binding.viewerKey);
+        if (!lease || lease.webPort !== binding.port) return null;
+        const verified = await enforceViewerRelayBinding(
+            { purpose: 'viewer', viewerKey: binding.viewerKey, leaseId: binding.leaseId },
+            binding.port,
+            this.viewerLeaseDeps(),
+        );
+        if (verified.outcome !== 'enforced') return null;
+        const backend = selectViewerBackend(await detectViewerCapabilities());
+        return {
+            vncPort: lease.vncPort,
+            display: lease.display,
+            resize: lease.processIds?.xvnc && backend?.resizeMode === 'remote' ? 'remote' : 'scale',
+        };
+    }
+
     private async relayPreviewViewerBoundHttp(params: any): Promise<any> {
-        const binding = await this.enforceViewerBinding(params?.binding, params?.port);
+        const binding = await this.enforceViewerHttpBinding(params?.binding, params?.port);
         if (binding.outcome === 'rejected') {
             logger.debug(`[API MACHINE] viewer-bound http refused: ${binding.code} ${binding.message}`);
             return { type: 'error', code: binding.code, message: binding.message };
@@ -2287,6 +2616,9 @@ export class ApiMachineClient {
      * Viewer upgrades. Shares the whole cancellation / supersede / close
      * machinery with the project tunnel — a second copy would drift, and the
      * expiry and revocation behaviour is exactly what must not differ.
+     *
+     * On a strict machine the tunnel ends at the sealed viewer channel instead of
+     * websockify, so no screen byte crosses the relay in plaintext.
      */
     private async openPreviewViewerWsTunnelBound(params: any): Promise<any> {
         const tunnelId = typeof params?.tunnelId === 'string' ? params.tunnelId : null;
@@ -2299,13 +2631,21 @@ export class ApiMachineClient {
         if (superseded) superseded.cancelled = true;
         this.previewWsPendingOpens.set(tunnelId, pending);
         try {
-            const binding = await this.enforceViewerBinding(params?.binding, params?.port);
+            const binding = await enforceViewerRelayBinding(params?.binding, params?.port, this.viewerLeaseDeps());
             if (pending.cancelled) return cancelled;
             if (binding.outcome === 'rejected') {
                 logger.debug(`[API MACHINE] viewer-bound ws refused: ${binding.code} ${binding.message}`);
                 return { ok: false, code: binding.code, message: binding.message };
             }
-            const opened = await this.previewWsProxy!.open(params);
+            const strict = configuration.machineControl === 'strict';
+            const channel = this.viewerChannelEndpoint;
+            if (strict && !channel) {
+                return { ok: false, code: STRICT_VIEWER_REFUSAL.code, message: STRICT_VIEWER_REFUSAL.message };
+            }
+            const tunnel: ViewerTunnelBinding = { viewerKey: params.binding.viewerKey, leaseId: params.binding.leaseId, port: params.port };
+            const opened = strict
+                ? await this.previewWsProxy!.open(params, () => channel!.attach(tunnel))
+                : await this.previewWsProxy!.open(params);
             if (pending.cancelled) {
                 this.previewWsProxy?.close(tunnelId);
                 return cancelled;
@@ -2450,6 +2790,9 @@ export class ApiMachineClient {
         binding: unknown,
         port: number,
     ): Promise<{ outcome: 'enforced' | 'unbound' } | { outcome: 'rejected'; code: string; message: string }> {
+        if (configuration.machineControl === 'strict' && STRICT_RESERVED_RELAY_PORTS.has(port)) {
+            return STRICT_RESERVED_PORT_REFUSAL;
+        }
         if (binding === undefined || binding === null) {
             // A strict machine relays only requests bound to a registered preview runtime: unbound, the
             // relay would let happy-server reach any local port in plaintext.
@@ -2474,6 +2817,10 @@ export class ApiMachineClient {
      * by then is reported as EVIDENCE_BUSY rather than left to ack late.
      */
     private async answerPreviewRuntimeLease(params: any, ack: (response: any) => void): Promise<void> {
+        if (configuration.machineControl === 'strict' && STRICT_RESERVED_RELAY_PORTS.has(params?.port)) {
+            ack({ type: 'error', code: STRICT_RESERVED_PORT_REFUSAL.code, message: STRICT_RESERVED_PORT_REFUSAL.message });
+            return;
+        }
         const deps = this.previewLeaseDeps({ probeDeadlineMs: MINT_LEASE_ANSWER_DEADLINE_MS });
         if (!deps) {
             ack({
@@ -2542,10 +2889,40 @@ export class ApiMachineClient {
         return this.scriptRuntimeReadiness ? { scriptRuntime: this.scriptRuntimeReadiness } : {};
     }
 
+    /**
+     * specs/scheduled-missed-run-policy R14 — Desktop offers the per-schedule missed-run choice only on this.
+     * Advertised only when this daemon runs server-backed automations against a server that accepts late
+     * `catchUp` claims; an old server ignores the field, so "run once when back" would quietly do nothing.
+     */
+    private automationMissedRunPolicyField(): { missedRunPolicy?: 1 } {
+        return this.automationServerKeyVersion !== null && this.automationCatchUpClaim ? { missedRunPolicy: 1 } : {};
+    }
+
+    private refreshAutomationCatchUpClaim(): void {
+        try {
+            this.automationCatchUpClaim = this.serverAutomationCache?.read().catchUpClaim === true;
+        } catch (error) {
+            logger.debug(`[API MACHINE] Automation cache unreadable for catch-up support: ${error}`);
+        }
+    }
+
     setAutomationKey(key: MachineAutomationKey, persistVersion: (version: number) => void, protocolVersion: number = AUTOMATION_PROTOCOL_VERSION): void {
         this.automationKey = key;
         this.automationProtocolVersion = protocolVersion;
         this.persistAutomationKeyVersion = persistVersion;
+    }
+
+    /** Trusted daemon composition, before connect. A protocol number cannot enable the private host. */
+    setAutomationContextIsolationReady(ready: boolean): void {
+        const changed = this.automationContextHostReady !== ready;
+        this.automationContextHostReady = ready;
+        if (changed) this.automationContextReadinessEpoch++;
+        if (!ready) this.automationContextIsolationVersion = 0;
+        if (changed && this.automationKey && this.socket?.connected) {
+            void this.registerAutomationKey().catch(() => {
+                logger.debug('[API MACHINE] Context host registration remains unconfirmed');
+            });
+        }
     }
 
     /**
@@ -2576,6 +2953,7 @@ export class ApiMachineClient {
 
     setServerAutomationCache(cache: ServerAutomationCache): void {
         this.serverAutomationCache = cache;
+        this.refreshAutomationCatchUpClaim();
     }
 
     shouldRunLegacyAutomationScheduler(): boolean {
@@ -2589,6 +2967,7 @@ export class ApiMachineClient {
             start: (input) => this.automationAck('automation-run-start', bounded().emitWithAck('automation-run-start', input)),
             heartbeat: (input) => this.automationAck('automation-run-heartbeat', bounded().emitWithAck('automation-run-heartbeat', input)),
             report: (input) => this.automationAck('automation-run-report', bounded().emitWithAck('automation-run-report', input)),
+            recordMissed: (input) => this.automationAck('automation-missed-record', bounded().emitWithAck('automation-missed-record', input)),
         };
     }
 
@@ -3370,10 +3749,12 @@ export class ApiMachineClient {
         if (!this.serverAutomationCache || this.serverAutomationSyncInFlight) return;
         const sync = syncServerAutomationDeltas({
             cache: this.serverAutomationCache,
-            sync: (request) => this.socket.emitWithAck('automation-sync', { ...request, payloadVersions: [1, 4] }),
-            ack: (request) => this.socket.emitWithAck('automation-sync-ack', request),
+            sync: (request) => this.socket.timeout(AUTOMATION_ACK_TIMEOUT_MS).emitWithAck('automation-sync', { ...request,
+                payloadVersions: this.automationContextIsolationVersion === 1 ? [1, 4, 6] : [1, 4] }),
+            ack: (request) => this.socket.timeout(AUTOMATION_ACK_TIMEOUT_MS).emitWithAck('automation-sync-ack', request),
         }).then((result) => {
             if (result.changed > 0) logger.debug(`[API MACHINE] Applied ${result.changed} automation delta(s)`);
+            this.refreshAutomationCatchUpClaim();
         }).catch((error) => {
             logger.debug(`[API MACHINE] Automation sync failed: ${error}`);
         }).finally(() => {
@@ -3388,13 +3769,40 @@ export class ApiMachineClient {
     }
 
     private async registerAutomationKey(): Promise<void> {
+        const registered = await this.automationKeyRegistration(() => this.performAutomationKeyRegistration());
+        if (!registered || registered.readinessEpoch !== this.automationContextReadinessEpoch) return;
+        // Display metadata must not hold the authoritative key-registration queue while its ACK is lost.
+        await this.updateMachineMetadata((metadata) => ({
+            ...(metadata || {} as any),
+            automationSupport: {
+                rpcAvailable: this.automationRpcAvailable,
+                serverBacked: this.automationServerKeyVersion !== null,
+                keyVersion: this.automationServerKeyVersion ?? registered.keyVersion,
+                sessionFollowup: true,
+                conversation: true,
+                protocolVersion: this.automationProtocolVersion,
+                contextIsolationVersion: this.automationContextIsolationVersion,
+                scheduleKinds: [...AUTOMATION_SCHEDULE_KINDS],
+                delivery: 1,
+                ...this.automationMissedRunPolicyField(),
+                ...this.automationHostCommandsField(),
+                ...this.authenticatedEnvelopesField(),
+                ...this.scriptRuntimeField(),
+            },
+        }));
+    }
+
+    private async performAutomationKeyRegistration(): Promise<{ keyVersion: number; readinessEpoch: number } | undefined> {
+        const readinessEpoch = this.automationContextReadinessEpoch;
         this.automationLegacyFallbackEnabled = false;
+        this.automationContextIsolationVersion = 0;
         const key = this.automationKey;
         if (!key) return;
-        const answer = await this.socket.emitWithAck('automation-key-register', {
+        const answer = await this.socket.timeout(AUTOMATION_ACK_TIMEOUT_MS).emitWithAck('automation-key-register', {
             expectedKeyVersion: key.registeredKeyVersion,
             publicKey: Buffer.from(key.publicKey).toString('base64'),
             protocolVersion: this.automationProtocolVersion,
+            contextIsolationVersion: this.automationContextHostReady ? 1 : 0,
         });
         if (!answer.ok || !answer.value || !Number.isSafeInteger(answer.value.keyVersion)) {
             if (answer.error === 'feature-disabled') {
@@ -3410,23 +3818,18 @@ export class ApiMachineClient {
             this.automationKey = { ...key, registeredKeyVersion: keyVersion };
         }
         this.automationServerKeyVersion = keyVersion;
+        if (readinessEpoch !== this.automationContextReadinessEpoch) return;
+        if (this.automationContextHostReady && answer.value.contextIsolationVersion === 1 && answer.value.syncFromStart === true) {
+            // A previous unsupported response may already have consumed v6 tombstones. Drain that
+            // page before durably resetting, including when the previous registration ACK was lost.
+            await this.serverAutomationSyncInFlight;
+            if (readinessEpoch !== this.automationContextReadinessEpoch || !this.automationContextHostReady) return;
+            if (!this.serverAutomationCache?.resetCursor) throw new Error('AUTOMATION_CONTEXT_CACHE_UNAVAILABLE');
+            this.serverAutomationCache.resetCursor();
+            this.automationContextIsolationVersion = 1;
+        }
         this.requestServerAutomationSync();
-        await this.updateMachineMetadata((metadata) => ({
-            ...(metadata || {} as any),
-            automationSupport: {
-                rpcAvailable: this.automationRpcAvailable,
-                serverBacked: true,
-                keyVersion,
-                sessionFollowup: true,
-                conversation: true,
-                protocolVersion: this.automationProtocolVersion,
-                scheduleKinds: [...AUTOMATION_SCHEDULE_KINDS],
-                delivery: 1,
-                ...this.automationHostCommandsField(),
-                ...this.authenticatedEnvelopesField(),
-                ...this.scriptRuntimeField(),
-            },
-        }));
+        return { keyVersion, readinessEpoch };
     }
 
     private syncResumeSessionRpcRegistration(): void {
@@ -3444,9 +3847,12 @@ export class ApiMachineClient {
                         environmentVariables,
                         mcpCallerGrantEnvelope,
                         mcpConfigProjectId,
+                        personalChatId,
                         expectedConnectors,
                         additionalDirectories,
                         aiAuthRequirement,
+                        personalEndpoint,
+                        launchMcpServers,
                     } = params || {};
 
                     if (!sessionId || typeof sessionId !== 'string') {
@@ -3475,6 +3881,7 @@ export class ApiMachineClient {
                     }
                     const validExpectedConnectors = readExpectedConnectors(expectedConnectors);
                     const validAiAuthRequirement = parseResumeAuthRequirement(aiAuthRequirement);
+                    const validLaunchMcpServers = parseLaunchMcpServers(launchMcpServers);
 
                     const handler = this.resumeSessionHandler;
                     if (!handler) {
@@ -3489,13 +3896,20 @@ export class ApiMachineClient {
                         environmentVariables,
                         mcpCallerGrantEnvelope,
                         mcpConfigProjectId,
+                        personalChatId,
                         expectedConnectors: validExpectedConnectors,
                         ...(validAdditionalDirectories !== undefined ? { additionalDirectories: validAdditionalDirectories } : {}),
+                        ...(personalEndpoint !== undefined ? { personalEndpoint: parsePersonalEndpointSelection(personalEndpoint) } : {}),
                         ...(validAiAuthRequirement ? { aiAuthRequirement: validAiAuthRequirement } : {}),
+                        ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
                     });
                     switch (result.type) {
                         case 'success':
-                            return { type: 'success', sessionId: result.sessionId };
+                            return {
+                                type: 'success',
+                                sessionId: result.sessionId,
+                                ...(result.launchMcpDropped?.length ? { launchMcpDropped: result.launchMcpDropped } : {}),
+                            };
                         case 'requestToApproveDirectoryCreation':
                             return result;
                         case 'error':
@@ -3753,6 +4167,34 @@ export class ApiMachineClient {
         this.socket?.close();
     }
 
+    /**
+     * A relay terminal's exit. A v2 terminal says it sealed first — the only close its client
+     * shows as an exit — and then in plaintext, which the relay keeps to answer a late resume.
+     */
+    private emitTerminalClosed(sessionId: string, entry: DaemonTerminalEntry, exit: { code: number; signal: number | null }): void {
+        const reason = entry.binding?.closeReason ?? entry.closeReason;
+        if (entry.binding) {
+            this.socket.emit('terminal-frame', {
+                sessionId,
+                data: entry.binding.sealOut({ kind: 'closed', code: exit.code, signal: exit.signal, lastSeq: entry.output.lastSeq(), ...(reason ? { reason } : {}) }),
+            });
+        }
+        this.socket.emit('terminal-closed', { sessionId, code: exit.code, signal: exit.signal, ...(entry.closeReason ? { reason: entry.closeReason } : {}) });
+    }
+
+    /** A v2 relay terminal's sealed frame: shared rules, relay delivery. */
+    private receiveBoundTerminalFrame(sessionId: string, entry: DaemonTerminalEntry, binding: BoundTerminal, data: string): void {
+        receiveBoundTerminalFrame({
+            sessionId,
+            entry,
+            binding,
+            data,
+            sendSealed: (sealed) => this.socket.emit('terminal-frame', { sessionId, data: sealed }),
+            sendClosed: (exit) => this.emitTerminalClosed(sessionId, entry, exit),
+            end: () => { void entry.session.terminate(); },
+        });
+    }
+
     connect() {
         const serverUrl = configuration.serverUrl.replace(/^http/, 'ws');
         logger.debug(`[API MACHINE] Connecting to ${serverUrl}`);
@@ -3783,12 +4225,12 @@ export class ApiMachineClient {
             this.stopSmartReconnect();
             this.reconnectAttempts = 0;
 
-            this.updateDaemonState((state) => ({
+            this.updateDaemonState((state) => withTerminalSurvival({
                 ...state,
                 status: 'running',
                 pid: process.pid,
                 ...this.processState
-            }));
+            }, this.terminalSurvivalProvider?.() ?? null));
             void this.registerAutomationKey().catch((error) => {
                 logger.debug(`[API MACHINE] Failed to register automation key: ${error}`);
             });
@@ -3841,12 +4283,9 @@ export class ApiMachineClient {
         // response bodies (HTML path rewriting) and has no access to the
         // machine encryption key anyway. Independent of the rpc-request
         // pipeline above.
-        this.socket.on(
-            'proxy-http-request',
-            async (params: any, ack: (response: any) => void) => {
-                ack(await this.relayPreviewHttp('proxy-http-request', params));
-            },
-        );
+        this.onAcked('proxy-http-request', async (params, ack) => {
+            ack(await this.relayPreviewHttp('proxy-http-request', params));
+        });
 
         // specs/runtime-isolation-hardening (H3, P1) — bound requests arrive
         // here instead. The separate event is what keeps a daemon that
@@ -3854,22 +4293,26 @@ export class ApiMachineClient {
         // so the request is never run rather than run and then refused by its
         // answer. Since this event exists only for bound requests, serving it
         // unbound would give the whole separation away.
-        this.socket.on(
-            PREVIEW_BOUND_PROXY_EVENT as any,
-            async (params: any, ack: (response: any) => void) => {
-                ack(await this.relayPreviewBoundHttp(params));
-            },
-        );
+        this.onAcked(PREVIEW_BOUND_PROXY_EVENT, async (params, ack) => {
+            ack(await this.relayPreviewBoundHttp(params));
+        });
 
         // Mint-time lease: happy-server asks which runtime owns the port
         // before signing a bound token. A daemon without this handler never
         // acks, and the server reports RUNTIME_BINDING_UNSUPPORTED rather than
         // quietly falling back to an unbound token.
-        this.socket.on(
-            'preview-runtime-lease',
-            (params: any, ack: (response: any) => void) => this.answerPreviewRuntimeLease(params, ack),
-        );
+        this.onAcked('preview-runtime-lease', (params, ack) => this.answerPreviewRuntimeLease(params, ack));
 
+        this.viewerChannelEndpoint = createViewerChannelEndpoint({
+            machineId: this.machine.id,
+            openSealed: (bytes) => {
+                const opened = tryDecrypt(this.machine.encryptionKey, this.machine.encryptionVariant, bytes);
+                return opened.ok ? opened.value : null;
+            },
+            sealBound: (value) => encodeBase64(encrypt(this.machine.encryptionKey, this.machine.encryptionVariant, value)),
+            nonceGuard: this.viewerChannelNonceGuard,
+            resolveTarget: (binding) => this.resolveViewerChannelTarget(binding),
+        });
         // Preview WebSocket relay — raw byte tunnel for upgrades (noVNC /
         // websockify, ws, HMR). Bytes flow verbatim so the upstream performs the
         // actual WS handshake with the browser end-to-end. See previewWsProxy.ts.
@@ -3882,11 +4325,11 @@ export class ApiMachineClient {
         );
         // Not attached on a managed runtime: the preview WebSocket proxy reaches the host outside
         // the RPC dispatch gate, so the allowlist there would not see it.
-        if (!this.managedHandlers && !this.windowsStandaloneTrial) this.socket.on('proxy-ws-open', async (params, ack) => {
+        if (!this.managedHandlers && !this.windowsStandaloneTrial) this.onAcked('proxy-ws-open', async (params, ack) => {
             ack(await this.openPreviewWsTunnel(params));
         });
         // The bound variants reach the host the same way, so the same gate applies.
-        if (!this.managedHandlers && !this.windowsStandaloneTrial) this.socket.on(PREVIEW_BOUND_WS_OPEN_EVENT as any, async (params: any, ack: (response: any) => void) => {
+        if (!this.managedHandlers && !this.windowsStandaloneTrial) this.onAcked(PREVIEW_BOUND_WS_OPEN_EVENT, async (params, ack) => {
             ack(await this.openPreviewWsTunnelBound(params));
         });
         // specs/runtime-isolation-hardening (H3, P3) — viewer-bound relays and
@@ -3895,16 +4338,13 @@ export class ApiMachineClient {
         // upstream write, no ack. That silence is the server's signal, and it
         // is the only version of "old daemon refused" that happens *before*
         // anything reaches the port.
-        this.socket.on(PREVIEW_VIEWER_BOUND_PROXY_EVENT as any, async (params: any, ack: (response: any) => void) => {
+        this.onAcked(PREVIEW_VIEWER_BOUND_PROXY_EVENT, async (params, ack) => {
             ack(await this.relayPreviewViewerBoundHttp(params));
         });
-        if (!this.managedHandlers && !this.windowsStandaloneTrial) this.socket.on(PREVIEW_VIEWER_BOUND_WS_OPEN_EVENT as any, async (params: any, ack: (response: any) => void) => {
+        if (!this.managedHandlers && !this.windowsStandaloneTrial) this.onAcked(PREVIEW_VIEWER_BOUND_WS_OPEN_EVENT, async (params, ack) => {
             ack(await this.openPreviewViewerWsTunnelBound(params));
         });
-        this.socket.on(
-            PREVIEW_VIEWER_RUNTIME_LEASE_EVENT as any,
-            (params: any, ack: (response: any) => void) => this.answerPreviewViewerRuntimeLease(params, ack),
-        );
+        this.onAcked(PREVIEW_VIEWER_RUNTIME_LEASE_EVENT, (params, ack) => this.answerPreviewViewerRuntimeLease(params, ack));
         this.socket.on('proxy-ws-data', (payload) => {
             this.previewWsProxy?.data(payload);
         });
@@ -3924,11 +4364,14 @@ export class ApiMachineClient {
         const machineKey = this.machine.encryptionKey;
         const machineVariant = this.machine.encryptionVariant;
         const machineId = this.machine.id;
+        const terminalCipher = machineKeyTerminalCipher({ encryptionKey: machineKey, encryptionVariant: machineVariant });
         // Not attached on a managed runtime: the forwarded terminal opener reaches the host outside
         // the RPC dispatch gate, so the allowlist there would not see it. The Windows standalone
         // trial does attach it: its runtime roots every shell in the verified pty host and closes
         // terminals on drain (Desktop specs/windows-build-support W0-5h).
-        if (!this.managedHandlers) this.socket.on('terminal-open-fwd', async (msg, ack) => {
+        if (!this.managedHandlers) this.onAcked('terminal-open-fwd', async (msg, ack) => {
+            let openingId: string | undefined;
+            let preparation: Extract<TerminalOpenPreparation, { kind: 'ready' }> | undefined;
             try {
                 const { sessionId, params } = msg || {};
                 if (!sessionId || typeof sessionId !== 'string') {
@@ -3953,7 +4396,43 @@ export class ApiMachineClient {
                     ack({ ok: false, error: 'Failed to decrypt open params' });
                     return;
                 }
-                const opts: any = opened.value;
+                // terminal-binding-strict-design §4-2: a bound open with a terminal key is a v2
+                // terminal; the v1 open stays on compat and is refused under strict.
+                const preview = inspectTerminalOpen(opened.value, {
+                    machineId,
+                    strict: configuration.machineControl === 'strict',
+                });
+                if (preview.kind === 'refused') {
+                    ack({ ok: false, error: preview.error, code: preview.code });
+                    return;
+                }
+                if (this.openingTerminals.has(sessionId)) {
+                    ack({ ok: false, code: 'TERMINAL_OPEN_PENDING', error: 'Terminal opening is already pending' });
+                    return;
+                }
+                const opening = { cancelled: false };
+                this.openingTerminals.set(sessionId, opening);
+                openingId = sessionId;
+                const prepared = await prepareTerminalOpen({ opened: opened.value, machineId,
+                    strict: configuration.machineControl === 'strict', nonceGuard: this.terminalOpenNonceGuard,
+                    reserveLegacyDispatch: this.reserveLegacyDispatch, admitSubprocess: this.admitSubprocess,
+                    cwd: { allowedRoot: this.allowedRoot, homedir: homedir(), fsExists: existsSync,
+                        fsMkdir: path => { mkdirSync(path, { recursive: true }); },
+                        validate: (path, root) => validatePath(path, root, this.approvedRoots?.()) },
+                });
+                if (prepared.kind === 'refused') {
+                    ack({ ok: false, error: prepared.error, code: prepared.code });
+                    return;
+                }
+                preparation = prepared;
+                if (opening.cancelled) {
+                    await prepared.cancel();
+                    ack({ ok: false, code: 'TERMINAL_OPEN_CANCELLED', error: 'Terminal opening was cancelled' });
+                    return;
+                }
+                const { decision, cwdDecision } = prepared;
+                await prepared.submit(() => {
+                const opts: any = decision.params;
                 const auditUserId = typeof opts?.userId === 'string' ? opts.userId : 'remote-client';
                 // specs/remote-terminal-cwd-fallback/ — never let
                 // pty.spawn() chdir into a path that may not exist on
@@ -3961,14 +4440,6 @@ export class ApiMachineClient {
                 // when safe, and falls back to homedir otherwise so the
                 // user always gets a working shell instead of node-pty's
                 // raw `chdir(2) failed.: No such file or directory`.
-                const cwdDecision = decideTerminalCwd({
-                    requested: typeof opts?.cwd === 'string' ? opts.cwd : undefined,
-                    allowedRoot: this.allowedRoot,
-                    homedir: homedir(),
-                    fsExists: existsSync,
-                    fsMkdir: (path) => mkdirSync(path, { recursive: true }),
-                    validate: validatePath,
-                });
                 let pty: ReturnType<typeof createPtySession>;
                 try {
                     pty = createPtySession({
@@ -3990,6 +4461,16 @@ export class ApiMachineClient {
                     userId: auditUserId,
                     machineId,
                 });
+                const bound = decision.kind === 'bound'
+                    ? bindTerminal({ params: decision.params, nonce: decision.nonce, sessionId, caps: RELAY_TERMINAL_CAPS })
+                    : null;
+                if (bound) entry.binding = bound.terminal;
+                // A v2 frame carries its seq sealed; the relay sees only the session id.
+                const emitOutput = (seq: number, chunk: string) => {
+                    this.socket.emit('terminal-frame', entry.binding
+                        ? { sessionId, data: entry.binding.sealOut({ kind: 'output', seq, data: chunk }) }
+                        : { sessionId, seq, data: terminalCipher.seal(chunk) });
+                };
                 // Emit the fallback banner BEFORE registering pty.onData
                 // so the dim ANSI notice always lands ahead of the
                 // shell's first prompt chunk in the terminal-frame
@@ -4007,8 +4488,7 @@ export class ApiMachineClient {
                         // first real chunk would look like a duplicate.
                         const seq = entry.output.push(banner);
                         try {
-                            const data = encodeBase64(encrypt(machineKey, machineVariant, banner));
-                            this.socket.emit('terminal-frame', { sessionId, seq, data });
+                            emitOutput(seq, banner);
                             recordBytesOut(sessionId, banner.length);
                         } catch (e) {
                             logger.debug(`[API MACHINE] terminal-open-fwd banner encrypt failed: ${(e as Error).message}`);
@@ -4036,8 +4516,7 @@ export class ApiMachineClient {
                          */
                         const seq = entry.output.push(chunk);
                         try {
-                            const data = encodeBase64(encrypt(machineKey, machineVariant, chunk));
-                            this.socket.emit('terminal-frame', { sessionId, seq, data });
+                            emitOutput(seq, chunk);
                         } catch (e) {
                             logger.debug(`[API MACHINE] terminal-frame encrypt failed: ${(e as Error).message}`);
                         }
@@ -4058,7 +4537,7 @@ export class ApiMachineClient {
                     // R23: a restart close says so; Desktop shows why instead of a bare exit code.
                     sendExitAfterReplay({
                         output: entry.output,
-                        sendClosed: () => this.socket.emit('terminal-closed', { sessionId, code, signal, ...(entry.closeReason ? { reason: entry.closeReason } : {}) }),
+                        sendClosed: () => this.emitTerminalClosed(sessionId, entry, { code, signal }),
                     });
                     const closedAt = Date.now();
                     // Audit log per specs/remote-terminal/ §3 #7. Body is
@@ -4083,11 +4562,21 @@ export class ApiMachineClient {
                  * running in legacy mode all along, because nothing ever
                  * advertised these. Both are honoured below.
                  */
-                ack({ ok: true, pid: pty.pid, caps: { resume: true, snapshot: true, pagedResume: true } });
+                ack({
+                    ok: true,
+                    pid: pty.pid,
+                    caps: bound
+                        ? { ...RELAY_TERMINAL_CAPS, terminalBinding: { version: 1, proof: bound.proof } }
+                        : RELAY_TERMINAL_CAPS,
+                });
+                });
             } catch (e) {
                 const message = e instanceof Error ? e.message : String(e);
                 logger.debug(`[API MACHINE] terminal-open-fwd internal error: ${message}`);
                 ack({ ok: false, error: 'Internal error' });
+            } finally {
+                await preparation?.cancel();
+                if (openingId) this.openingTerminals.delete(openingId);
             }
         });
 
@@ -4096,9 +4585,20 @@ export class ApiMachineClient {
         if (!this.managedHandlers) this.socket.on('terminal-frame-fwd', (msg) => {
             const { sessionId, data } = msg || {};
             const entry = getDaemonTerminalSession(sessionId);
-            if (!entry || entry.exit || typeof data !== 'string') return;
+            if (typeof sessionId !== 'string' || typeof data !== 'string') return;
+            if (!entry) {
+                // A v2 resume arrives as a frame; with no keys left to seal an answer, the plaintext
+                // unknown-session of terminal-resume-fwd is it — silence left the client waiting forever.
+                this.socket.emit('terminal-closed', { sessionId, reason: 'unknown-session' });
+                return;
+            }
+            if (entry.binding) {
+                this.receiveBoundTerminalFrame(sessionId, entry, entry.binding, data);
+                return;
+            }
+            if (entry.exit) return;
             try {
-                const chunk = decrypt(machineKey, machineVariant, decodeBase64(data));
+                const chunk = terminalCipher.open(data);
                 if (typeof chunk === 'string') {
                     entry.session.write(chunk);
                     recordBytesIn(sessionId, chunk.length);
@@ -4121,6 +4621,8 @@ export class ApiMachineClient {
             const { sessionId, afterSeq, maxChars, clientSocketId } = msg || {};
             if (!sessionId || typeof sessionId !== 'string') return;
             const entry = getDaemonTerminalSession(sessionId);
+            // A v2 terminal resumes through a sealed frame; this plaintext one is not its client's.
+            if (entry?.binding) return;
             /*
              * A resume is proof the client is still watching. Without this the
              * idle watchdog keeps counting from the last byte that actually
@@ -4143,7 +4645,7 @@ export class ApiMachineClient {
                     // The relay names the client socket that asked, so a reconnect
                     // mid-replay is answered afresh (the direct path resets on attach).
                     requester: typeof clientSocketId === 'string' ? clientSocketId : undefined,
-                    seal: (chunk) => encodeBase64(encrypt(machineKey, machineVariant, chunk)),
+                    seal: (chunk) => terminalCipher.seal(chunk),
                     emit: (event, payload) => this.socket.emit(event, payload as any),
                 });
             } catch (e) {
@@ -4160,15 +4662,27 @@ export class ApiMachineClient {
         this.socket.on('terminal-resize-fwd', (msg) => {
             const { sessionId, cols, rows } = msg || {};
             const entry = getDaemonTerminalSession(sessionId);
-            if (!entry || entry.exit) return;
+            // A v2 terminal resizes through a sealed frame only.
+            if (!entry || entry.exit || entry.binding) return;
             if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols <= 0 || rows <= 0) return;
-            entry.session.resize(cols, rows);
+            // A shell that just exited can fail the resize before onExit marks it; a throw
+            // here would reach the daemon's uncaught-exception handler.
+            try {
+                entry.session.resize(cols, rows);
+            } catch (e) {
+                logger.debug(`[REMOTE-TERMINAL] resize session=${sessionId} failed: ${e instanceof Error ? e.message : String(e)}`);
+            }
         });
 
         this.socket.on('terminal-close-fwd', (msg) => {
             const { sessionId } = msg || {};
+            const opening = this.openingTerminals.get(sessionId);
+            if (opening) opening.cancelled = true;
             const entry = getDaemonTerminalSession(sessionId);
             if (!entry) return;
+            // terminal-binding-strict-design decision b: the relay can end a terminal anyway (it can
+            // drop the socket), so its plaintext close is honoured — and named as the relay's.
+            if (entry.binding && !entry.binding.closeReason) entry.binding.closeReason = 'relay-closed';
             // terminate(), not kill('SIGTERM'): an interactive shell ignores
             // SIGTERM, so the old close path left a live `/bin/bash -l` and its
             // pty descriptors behind on every single terminal close
@@ -4185,6 +4699,8 @@ export class ApiMachineClient {
                 logger.debug(
                     `[REMOTE-TERMINAL] terminate session=${sessionId} pid=${entry.session.pid} outcome=${outcome}`,
                 );
+            }).catch((e) => {
+                logger.debug(`[REMOTE-TERMINAL] terminate session=${sessionId} failed: ${e instanceof Error ? e.message : String(e)}`);
             });
             // onExit handler clears the entry; remove explicitly in case
             // the teardown races with reconnect.
@@ -4259,7 +4775,7 @@ export class ApiMachineClient {
             this.socket.emit('machine-alive', payload);
             const activity = this.runtimeActivityProvider?.();
             if (activity) {
-                this.updateDaemonState((state) => withRestartLifecycle({
+                this.updateDaemonState((state) => withRestartLifecycle(withTerminalSurvival({
                     ...state,
                     status: state?.status ?? 'running',
                     activity: {
@@ -4268,7 +4784,7 @@ export class ApiMachineClient {
                         ...(typeof activity.inTurnCount === 'number' ? { inTurnCount: Math.max(0, Math.floor(activity.inTurnCount)) } : {}),
                         reportedAt: Date.now(),
                     },
-                }, this.restartLifecycleProvider?.() ?? null)).catch((err) => {
+                }, this.terminalSurvivalProvider?.() ?? null), this.restartLifecycleProvider?.() ?? null)).catch((err) => {
                     logger.debug('[API MACHINE] Failed to publish runtime activity:', err);
                 });
             }
@@ -4288,7 +4804,9 @@ export class ApiMachineClient {
             const cliVersionChanged = prevCliVersion !== newCliVersion;
             const scriptRuntimeKey = this.scriptRuntimeReadiness ? scriptRuntimeReadinessKey(this.scriptRuntimeReadiness) : null;
             const automationSupportChanged = this.lastKnownAutomationRpcAvailable !== this.automationRpcAvailable
-                || this.lastKnownScriptRuntimeKey !== scriptRuntimeKey;
+                || this.lastKnownScriptRuntimeKey !== scriptRuntimeKey
+                || this.machine.metadata?.automationSupport?.contextIsolationVersion !== this.automationContextIsolationVersion
+                || this.machine.metadata?.automationSupport?.missedRunPolicy !== this.automationMissedRunPolicyField().missedRunPolicy;
             const autonomousQualityGateSupportChanged = this.lastKnownAutonomousQualityGateRpcAvailable !== this.autonomousQualityGateRpcAvailable;
             const automationServerKeyChanged = this.lastKnownAutomationServerKeyVersion !== this.automationServerKeyVersion;
             const daemonSessionStateAvailable = this.daemonSessionStateRpcAvailable && !this.managedHandlers;
@@ -4310,10 +4828,36 @@ export class ApiMachineClient {
                 !== JSON.stringify(advertisedChannelSupport);
             const aiAuthSelectionStale = JSON.stringify(this.machine.metadata?.aiAuthSelection)
                 !== JSON.stringify(advertisedAiAuthSelection);
+            // aplus specs/org-agent-plan §6.3-1·§6.3-5: macOS/Linux only, and not on a managed runtime.
+            const advertisedAgentPlan = this.managedHandlers ? undefined : agentPlanCapabilityForPlatform(process.platform);
+            const agentPlanStale = JSON.stringify(this.machine.metadata?.agentPlan)
+                !== JSON.stringify(advertisedAgentPlan);
+            const advertisedSpawnSessionKey = this.managedHandlers || configuration.machineControl === 'strict'
+                ? undefined
+                : SPAWN_SESSION_KEY_CAPABILITY;
+            const spawnSessionKeyStale = JSON.stringify(this.machine.metadata?.spawnSessionKey)
+                !== JSON.stringify(advertisedSpawnSessionKey);
+            // Managed runtimes start no daemon-spawned Claude session, so nothing there would apply a profile.
+            const advertisedAppProfile = this.managedHandlers ? undefined : APP_PROFILE_CAPABILITY;
+            const appProfileStale = JSON.stringify(this.machine.metadata?.appProfile)
+                !== JSON.stringify(advertisedAppProfile);
             // Managed runtimes do not serve `writeFile`, so nothing there would answer an attempt.
             const advertisedWriteFileAttempt = this.managedHandlers ? undefined : WRITE_FILE_ATTEMPT_CAPABILITY;
             const writeFileAttemptStale = JSON.stringify(this.machine.metadata?.writeFileAttempt)
                 !== JSON.stringify(advertisedWriteFileAttempt);
+            // Same gate as writeFile: a managed runtime does not serve the file RPCs.
+            const advertisedListFilesPage = this.managedHandlers ? undefined : LIST_FILES_PAGE_CAPABILITY;
+            const listFilesPageStale = JSON.stringify(this.machine.metadata?.listFilesPage)
+                !== JSON.stringify(advertisedListFilesPage);
+            // Neither a managed runtime nor the Windows trial admits these two methods.
+            const advertisedFixedReadRpcs = this.managedHandlers || this.windowsStandaloneTrial ? undefined : FIXED_READ_RPCS_CAPABILITY;
+            const fixedReadRpcsStale = JSON.stringify(this.machine.metadata?.fixedReadRpcs)
+                !== JSON.stringify(advertisedFixedReadRpcs);
+            // Availability hint only: every live session owns its permission handler and must
+            // publish its own runtimeCapabilities.permissionGrants, including on a managed runtime.
+            // Detached older sessions do not gain that session marker when this daemon upgrades.
+            const permissionGrantsStale = JSON.stringify(this.machine.metadata?.permissionGrants)
+                !== JSON.stringify(BASH_PREFIX_MATCHER_CAPABILITY);
             const advertisedChannelHost = this.managedHandlers ? undefined : this.channelHostAdvertisement;
             const channelHostStale = JSON.stringify(this.machine.metadata?.channelHost)
                 !== JSON.stringify(advertisedChannelHost);
@@ -4337,6 +4881,35 @@ export class ApiMachineClient {
             const advertisedProjectPurge = advertisedWorktreeOps ? PROJECT_PURGE_CAPABILITY : undefined;
             const projectPurgeStale = JSON.stringify(this.machine.metadata?.projectPurge)
                 !== JSON.stringify(advertisedProjectPurge);
+            // aplus workspace-sync-strict-design.md (F6): `workspace:*`, likewise.
+            const advertisedWorkspaceSync = advertisedWorktreeOps ? WORKSPACE_SYNC_CAPABILITY : undefined;
+            const workspaceSyncStale = JSON.stringify(this.machine.metadata?.workspaceSync)
+                !== JSON.stringify(advertisedWorkspaceSync);
+            // F8: `datakey:reseed`, only where the handler was set (strict, org pin store).
+            const advertisedCompanyKeyReseed = this.companyKeyReseedAvailable && advertisedWorktreeOps ? COMPANY_KEY_RESEED_CAPABILITY : undefined;
+            const companyKeyReseedStale = JSON.stringify(this.machine.metadata?.companyKeyReseed)
+                !== JSON.stringify(advertisedCompanyKeyReseed);
+            // terminal-binding-strict-design §4-7: the switch that turns clients to the terminal contract v2.
+            // Only where the terminal opener is attached (not managed) and a machine key exists to bind the open.
+            const advertisedTerminalBinding = this.managedHandlers || this.machine.encryptionVariant !== 'dataKey'
+                ? undefined
+                : TERMINAL_BINDING_CAPABILITY;
+            const terminalBindingStale = JSON.stringify(this.machine.metadata?.terminalBinding)
+                !== JSON.stringify(advertisedTerminalBinding);
+            // viewer-channel-strict-design §4-6: the switch that turns clients to the sealed remote-screen channel.
+            // Only where a viewer tunnel can end at it: the machine is strict (under compat the tunnel still
+            // ends at websockify), the preview tunnel is attached (not managed, not the Windows trial), the
+            // stack is native (a broker's VNC is inside its container), and a machine key exists to bind the open.
+            const advertisedViewerChannel = configuration.machineControl !== 'strict'
+                || this.managedHandlers || this.windowsStandaloneTrial || this.browserSessionBroker
+                || this.machine.encryptionVariant !== 'dataKey'
+                ? undefined
+                : VIEWER_CHANNEL_CAPABILITY;
+            const viewerChannelStale = JSON.stringify(this.machine.metadata?.browserViewerChannel)
+                !== JSON.stringify(advertisedViewerChannel);
+            const advertisedAgentDelegation = this.agentDelegationAvailable && !this.managedHandlers ? AGENT_DELEGATION_CAPABILITY : undefined;
+            const agentDelegationStale = JSON.stringify(this.machine.metadata?.agentDelegation)
+                !== JSON.stringify(advertisedAgentDelegation);
 
             this.syncResumeSessionRpcRegistration();
 
@@ -4347,7 +4920,7 @@ export class ApiMachineClient {
             // Bounded: an acknowledgement that never comes must not block every later change.
             const awaitingServer = this.capabilityUpdateInFlight !== null
                 && Date.now() - this.capabilityUpdateInFlight.startedAt < CAPABILITY_UPDATE_WAIT_MS;
-            if (!awaitingServer && (cliAvailabilityChanged || resumeSupportChanged || cliVersionChanged || automationSupportChanged || autonomousQualityGateSupportChanged || automationServerKeyChanged || daemonSessionStateChanged || channelSupportStale || aiAuthSelectionStale || structuredOutputStale || channelHostStale || rpcBindingStale || sealedSpawnEnvStale || worktreeOpsStale || projectPurgeStale || writeFileAttemptStale)) {
+            if (!awaitingServer && (cliAvailabilityChanged || resumeSupportChanged || cliVersionChanged || automationSupportChanged || autonomousQualityGateSupportChanged || automationServerKeyChanged || daemonSessionStateChanged || channelSupportStale || aiAuthSelectionStale || agentPlanStale || spawnSessionKeyStale || appProfileStale || structuredOutputStale || channelHostStale || rpcBindingStale || sealedSpawnEnvStale || worktreeOpsStale || projectPurgeStale || workspaceSyncStale || companyKeyReseedStale || terminalBindingStale || viewerChannelStale || agentDelegationStale || writeFileAttemptStale || listFilesPageStale || fixedReadRpcsStale || permissionGrantsStale)) {
                 this.lastKnownCLIAvailability = newAvailability;
                 this.lastKnownResumeSupport = newResumeSupport;
                 this.lastKnownCliVersion = newCliVersion;
@@ -4367,8 +4940,10 @@ export class ApiMachineClient {
                         sessionFollowup: true,
                 conversation: true,
                         protocolVersion: this.automationProtocolVersion,
+                        contextIsolationVersion: this.automationContextIsolationVersion,
                         // 새 종류는 서버 자동화 실행기만 계산한다(레거시 RPC 저장소는 받지 않는다).
                         ...(this.automationServerKeyVersion !== null ? { scheduleKinds: [...AUTOMATION_SCHEDULE_KINDS], delivery: 1 as const } : {}),
+                        ...this.automationMissedRunPolicyField(),
                         ...this.automationHostCommandsField(),
                         ...this.authenticatedEnvelopesField(),
                         ...this.scriptRuntimeField(),
@@ -4380,13 +4955,24 @@ export class ApiMachineClient {
                     additionalDirectories: ADDITIONAL_DIRECTORIES_CAPABILITY,
                     channelSupport: advertisedChannelSupport,
                     aiAuthSelection: advertisedAiAuthSelection,
+                    agentPlan: advertisedAgentPlan,
+                    spawnSessionKey: advertisedSpawnSessionKey,
+                    appProfile: advertisedAppProfile,
                     structuredOutput: advertisedStructuredOutput,
                     writeFileAttempt: advertisedWriteFileAttempt,
+                    listFilesPage: advertisedListFilesPage,
+                    fixedReadRpcs: advertisedFixedReadRpcs,
+                    permissionGrants: BASH_PREFIX_MATCHER_CAPABILITY,
                     channelHost: advertisedChannelHost,
                     rpcBinding: advertisedRpcBinding,
                     sealedSpawnEnv: advertisedSealedSpawnEnv,
                     worktreeOps: advertisedWorktreeOps,
                     projectPurge: advertisedProjectPurge,
+                    workspaceSync: advertisedWorkspaceSync,
+                    companyKeyReseed: advertisedCompanyKeyReseed,
+                    terminalBinding: advertisedTerminalBinding,
+                    browserViewerChannel: advertisedViewerChannel,
+                    agentDelegation: advertisedAgentDelegation,
                     daemonSessionState: daemonSessionStateAvailable ? { version: 1 } : undefined,
                     happyCliVersion: newCliVersion,
                 })).catch((err) => {
@@ -4414,10 +5000,14 @@ export class ApiMachineClient {
         this.restartLifecycleProvider = provider;
     }
 
+    setTerminalSurvivalProvider(provider: () => TerminalSurvivalState | null): void {
+        this.terminalSurvivalProvider = provider;
+    }
+
     /** Push the drain state now instead of waiting for the next keep-alive (R6). */
     publishRestartLifecycle(): void {
         const lifecycle = this.restartLifecycleProvider?.() ?? null;
-        this.updateDaemonState((state) => withRestartLifecycle({ ...state, status: state?.status ?? 'running' }, lifecycle))
+        this.updateDaemonState((state) => withRestartLifecycle(withTerminalSurvival({ ...state, status: state?.status ?? 'running' }, this.terminalSurvivalProvider?.() ?? null), lifecycle))
             .catch((err) => logger.debug('[API MACHINE] Failed to publish restart lifecycle:', err));
     }
 
@@ -4425,8 +5015,8 @@ export class ApiMachineClient {
      * R23: close every daemon terminal before a restart, while the socket is still
      * up so each `terminal-closed` carries `reason: 'daemon-restart'`.
      */
-    async closeDaemonTerminalsForRestart(): Promise<number> {
-        const closed = await closeAllDaemonTerminalSessionsForRestart();
+    async closeDaemonTerminalsForRestart(survives?: Parameters<typeof closeAllDaemonTerminalSessionsForRestart>[0]): Promise<number> {
+        const closed = await closeAllDaemonTerminalSessionsForRestart(survives);
         // The close frames are emitted from each PTY's exit handler; give them a beat to leave.
         if (closed > 0) await new Promise((resolve) => setTimeout(resolve, 200));
         return closed;
@@ -4595,6 +5185,13 @@ const VIEWER_CONFIRM_DEAD_MS = 3_000;
 const CDP_PORT_RANGE = [9222, 9223, 9224, 9225, 9226, 9227, 9228] as const;
 
 /**
+ * Password-less VNC, its websockify front and Chrome's debugging port: each hands over the screen or
+ * the whole browser to whoever reaches it. Fixed lists rather than the live lease records, so a stack
+ * that outlived a daemon restart is covered too.
+ */
+const STRICT_RESERVED_RELAY_PORTS: ReadonlySet<number> = new Set([...VIEWER_VNC_PORTS, ...VIEWER_WEB_PORTS, ...CDP_PORT_RANGE]);
+
+/**
  * A distinct CDP port per profile. Reusing one port makes the second Chrome
  * fail to expose CDP at all, which surfaces later as an unexplainable
  * pairing timeout (specs/browser-setup-gui/ AC5).
@@ -4653,7 +5250,7 @@ async function waitForCdp(cdpPort: number, timeoutMs: number): Promise<boolean> 
 
 function runShell(command: string): Promise<{ ok: boolean; output: string }> {
     return new Promise((resolve) => {
-        exec(command, { timeout: 300_000 }, (error, stdout, stderr) => {
+        exec(command, { timeout: 300_000, windowsHide: true }, (error, stdout, stderr) => {
             resolve({ ok: !error, output: `${stdout}${stderr}`.trim() });
         });
     });

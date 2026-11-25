@@ -14,13 +14,13 @@ import { startSocket } from "./socket";
 import { machinesRoutes } from "./routes/machinesRoutes";
 import { devRoutes } from "./routes/devRoutes";
 import { versionRoutes } from "./routes/versionRoutes";
-import { voiceRoutes } from "./routes/voiceRoutes";
 import { artifactsRoutes } from "./routes/artifactsRoutes";
 import { accessKeysRoutes } from "./routes/accessKeysRoutes";
 import { machineSessionOwnerRoutes } from "./routes/machineSessionOwnerRoutes";
 import { enableMonitoring } from "./utils/enableMonitoring";
 import { enableErrorHandlers } from "./utils/enableErrorHandlers";
 import { enableAuthentication, enableSessionScopeAuthentication } from "./utils/enableAuthentication";
+import { enableNoStoreApiResponses } from "./utils/enableNoStoreApiResponses";
 import { userRoutes } from "./routes/userRoutes";
 import { feedRoutes } from "./routes/feedRoutes";
 import { internalFeedRoutes } from "./routes/internalFeedRoutes";
@@ -42,10 +42,13 @@ import { startScriptInvocationMaintenance } from "@/app/automation/scriptInvocat
 import { sessionFollowupRoutes } from "./routes/sessionFollowupRoutes";
 import { agentProfileRoutes } from "./routes/agentProfileRoutes";
 import { managedControlRoutes } from "./routes/managedControlRoutes";
+import { workMachineExecutionRoutes } from "./routes/workMachineExecutionRoutes";
 import { managedApprovalRoutes } from "@/app/api/routes/managedApprovalRoutes";
 import { managedFollowUpRoutes } from "@/app/api/routes/managedFollowUpRoutes";
+import { managedUsageReplayRoutes } from '@/app/api/routes/managedUsageReplayRoutes';
 import { managedDaemonRenewRoutes } from '@/app/api/routes/managedDaemonRenewRoutes';
 import { createManagedControlRuntime, type ManagedControlRuntime } from "@/app/managed/managedControlRuntime";
+import { createControlAssertionVerifier } from "@/app/managed/managedControlAssertion";
 import {
     activateManagedStorage,
     assertPrivateRootIsolated,
@@ -131,6 +134,7 @@ export async function startApi(opts: StartApiOptions = {}) {
     enableMonitoring(typed);
     enableErrorHandlers(typed, { skipNotFoundHandler: !!opts.staticDir });
     enableAuthentication(typed);
+    enableNoStoreApiResponses(typed);
 
     // Serve local files when using local storage
     if (isLocalStorage()) {
@@ -155,6 +159,10 @@ export async function startApi(opts: StartApiOptions = {}) {
     // keys; `createManagedControlRuntime` returns null when it has not, and the
     // routes then refuse rather than falling back to the account bearer.
     const managedControl: ManagedControlRuntime | null = await createManagedControlRuntime(process.env);
+    const workMachineControl = createControlAssertionVerifier({
+        audience: process.env.HAPPY_WORK_MACHINE_CONTROL_AUDIENCE,
+        verifierKeys: process.env.HAPPY_WORK_MACHINE_CONTROL_VERIFIER_KEYS,
+    });
 
     // The one configured issuer, handed to the session-data decorator. Building
     // a second here would verify against a second key.
@@ -162,16 +170,18 @@ export async function startApi(opts: StartApiOptions = {}) {
 
     // Routes
     managedControlRoutes(typed, () => managedControl);
+    workMachineExecutionRoutes(typed, () => workMachineControl);
     // The credential-recovery half of the same control plane: it extends or
     // re-reads a daemon grant that already exists and never touches machine key
     // material, so it is signed for under its own operations.
     managedDaemonRenewRoutes(typed, () => managedControl);
+    managedUsageReplayRoutes(typed, () => managedControl);
     // Answering a permission prompt from a browser. It needs the session-scope
     // decorator enabled above, and nothing from the control runtime: the
     // bearer it accepts is a managed one, not a control-plane assertion.
     managedApprovalRoutes(typed);
     managedFollowUpRoutes(typed);
-    authRoutes(typed);
+    authRoutes(typed, { workMachineIngressVerifier: workMachineControl ?? undefined });
     // Self-host / Desktop-embedded only: the cloud serves this path from web-ui.
     const idleReaperMode = readSessionIdleReaperMode(process.env);
     if (idleReaperMode) sessionIdleReaperRoutes(typed, { mode: idleReaperMode });
@@ -187,7 +197,6 @@ export async function startApi(opts: StartApiOptions = {}) {
     machineSessionOwnerRoutes(typed);
     devRoutes(typed);
     versionRoutes(typed);
-    voiceRoutes(typed);
     userRoutes(typed);
     feedRoutes(typed);
     internalFeedRoutes(typed);

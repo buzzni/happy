@@ -1,3 +1,4 @@
+import { createManualPersonalSpawn, MANUAL_PERSONAL_ENV } from './manualPersonalClaude'
 import { join } from 'node:path'
 import { spawn as crossSpawn } from 'cross-spawn'
 import { spawnHappyCLI } from '../utils/spawnHappyCLI'
@@ -53,7 +54,7 @@ type Slot = { number: number; email: string; organizationUuid?: string; usageSta
 
 // A stateful stand-in for cswap. `marked` keeps managed metadata like the token runtime; an
 // unmarked build drops it, as upstream does.
-function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
+function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
   const kind = options.runtime ?? 'marked'
   const state = { slots: [...initial], active: activeAccountNumber }
   const calls: Array<{ command: string; args: string[] }> = []
@@ -83,6 +84,8 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
       return { stdout: options.capabilities ? JSON.stringify(options.capabilities) : MARKER, stderr: '' }
     }
     if (command === 'cswap' && args[0] === 'add' && options.captureFails) throw new AiCredentialRuntimeError('COMMAND_FAILED')
+    // `security find-generic-password -s <service>` exit code per service (44 = no such item).
+    if (command === '/usr/bin/security' && options.keychain) return { stdout: '', stderr: '', exitCode: options.keychain[args[args.indexOf('-s') + 1]!] ?? 0 }
     if (command === 'cswap' && args[0] === 'list' && options.listFails) throw Object.assign(new Error('list failed'), { kind: 'COMMAND_FAILED' })
     if (command === 'cswap' && args[0] === 'list' && options.overlap) {
       // A slow helper start: give a concurrent export the chance to begin before this read finishes.
@@ -95,6 +98,13 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
       accounts: state.slots.map(({ credentials: _c, config: _f, ...row }) => ({ ...row, active: row.number === state.active })) }), stderr: '' }
     if (command === 'cswap' && args[0] === 'export' && options.clock && options.advanceOnExport) options.clock.now += options.advanceOnExport
     if (command === 'cswap' && args[0] === 'export') return { stdout: JSON.stringify({ version: 1, encrypted: false, accounts: state.slots }), stderr: '' }
+    if (command === 'cswap' && args[0] === 'oauth-owner' && args[1] === 'capabilities') return { stdout: JSON.stringify({ version: 1, claudeRefreshOwnerVersion: 1 }), stderr: '' }
+    if (command === 'cswap' && args[0] === 'oauth-owner' && args[1] === 'active') {
+      // Like cswap oauth_owner.active_snapshot: only an owner-managed active slot leaves the command.
+      const active = state.slots.find(slot => slot.number === state.active)
+      const owned = active && (active.credentials as { claudeAiOauth?: { saycodeRefreshOwnerVersion?: unknown } } | undefined)?.claudeAiOauth?.saycodeRefreshOwnerVersion === 1
+      return { stdout: JSON.stringify({ version: 1, encrypted: false, activeAccountNumber: owned ? active.number : null, accounts: owned ? [active] : [] }), stderr: '' }
+    }
     if (command === 'cswap' && args[0] === 'import') {
       const envelope = JSON.parse(files.get(args[1]!)!)
       for (const account of envelope.accounts) {
@@ -373,7 +383,7 @@ describe('managed Claude setup-token runtime', () => {
     await expect(runtime.launchSession(first, () => 'started')).resolves.toBe('started')
     // New launches and resumes skip the used-up account; with no other usable account a session stays put.
     expect(await runtime.sessionEnvironment('claude')).toMatchObject({ HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT: B })
-    await runtime.sharedMachineUsage(B, { ...refused, reason: 'ok', retryAt: null, windows: [{ kind: 'unified7d', pct: 97, resetsAt: NOW + 7_200_000 }] })
+    await runtime.sharedMachineUsage(B, { ...refused, reason: 'ok', retryAt: null, windows: [{ kind: 'unified7d', pct: 98, resetsAt: NOW + 7_200_000 }] })
     expect(await runtime.sharedMachineRebind(B, refused)).toBeNull()
     // Everything used up: a launch keeps the machine default rather than refusing to start.
     expect(await runtime.sessionEnvironment('claude')).toMatchObject({ HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT: A })
@@ -455,7 +465,7 @@ describe('managed Claude setup-token runtime', () => {
       generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a')), managed(B, 1, fakeToken('b'))) })
     const reading = (observedAt: number, kind: 'unified5h' | 'unified7d', pct: number) =>
       ({ observedAt, reason: 'ok' as const, retryAt: null, windows: [{ kind, pct, resetsAt: NOW + 7_200_000 }] })
-    await runtime.sharedMachineUsage(B, reading(NOW, 'unified7d', 97))
+    await runtime.sharedMachineUsage(B, reading(NOW, 'unified7d', 98))
     // Another session on B reads only its 5-hour window; an older weekly reading arrives late.
     await runtime.sharedMachineUsage(B, reading(NOW + 1, 'unified5h', 10))
     await runtime.sharedMachineUsage(B, reading(NOW - 1_000, 'unified7d', 20))
@@ -463,6 +473,103 @@ describe('managed Claude setup-token runtime', () => {
     expect(await runtime.sharedMachineRebind(A, refusedA)).toBeNull()
     await runtime.sharedMachineUsage(B, reading(NOW + 2, 'unified7d', 50))
     expect(await runtime.sharedMachineRebind(A, refusedA)).toMatchObject({ HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT: B })
+  })
+
+  it('proves a held shared account for a start request from a short-lived roster read (Saycode specs/shared-pc-start-budget)', async () => {
+    const clock = { now: NOW }
+    const { runtime, calls } = fakeMachine([], null, { machineId: 'machine-1', clock })
+    await runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-1', provider: 'claude',
+      generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a')), managed(B, 2, fakeToken('b'))) })
+    const exports = () => calls.filter(call => call.command === 'cswap' && call.args[0] === 'export').length
+    const before = exports()
+    expect(await runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+    expect(await runtime.sharedMachineStartProof(B)).toEqual({ companyId: 'company-1', credentialGeneration: 2 })
+    expect(await runtime.sharedMachineStartProof('00000000-0000-4000-8000-0000000000ff')).toBeNull()
+    // Every turn asks: the roster is read once a minute, not per turn.
+    expect(exports() - before).toBe(1)
+    clock.now += 60_001
+    expect(await runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+    expect(exports() - before).toBe(2)
+  })
+
+  it.each(['cold', 'expired'] as const)('shares one roster refresh across simultaneous starts with a %s cache', async (cache) => {
+    const clock = { now: NOW }
+    const { runtime, calls } = fakeMachine([], null, { machineId: 'machine-1', clock })
+    await runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-1', provider: 'claude',
+      generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a')), managed(B, 2, fakeToken('b'))) })
+    if (cache === 'expired') {
+      await runtime.sharedMachineStartProof(A)
+      clock.now += 60_001
+    }
+    const before = calls.length
+    const proofs = await Promise.all(Array.from({ length: 20 }, (_, index) => runtime.sharedMachineStartProof(index % 2 ? B : A)))
+    expect(proofs).toEqual(Array.from({ length: 20 }, (_, index) => ({ companyId: 'company-1', credentialGeneration: index % 2 ? 2 : 1 })))
+    const reads = calls.slice(before).filter(call => call.command === 'cswap')
+    expect(reads.filter(call => call.args[0] === 'export')).toHaveLength(1)
+    expect(reads.filter(call => call.args[0] === 'list')).toHaveLength(1)
+  })
+
+  it.each(['cold', 'expired'] as const)('retries a failed shared roster refresh with a %s cache', async (cache) => {
+    const clock = { now: NOW }
+    const options = { machineId: 'machine-1', clock, listFails: false }
+    const { runtime, calls } = fakeMachine([], null, options)
+    await runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-1', provider: 'claude',
+      generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a'))) })
+    if (cache === 'expired') {
+      await runtime.sharedMachineStartProof(A)
+      clock.now += 60_001
+    }
+    options.listFails = true
+    const before = calls.length
+    const results = await Promise.allSettled(Array.from({ length: 20 }, () => runtime.sharedMachineStartProof(A)))
+    expect(results.every(result => result.status === 'rejected')).toBe(true)
+    expect(calls.slice(before).filter(call => call.command === 'cswap' && call.args[0] === 'export')).toHaveLength(1)
+    options.listFails = false
+    expect(await runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+    expect(calls.slice(before).filter(call => call.command === 'cswap' && call.args[0] === 'export')).toHaveLength(2)
+  })
+
+  it('reads the shared start roster after an already queued assignment finishes', async () => {
+    const { runtime } = fakeMachine([], null, { machineId: 'machine-1' })
+    const assignment = runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-1', provider: 'claude',
+      generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a'))) })
+    const proof = runtime.sharedMachineStartProof(A)
+    await assignment
+    expect(await proof).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+  })
+
+  it('moves a start-budget-waiting shared session only onto a held, usable account Studio named (Saycode specs/shared-pc-start-budget)', async () => {
+    const { runtime } = fakeMachine([], null, { machineId: 'machine-1' })
+    await runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-1', provider: 'claude',
+      generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a')), managed(B, 1, fakeToken('b'))) })
+    const unknown = '00000000-0000-4000-8000-0000000000ff'
+    expect(await runtime.sharedMachineStartBudgetMove(A, [unknown, B])).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: fakeToken('b'), HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT: B })
+    // Never back onto the account it leaves, nor onto one this PC does not hold.
+    expect(await runtime.sharedMachineStartBudgetMove(A, [A, unknown])).toBeNull()
+    // Nor onto one this PC holds as used up.
+    await runtime.sharedMachineUsage(B, { observedAt: NOW, reason: 'rate-limited', retryAt: NOW + 3_600_000, windows: [] })
+    expect(await runtime.sharedMachineStartBudgetMove(A, [B])).toBeNull()
+  })
+
+  it('proves no account on a machine without a shared assignment', async () => {
+    const { runtime } = fakeMachine([], null, { machineId: 'machine-1' })
+    expect(await runtime.sharedMachineStartProof(A)).toBeNull()
+  })
+
+  it('moves a shared session to an account at 97% of its weekly window but not at 98% (five-hour stays at 95%)', async () => {
+    const { runtime } = fakeMachine([], null, { machineId: 'machine-1' })
+    await runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-1', provider: 'claude',
+      generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a')), managed(B, 1, fakeToken('b'))) })
+    const reading = (observedAt: number, kind: 'unified5h' | 'unified7d', pct: number) =>
+      ({ observedAt, reason: 'ok' as const, retryAt: null, windows: [{ kind, pct, resetsAt: NOW + 7_200_000 }] })
+    const refusedA = { observedAt: NOW, reason: 'rate-limited' as const, retryAt: NOW + 3_600_000, windows: [] }
+    await runtime.sharedMachineUsage(B, reading(NOW, 'unified7d', 97))
+    expect(await runtime.sharedMachineRebind(A, refusedA)).toMatchObject({ HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT: B })
+    await runtime.sharedMachineUsage(B, reading(NOW + 1, 'unified7d', 98))
+    expect(await runtime.sharedMachineRebind(A, refusedA)).toBeNull()
+    await runtime.sharedMachineUsage(B, reading(NOW + 2, 'unified7d', 50))
+    await runtime.sharedMachineUsage(B, reading(NOW + 3, 'unified5h', 95))
+    expect(await runtime.sharedMachineRebind(A, refusedA)).toBeNull()
   })
 
   it('keeps refusing an unbound session while a user assignment desires a setup-token, even on a shared machine', async () => {
@@ -662,14 +769,38 @@ describe('managed Claude setup-token runtime', () => {
     expect(files.get(join('/home', 'operator', '.claude.json'))).toBe(config)
   })
 
+  // A Mac keeps Claude Code's login in the Keychain: only "no such item" for both of its default services
+  // proves a leftover identity, which otherwise blocked every apply at the personal capture (2026-11-09).
+  const emptyKeychain = { 'Claude Code-credentials': 44, 'Claude Code': 44 }
+  it('applies a macOS organization account when the Keychain proves the personal identity is stale', async () => {
+    const config = JSON.stringify({ oauthAccount: { emailAddress: 'old@example.com' }, theme: 'dark' })
+    const files = new Map([[join('/home', 'operator', '.claude.json'), config]])
+    const { runtime, state, calls } = fakeMachine([], null, { files, platform: 'darwin', keychain: emptyKeychain })
+    await expect(runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('org')))))).resolves.toMatchObject({ reconciled: true })
+    expect(state.slots).toEqual([expect.objectContaining({ managedAccountId: A })])
+    expect(calls.some(call => call.command === 'cswap' && call.args[0] === 'add')).toBe(false)
+    // Attribute-only lookups: no -w, so no secret is read and no Keychain prompt can appear.
+    expect(calls.filter(call => call.command === '/usr/bin/security').map(call => call.args)).toEqual([
+      ['find-generic-password', '-s', 'Claude Code-credentials'], ['find-generic-password', '-s', 'Claude Code']])
+    expect(files.get(join('/home', 'operator', '.claude.json'))).toBe(config)
+  })
+
   it.each([
     { platform: 'darwin' as const },
+    { platform: 'darwin' as const, keychain: { ...emptyKeychain, 'Claude Code-credentials': 0 } },
+    { platform: 'darwin' as const, keychain: { ...emptyKeychain, 'Claude Code': 0 } },
+    { platform: 'darwin' as const, keychain: { ...emptyKeychain, 'Claude Code-credentials': 51 } },
+    { platform: 'darwin' as const, keychain: emptyKeychain, env: { CLAUDE_SECURESTORAGE_CONFIG_DIR: join('/secure') } },
+    { platform: 'darwin' as const, keychain: emptyKeychain, env: { ANTHROPIC_API_KEY: 'test-key' } },
+    { platform: 'darwin' as const, keychain: emptyKeychain, primaryApiKey: 'test-key' },
+    { platform: 'linux' as const, keychain: emptyKeychain },
     { platform: 'win32' as const, env: { ANTHROPIC_API_KEY: 'test-key' } },
     { platform: 'win32' as const, credential: JSON.stringify({ claudeAiOauth: { accessToken: 'personal' } }) },
     { platform: 'win32' as const, credential: '{}' },
     { platform: 'win32' as const, env: { CLAUDE_SECURESTORAGE_CONFIG_DIR: join('/secure') }, secureCredential: '{}' },
   ])('still requires personal capture when absence is not proven: %j', async options => {
-    const files = new Map([[join('/home', 'operator', '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'old@example.com' } })]])
+    const files = new Map([[join('/home', 'operator', '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'old@example.com' },
+      ...(options.primaryApiKey ? { primaryApiKey: options.primaryApiKey } : {}) })]])
     if (options.credential) files.set(join('/home', 'operator', '.claude', '.credentials.json'), options.credential)
     if (options.secureCredential) files.set(join('/secure', '.credentials.json'), options.secureCredential)
     const { runtime, calls, state } = fakeMachine([], null, { files, ...options })
@@ -692,7 +823,7 @@ describe('managed Claude setup-token runtime', () => {
 
     // The live Linux case had an identity, no credential file, and an empty cswap roster.
     // Ordinary add cannot capture that environment token: no successful receipt may be written.
-    await expect(runtime.groupSync(assignment)).rejects.toMatchObject({ kind: 'COMMAND_FAILED' })
+    await expect(runtime.groupSync(assignment)).rejects.toMatchObject({ kind: 'AI_CREDENTIAL_PERSONAL_CAPTURE_REQUIRED', failureCause: 'COMMAND_FAILED' })
     expect(calls.some(call => call.command === 'cswap' && call.args[0] === 'add')).toBe(true)
     expect(calls.some(call => call.command === 'cswap' && call.args[0] === 'import')).toBe(false)
     expect(await runtime.groupReceipt('company-1', 'claude', principal)).toMatchObject({ reconciled: false, appliedCredentials: [] })
@@ -1365,7 +1496,11 @@ describe('managed Claude setup-token runtime', () => {
     it('leaves ordinary OAuth group assignments and personal defaults unchanged', async () => {
       const personal: Slot = { number: 1, email: 'me@example.com', usageStatus: 'ok', credentials: { claudeAiOauth: { accessToken: 'personal', refreshToken: 'r' } } }
       const { runtime } = fakeMachine([personal], 1)
-      await runtime.groupSync(sync(1, payload({ number: 1, email: 'shared@example.com', organizationUuid: '', credentials: { claudeAiOauth: { accessToken: 'oauth', refreshToken: 'r' } }, config: {} })))
+      // specs/claude-oauth-refresh-owner: a copied refresh grant never reaches a target; the source keeps it.
+      await expect(runtime.groupSync(sync(1, payload({ number: 1, email: 'shared@example.com', organizationUuid: '', credentials: { claudeAiOauth: { accessToken: 'oauth', refreshToken: 'r' } }, config: {} }))))
+        .rejects.toThrow('CLAUDE_REFRESH_TOKEN_EXPORTED')
+      await runtime.groupSync(sync(2, payload({ number: 1, email: 'shared@example.com', organizationUuid: '', config: {},
+        credentials: { claudeAiOauth: { accessToken: 'oauth', expiresAt: 9_999_999_999_999, saycodeRefreshOwnerVersion: 1 } } })))
       expect(await runtime.sessionEnvironment('claude')).toEqual({})
     })
 
@@ -1440,4 +1575,33 @@ describe('managed Claude setup-token runtime', () => {
     expect(state.slots.map(slot => slot.managedAccountId)).toEqual([A])
     expect(state.slots[0]!.credentials).toEqual(managed(A, 1, fakeToken('a')).credentials)
   })
+})
+
+it.each(['none', 'revoke', 'generation', 'expiry'] as const)('authorizes an exact personal child through the real prepared launch gate (%s)', async change => {
+ const clock={now:NOW}, {runtime}=fakeMachine([],null,{clock})
+ await runtime.groupSync(sync(1,payload(managed(A,1,fakeToken('a')))))
+ const grant=bindingGrant(), issued=JSON.parse(Buffer.from(grant.split('.')[0],'base64url').toString())
+ const chosen={version:1 as const,accountRef:'a'.repeat(64),nonce:'b'.repeat(48),launchId:'personal-launch',consentProof:''}
+ const claims={type:'claude-personal-selection-v1',purpose:'manual',aud:`claude-collector-v1@${STUDIO}`,keyId:signing.keyId,
+  companyId:'company-1',userId:'user-1',machineId:'machine-1',bindingNonce:issued.nonce,sessionId:chosen.launchId,accountRef:chosen.accountRef,nonce:chosen.nonce,issuedAt:NOW,expiresAt:NOW+60000}
+ const encoded=Buffer.from(JSON.stringify(claims)).toString('base64url'); chosen.consentProof=`${encoded}.${sign(null,Buffer.from(encoded),signing.privateKey).toString('base64url')}`
+ const selection={kind:'claude-setup-token' as const,managedAccountId:A,groupScope:'company-1',credentialGeneration:1,bindingGrant:grant,personalSelection:chosen}
+ const authority=await runtime.sessionEnvironment('claude',selection)
+ const personal=await createManualPersonalSpawn(STUDIO,'machine-1',{now:()=>clock.now,
+  key:async()=>({version:1,type:'claude-collector-v1',algorithm:'Ed25519',keyId:signing.keyId,publicKeyBase64:signing.publicKeyBase64,audience:'n/a'}),
+  personal:async()=>({accountRef:chosen.accountRef,label:'synthetic personal',accessToken:'fixture-personal',expiresAt:NOW+900000})})(selection,authority,{...claims,nonce:issued.nonce})
+ const spawn=vi.fn(()=>{expect(personal.CLAUDE_CODE_OAUTH_TOKEN).toBe('fixture-personal');return 123})
+ if(change==='none') {
+  await expect(runtime.launchSession(personal,spawn)).rejects.toThrow('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE')
+  expect(await runtime.launchSession(authority,spawn)).toBe(123)
+  expect(personal[MANUAL_PERSONAL_ENV]).toBe(chosen.accountRef)
+  expect(JSON.stringify(captureSaycodeAgentEnvironment(personal))).not.toContain('fixture-personal')
+  await expect(runtime.launchSession(authority,spawn)).rejects.toThrow('REPLAYED')
+ } else {
+  if(change==='revoke') await runtime.groupSync(sync(2,null))
+  if(change==='generation') await runtime.groupSync(sync(2,payload(managed(A,2,fakeToken('b')))))
+  if(change==='expiry') clock.now+=60000
+  await expect(runtime.launchSession(authority,spawn)).rejects.toThrow(/CLAUDE_SETUP_TOKEN_BINDING/)
+  expect(spawn).not.toHaveBeenCalled()
+ }
 })

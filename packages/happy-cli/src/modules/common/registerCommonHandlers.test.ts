@@ -1,15 +1,25 @@
-import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { dirname, join, parse, resolve } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager';
 import { configuration } from '@/configuration';
+import { createWorkspaceTurnAdmission, createFilesystemWriteAdmission } from '@/utils/workspaceTurnAdmission';
 import { registerCommonHandlers, type CommonHandlerOptions } from './registerCommonHandlers';
 import { createManagedProjectWriteScopePolicy, createTrustedMachineRunProfileResolver } from './machineRunProfile';
 import { managedMachineToolPlatform } from './managedMachineTool';
+import { drainBashRpcs } from './bashRpcScheduler';
 
 type Handler = (data: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+// Counts the handlers' stat calls, so a test can tell a walk that stopped from one that
+// only stopped counting.
+const statCalls = vi.hoisted(() => ({ count: 0 }));
+vi.mock('fs/promises', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('fs/promises')>();
+    return { ...actual, stat: (...args: Parameters<typeof actual.stat>) => { statCalls.count++; return actual.stat(...args); } };
+});
 
 const temporaryDirectories: string[] = [];
 
@@ -35,6 +45,73 @@ afterEach(async () => {
 });
 
 describe('registerCommonHandlers bash scheduling', () => {
+    it('forwards host admission to the explicitly enabled raw machine-run adapter', async () => {
+        const admitSubprocess = vi.fn(async (_roots: readonly string[]) => { throw new Error('WORKSPACE_BUSY'); });
+        const { handlers, workingDirectory } = await createHandlers(undefined, { admitSubprocess,
+            machineRun: { allowLegacyRaw: true, profileRegistry: createTrustedMachineRunProfileResolver([]) } });
+        await expect(handlers.get('machine-run')!({ version: 1, action: 'start', executable: 'printf', args: ['blocked'], cwd: workingDirectory }))
+            .rejects.toThrow('WORKSPACE_BUSY');
+        expect(admitSubprocess).toHaveBeenCalledWith([await realpath(workingDirectory)]);
+    });
+    it.each(['machine.run', 'machine-run'])('forwards host admission through the %s profile adapter', async method => {
+        const registry = createTrustedMachineRunProfileResolver([{
+            id: 'buzzni.test.admission', executable: 'printf', argv: ['{{message}}'],
+            parameters: { message: { type: 'string', maxLength: 32 } }, cwd: 'workspaceRoot',
+            envAllowlist: [], timeoutMs: 1000, outputLimitBytes: 1024, stdin: 'none',
+        }]);
+        const admitSubprocess = vi.fn(async (_roots: readonly string[]) => { throw new Error('WORKSPACE_OWNER_UNCONFIRMED'); });
+        const { handlers, workingDirectory } = await createHandlers(undefined, { admitSubprocess, machineRun: { profileRegistry: registry } });
+        await expect(handlers.get(method)!({ action: 'start', profileId: 'buzzni.test.admission',
+            profileDigest: registry.resolve('buzzni.test.admission')!.profileDigest, workspaceRoot: workingDirectory, parameters: { message: 'blocked' } }))
+            .rejects.toThrow('WORKSPACE_OWNER_UNCONFIRMED');
+        const canonical = await realpath(workingDirectory);
+        expect(admitSubprocess).toHaveBeenCalledWith([canonical, canonical]);
+    });
+    it('checks host workspace admission before a legacy shell effect and ignores request-supplied admission', async () => {
+        const admitSubprocess = vi.fn(async (_roots: readonly string[]) => { throw new Error('WORKSPACE_OWNER_UNCONFIRMED'); });
+        const options = { childEnvBoundary: 'session' as const, admitSubprocess };
+        const { handlers, workingDirectory } = await createHandlers(undefined, options);
+        await expect(handlers.get('bash')!({ command: 'printf unsafe > untracked-shell.txt', cwd: workingDirectory,
+            admitSubprocess: async () => undefined })).resolves.toMatchObject({ success: false, error: 'WORKSPACE_OWNER_UNCONFIRMED' });
+        expect(admitSubprocess).toHaveBeenCalledWith([workingDirectory]);
+        await expect(readFile(join(workingDirectory, 'untracked-shell.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+    it.each([undefined, '/'])('uses the actual process cwd for default-shell admission (%s)', async cwd => {
+        const admitSubprocess = vi.fn(async (_roots: readonly string[]) => undefined);
+        const { handlers } = await createHandlers(undefined, { childEnvBoundary: 'session', admitSubprocess } as CommonHandlerOptions);
+        await expect(handlers.get('bash')!({ command: 'printf admitted', ...(cwd ? { cwd } : {}) }))
+            .resolves.toMatchObject({ success: true, stdout: 'admitted' });
+        expect(admitSubprocess).toHaveBeenCalledWith([process.cwd()]);
+    });
+    it.each(['ripgrep', 'difftastic'])('checks host admission before starting a legacy raw %s process', async method => {
+        const runner = method === 'ripgrep' ? await import('@/modules/ripgrep/index') : await import('@/modules/difftastic/index');
+        const execute = vi.spyOn(runner, 'run').mockRejectedValue(new Error('untracked process invoked'));
+        const admitSubprocess = vi.fn(async (_roots: readonly string[]) => { throw new Error('WORKSPACE_BUSY'); });
+        try {
+            const options = { childEnvBoundary: 'session' as const, admitSubprocess };
+            const { handlers, workingDirectory } = await createHandlers(undefined, options);
+            await expect(handlers.get(method)!({ args: ['--version'], cwd: workingDirectory }))
+                .resolves.toMatchObject({ success: false, error: 'WORKSPACE_BUSY' });
+            expect(admitSubprocess).toHaveBeenCalledWith([workingDirectory]);
+            expect(execute).not.toHaveBeenCalled();
+        } finally { execute.mockRestore(); }
+    });
+    it.each(['ripgrep', 'difftastic'])('refuses internal raw %s before starting any process', async method => {
+        const runner = method === 'ripgrep' ? await import('@/modules/ripgrep/index') : await import('@/modules/difftastic/index');
+        const execute = vi.spyOn(runner, 'run').mockRejectedValue(new Error('untracked process invoked'));
+        try {
+            const { handlers, workingDirectory } = await createHandlers(undefined, { processExecution: 'disabled' });
+            await expect(handlers.get(method)!({ args: ['--version'], cwd: workingDirectory }))
+                .resolves.toMatchObject({ success: false, error: 'AUTOMATION_PROCESS_RPC_UNSUPPORTED' });
+            expect(execute).not.toHaveBeenCalled();
+        } finally { execute.mockRestore(); }
+    });
+    it('refuses an internal execution shell before it can start an untracked writer', async () => {
+        const { handlers, workingDirectory } = await createHandlers(undefined, { processExecution: 'disabled' } as CommonHandlerOptions);
+        await expect(handlers.get('bash')!({ command: 'printf unsafe > forbidden.txt', cwd: workingDirectory,
+            processExecution: 'enabled' })).resolves.toMatchObject({ success: false, error: 'AUTOMATION_PROCESS_RPC_UNSUPPORTED' });
+        await expect(readFile(join(workingDirectory, 'forbidden.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
     it('drops another session from machine-scope commands and keeps a session its own scope (utils/childEnv)', async () => {
         const injected = { HAPPY_RECONNECT_SESSION_ID: 'cmr-poisoned', APLUS_SESSION_ID: 'self-session' };
         Object.assign(process.env, injected);
@@ -70,7 +147,34 @@ describe('registerCommonHandlers bash scheduling', () => {
     });
 });
 
+describe('registerCommonHandlers bash at daemon shutdown', () => {
+    it('answers a command that arrives after shutdown began with the retryable busy error and does not run it', async () => {
+        const { handlers, workingDirectory } = await createHandlers();
+        await drainBashRpcs({ waitMs: 10 });
+
+        await expect(handlers.get('bash')!({ command: 'printf ran > ran.txt', cwd: workingDirectory }))
+            .resolves.toMatchObject({ success: false, errorCode: 'DAEMON_BUSY' });
+        await expect(readdir(workingDirectory)).resolves.not.toContain('ran.txt');
+    });
+
+});
+
 describe('registerCommonHandlers machine.run capability', () => {
+    it.each(['machine-run', 'machine.run'])('refuses untracked internal %s execution and capability advertising', async method => {
+        const registry = createTrustedMachineRunProfileResolver([{
+            id: 'buzzni.test.echo', executable: 'printf', argv: ['{{message}}'],
+            parameters: { message: { type: 'string', maxLength: 32 } }, cwd: 'workspaceRoot',
+            envAllowlist: [], timeoutMs: 1000, outputLimitBytes: 1024, stdin: 'none',
+        }]);
+        const { handlers, workingDirectory } = await createHandlers(undefined, {
+            processExecution: 'disabled', machineRun: { allowLegacyRaw: true, profileRegistry: registry },
+        } as CommonHandlerOptions);
+        const request = method === 'machine-run' ? { version: 1, action: 'start', executable: 'printf', args: ['raw'] }
+            : { action: 'start', profileId: 'buzzni.test.echo', profileDigest: registry.resolve('buzzni.test.echo')!.profileDigest,
+                workspaceRoot: workingDirectory, parameters: { message: 'raw' } };
+        await expect(handlers.get(method)!({ ...request, processExecution: 'enabled' })).rejects.toThrow('AUTOMATION_PROCESS_RPC_UNSUPPORTED');
+        await expect(handlers.get(method)!({ action: 'capabilities' })).rejects.toThrow('AUTOMATION_PROCESS_RPC_UNSUPPORTED');
+    });
     it('keeps the raw RPC and exposes profile capability negotiation on both method names', async () => {
         const { handlers } = await createHandlers(undefined, {
             machineRun: {
@@ -145,6 +249,53 @@ describe('registerCommonHandlers machine.run capability', () => {
         await expect(handlers.get('machine.run')?.({
             action: 'start', profileId: 'extension.arbitrary', profileDigest: 'a'.repeat(64), workspaceRoot: '/tmp', parameters: {},
         })).rejects.toThrow('MACHINE_RUN_PROFILE_NOT_FOUND');
+    });
+});
+
+describe('registerCommonHandlers workspace downloads', () => {
+    it('continues an opaque listing cursor and exposes explicit cleanup', async () => {
+        const { handlers, workingDirectory } = await createHandlers();
+        await Promise.all(Array.from({ length: 1001 }, (_, i) => mkdir(join(workingDirectory, `entry-${i}`))));
+        const list = handlers.get('listWorkspaceDownloadDirectory')!;
+        const first = await list({ workspaceRoot: workingDirectory, path: workingDirectory, offset: 0 });
+        expect(first).toMatchObject({ success: true, nextOffset: 1000, listingId: expect.any(String) });
+        await expect(handlers.get('closeWorkspaceDownloadDirectory')!({ workspaceRoot: workingDirectory, path: workingDirectory, listingId: first.listingId })).resolves.toMatchObject({ success: true });
+        await expect(list({ workspaceRoot: workingDirectory, path: workingDirectory, offset: first.nextOffset, expectedIdentity: first.identity, listingId: first.listingId })).resolves.toMatchObject({ success: false, errorCode: 'WORKSPACE_PATH_DENIED' });
+    });
+
+    it('uses separate safe capabilities and refuses a listed file replaced by an outside link', async () => {
+        const { handlers, workingDirectory } = await createHandlers();
+        const root = join(workingDirectory, 'project');
+        await mkdir(root);
+        const path = join(root, 'listed.bin');
+        const outside = join(workingDirectory, 'outside.bin');
+        await writeFile(path, 'inside');
+        await writeFile(outside, 'secret');
+        const list = handlers.get('listWorkspaceDownloadDirectory');
+        const read = handlers.get('readWorkspaceFileChunk');
+        expect(list).toBeTypeOf('function');
+        expect(read).toBeTypeOf('function');
+        await expect(list!({ workspaceRoot: root, path: root, offset: 0 })).resolves.toMatchObject({
+            success: true, entries: [expect.objectContaining({ name: 'listed.bin' })], nextOffset: null, identity: expect.any(String),
+        });
+        await rm(path);
+        await symlink(outside, path, 'file');
+        await expect(read!({ workspaceRoot: root, path, offset: 0, length: 1 })).resolves.toMatchObject({ success: false, errorCode: 'WORKSPACE_PATH_DENIED' });
+    });
+
+    it('returns stable identity and rejects a project sibling and invalid chunk range', async () => {
+        const { handlers, workingDirectory } = await createHandlers();
+        const root = join(workingDirectory, 'project');
+        await mkdir(root);
+        const path = join(root, 'inside.bin');
+        await writeFile(path, 'inside');
+        const read = handlers.get('readWorkspaceFileChunk');
+        expect(read).toBeTypeOf('function');
+        const first = await read!({ workspaceRoot: root, path, offset: 0, length: 1 });
+        expect(first).toMatchObject({ success: true, identity: expect.any(String), totalBytes: 6 });
+        await expect(read!({ workspaceRoot: root, path, offset: 1, length: 2, expectedIdentity: first.identity })).resolves.toMatchObject({ success: true, identity: first.identity });
+        await expect(read!({ workspaceRoot: root, path: join(workingDirectory, 'outside'), offset: 0, length: 1 })).resolves.toMatchObject({ success: false, errorCode: 'WORKSPACE_PATH_DENIED' });
+        await expect(read!({ workspaceRoot: root, path, offset: 0, length: 3 * 1024 ** 2 + 1 })).resolves.toMatchObject({ success: false, errorCode: 'WORKSPACE_RANGE_INVALID' });
     });
 });
 
@@ -322,6 +473,157 @@ describe('registerCommonHandlers writeFile attempts', () => {
     });
 });
 
+/*
+ * A 151 MB tree of a repository root went over happy-server's 100 MB message
+ * limit, so the server closed the machine socket on every answer and the caller
+ * asked again after each reconnect (2026-10-31). A partial tree would hide files
+ * without saying so; an over-limit tree is refused instead.
+ */
+describe('registerCommonHandlers getDirectoryTree entry limit', () => {
+    async function createTree(entries: number) {
+        const { handlers, workingDirectory } = await createHandlers(undefined, { directoryTreeMaxEntries: 4 });
+        await mkdir(join(workingDirectory, 'src'));
+        for (let i = 0; i < entries - 2; i++) await writeFile(join(workingDirectory, 'src', `f${i}.ts`), '');
+        return { handler: handlers.get('getDirectoryTree'), workingDirectory };
+    }
+
+    it('returns the tree when it holds exactly the limit', async () => {
+        const { handler, workingDirectory } = await createTree(4);
+
+        const result = await handler?.({ path: workingDirectory, maxDepth: 8 }) as any;
+
+        expect(result.success).toBe(true);
+        expect(result.tree.children).toEqual([expect.objectContaining({ name: 'src' })]);
+        expect(result.tree.children[0].children).toHaveLength(2);
+    });
+
+    it('refuses a tree over the limit instead of returning part of it', async () => {
+        const { handler, workingDirectory } = await createTree(5);
+
+        const result = await handler?.({ path: workingDirectory, maxDepth: 8 });
+
+        expect(result).toEqual({
+            success: false,
+            errorCode: 'DIRECTORY_TREE_TOO_LARGE',
+            error: 'Directory tree has more than 4 entries; open a subdirectory or lower maxDepth',
+        });
+    });
+
+    it('stops reading the disk once the limit is passed', async () => {
+        const { handler, workingDirectory } = await createTree(50);
+        statCalls.count = 0;
+
+        await expect(handler?.({ path: workingDirectory, maxDepth: 8 })).resolves.toMatchObject({ success: false });
+
+        // One stat per node it kept, not one per entry on disk.
+        expect(statCalls.count).toBeLessThanOrEqual(4);
+    });
+});
+
+// aplus-dev-studio specs/remote-file-list-pages — the file list of a workspace
+// too large for one getDirectoryTree answer, a page at a time.
+describe('registerCommonHandlers listFilesPage', () => {
+    async function createWorkspace() {
+        const { handlers, workingDirectory } = await createHandlers();
+        const files = ['.gitignore', 'a.txt', 'src/b.ts', 'src/deep/c.ts', 'src/deep/deeper/d.ts', 'out/e.js', 'node_modules/x/i.js'];
+        for (const rel of files) {
+            await mkdir(dirname(join(workingDirectory, rel)), { recursive: true });
+            await writeFile(join(workingDirectory, rel), rel === '.gitignore' ? 'out/\n' : 'x');
+        }
+        return { handlers, workingDirectory };
+    }
+
+    function treeFiles(node: any, root: string): string[] {
+        if (node.type === 'file') return [node.path.slice(root.length + 1)];
+        return (node.children ?? []).flatMap((child: any) => treeFiles(child, root));
+    }
+
+    async function allPages(list: Handler, params: Record<string, unknown>) {
+        const pages: any[] = [];
+        let cursor: string | undefined;
+        do {
+            const page = await list({ ...params, ...(cursor === undefined ? {} : { cursor }) });
+            pages.push(page);
+            cursor = page.nextCursor as string | undefined;
+        } while (cursor);
+        return pages;
+    }
+
+    it('pages through exactly the files getDirectoryTree would return', async () => {
+        const { handlers, workingDirectory } = await createWorkspace();
+        const tree = await handlers.get('getDirectoryTree')!({ path: workingDirectory, maxDepth: 3 });
+
+        const pages = await allPages(handlers.get('listFilesPage')!, { path: workingDirectory, maxDepth: 3, limit: 2 });
+
+        expect(pages.map((page) => page.entries.length)).toEqual([2, 2]);
+        expect(pages.at(-1).nextCursor).toBeNull();
+        const listed = pages.flatMap((page) => page.entries.map((entry: any) => entry.relPath));
+        expect(listed).toEqual(['.gitignore', 'a.txt', 'src/b.ts', 'src/deep/c.ts']);
+        expect([...listed].sort()).toEqual(treeFiles(tree.tree, workingDirectory).sort());
+        expect(pages[0].entries[1]).toEqual({
+            relPath: 'a.txt', absPath: join(workingDirectory, 'a.txt'), size: 1, modified: expect.any(Number),
+        });
+    });
+
+    it('lists nothing below maxDepth 1, as getDirectoryTree shows no children there', async () => {
+        const { handlers, workingDirectory } = await createWorkspace();
+
+        await expect(handlers.get('listFilesPage')!({ path: workingDirectory, maxDepth: 0 })).resolves.toEqual({
+            success: true, entries: [], nextCursor: null,
+        });
+    });
+
+    it('refuses a page size it cannot keep under the socket message limit, and paths outside the workspace', async () => {
+        const { handlers, workingDirectory } = await createWorkspace();
+        const list = handlers.get('listFilesPage')!;
+
+        await expect(list({ path: workingDirectory, maxDepth: 3, limit: 10_001 })).resolves.toEqual({
+            success: false, error: 'limit must be an integer between 1 and 10000',
+        });
+        await expect(list({ path: join(workingDirectory, '..'), maxDepth: 3 })).resolves.toMatchObject({ success: false });
+    });
+
+    it('treats a null cursor as the first page and refuses one that is not a string', async () => {
+        const { handlers, workingDirectory } = await createWorkspace();
+        const list = handlers.get('listFilesPage')!;
+
+        await expect(list({ path: workingDirectory, maxDepth: 3, cursor: null, limit: 1 })).resolves.toMatchObject({
+            success: true, entries: [expect.objectContaining({ relPath: '.gitignore' })],
+        });
+        await expect(list({ path: workingDirectory, maxDepth: 3, cursor: 5 })).resolves.toEqual({
+            success: false, error: 'cursor must be a string',
+        });
+    });
+
+    it('refuses a maxDepth that is not a non-negative integer', async () => {
+        const { handlers, workingDirectory } = await createWorkspace();
+        const list = handlers.get('listFilesPage')!;
+
+        for (const maxDepth of [undefined, 0.5, -1, Number.NaN]) {
+            await expect(list({ path: workingDirectory, maxDepth }), String(maxDepth)).resolves.toEqual({
+                success: false, error: 'maxDepth must be a non-negative integer',
+            });
+        }
+    });
+
+    // getDirectoryTree fails on a root it cannot read; an empty "success" here would let a
+    // move or a backup carry nothing without saying so.
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('fails on a root it cannot read', async () => {
+        const { handlers, workingDirectory } = await createWorkspace();
+        const locked = join(workingDirectory, 'locked');
+        await mkdir(locked);
+        await writeFile(join(locked, 'a.txt'), 'x');
+        await chmod(locked, 0o000);
+        try {
+            await expect(handlers.get('listFilesPage')!({ path: locked, maxDepth: 3 })).resolves.toEqual({
+                success: false, error: 'Failed to access the specified path',
+            });
+        } finally {
+            await chmod(locked, 0o755);
+        }
+    });
+});
+
 describe('project-scoped file RPCs', () => {
     it('reads project files and returns structured absence without using legacy handlers', async () => {
         const { handlers, workingDirectory } = await createHandlers();
@@ -424,5 +726,146 @@ describe('file RPCs under strict machine control', () => {
         mode.machineControl = 'compat';
 
         await expect(handlers.get('readFile')?.({ path: join(home, 'sessions.json') })).resolves.toMatchObject({ success: true });
+    });
+});
+
+describe.skipIf(process.platform === 'win32')('common filesystem mutation admission', () => {
+    const mutation = createFilesystemWriteAdmission({ home: configuration.happyHomeDir });
+    it.each(['writeFile', 'writeWorkspaceFile', 'renameFile', 'deleteFile', 'copyFile', 'ensureDirectory'])(
+        'does not mutate files through %s while an automatic writer owns the workspace', async method => {
+            const f = await createHandlers(undefined, Object.assign({ childEnvBoundary: 'session' as const }, { withFilesystemMutation: mutation }));
+            const original = join(f.workingDirectory, 'original.txt'); await writeFile(original, 'original');
+            const auto = createWorkspaceTurnAdmission({ home: configuration.happyHomeDir,
+                sessionId: `automation-run:${randomUUID()}`, kind: 'automation', roots: [f.workingDirectory] });
+            await auto.tryAcquire();
+            const requests: Record<string, Record<string, unknown>> = {
+                writeFile: { path: join(f.workingDirectory, 'created.txt'), content: Buffer.from('new').toString('base64') },
+                writeWorkspaceFile: { workspaceRoot: f.workingDirectory, path: join(f.workingDirectory, 'created.txt'), content: Buffer.from('new').toString('base64') },
+                renameFile: { path: original, newName: 'renamed.txt' }, deleteFile: { path: original },
+                copyFile: { path: original, newName: 'copied.txt' }, ensureDirectory: { path: join(f.workingDirectory, 'created-dir') },
+            };
+            try {
+                const result = await f.handlers.get(method)!(requests[method]);
+                expect(result).toMatchObject({ success: false, error: expect.stringContaining('WORKSPACE_BUSY') });
+                expect(await readFile(original, 'utf8')).toBe('original');
+                expect(await readdir(f.workingDirectory)).toEqual(['original.txt']);
+            } finally { await auto.release(true); }
+            expect(await f.handlers.get(method)!(requests[method])).toHaveProperty('success', true);
+        });
+    it('keeps a refused write retryable and replays its original receipt without overwriting later automatic changes', async () => {
+        const f = await createHandlers(undefined, { withFilesystemMutation: mutation });
+        const path = join(f.workingDirectory, 'saved.txt');
+        const request = { path, content: Buffer.from('saved').toString('base64'), expectedHash: null, attemptId: 'same-write-attempt' };
+        const auto = createWorkspaceTurnAdmission({ home: configuration.happyHomeDir,
+            sessionId: `automation-run:${randomUUID()}`, kind: 'automation', roots: [f.workingDirectory] });
+        await auto.tryAcquire();
+        try { expect(await f.handlers.get('writeFile')!(request)).toMatchObject({ success: false, error: 'WORKSPACE_BUSY' }); }
+        finally { await auto.release(true); }
+        const first = await f.handlers.get('writeFile')!(request);
+        expect(first).toHaveProperty('success', true);
+        await auto.tryAcquire();
+        try {
+            await writeFile(path, 'later automatic change');
+            expect(await f.handlers.get('writeFile')!(request)).toEqual({ ...first, replayed: true });
+            expect(await readFile(path, 'utf8')).toBe('later automatic change');
+        } finally { await auto.release(true); }
+    });
+
+});
+/*
+ * aplus-dev-studio specs/approved-folder-roots — a folder outside the machine's
+ * allowed root (e.g. C:\workspace beside C:\Users\me) opens only once the
+ * machine owner approved it on this machine.
+ */
+describe('file RPCs for a folder the machine owner approved', () => {
+    it('lists, runs commands in and creates folders under an approved folder outside the allowed root, and nothing beside it', async () => {
+        const outside = await mkdtemp(join(tmpdir(), 'happy-approved-'));
+        temporaryDirectories.push(outside);
+        const project = join(outside, 'hmall_ui');
+        await mkdir(project);
+        await writeFile(join(project, 'README.md'), 'hello');
+        const beside = await mkdtemp(join(tmpdir(), 'happy-not-approved-'));
+        temporaryDirectories.push(beside);
+
+        const closed = await createHandlers();
+        await expect(closed.handlers.get('listDirectory')?.({ path: project })).resolves.toMatchObject({ success: false });
+
+        let approved: string[] = [outside];
+        const { handlers } = await createHandlers(undefined, { approvedRoots: () => approved });
+        await expect(handlers.get('listDirectory')?.({ path: project })).resolves.toMatchObject({
+            success: true, entries: [expect.objectContaining({ name: 'README.md' })],
+        });
+        await expect(handlers.get('readFile')?.({ path: join(project, 'README.md') })).resolves.toMatchObject({ success: true });
+        await expect(handlers.get('bash')?.({ command: 'echo ok', cwd: project })).resolves.toMatchObject({ success: true });
+        await expect(handlers.get('ensureDirectory')?.({ path: join(outside, 'new-app') })).resolves.toMatchObject({ success: true });
+        await expect(handlers.get('deleteFile')?.({ path: outside })).resolves.toMatchObject({ success: false });
+        await expect(handlers.get('listDirectory')?.({ path: beside })).resolves.toMatchObject({ success: false });
+
+        approved = [];
+        await expect(handlers.get('listDirectory')?.({ path: project })).resolves.toMatchObject({ success: false });
+    });
+
+    it('anchors the workspace read, download and create-only write RPCs at an approved folder, until revoked', async () => {
+        const outside = await mkdtemp(join(tmpdir(), 'happy-approved-workspace-'));
+        temporaryDirectories.push(outside);
+        const project = join(outside, 'hmall_ui');
+        await mkdir(project);
+        await writeFile(join(project, 'README.md'), 'hello');
+
+        let approved: string[] = [outside];
+        const { handlers } = await createHandlers(undefined, { approvedRoots: () => approved });
+        await expect(handlers.get('listWorkspaceDirectory')?.({ workspaceRoot: project, path: project })).resolves.toMatchObject({ success: true });
+        await expect(handlers.get('readWorkspaceFile')?.({ workspaceRoot: project, path: join(project, 'README.md') })).resolves.toMatchObject({
+            success: true, content: Buffer.from('hello').toString('base64'),
+        });
+        await expect(handlers.get('listWorkspaceDownloadDirectory')?.({ workspaceRoot: project, path: project, offset: 0 })).resolves.toMatchObject({ success: true });
+        await expect(handlers.get('writeWorkspaceFile')?.({ workspaceRoot: project, path: join(project, 'notes.md'), content: Buffer.from('new').toString('base64'), expectedHash: null })).resolves.toMatchObject({ success: true });
+        expect(await readFile(join(project, 'notes.md'), 'utf8')).toBe('new');
+
+        approved = [];
+        await expect(handlers.get('listWorkspaceDirectory')?.({ workspaceRoot: project, path: project })).resolves.toMatchObject({ success: false, errorCode: 'WORKSPACE_PATH_DENIED' });
+        await expect(handlers.get('readWorkspaceFile')?.({ workspaceRoot: project, path: join(project, 'README.md') })).resolves.toMatchObject({ success: false });
+        await expect(handlers.get('writeWorkspaceFile')?.({ workspaceRoot: project, path: join(project, 'other.md'), content: 'eA==', expectedHash: null })).resolves.toMatchObject({ success: false });
+    });
+
+    // specs/approved-folder-roots R9: an approved drive opens everything below it, but never deletes it or what holds home.
+    it('opens an approved filesystem root and refuses to delete it or an ancestor of the working directory', async () => {
+        // Real path: the workspace RPCs refuse a link on the way down from the anchor (macOS /var is one).
+        const outside = await realpath(await mkdtemp(join(tmpdir(), 'happy-approved-drive-')));
+        temporaryDirectories.push(outside);
+        await writeFile(join(outside, 'README.md'), 'hello');
+        const root = parse(resolve(outside)).root;
+        // A parent this test owns, so a failing refusal can only remove its own fixture.
+        const parent = await mkdtemp(join(tmpdir(), 'happy-approved-home-parent-'));
+        temporaryDirectories.push(parent);
+        const home = join(parent, 'home');
+        await mkdir(home);
+        await writeFile(join(home, 'keep.txt'), 'keep');
+
+        const { handlers } = await createHandlers(home, { approvedRoots: () => [root] });
+        await expect(handlers.get('listDirectory')?.({ path: outside })).resolves.toMatchObject({ success: true });
+        await expect(handlers.get('listWorkspaceDirectory')?.({ workspaceRoot: outside, path: outside })).resolves.toMatchObject({ success: true });
+        await expect(handlers.get('deleteFile')?.({ path: parent })).resolves.toMatchObject({ success: false });
+        expect(await readdir(home)).toEqual(['keep.txt']);
+    });
+
+    // The discovery worker reads only on macOS (fileDiscovery.ts).
+    it.skipIf(process.platform !== 'darwin')('searches file contents under an approved folder, until revoked', async () => {
+        const outside = await mkdtemp(join(tmpdir(), 'happy-approved-discovery-'));
+        temporaryDirectories.push(outside);
+        const project = join(outside, 'hmall_ui');
+        await mkdir(project);
+        await writeFile(join(project, 'README.md'), 'needle');
+
+        let approved: string[] = [outside];
+        const { handlers } = await createHandlers(undefined, { approvedRoots: () => approved });
+        await expect(handlers.get('file-discovery')?.({ version: 1, operation: 'search', root: project, query: 'needle' })).resolves.toMatchObject({
+            success: true, matches: [{ path: 'README.md', line: 1, text: 'needle' }],
+        });
+
+        approved = [];
+        await expect(handlers.get('file-discovery')?.({ version: 1, operation: 'search', root: project, query: 'needle' })).resolves.toMatchObject({
+            success: false, error: 'outside-root',
+        });
     });
 });

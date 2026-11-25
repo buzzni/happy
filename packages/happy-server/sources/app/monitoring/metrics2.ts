@@ -138,6 +138,21 @@ export const httpRequestsCounter = new Counter({
     registers: [register]
 });
 
+export const automationReadRequestsCounter = new Counter({
+    name: 'automation_read_requests_total',
+    help: 'Automation GET requests by bounded refresh source',
+    labelNames: ['route', 'status', 'source'] as const,
+    registers: [register]
+});
+
+// A sustained rise in failed/partial is a push outage the CLI never sees.
+export const pushOutcomesCounter = new Counter({
+    name: 'push_outcomes_total',
+    help: 'Session-event push dispatches by outcome',
+    labelNames: ['status'] as const,
+    registers: [register]
+});
+
 export const httpRequestDurationHistogram = new Histogram({
     name: 'http_request_duration_seconds',
     help: 'HTTP request duration in seconds',

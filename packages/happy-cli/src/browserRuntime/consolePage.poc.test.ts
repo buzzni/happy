@@ -76,7 +76,9 @@ describe.skipIf(!chromePath)('console page (real Chrome)', () => {
     beforeAll(async () => {
         server = http.createServer((req, res) => {
             const url = new URL(req.url ?? '/', 'http://localhost')
-            if (url.pathname === '/console') { res.writeHead(200, { 'content-type': 'text/html' }); res.end(renderConsolePage()); return }
+            if (url.pathname === '/console') { res.writeHead(200, { 'content-type': 'text/html' }); res.end(renderConsolePage(
+                { screenMode: url.searchParams.get('native') === '1' ? 'native-window' : undefined },
+            )); return }
             if (url.pathname.startsWith(VIEWER_ASSET_PREFIX)) {
                 // Keep the real noVNC client for the fit/input tests; close-code tests use the small socket fixture.
                 serveViewerAsset(useFixtureViewer ? viewerRoot : novncDir ?? '/nonexistent', url.pathname, res).then((served) => { if (!served) { res.writeHead(404); res.end() } })
@@ -155,6 +157,35 @@ describe.skipIf(!chromePath)('console page (real Chrome)', () => {
         viewer?.close()
         await new Promise<void>((resolve) => server?.close(() => resolve()))
         rmSync(viewerRoot, { recursive: true, force: true })
+    })
+
+    it('uses the personal PC Chrome window without requesting a VNC ticket, and keeps task controls', async () => {
+        for (const lang of ['ko', 'en']) {
+            ops.length = 0
+            const first = token(`native-${lang}`, Date.now() + 600_000)
+            const target = await harness.openFrontTab(`${origin}/console?native=1&lang=${lang}#abp-cap=${first}&abp-exp=${Date.now() + 600_000}`)
+            try {
+                expect(await eventually(() => harness.evaluate(target, `document.getElementById('detailId').textContent`), id => id === 'task-1')).toBe('task-1')
+                const state = JSON.parse(await harness.evaluate(target, `JSON.stringify({
+                    title: document.querySelector('#screenEmpty b').textContent,
+                    body: document.querySelector('#screenEmpty span').textContent,
+                    screenButtonVisible: !!document.getElementById('openScreen').getClientRects().length,
+                    fitVisible: !!document.getElementById('viewGroup').getClientRects().length,
+                    taskControls: ['takeOver','release','resume'].every(id => !!document.getElementById(id).getClientRects().length)
+                })`))
+                expect(state.title).toBe(lang === 'ko' ? '작업 PC의 Chrome 창에서 확인하세요' : 'View in Chrome on the task PC')
+                expect(state.body).toContain(lang === 'ko' ? 'Saycode가 연 전용 Chrome 창' : 'dedicated Chrome window opened by Saycode')
+                expect(state).toMatchObject({ screenButtonVisible: false, fitVisible: false, taskControls: true })
+                // Renewal or a programmatic click must not revive the unsupported viewer path.
+                await harness.evaluate(target, `document.getElementById('openScreen').click();window.postMessage({
+                    type:'abp-capability',token:${JSON.stringify(token(`native-renew-${lang}`, Date.now() + 600_000))},expiresAtMs:${Date.now() + 600_000}},location.origin)`)
+                await harness.evaluate(target, `new Promise(resolve => setTimeout(resolve, 500))`)
+                expect(ops.filter(entry => entry.op === 'viewerTicket')).toEqual([])
+                expect(await harness.evaluate(target, `document.getElementById('screen').getAttribute('src')`)).toBeNull()
+            } finally { await harness.closeTarget(target) }
+        }
+        // The next test reads the first listTasks op it finds.
+        ops.length = 0
     })
 
     it('uses the fragment capability, strips it, stores nothing, and lists tasks', async () => {
@@ -326,6 +357,47 @@ describe.skipIf(!chromePath)('console page (real Chrome)', () => {
             await harness.closeTarget(target)
         } finally { listedTasks = defaultTasks(); taskDetail = undefined }
     }, 30_000)
+
+    it('names the hand-off reason the Runtime observed, falls back to the general hand-off, and lets the control state decide', async () => {
+        const now = Date.now()
+        const task = (taskId: string, extra: Record<string, unknown>) => ({ taskId, status: 'awaiting-user', waitReason: 'handoff', tabs: ['tab-1'], updatedAtMs: now, ...extra })
+        listedTasks = [
+            task('task-file', { handoff: { reason: 'file-chooser', tabId: 'tab-1', actionId: 'a1', atMs: now } }),
+            task('task-policy', { handoff: { reason: 'permission', tabId: 'tab-1', actionId: 'a2', atMs: now } }),
+            task('task-manual', { handoff: { reason: 'manual-control', tabId: 'tab-1', actionId: 'a3', atMs: now } }),
+            // A reason from a newer Runtime, and a hand-off from an older one (no detail): the general text.
+            task('task-future', { handoff: { reason: 'os-permission', tabId: 'tab-1', actionId: 'a4', atMs: now } }),
+            task('task-legacy', {}),
+            // The user holds or gave back control: that state is shown, not the hand-off reason.
+            task('task-held', { status: 'paused', pauseReason: 'user-control', handoff: { reason: 'file-chooser', tabId: 'tab-1', actionId: 'a5', atMs: now } }),
+            task('task-given', { status: 'paused', pauseReason: 'user-input-complete', handoff: { reason: 'file-chooser', tabId: 'tab-1', actionId: 'a6', atMs: now } }),
+        ]
+        taskDetails = Object.fromEntries(listedTasks.map((t) => [String(t.taskId), { ...t, stateVersion: 4, uncertainActions: [], cancelRequested: false,
+            tabLeases: [{ tabId: 'tab-1', leaseEpoch: 2, owner: t.pauseReason === 'user-control'
+                ? { kind: 'user', principalId: 'user-1', viewerSessionId: 'viewer-this' } : { kind: 'none' } }] }]))
+        try {
+            const target = await harness.openFrontTab(`${origin}/console?lang=en#abp-cap=${token('handoff', Date.now() + 600_000)}&abp-exp=${Date.now() + 600_000}`)
+            await eventually(() => harness.evaluate(target, `document.querySelectorAll('#tasks button').length`), (n) => n === listedTasks.length, 10_000)
+            const shown: Record<string, { label: string; reason: string }> = {}
+            for (const { taskId } of listedTasks) {
+                await harness.evaluate(target, `document.querySelector('[data-task="${taskId}"]').click()`)
+                await eventually(() => harness.evaluate(target, `document.getElementById('detailId').textContent`), (id) => id === taskId, 10_000)
+                shown[String(taskId)] = JSON.parse(String(await harness.evaluate(target, `JSON.stringify({ label: document.getElementById('detailTitle').textContent,
+                    reason: document.getElementById('detailReason').textContent })`)))
+            }
+            const general = 'The agent handed the page to you. Take over to continue.'
+            expect(shown).toEqual({
+                'task-file': { label: 'Waiting for you', reason: 'The page opened a file chooser, which the agent cannot answer. Take over, choose the file (or cancel) on the screen, then release.' },
+                'task-policy': { label: 'Waiting for you', reason: 'The site policy does not let the agent do this step. Take over and do it yourself if you want it done, then release.' },
+                'task-manual': { label: 'Waiting for you', reason: 'The agent cannot verify this step safely, so it is yours to do. Take over, do it on the screen, then release.' },
+                'task-future': { label: 'Waiting for you', reason: general },
+                'task-legacy': { label: 'Waiting for you', reason: general },
+                'task-held': { label: 'You have control', reason: 'Your input reaches the page. Release when you are done so the agent continues.' },
+                'task-given': { label: 'Released', reason: 'Resume to hand the page back to the agent, or wait for it to continue.' },
+            })
+            await harness.closeTarget(target)
+        } finally { listedTasks = defaultTasks(); taskDetails = {} }
+    }, 60_000)
 
     it('opens the screen through a one-time viewer ticket for the capability profile', async () => {
         ops.length = 0

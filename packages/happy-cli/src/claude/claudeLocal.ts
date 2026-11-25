@@ -8,6 +8,8 @@ import { ensureLocalProxyBypass } from "./utils/proxyBypass";
 import { claudeCheckSession } from "./utils/claudeCheckSession";
 import { claudeFindLastSession } from "./utils/claudeFindLastSession";
 import { getProjectPath } from "./utils/path";
+import { assertRemoteOnlyForOrgEndpoint, ORG_ENDPOINT_LOCAL_MODE_REFUSAL } from "./utils/orgEndpointLocalMode";
+import { isOrgEndpointConversation } from "./utils/orgEndpointConversation";
 import { projectPath } from "@/projectPath";
 import { CHAT_TITLE_SYSTEM_PROMPT, saycodeOwnedSystemPrompt } from "./utils/systemPrompt";
 import { SAYCODE_API_GATEWAY_PROMPT } from '@/prompt/saycodeApiGatewayPrompt';
@@ -59,7 +61,11 @@ export async function claudeLocal(opts: {
     sandboxConfig?: SandboxConfig,
     /** 생략하면 개인 머신(owner-choice)으로 본다 — sandbox/sandboxPolicy.ts */
     sandboxPolicyMode?: SandboxPolicyMode,
+    /** False under an organization permission ceiling (codexcli-org-requirements R10.10): the sandbox adds no bypass flag. */
+    allowBypass?: boolean,
 }) {
+    // Every way to the terminal's Claude, the offline fallback included (aplus specs/org-llm-endpoints r3).
+    assertRemoteOnlyForOrgEndpoint(process.env, 'local');
 
     // Ensure project directory exists
     const projectDir = getProjectPath(opts.path);
@@ -147,6 +153,9 @@ export async function claudeLocal(opts: {
             }
         }
     }
+    // Checked where it is picked: another session's conversation can become this directory's last after runClaude's
+    // check, and an endpoint conversation must not go on under this machine's login (aplus specs/org-llm-endpoints r3).
+    if (startFrom && isOrgEndpointConversation(projectDir, startFrom)) throw new Error(ORG_ENDPOINT_LOCAL_MODE_REFUSAL);
     // Session ID handling depends on whether we have a hook server
     // - With hookSettingsPath: Session ID comes from Claude via hook (normal mode)
     // - Without hookSettingsPath: We generate session ID ourselves (offline mode)
@@ -322,7 +331,7 @@ export async function claudeLocal(opts: {
                                 opts.sandboxPolicyMode ?? 'owner-choice',
                             );
 
-                            if (!spawnArgs.includes('--dangerously-skip-permissions')) {
+                            if (opts.allowBypass !== false && !spawnArgs.includes('--dangerously-skip-permissions')) {
                                 spawnArgs = [...spawnArgs, '--dangerously-skip-permissions'];
                             }
 

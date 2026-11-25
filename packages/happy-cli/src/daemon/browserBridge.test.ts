@@ -255,6 +255,13 @@ describe('BrowserBridge', () => {
             await expect(bridge.request('tabs_list', {})).rejects.toMatchObject({ code: 'NO_EXTENSION_CONNECTED' })
         })
 
+        it('names the held port instead of a missing extension while another process owns it', async () => {
+            bridge.setListenerUnavailable(41777)
+            await expect(bridge.request('tabs_list', {})).rejects.toMatchObject({ code: 'BRIDGE_PORT_IN_USE' })
+            bridge.setListenerUnavailable(null)
+            await expect(bridge.request('tabs_list', {})).rejects.toMatchObject({ code: 'NO_EXTENSION_CONNECTED' })
+        })
+
         it('rejects with TIMEOUT when the extension never responds', async () => {
             connect()
             const promise = bridge.request('tabs_list', {}, { timeoutMs: 5000 })
@@ -367,6 +374,15 @@ describe('BrowserBridge', () => {
             await expect(promise).resolves.toBe('alice-tabs')
         })
 
+        it('tells a viewer that Chrome is paired only with the machine token, never that another viewer is connected', async () => {
+            const bob = new FakeSocket()
+            bridge.handleConnection(bob, { token: deriveBrowserViewerBridgeToken(TOKEN, BOB_KEY), profile: 'default', viewerKey: BOB_KEY })
+            await expect(bridge.request('tabs_list', {}, { viewerKey: ALICE_KEY })).rejects.toMatchObject({ code: 'NO_EXTENSION_CONNECTED' })
+            connect('justin')
+            await expect(bridge.request('tabs_list', {}, { viewerKey: ALICE_KEY })).rejects.toMatchObject({ code: 'VIEWER_NOT_CONNECTED' })
+            expect(bob.sent).toHaveLength(0)
+        })
+
         it('does not allow a profile name to cross the caller viewer boundary', async () => {
             const alice = new FakeSocket()
             const bob = new FakeSocket()
@@ -411,3 +427,14 @@ describe('BrowserBridge', () => {
         })
     })
 })
+
+it('refuses a replacement Chrome connection after approval without sending to it', async () => {
+    const bridge = new BrowserBridge({ authToken: TOKEN });
+    const first = new FakeSocket();
+    bridge.handleConnection(first, { token: TOKEN, profile: 'work' });
+    const identity = bridge.connections(undefined, true)[0].connectionId!;
+    const replacement = new FakeSocket();
+    bridge.handleConnection(replacement, { token: TOKEN, profile: 'work' });
+    await expect(bridge.request('click', { ref: '@e1' }, { profile: 'work', expectedConnectionId: identity })).rejects.toMatchObject({ code: 'BROWSER_CONNECTION_CHANGED' });
+    expect(replacement.sent).toEqual([]);
+});

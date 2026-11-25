@@ -15,6 +15,7 @@ const fixture = vi.hoisted(() => ({
     onSteer: null as null | (() => Promise<void>),
     onConnect: null as null | (() => Promise<void>),
     onResumeThread: null as null | (() => Promise<void>),
+    onClearThreadState: null as null | (() => void),
     proposal: { name: 'Verified recovery' },
     gate: null as import('../sessionDrain/runtimeProducerGate').RuntimeProducerGate | null,
     events: [] as string[],
@@ -25,12 +26,20 @@ const fixture = vi.hoisted(() => ({
     readMcpStatuses: vi.fn(async (): Promise<import('@slopus/happy-wire').McpRuntimeServerStatus[]> => []),
     getOrCreateSession: vi.fn(async () => ({ id: 'lesson-session' })),
     disconnect: vi.fn(async () => {}),
+    sessionOptions: undefined as import('@/api/apiSession').ApiSessionClientOptions | undefined,
+    reportAutomationExit: vi.fn(async (_input: unknown) => true),
     admitTool: undefined as undefined | (<T>(work: () => Promise<T>) => Promise<T>),
     reconnect: vi.fn(async () => ({})),
+    prepareSideAppServer: vi.fn(async (): Promise<import('./codexOffTurnTitle').CodexCommandLaunch | null> => null),
+    sideConnection: null as import('./codexSideQuestion').CodexSideConnection | null,
+    /** Start with the server unreachable: the runner gets the offline stub, `session` arrives on reconnect. */
+    offline: false,
+    reconnectOffline: null as null | (() => Promise<unknown>),
+    abortTurn: vi.fn(async () => ({ forcedRestart: false })),
     session: {
         sendProviderUsageEvent: vi.fn(),
         tracksShutdownStorage: true,
-        flushForShutdown: vi.fn(async () => ({ stored: true as const, revision: 1 })),
+        flushForShutdown: vi.fn(async (): Promise<import('@/api/sessionStorageBarrier').StorageConfirmation> => ({ stored: true, revision: 1 })),
         isStorageConfirmationCurrent: vi.fn(() => true),
         canFreezeInboundMessagesForShutdown: () => true, freezeInboundMessagesForShutdown: vi.fn(() => true),
         awaitMessageAck: vi.fn(async () => ({ ok: true })),
@@ -40,11 +49,12 @@ const fixture = vi.hoisted(() => ({
         inputEvidence: { attempt: vi.fn(() => ({ settle: vi.fn() })), cancelContinuation: vi.fn(), continuePending: vi.fn(), takeContinuation: vi.fn() },
         sessionId: 'lesson-session', getMetadata: () => ({ path: '/tmp/lesson-test', mcpServers: [{ name: 'cached-server', status: 'connected' }] }),
         drainAttachmentsForUserMessage: vi.fn(async () => []),
-        onUserMessage: vi.fn(), onFileEvent: vi.fn(), on: vi.fn(), hasTitle: () => true,
+        onUserMessage: vi.fn(), onFileEvent: vi.fn(), on: vi.fn(), hasTitle: (): boolean => true,
         sendSessionEvent: vi.fn(), sendSessionProtocolMessage: vi.fn(), sendSessionMessage: vi.fn(),
         updateMetadata: vi.fn(), updateAgentState: vi.fn(), keepAlive: vi.fn(() => { fixture.events.push('keepAlive'); }),
         sendSessionDeath: vi.fn(), flush: vi.fn(async () => {}), close: vi.fn(async () => {}),
         suppressNextArchiveSignal: vi.fn(), skipExistingMessages: vi.fn(), capRuntimeProcessedSeq: vi.fn(),
+        markLaunchedBackgroundJob: vi.fn(),
         rpcHandlerManager: { registerHandler: vi.fn() },
     },
 }));
@@ -57,8 +67,19 @@ vi.mock('@/utils/MessageQueue2', async (original) => {
 });
 vi.mock('@/utils/broadKillShims', () => ({ installBroadKillShims: vi.fn() }));
 vi.mock('@/persistence', async (original) => ({ ...await original<typeof import('@/persistence')>(), readSettings: vi.fn(async () => ({ machineId: 'machine' })) }));
-vi.mock('@/api/api', () => ({ ApiClient: { create: vi.fn(async () => ({ getOrCreateMachine: vi.fn(), getOrCreateSession: fixture.getOrCreateSession })) } }));
-vi.mock('@/utils/setupOfflineReconnection', () => ({ setupOfflineReconnection: () => ({ session: fixture.session }) }));
+vi.mock('@/api/api', () => ({ ApiClient: { create: vi.fn(async () => ({ getOrCreateMachine: vi.fn(), getOrCreateSession: fixture.getOrCreateSession, sessionSyncClient: () => fixture.session })) } }));
+vi.mock('@/utils/setupOfflineReconnection', async (original) => {
+    const actual = await original<typeof import('@/utils/setupOfflineReconnection')>();
+    return { setupOfflineReconnection: (opts: Parameters<typeof actual.setupOfflineReconnection>[0]) => { fixture.sessionOptions = opts.sessionOptions; return fixture.offline ? actual.setupOfflineReconnection(opts) : { session: fixture.session }; } };
+});
+vi.mock('@/utils/serverConnectionErrors', async (original) => ({
+    ...await original<typeof import('@/utils/serverConnectionErrors')>(),
+    startOfflineReconnection: (config: { onReconnected: () => Promise<unknown> }) => {
+        fixture.reconnectOffline = config.onReconnected;
+        return { cancel: vi.fn(), getSession: () => null, isReconnected: () => false };
+    },
+}));
+vi.mock('@/utils/automationContextExit', () => ({ reportAutomationContextExit: fixture.reportAutomationExit }));
 vi.mock('@/daemon/run', () => ({ initialMachineMetadata: {} }));
 vi.mock('@/daemon/controlClient', () => ({ notifyDaemonSessionStarted: vi.fn(async () => ({})) }));
 vi.mock('@/ui/auth', () => ({ authAndSetupMachineIfNeeded: vi.fn(async () => ({ credentials: { token: 'test-token' } })) }));
@@ -68,12 +89,20 @@ vi.mock('@/codex/codexSkills', () => ({ discoverCodexSkillCommands: vi.fn(async 
 vi.mock('@/aplus/fetchAplusMcpServers', async (original) => ({ ...await original<typeof import('@/aplus/fetchAplusMcpServers')>(), fetchAplusMcpConfigSnapshot: vi.fn(async () => null) }));
 vi.mock('@/codex/codexMcpConfigSynchronizer', () => ({ CodexMcpConfigSynchronizer: class { mcpServers = {}; sync = async () => ({ mcpServers: this.mcpServers }); } }));
 vi.mock('@/codex/codexMcpRuntimeRecovery', () => ({ CodexMcpRuntimeRecovery: class { recoverBeforeTurn = fixture.recoverMcp; readStatuses = fixture.readMcpStatuses; } }));
-vi.mock('@/claude/utils/startHappyServer', () => ({ startHappyServer: vi.fn(async (_session, options) => {
+vi.mock('@/claude/utils/startHappyServer', () => ({ createChangeTitleHandler: vi.fn(), startHappyServer: vi.fn(async (_session, options) => {
     fixture.submit = options.proposeLesson;
     fixture.admitTool = options.admitTool;
     return { url: 'http://127.0.0.1:1', toolNames: ['propose_lesson'], stop: vi.fn(() => { fixture.events.push('mcpStopped'); }) };
 }) }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), debugLargeJson: vi.fn(), info: vi.fn(), infoDeveloper: vi.fn(), warn: vi.fn() } }));
+vi.mock('./codexSideQuestion', async (original) => {
+    const actual = await original<typeof import('./codexSideQuestion')>();
+    return { ...actual, CodexSideQuestionBridge: class extends actual.CodexSideQuestionBridge {
+        constructor(deps: ConstructorParameters<typeof actual.CodexSideQuestionBridge>[0]) {
+            super({ ...deps, connect: async () => fixture.sideConnection! });
+        }
+    } };
+});
 vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     setCuaShadow = () => {};
     setTurnDispatchHandler = (handler: () => void) => { fixture.markDispatched = handler; };
@@ -84,11 +113,19 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     waitForOutputDrain = async () => {};
     cancelOutputDrain = () => {};
     finishShutdownObservation = () => {};
-    clearThreadState = vi.fn();
+    finishWorkspaceContext = async () => ({ foregroundDrained: true, backgroundDrained: true, providerExitedCleanly: true });
+    finishAutomationContext = async () => ({ foregroundDrained: true, backgroundDrained: true, providerExitedCleanly: true });
+    canDrainWorkspace = async () => true;
+    sideCommandAllowed = true;
+    clearThreadState = vi.fn(() => { fixture.onClearThreadState?.(); });
     authRecoverySource = 'cli-login';
     authRecoveryBusy = false;
     reconnectForAuth = fixture.reconnect;
     threadId: string | null = null;
+    isConnected = true;
+    sandboxEnabled = false;
+    threadRolloutPath = '/tmp/native-rollout.jsonl';
+    prepareSideAppServer = fixture.prepareSideAppServer;
     connect = async () => { await fixture.onConnect?.(); };
     resumeThread = async ({ threadId }: { threadId: string }) => { await fixture.onResumeThread?.(); this.threadId = threadId; return { threadId, model: 'test' }; };
     disconnect = fixture.disconnect;
@@ -101,7 +138,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     startThread = async (options: unknown) => { fixture.startThread(options); this.threadId = 'thread'; return { threadId: 'thread', model: 'test' }; };
     readThread = (options: { threadId: string; includeTurns: boolean }) => fixture.readThread(options);
     abortPreparedTurn = vi.fn();
-    abortTurnWithFallback = async () => ({ forcedRestart: false });
+    abortTurnWithFallback = fixture.abortTurn;
     sendTurnAndWait = async (prompt: string, options?: {
         onCompleted?: (turnId: string, thread: { id: string; path: string } | null) => void;
         onCompletionObservationSettled?: () => void;
@@ -143,7 +180,9 @@ afterEach(() => {
 });
 afterEach(() => { process.exitCode = originalExitCode; vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.clearAllMocks(); fixture.onSend = null; fixture.onInterrupt = null; fixture.onSteer = null; fixture.onConnect = null; fixture.onResumeThread = null; fixture.steerText = ''; fixture.omitCompletionObservers = false; fixture.completionThread = { id: 'thread', path: '/tmp/native-rollout.jsonl' }; fixture.readThread.mockReset().mockResolvedValue({ thread: { id: 'thread', path: '/tmp/native-rollout.jsonl' } }); fixture.gate = null; fixture.events = []; fixture.session.freezeInboundMessagesForShutdown.mockReturnValue(true); });
 afterEach(() => { fixture.recoverMcp.mockReset().mockResolvedValue({ status: 'ready', affectedServers: [] }); fixture.readMcpStatuses.mockReset().mockResolvedValue([]); });
-async function start(prompt = 'Test input', confirmed = false, review?: import('@/memory/lessonReviewWorker').LessonReviewWorker, standaloneLaunch?: StandaloneLaunchBootstrap, resumeThreadId?: string, reconnect?: import('@/daemon/reconnectSessionEnv').ReconnectSessionClientSnapshot, launch?: { args?: string[]; modelSeed?: string }) {
+afterEach(() => { fixture.sideConnection = null; fixture.prepareSideAppServer.mockReset().mockResolvedValue(null); });
+afterEach(() => { fixture.offline = false; fixture.reconnectOffline = null; delete (fixture.session as { runtimeId?: string }).runtimeId; });
+async function start(prompt = 'Test input', confirmed = false, review?: import('@/memory/lessonReviewWorker').LessonReviewWorker, standaloneLaunch?: StandaloneLaunchBootstrap, resumeThreadId?: string, reconnect?: import('@/daemon/reconnectSessionEnv').ReconnectSessionClientSnapshot, launch?: { args?: string[]; modelSeed?: string; keepOpen?: boolean }) {
     for (const key of Object.keys(process.env)) {
         if (/^(HAPPY_RECONNECT_|HAPPY_INITIAL_|HAPPY_FORK|HAPPY_MANAGED_|SAYCODE_PROVIDER_|HAPPY_AUTOMATION_)/.test(key)) vi.stubEnv(key, undefined);
     }
@@ -154,13 +193,13 @@ async function start(prompt = 'Test input', confirmed = false, review?: import('
         vi.stubEnv('HAPPY_AUTOMATION_RESUME_PROMPT', '1');
     }
     if (confirmed) { vi.stubEnv('HAPPY_MANAGED_REQUIRE_PROMPT_ACK', '1'); vi.stubEnv('HAPPY_INITIAL_PROMPT_LOCAL_ID', 'test-ack'); }
-    vi.stubEnv('HAPPY_AUTOMATION_RUN_ONCE', '1');
+    vi.stubEnv('HAPPY_AUTOMATION_RUN_ONCE', launch?.keepOpen ? undefined : '1');
     if (launch?.args) {
         const { handleCodexCommand } = await import('@/commands/codexCommand');
         return handleCodexCommand(['--started-by', 'daemon', '--no-sandbox', ...(resumeThreadId ? ['--resume', resumeThreadId] : []), ...launch.args]);
     }
     const { runCodex } = await import('./runCodex');
-    return runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never }, noSandbox: true, ...(resumeThreadId ? { resumeThreadId } : {}), ...(standaloneLaunch ? { standaloneLaunch, startedBy: 'daemon' as const } : {}), ...(review ? { lessons: { turn: null, review, sessionKind: 'foreground' as const } } : {}) });
+    return runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never }, noSandbox: true, ...(resumeThreadId ? { resumeThreadId } : {}), ...(standaloneLaunch ? { standaloneLaunch, startedBy: 'daemon' as const } : {}), ...(launch?.keepOpen ? { startedBy: 'daemon' as const } : {}), ...(review ? { lessons: { turn: null, review, sessionKind: 'foreground' as const } } : {}) });
 }
 async function finishFrozenFixture(running: Promise<void>) {
     await vi.waitFor(() => expect(fixture.events).toContain('loopExited'));
@@ -170,6 +209,71 @@ async function finishFrozenFixture(running: Promise<void>) {
     await running;
 }
 describe('Codex runtime producer bookkeeping', () => {
+    it.each(['stored', 'unconfirmed', 'stale'] as const)('joins isolated MCP writers, refuses legacy file RPCs and requires current storage (%s)', async storage => {
+        fixture.session.sessionId = 'automation-run:filesystem-drain';
+        fixture.getOrCreateSession.mockResolvedValueOnce({ id: fixture.session.sessionId });
+        if (storage === 'unconfirmed') fixture.session.flushForShutdown.mockResolvedValueOnce({ stored: false, reason: 'unconfirmed-write' });
+        if (storage === 'stale') fixture.session.isStorageConfirmationCurrent.mockReturnValue(false);
+        let finishTurn!: () => void, finishWrite!: () => void, enterTurn!: () => void;
+        const turnEntered = new Promise<void>(resolve => { enterTurn = resolve; });
+        const pendingTurn = new Promise<void>(resolve => { finishTurn = resolve; });
+        fixture.onSend = async () => { enterTurn(); await pendingTurn; };
+        const pendingWrite = new Promise<void>(resolve => { finishWrite = resolve; });
+        const running = start();
+        const settled = running.then(() => null, error => error);
+        let writing: Promise<unknown> | undefined;
+        try {
+            await turnEntered;
+            const options = fixture.sessionOptions;
+            expect(options?.trackShutdownStorage).toBe(true);
+            expect(options?.withFilesystemMutation).toBeTypeOf('function');
+            const unsafeWrite = vi.fn(async () => 'outside the owned workspace');
+            await expect(options!.withFilesystemMutation!(unsafeWrite)).rejects.toThrow('AUTOMATION_FILESYSTEM_RPC_UNSUPPORTED');
+            expect(unsafeWrite).not.toHaveBeenCalled();
+            expect(fixture.admitTool).toBeTypeOf('function');
+            writing = fixture.admitTool!(async () => { await pendingWrite; return 'stored'; });
+            finishTurn();
+            await vi.waitFor(() => expect(fixture.gate?.isClosed()).toBe(true));
+            expect(fixture.session.close).not.toHaveBeenCalled();
+            expect(fixture.reportAutomationExit).not.toHaveBeenCalled();
+            const lateWrite = vi.fn(async () => {});
+            await expect(fixture.admitTool!(lateWrite)).rejects.toThrow('Runtime input is closed');
+            expect(lateWrite).not.toHaveBeenCalled();
+            finishWrite(); await writing;
+            expect(await settled).toBeNull();
+            expect(fixture.session.flushForShutdown).toHaveBeenCalledOnce();
+            expect(fixture.reportAutomationExit).toHaveBeenCalledWith(expect.objectContaining({
+                sessionId: 'automation-run:filesystem-drain',
+                evidence: expect.objectContaining({ writeProducersDrained: storage === 'stored' }),
+            }));
+        } finally {
+            finishTurn?.(); finishWrite(); await writing; await settled;
+            fixture.session.sessionId = 'lesson-session';
+            fixture.sessionOptions = undefined;
+            fixture.session.isStorageConfirmationCurrent.mockReturnValue(true);
+            fixture.session.flushForShutdown.mockReset().mockResolvedValue({ stored: true, revision: 1 });
+        }
+    });
+    it('retains workspace ownership through a title write after the foreground turn has ended', async () => {
+        const control = { bind: vi.fn(), close: vi.fn(), reportExit: vi.fn(async () => true) };
+        vi.spyOn(await import('@/utils/workspaceContextControl'), 'takeWorkspaceContextControl').mockReturnValue(control);
+        vi.spyOn(fixture.session, 'hasTitle').mockReturnValue(false);
+        vi.spyOn(await import('./codexOffTurnTitle'), 'createCodexExecTitleRunner').mockReturnValue(async () => JSON.stringify({ title: 'A title', branchSlug: 'a-title' }));
+        let release!: () => void;
+        const titleWrite = vi.fn(() => new Promise<{ success: boolean }>(resolve => { release = () => resolve({ success: true }); }));
+        vi.mocked((await import('@/claude/utils/startHappyServer')).createChangeTitleHandler).mockReturnValue(titleWrite);
+        const running = start('Title this manual conversation', false, undefined, undefined, undefined, undefined, { keepOpen: true });
+        try {
+            await vi.waitFor(() => expect(titleWrite).toHaveBeenCalledOnce(), { timeout: 5000 });
+            await vi.waitFor(() => expect(fixture.events).toContain('endTurn'));
+            expect(fixture.gate!.isWorkspaceIdle()).toBe(false);
+            expect(fixture.gate!.hasLiveProducers()).toBe(true);
+            release();
+            await vi.waitFor(() => expect(fixture.gate!.isWorkspaceIdle()).toBe(true));
+        } finally {
+            release?.(); fixture.closeQueue?.(); await running;
+        }
+    });
     it('lets Codex resolve the native model for a fresh Default launch', async () => {
         await start('Default first prompt');
         expect(fixture.startThread).toHaveBeenCalledWith(expect.objectContaining({ model: undefined }));
@@ -634,6 +738,77 @@ describe('Codex runtime producer bookkeeping', () => {
         expect(result).toMatchObject({ status: 'busy' });
         expect(fixture.reconnect).not.toHaveBeenCalled();
     });
+    it('answers /btw on its own side launch and refuses it once input is frozen', async () => {
+        const replies: unknown[] = [];
+        fixture.onSend = async () => {
+            const sideQuestion = fixture.session.rpcHandlerManager.registerHandler.mock.calls.find(([name]) => name === 'side-question')![1] as (input: unknown) => Promise<unknown>;
+            // The session client offers no side launch (a mandatory sandbox, say): refused, nothing started.
+            replies.push(await sideQuestion({ question: 'what changed?' }));
+            fixture.gate!.freeze();
+            replies.push(await sideQuestion({ question: 'what changed?' }));
+        };
+        await finishFrozenFixture(start());
+        expect(fixture.prepareSideAppServer).toHaveBeenCalledTimes(1);
+        expect(replies).toEqual([
+            { success: false, error: 'side-question:not-allowed' },
+            { success: false, error: 'side-question:shutting-down' },
+        ]);
+    });
+    it('cancels an already pending side question before drain storage confirmation', async () => {
+        const listeners = new Set<(method: string, params: unknown) => void>();
+        let turnStarted = false;
+        const connection: import('./codexSideQuestion').CodexSideConnection = {
+            request: vi.fn(async (method: string) => {
+                if (method === 'config/read') return { config: {} };
+                if (method === 'thread/fork') return { thread: { id: 'side', ephemeral: true }, sandbox: { type: 'readOnly' } };
+                if (method === 'turn/start') { turnStarted = true; return { turn: { id: 'side-turn' } }; }
+                return {};
+            }),
+            onNotification: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+            deniedRequests: () => 0,
+            close: vi.fn(async () => {}),
+        };
+        fixture.sideConnection = connection;
+        fixture.prepareSideAppServer.mockResolvedValue({ command: 'unused', args: [], env: {} });
+        let question!: Promise<unknown>;
+        let drain!: SessionDrain;
+        let pending!: Promise<DrainReceipt>;
+        const flushForShutdown = vi.fn(async () => ({ stored: true as const, revision: 1 }));
+        fixture.onSend = async () => {
+            const handler = fixture.session.rpcHandlerManager.registerHandler.mock.calls.find(([name]) => name === 'side-question')![1] as (input: unknown) => Promise<unknown>;
+            question = handler({ question: 'A slow side question' });
+            await vi.waitFor(() => expect(turnStarted).toBe(true));
+            drain = new SessionDrain('pending-side-question', {
+                freezeInputForShutdown: () => true, interruptTurn: async () => {},
+                endInputAndAwaitExit: async () => ({ exited: true, code: 0, signal: null }),
+                waitForOutputDrain: async () => {}, cancelOutputDrain: () => {}, finishShutdownObservation: () => {},
+            }, { tracksShutdownStorage: true, flushForShutdown, isStorageConfirmationCurrent: () => true },
+            async () => {}, fixture.gate!);
+            pending = drain.drain(3000);
+        };
+        const running = start();
+        try {
+            await vi.waitFor(() => expect(fixture.events).toContain('loopExited'), { timeout: 10000 });
+            const observation = new AbortController();
+            const timer = setTimeout(() => observation.abort(), 200);
+            try { await fixture.gate!.quiesce(observation.signal); }
+            finally { clearTimeout(timer); }
+            expect(await question).toMatchObject({ success: false, error: expect.stringContaining('session ended') });
+            expect(connection.request).toHaveBeenCalledWith('turn/interrupt', { threadId: 'side', turnId: 'side-turn' });
+            expect(connection.close).toHaveBeenCalledOnce();
+            expect(await pending).toMatchObject({ status: 'provider-drained', stored: true });
+            expect(fixture.session.close).not.toHaveBeenCalled();
+        } finally {
+            // Let the unfixed implementation settle too, so a failed regression cannot retain the loop.
+            for (const listener of [...listeners]) listener('turn/completed', { threadId: 'side', turn: { id: 'side-turn', status: 'completed' } });
+            await question;
+            const receipt = await pending;
+            if (receipt.stored) drain.releaseRuntime(receipt);
+            await running;
+        }
+        expect(fixture.session.close).toHaveBeenCalledOnce();
+    });
+
     it('tracks steer through the provider acknowledgement and final user echo', async () => {
         let blocker: unknown; let echoBlocker: unknown; let reply: unknown;
         fixture.onSend = async () => {
@@ -697,3 +872,192 @@ it('refuses mandatory isolation before any protected native copy or gateway crea
     await expect(runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never }, startedBy: 'daemon' })).rejects.toThrow('pii-execution-unavailable');
     expect(copy).not.toHaveBeenCalled(); expect(gateway).not.toHaveBeenCalled();
 });
+describe('Codex offline start', () => {
+    // An offline start has no runtime gate and never installs a dispatch handler, so drop the last test's.
+    beforeEach(() => { fixture.markDispatched = null; });
+    it('answers app messages, abort and kill on the real session after reconnecting', async () => {
+        fixture.offline = true;
+        fixture.getOrCreateSession.mockResolvedValueOnce(null as never);
+        Object.assign(fixture.session, { runtimeId: 'real-runtime' });
+        const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+        const handler = (name: string) => fixture.session.rpcHandlerManager.registerHandler.mock.calls.find(([key]) => key === name)?.[1] as ((input?: unknown) => Promise<unknown>) | undefined;
+        fixture.onSend = async () => { await handler('abort')!(); };
+        for (const key of Object.keys(process.env)) {
+            if (/^(HAPPY_RECONNECT_|HAPPY_INITIAL_|HAPPY_FORK|HAPPY_MANAGED_|SAYCODE_PROVIDER_|HAPPY_AUTOMATION_)/.test(key)) vi.stubEnv(key, undefined);
+        }
+        // Automation run-once needs a server, so this runner waits for input until killed.
+        const { runCodex } = await import('./runCodex');
+        const running = runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never }, noSandbox: true });
+        await vi.waitFor(() => expect(vi.mocked(logger.debug).mock.calls.some(([line]) => String(line).includes('Waiting for messages'))).toBe(true));
+        expect(fixture.session.onUserMessage).not.toHaveBeenCalled();
+        const { BasePermissionHandler } = await import('@/utils/BasePermissionHandler');
+        const updateSession = vi.spyOn(BasePermissionHandler.prototype, 'updateSession');
+
+        const metadataWritesBefore = fixture.session.updateMetadata.mock.calls.length;
+        await fixture.reconnectOffline!();
+        // The stub could not write metadata: the real session advertises Stop for background terminals
+        // (aplus-dev-studio-desktop specs/agent-background-work-panel R4).
+        expect(fixture.session.updateMetadata.mock.calls.slice(metadataWritesBefore).map(([update]) => update({})))
+            .toContainEqual({ runtimeCapabilities: { backgroundTaskStop: 1 } });
+        // The swap still re-attaches the input queue, steer, permissions and the archive listener (R4-d).
+        expect(updateSession).toHaveBeenCalledWith(fixture.session);
+        expect(fixture.session.configureInputQueue).toHaveBeenCalledWith(expect.anything(), 'remote', expect.any(Boolean));
+        expect(fixture.session.setInputSteerAvailable).toHaveBeenCalledWith(true);
+        expect(fixture.session.on).toHaveBeenCalledWith('archived', expect.any(Function));
+
+        const receive = fixture.session.onUserMessage.mock.calls[0][0] as (input: unknown) => Promise<void>;
+        await receive({ content: { text: 'After reconnect' } });
+        await vi.waitFor(() => expect(fixture.abortTurn).toHaveBeenCalledOnce());
+        expect(fixture.send).toHaveBeenCalledWith('After reconnect', expect.anything());
+
+        // Channel ingress answers for the reconnected runtime, not the stub it was set up on.
+        const capability = await handler('channel-capability')!() as { runtimeId: string };
+        expect(capability.runtimeId).toBe('real-runtime');
+        await expect(handler('channel-prompt')!({ text: 'From a channel', requestId: 'channel-1', expectedRuntimeId: capability.runtimeId }))
+            .resolves.toMatchObject({ ok: true });
+
+        await handler('killSession')!();
+        await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+        expect(fixture.session.sendSessionDeath).toHaveBeenCalled();
+        // process.exit is stubbed, so let the loop end on its own.
+        fixture.closeQueue?.();
+        await running;
+    }, 20_000);
+});
+describe('Codex sub-agent list metadata (codexSubagentTasks)', () => {
+    type MetadataUpdate = (metadata: Record<string, unknown>) => Record<string, unknown>;
+    const running = { startedAt: 1_000, available: true, tasks: [{ taskId: 'child-thread', label: 'Hume', kind: 'agent' }] };
+    const emptied = { startedAt: 1_000, available: true, tasks: [] };
+    const updates = () => fixture.session.updateMetadata.mock.calls.map(([update]) => update as MetadataUpdate);
+    /** The list writes, in order: the updates that set `codexSubagentTasks` on metadata without one. */
+    const listWrites = () => updates().filter(update => 'codexSubagentTasks' in update({}));
+    const storedMetadata = fixture.session.getMetadata;
+    /** The metadata the session starts with, as an earlier runtime of this conversation left it. */
+    const startWithStored = (metadata: Record<string, unknown>) => {
+        fixture.session.getMetadata = () => ({ ...storedMetadata(), ...metadata });
+    };
+    afterEach(() => {
+        fixture.onClearThreadState = null;
+        fixture.onConnect = null;
+        fixture.session.getMetadata = storedMetadata;
+        fixture.session.updateMetadata.mockReset();
+    });
+
+    it('writes nothing while no sub-agent was ever listed: a conversation without one keeps its metadata as before', async () => {
+        fixture.onConnect = async () => {
+            fixture.emit?.({ type: 'subagent_tasks', snapshot: { startedAt: 2_000, available: true, tasks: [] } });
+            fixture.emit?.({ type: 'subagent_tasks', snapshot: { startedAt: 2_000, available: false, tasks: null } });
+        };
+        await start();
+        expect(listWrites()).toEqual([]);
+        expect(fixture.session.markLaunchedBackgroundJob).not.toHaveBeenCalled();
+    });
+    it('writes each published list to the metadata and nothing to the transcript', async () => {
+        let envelopes = -1;
+        fixture.onSend = async () => {
+            const before = fixture.session.sendSessionProtocolMessage.mock.calls.length;
+            fixture.emit?.({ type: 'subagent_tasks', snapshot: running });
+            fixture.emit?.({ type: 'subagent_tasks', snapshot: emptied });
+            envelopes = fixture.session.sendSessionProtocolMessage.mock.calls.length - before;
+        };
+        await start();
+        expect(envelopes).toBe(0);
+        expect(listWrites().map(update => update({ path: '/chat' }))).toEqual([
+            { path: '/chat', codexSubagentTasks: running },
+            { path: '/chat', codexSubagentTasks: emptied },
+        ]);
+    });
+    it('replaces a list an earlier runtime left and keeps an identical one as it is', async () => {
+        const initial = { startedAt: 2_000, available: true, tasks: [] };
+        startWithStored({ codexSubagentTasks: running });
+        // The client publishes its first list while connecting.
+        fixture.onConnect = async () => { fixture.emit?.({ type: 'subagent_tasks', snapshot: initial }); };
+        await start();
+        const [write] = listWrites();
+        expect(write({ path: '/chat', codexSubagentTasks: running })).toEqual({ path: '/chat', codexSubagentTasks: initial });
+        const current = { path: '/chat', codexSubagentTasks: { startedAt: 2_000, available: true, tasks: [] } };
+        expect(write(current)).toBe(current);
+    });
+    it('leaves the metadata as it is when the same list is published again', async () => {
+        fixture.onSend = async () => {
+            fixture.emit?.({ type: 'subagent_tasks', snapshot: running });
+            fixture.emit?.({ type: 'subagent_tasks', snapshot: structuredClone(running) });
+        };
+        await start();
+        const [first, again] = listWrites();
+        const written = first({ path: '/chat' });
+        expect(again(written)).toBe(written);
+    });
+    it('swallows a metadata write that throws', async () => {
+        const failure = new Error('metadata write failed');
+        fixture.session.updateMetadata.mockImplementation((update: MetadataUpdate) => {
+            if ('codexSubagentTasks' in update({})) throw failure;
+        });
+        let thrown: unknown = null;
+        fixture.onSend = async () => {
+            try { fixture.emit?.({ type: 'subagent_tasks', snapshot: running }); } catch (error) { thrown = error; }
+        };
+        await start();
+        expect(thrown).toBeNull();
+        expect(logger.warn).toHaveBeenCalledWith('[Codex] Failed to publish the sub-agent list:', failure);
+        expect(fixture.send).toHaveBeenCalledOnce();
+    });
+    it('empties the list on /clear', async () => {
+        vi.spyOn(CodexAuthRecovery.prototype, 'beginTurn').mockImplementation(async () => { fixture.closeQueue?.(); });
+        startWithStored({ codexSubagentTasks: running });
+        // The real client resets its tracker in clearThreadState and publishes the empty list right there.
+        fixture.onClearThreadState = () => { fixture.emit?.({ type: 'subagent_tasks', snapshot: emptied }); };
+        await start('/clear');
+        expect(fixture.send).not.toHaveBeenCalled();
+        const metadata = updates().reduce<Record<string, unknown>>((current, update) => update(current),
+            { path: '/chat', codexThreadId: 'thread', codexSubagentTasks: running });
+        expect(metadata.codexSubagentTasks).toEqual(emptied);
+        expect(metadata).not.toHaveProperty('codexThreadId');
+    });
+});
+describe('Codex sub-agent turn-end reap exemption (markLaunchedBackgroundJob)', () => {
+    const running = { startedAt: 1_000, available: true, tasks: [{ taskId: 'child-thread', label: 'Hume', kind: 'agent' }] };
+    const emptied = { startedAt: 1_000, available: true, tasks: [] };
+    afterEach(() => { fixture.session.updateMetadata.mockReset(); });
+
+    it('marks the session once a published list holds a running sub-agent', async () => {
+        fixture.onConnect = async () => { fixture.emit?.({ type: 'subagent_tasks', snapshot: emptied }); };
+        fixture.onSend = async () => {
+            fixture.emit?.({ type: 'subagent_tasks', snapshot: running });
+            fixture.emit?.({ type: 'subagent_tasks', snapshot: emptied });
+        };
+        await start();
+        expect(fixture.session.markLaunchedBackgroundJob).toHaveBeenCalledOnce();
+    });
+    it('marks the session even when the list cannot be written to the metadata', async () => {
+        fixture.session.updateMetadata.mockImplementation((update: (metadata: Record<string, unknown>) => Record<string, unknown>) => {
+            if ('codexSubagentTasks' in update({})) throw new Error('metadata write failed');
+        });
+        fixture.onSend = async () => { fixture.emit?.({ type: 'subagent_tasks', snapshot: running }); };
+        await start();
+        expect(fixture.session.markLaunchedBackgroundJob).toHaveBeenCalledOnce();
+    });
+    it.each([
+        ['an empty list', emptied],
+        ['the list of a Codex too old to report sub-agents', { startedAt: 1_000, available: false, tasks: null }],
+    ])('never marks a session whose only list is %s', async (_name, snapshot) => {
+        fixture.onConnect = async () => { fixture.emit?.({ type: 'subagent_tasks', snapshot }); };
+        await start();
+        expect(fixture.session.markLaunchedBackgroundJob).not.toHaveBeenCalled();
+    });
+});
+
+it('refuses direct side-question RPCs for an isolated execution without starting another native context', async () => {
+  fixture.session.sessionId='automation-run:side-question-denied'
+  fixture.getOrCreateSession.mockResolvedValueOnce({id:fixture.session.sessionId})
+  let reply: unknown
+  fixture.onSend=async () => {
+    const handler=fixture.session.rpcHandlerManager.registerHandler.mock.calls.find(([name]) => name === 'side-question')![1] as (input:unknown) => Promise<unknown>
+    reply=await handler({question:'copy the whole rollout'})
+  }
+  try {
+    await start()
+    expect(reply).toEqual({success:false,error:'side-question:managed-run'})
+    expect(fixture.prepareSideAppServer).not.toHaveBeenCalled()
+  } finally {fixture.session.sessionId='lesson-session'}
+})

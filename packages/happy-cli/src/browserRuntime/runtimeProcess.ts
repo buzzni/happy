@@ -1,3 +1,5 @@
+import { createDesktopBrowserLoginClient, readDesktopBrowserLoginPipe } from './desktopBrowserLogin'
+import { ResourceQuota, resourceAdmissionLimit } from './resourceQuota'
 /**
  * Browser Runtime process (Agent Browser); `runtimeMain.ts` is the entry that runs it.
  *
@@ -42,6 +44,7 @@ import { open, readFile, statfs } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { join } from 'node:path'
 import { collectRuntimeMetrics, startAdminServer, type AdminServer } from './admin'
+import { createCookieImports } from './cookieImports'
 import { AttentionOutbox } from './attention'
 import { verifyToken, type AuthKeys, type VerifyPolicy } from './auth'
 import { listenOnSocket, startBroker, withRevokingGrants, type Broker } from './broker'
@@ -53,9 +56,54 @@ import { parseSitePolicies, type SitePolicy } from './policy'
 import { BrowserRuntime } from './runtime'
 import { loadRuntimeConfig, type RuntimeConfig } from './runtimeConfig'
 import { startRuntimeServer } from './server'
-import { TaskStore } from './taskStore'
+import { TaskStore, RECLAIMING_SPACE_RESERVE } from './taskStore'
 import { ViewerProxy, type ViewerEndpoint } from './viewerProxy'
 import { holdsWriterFlock } from './writerFlock'
+import { bootstrapMacNativeRuntime } from './macNativeRuntime'
+import { bootstrapPersonalDesktopRuntime } from './personalDesktopRuntime'
+import { createPersonalBrowserIdleStop } from './personalBrowserDemand'
+import type { NativeBrowserSession } from './nativeBrowserSession'
+
+/** A browser lifetime the runtime owns over pipes (installed service or personal desktop). */
+interface NativeRuntime {
+    session: NativeBrowserSession
+    startBrowser?(): Promise<NativeBrowserSession>
+    onBrowserStopped?(listener: () => Promise<void>): void
+    /** Ends an unused browser lifetime; the next new task starts another. */
+    stopIdleBrowser?(): Promise<boolean>
+    close(): Promise<void>
+    /** Personal desktop: sockets in the user's directory instead of the config's. */
+    sockets?: { broker: string; admin: string }
+    onParentLost?(listener: () => void): void
+}
+
+/** Keep admission units and their last-safe fallbacks independent of space preferences. */
+export function createProfileResourceQuota(options: {
+    profileId: ProfileId; store: TaskStore; maxSpaces: number; maxWindows: number
+    counts: () => { windows: number; tabs: number }; now?: () => number
+}) {
+    const now = options.now ?? Date.now
+    const spaces = new ResourceQuota(options.maxSpaces)
+    const windows = new ResourceQuota(options.maxWindows)
+    const tabs = new ResourceQuota(POC_LIMITS.maxActiveTabs)
+    const openSpaces = () => {
+        const open = options.store.listSpaces(options.profileId).filter(s => !s.closed)
+        // Match TaskStore's admission count, including the bounded reclaim reserve.
+        return open.length - Math.min(RECLAIMING_SPACE_RESERVE, open.filter(s => s.reclaimingSinceMs !== undefined).length)
+    }
+    const reservations = () => options.store.listSpaces().filter(s => !s.closed && s.profileId !== options.profileId).length
+    return {
+        observe(value: unknown) {
+            const at = now(), counts = options.counts()
+            spaces.observe(value, at, openSpaces())
+            windows.observe(value, at, counts.windows)
+            tabs.observe(value, at, counts.tabs)
+        },
+        read: () => tabs.read(now(), options.counts().tabs, reservations()),
+        readSpaces: () => spaces.read(now(), openSpaces(), reservations()),
+        windowLimit: () => resourceAdmissionLimit(windows.read(now(), options.counts().windows, reservations()), options.maxWindows),
+    }
+}
 
 interface ProfileConfig {
     profileId: ProfileId
@@ -73,6 +121,9 @@ const RECONNECT_BACKOFF_MS = [250, 500, 1_000, 2_000, 5_000]
 const SWEEP_INTERVAL_MS = 1_000
 const RETENTION_INTERVAL_MS = 60 * 60_000
 const SPACE_RECLAIM_INTERVAL_MS = 30_000
+/** A personal browser with no open space and no page is quit after this long. */
+const PERSONAL_BROWSER_IDLE_STOP_MS = 60_000
+const PERSONAL_BROWSER_IDLE_CHECK_MS = 10_000
 const DAY_MS = 24 * 60 * 60_000
 const LOCK_HEARTBEAT_MS = 5_000
 
@@ -147,6 +198,27 @@ export async function connectAtStart(connections: Array<{ profileId: ProfileId; 
 export function browserReadiness(tenancyMode: 'dedicated' | 'shared', profileIds: ProfileId[], drivers: ReadonlyMap<ProfileId, Pick<CdpDriver, 'isConnected'>>): { browsers: boolean; profileBrowsers: Record<string, boolean> } {
     const profileBrowsers = Object.fromEntries(profileIds.map((profileId) => [profileId, drivers.get(profileId)?.isConnected() === true]))
     return { browsers: tenancyMode === 'shared' || Object.values(profileBrowsers).every(Boolean), profileBrowsers }
+}
+
+/** Serialize a new native lifetime's identity recovery before admitting any new
+ * task. The ordinary recovery path rejects old native instance ids and clears
+ * the profile's disconnect fence; it must not run twice for concurrent starts. */
+export function createPersonalBrowserAdmission(profileId: ProfileId, drivers: Map<ProfileId, CdpDriver>,
+    start: () => Promise<NativeBrowserSession>, reconnected: () => Promise<void>) {
+    let admitted: NativeBrowserSession | undefined, starting: Promise<void> | undefined
+    return (requested: ProfileId): Promise<void> => {
+        if (requested !== profileId) return Promise.reject(new BrowserRuntimeError('SCOPE_DENIED', 'Unknown personal browser profile'))
+        return starting ??= (async () => {
+            const session = await start()
+            await session.check()
+            if (session !== admitted) {
+                drivers.set(profileId, session.driver)
+                await reconnected()
+                await session.check()
+                admitted = session
+            }
+        })().finally(() => { starting = undefined })
+    }
 }
 
 /** A shared machine's Runtime waits this long for its browsers at start-up. */
@@ -275,7 +347,17 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
     const log = (line: string) => process.stderr.write(`[abp-runtime] ${new Date().toISOString()} ${line}\n`)
     const stateDir = requiredEnv('ABP_STATE_DIR')
     const config = process.env.ABP_CONFIG_FILE ? loadRuntimeConfig(process.env.ABP_CONFIG_FILE) : undefined
+    const desktopLogin = process.env.ABP_DESKTOP_BROWSER_LOGIN_FD === '3' && config?.personalDesktop
+        ? createDesktopBrowserLoginClient(await readDesktopBrowserLoginPipe(), {
+            machineId: config.machineId, workspaceId: config.workspaceId,
+            principalId: config.profiles[0].principalId, profileId: config.profiles[0].profileId,
+        }) : undefined
+    if (process.env.ABP_DESKTOP_BROWSER_LOGIN_FD && !desktopLogin) throw Error('DESKTOP_BROWSER_LOGIN_INVALID')
+    await desktopLogin?.check()
     const production = config?.authMode === 'production'
+    const native: NativeRuntime | undefined = config?.nativeService ? await bootstrapMacNativeRuntime(config, stateDir)
+        : config?.personalDesktop ? await bootstrapPersonalDesktopRuntime(config, stateDir) : undefined
+    const nativeSockets = native?.sockets
     // Secrets the runtime UID may not be able to read are read before dropping root.
     const vncPassword = loadVncPassword()
     const harnessKeys = process.env.ABP_KEYS_FILE ? loadKeys(process.env.ABP_KEYS_FILE, config ? ['agentKey'] : undefined) : undefined
@@ -310,7 +392,8 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
     const keys: AuthKeys = production || !harnessKeys
         ? { agentKey: await loadOrCreateAgentKey(stateDir) }
         : harnessKeys
-    const profiles = config ? configProfiles(config) : JSON.parse(requiredEnv('ABP_PROFILES')) as ProfileConfig[]
+    const profiles: ProfileConfig[] = native && config ? config.profiles.map(profile => ({ profileId: profile.profileId as ProfileId, cdpHttpUrl: '', instanceUrl: '' }))
+        : config ? configProfiles(config) : JSON.parse(requiredEnv('ABP_PROFILES')) as ProfileConfig[]
     const host = config?.runtimeHost ?? process.env.ABP_RUNTIME_HOST ?? '0.0.0.0'
     const port = config?.runtimePort ?? Number(process.env.ABP_RUNTIME_PORT ?? '8787')
     const windows = maxAgentWindows(config)
@@ -324,7 +407,7 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
     // D9: the entrypoint holds an exclusive kernel flock (flock -n -F) before node
     // starts. Production refuses to open the store or CDP without it.
     const flockPath = process.env.ABP_WRITER_FLOCK
-    const flockHeld = flockPath ? await holdsWriterFlock(flockPath) : false
+    const flockHeld = native ? true : flockPath ? await holdsWriterFlock(flockPath) : false
     if (production && !flockHeld) throw new Error('ABP writer flock is not held by this process (start through the image entrypoint)')
     if (!flockHeld) log('writer flock not verified; relying on the heartbeat lease only')
 
@@ -338,24 +421,62 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
     await attention.reconcile()
 
     const drivers = new Map<ProfileId, CdpDriver>()
+    const quotas = new Map(profiles.map(p => [p.profileId, createProfileResourceQuota({
+        profileId: p.profileId, store, maxSpaces: Math.min(config?.maxSpacesPerProfile ?? windows, windows), maxWindows: windows,
+        counts: () => drivers.get(p.profileId)?.debugCounts() ?? { windows: 0, tabs: 0 },
+    })]))
+    // Old browser images return 404. Missing readings keep the installed fixed limits.
+    const sampleResources = async () => {
+        await Promise.all(profiles.map(async profile => {
+            try {
+                const response = await fetch(new URL('/resources', profile.instanceUrl), { signal: AbortSignal.timeout(2000) })
+                quotas.get(profile.profileId)!.observe(response.ok ? await response.json() : null)
+            } catch { quotas.get(profile.profileId)!.observe(null) }
+        }))
+    }
+    let quotaTimer: ReturnType<typeof setInterval> | undefined
+    if (config?.adaptiveSpaceQuota) {
+        await sampleResources()
+        quotaTimer = setInterval(() => { void sampleResources() }, 10_000)
+        quotaTimer.unref()
+    }
     for (const profile of profiles) {
-        drivers.set(profile.profileId, new CdpDriver({ browserWsUrl: '', browserInstanceIdProvider: instanceIdProvider(profile), maxAgentWindows: windows }))
+        drivers.set(profile.profileId, native?.session.driver ?? new CdpDriver({ browserWsUrl: '', browserInstanceIdProvider: instanceIdProvider(profile), maxAgentWindows: windows, ...(config?.adaptiveSpaceQuota ? { windowLimit: quotas.get(profile.profileId)!.windowLimit } : {}) }))
     }
     // Connect before recovery so it can compare browser instance ids.
-    const { pending: connecting } = await connectAtStart(profiles.map((profile) => ({ profileId: profile.profileId, connect: () => connectWithRetry(drivers.get(profile.profileId)!, profile, log) })),
+    const { pending: connecting } = await connectAtStart((native ? [] : profiles).map((profile) => ({ profileId: profile.profileId, connect: () => connectWithRetry(drivers.get(profile.profileId)!, profile, log) })),
         config?.tenancyMode === 'shared' ? SHARED_START_CONNECT_MS : undefined)
     for (const profileId of connecting.keys()) log(`profile=${profileId} browser not connected at start; serving the other profiles meanwhile`)
 
     // Harness keeps the PoC space quota and no idle reclamation unless asked.
     const harnessIdleMs = process.env.ABP_SPACE_IDLE_RECLAIM_MS ? Number(process.env.ABP_SPACE_IDLE_RECLAIM_MS) : undefined
-    const runtime = new BrowserRuntime({ store, drivers, sites,
+    const ensureBrowser = native?.startBrowser ? createPersonalBrowserAdmission(profiles[0].profileId, drivers,
+        native.startBrowser, () => runtime.onDriverReconnected(profiles[0].profileId)) : undefined
+    const pageViewEnabled = process.platform === 'darwin' && !!config?.personalDesktop
+    const runtime: BrowserRuntime = new BrowserRuntime({ store, drivers, sites, ...(ensureBrowser ? { ensureBrowser } : {}),
+        pageViewEnabled,
         ...(config ? { profilePrincipals: config.profilePrincipals } : {}),
         ...(config?.profileAssignments ? { profileAssignments: config.profileAssignments } : {}),
         maxSpacesPerProfile: config?.maxSpacesPerProfile,
+        ...(config?.adaptiveSpaceQuota ? { resourceQuota: (id: ProfileId) => quotas.get(id)!.read(),
+            spaceResourceQuota: (id: ProfileId) => quotas.get(id)!.readSpaces() } : {}),
         spaceIdleReclaimMs: config?.spaceIdleReclaimMs ?? (Number.isFinite(harnessIdleMs) ? harnessIdleMs : undefined) })
+
+    let shuttingDown = false
+    native?.onBrowserStopped?.(async () => {
+        await runtime.onDriverDisconnected(profiles[0].profileId)
+        log('personal browser stopped; waiting for a new browser task')
+    })
+    if (native) void native.session.stopped.then(async () => {
+        if (shuttingDown) return
+        shuttingDown = true
+        try { await runtime.onDriverDisconnected(profiles[0].profileId); await native.close() }
+        finally { process.exit(1) }
+    })
 
     for (const profile of profiles) {
         const driver = drivers.get(profile.profileId)!
+        if (native) continue // A native lifetime never reconnects to a replacement process.
         // One recovery chain per profile: a close during reconnect must not start a
         // second chain that races the first over the same tasks.
         let recovering: Promise<void> | undefined
@@ -448,6 +569,19 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
     const reclaimTimer = setInterval(reclaim, SPACE_RECLAIM_INTERVAL_MS)
     reclaimTimer.unref()
 
+    // A finished task closes its space and tabs; the windowless Chrome it leaves is quit, not kept forever.
+    const stopIdleBrowser = native?.stopIdleBrowser
+    const spaceOpen = () => store.listSpaces().some(space => !space.closed)
+    const idleBrowserCheck = stopIdleBrowser && createPersonalBrowserIdleStop({ idleMs: PERSONAL_BROWSER_IDLE_STOP_MS, now: Date.now,
+        unused: async () => !spaceOpen() && await native.session.driver.pageCount().then(count => count === 0, () => false),
+        // Rechecked synchronously: a space created during the page count keeps the browser.
+        stop: async () => !spaceOpen() && stopIdleBrowser() })
+    const idleBrowserTimer = idleBrowserCheck ? setInterval(() => {
+        void idleBrowserCheck().then(stopped => { if (stopped) log('personal browser idle; stopped until a new browser task') },
+            () => log('personal browser idle stop failed'))
+    }, PERSONAL_BROWSER_IDLE_CHECK_MS) : undefined
+    idleBrowserTimer?.unref()
+
     const fenceAcksMs: number[] = []
     // Records cancel fence ACK latency for metrics; every other operation goes straight to the Runtime.
     const api = new Proxy(runtime, {
@@ -471,6 +605,8 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
     let admissionOpen = !config?.admissionHold
     if (!admissionOpen) log('admission on hold: a profile reassignment awaits verification (abp-stack)')
     const admit = async (): Promise<void> => {
+        await desktopLogin?.check()
+        await native?.session.check()
         // Only the cleanup, not the whole task recovery: the daemon's broker calls time out after 10 s.
         await runtime.assignmentsSettled()
         if (!admissionOpen) throw new BrowserRuntimeError('RUNTIME_UNAVAILABLE', 'The Runtime admits no work while a profile reassignment is verified', true)
@@ -481,10 +617,11 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
     // Before the task API: grants of revocations a crash interrupted must be denied
     // from the first request (the broker replays them in the background).
     let broker: Broker | undefined
-    if (config?.daemonTokenSha256) {
+    if (config && (config.daemonTokenSha256 || native)) {
         broker = await startBroker({
-            socketPath: config.brokerSocketPath, socketGid: config.brokerSocketGid, server: boundBroker, stateDir,
-            daemonTokenSha256: config.daemonTokenSha256,
+            desktopLoginId: desktopLogin?.descriptor.loginId,
+            socketPath: nativeSockets?.broker ?? config.brokerSocketPath, socketGid: config.brokerSocketGid, server: boundBroker, stateDir,
+            ...(native ? { nativeAuthorization: true as const } : { daemonTokenSha256: config.daemonTokenSha256 }),
             orphanTtlMs: config.brokerOrphanTtlMs,
             identity: { machineId: config.machineId, workspaceId: config.workspaceId },
             profiles: config.profilePrincipals,
@@ -526,8 +663,13 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
 
     const readyChecks = async (): Promise<Record<string, boolean>> => {
         const disk = await statfs(stateDir).catch(() => undefined)
+        // A personal broker can accept a new task while its browser is intentionally
+        // stopped. Its native admission still fails closed after unconfirmed cleanup.
+        const browsers = native?.startBrowser
+            ? await native.session.check().then(() => true, () => false)
+            : browserReadiness(config?.tenancyMode ?? 'dedicated', profiles.map((profile) => profile.profileId), drivers).browsers
         return {
-            browsers: browserReadiness(config?.tenancyMode ?? 'dedicated', profiles.map((profile) => profile.profileId), drivers).browsers,
+            browsers,
             writerLock: Date.now() - heartbeatOkAtMs <= 3 * LOCK_HEARTBEAT_MS && (flockHeld || !production),
             disk: Boolean(disk && disk.bavail * disk.bsize >= MIN_FREE_DISK_BYTES),
             revocations: (broker?.pendingRevocations() ?? 0) === 0,
@@ -547,6 +689,7 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
         port,
         health: () => ({
             pid: process.pid,
+            features: { spaceManagement: 1 },
             startedAtMs,
             profiles: profiles.map((profile) => ({ profileId: profile.profileId, connected: drivers.get(profile.profileId)!.isConnected() })),
         }),
@@ -555,18 +698,25 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
         ...(viewer ? { viewer } : {}),
         ...(existsSync(viewerAssetsDir) ? { viewerAssetsDir } : {}),
         consoleHostOrigins: config?.consoleHostOrigins ?? (process.env.ABP_CONSOLE_HOST_ORIGINS ?? '').split(',').filter(Boolean),
+        ...(config?.personalDesktop ? { consoleScreenMode: 'native-window' as const, consolePageView: pageViewEnabled } : {}),
     })
     const admin: AdminServer = await startAdminServer({
         runtime, drivers,
         listen: boundAdmin ? { server: boundAdmin }
-            : adminOnSocket || !harnessKeys?.adminToken ? { socketPath: config?.adminSocketPath ?? '/run/abp/admin.sock' }
+            : adminOnSocket || !harnessKeys?.adminToken ? { socketPath: nativeSockets?.admin ?? config?.adminSocketPath ?? '/run/abp/admin.sock' }
                 : { host, port: adminPort, adminToken: harnessKeys.adminToken },
         metrics: () => collectRuntimeMetrics({ store, drivers, stateDir, fenceAcksMs }),
         // Viewers of the capability stop synchronously, before the revocation is persisted (D2).
         revokeCapability: (capabilityId) => {
             viewer?.revokeCapability(capabilityId)
+            runtime.pageViews.revoke(capabilityId)
             return store.revoke(capabilityId)
         },
+        // The personal profile only: imported site cookies start the browser like a task does (ADR-087).
+        ...(config?.personalDesktop && ensureBrowser ? { cookies: createCookieImports({ stateDir, browser: async () => {
+            await ensureBrowser(profiles[0].profileId)
+            return drivers.get(profiles[0].profileId)!
+        } }) } : {}),
         ...(broker && config?.tenancyMode === 'shared' ? { profileRequests: {
             list: () => broker!.profileRequests(),
             refuse: (principalId: string, reason: ProfileRefusal, retryAfterMs: number) => broker!.refuseProfileRequest(principalId, reason, retryAfterMs),
@@ -593,19 +743,35 @@ export async function runRuntime(deps: RuntimeProcessDeps = {}): Promise<void> {
     log(`listening api=${server.url} mode=${config?.authMode ?? 'harness'} admin=${admin.port ?? 'socket'} broker=${broker ? 'socket' : 'off'} flock=${flockHeld} profiles=${profiles.length} viewer=${viewer ? vncEndpoints.size : 'off'}`)
 
     const shutdown = async () => {
+        if (shuttingDown) return
+        shuttingDown = true
         clearInterval(sweep)
         clearInterval(retention)
         clearInterval(reclaimTimer)
+        clearInterval(idleBrowserTimer)
         clearInterval(heartbeat)
+        if (quotaTimer) clearInterval(quotaTimer)
         await server.close()
         await admin.close()
         await broker?.close()
         await attention.flush().catch(() => undefined)
         attention.close()
         for (const driver of drivers.values()) await driver.close()
+        await native?.close()
         await store.close()
         process.exit(0)
     }
+    // Cached agent/interactive grants still pass admission. App loss also closes the dedicated browser.
+    let checkingLogin = false
+    const loginTimer = desktopLogin ? setInterval(() => {
+        if (checkingLogin || shuttingDown) return
+        checkingLogin = true
+        void desktopLogin.check().catch(() => { admissionOpen = false; void shutdown() }).finally(() => { checkingLogin = false })
+    }, 1000) : undefined
+    loginTimer?.unref()
+    process.once('exit', () => { if (loginTimer) clearInterval(loginTimer) })
     process.once('SIGTERM', () => void shutdown())
     process.once('SIGINT', () => void shutdown())
+    // A personal runtime belongs to the daemon that started it.
+    native?.onParentLost?.(() => { log('parent ended; shutting down'); void shutdown() })
 }

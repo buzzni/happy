@@ -1,6 +1,8 @@
 import { existsSync } from 'node:fs';
 
 import type { Metadata } from '@/api/types';
+import { ORG_ENDPOINT_LOCAL_MODE_REFUSAL } from '@/claude/utils/orgEndpointLocalMode';
+import { isOrgEndpointBoundMetadata, isOrgEndpointBoundRecord } from '@/daemon/orgEndpointSessionMarker';
 import { readPersistedSessions } from '@/persistence';
 import { INPUT_EVIDENCE_ENV, resolveRecoveredInputEvidenceEnvironment } from '@/utils/inputEvidenceSettings';
 import { sanitizeChildEnv } from '@/utils/childEnv';
@@ -18,6 +20,10 @@ export type ResumeLaunchOptions = {
     startedBy?: 'daemon' | 'terminal';
     /** Fresh authenticated server head and the prior child's processed cursor. */
     emptyCodexSession?: { serverSeq?: number; processedSeq: number };
+    /** The launch carries an automation prompt and run-once flag (daemon automation resume). */
+    automationPrompt?: boolean;
+    /** Fresh authenticated server head and the prior child's processed cursor, for a session without a machine setup-token execution. */
+    emptyClaudeSession?: { serverSeq?: number; processedSeq: number };
     /** Daemon-only durable machine execution proof: no provider start was ever submitted. */
     emptyMachineClaudeSession?: { sessionId: string; serverSeq?: number; processedSeq: number; startNeverSubmitted: true };
 };
@@ -49,12 +55,15 @@ export function parseResumeCommandArgs(args: string[]): { showHelp: boolean; ses
     };
 }
 
-function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | null {
+function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | 'opencode' | null {
     if (metadata.flavor === 'codex' || metadata.codexThreadId) {
         return 'codex';
     }
     if (metadata.flavor === 'claude' || metadata.claudeSessionId) {
         return 'claude';
+    }
+    if (metadata.flavor === 'opencode') {
+        return 'opencode';
     }
     return null;
 }
@@ -84,7 +93,10 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
         const fresh = options.emptyMachineClaudeSession;
         const unused = options.startedBy === 'daemon' && fresh?.startNeverSubmitted === true && fresh.sessionId === session.id
             && Number.isSafeInteger(fresh.serverSeq) && (fresh.serverSeq ?? -1) >= 0 && fresh.processedSeq === 0;
-        if (!metadata.claudeSessionId && !unused) {
+        const empty = options.startedBy === 'daemon'
+            && options.emptyClaudeSession?.serverSeq === 0
+            && options.emptyClaudeSession.processedSeq === 0;
+        if (!metadata.claudeSessionId && !unused && !empty) {
             throw new Error(`Happy session ${session.id} is missing its Claude session ID.`);
         }
         const args = ['claude'];
@@ -101,7 +113,29 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
         };
     }
 
+    // Daemon only: the daemon hands the ACP runner this Happy session to reattach to,
+    // and the runner asks OpenCode to continue its own session (metadata.acpSessionId).
+    // A terminal launch has neither and would start a new conversation instead.
+    if (flavor === 'opencode' && options.startedBy === 'daemon') {
+        // The ACP runner reads neither: the resume would report success, drop the prompt
+        // and never exit. Refused, the caller falls back to a new session.
+        if (options.automationPrompt) {
+            throw new Error(`Happy session ${session.id} cannot take an automation prompt: the OpenCode runner does not support one.`);
+        }
+        return {
+            cwd: metadata.path,
+            args: ['acp', 'opencode', '--started-by', 'daemon'],
+        };
+    }
+
     throw new Error(`Happy session ${session.id} uses unsupported flavor "${metadata.flavor ?? 'unknown'}".`);
+}
+
+/** The agent a resumed launch runs, which decides the credentials the daemon gives it. */
+export function resumeLaunchAgent(launch: ResumeLaunch): 'claude' | 'codex' | 'opencode' {
+    if (launch.args[0] === 'codex') return 'codex';
+    if (launch.args[0] === 'acp') return 'opencode';
+    return 'claude';
 }
 
 export function formatResumeHelp(): string {
@@ -152,6 +186,12 @@ export async function handleResumeCommand(args: string[]): Promise<void> {
     }
 
     const session = await resolveHappySession(parsed.sessionId);
+    const record = readPersistedSessions()[session.id];
+    // The runner below would carry no endpoint env and continue the conversation on this machine's own login
+    // (aplus specs/org-llm-endpoints r3). The marker covers a session this machine has no record of.
+    if (isOrgEndpointBoundMetadata(session.metadata) || (record !== undefined && isOrgEndpointBoundRecord(record))) {
+        throw new Error(ORG_ENDPOINT_LOCAL_MODE_REFUSAL);
+    }
     const launch = buildResumeLaunch(session);
 
     if (!existsSync(launch.cwd)) {
@@ -159,7 +199,7 @@ export async function handleResumeCommand(args: string[]): Promise<void> {
     }
 
     const evidenceEnvironment = resolveRecoveredInputEvidenceEnvironment({
-        savedEnvironment: readPersistedSessions()[session.id]?.agentEnvironment,
+        savedEnvironment: record?.agentEnvironment,
         metadata: session.metadata,
         requestedEnvironment: parsed.inputEvidence === undefined ? undefined : { [INPUT_EVIDENCE_ENV]: parsed.inputEvidence },
     });

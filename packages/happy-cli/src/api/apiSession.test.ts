@@ -2,7 +2,7 @@ import ts from 'typescript';
 import { readFileSync } from 'node:fs';
 import { createSessionScanner } from '@/claude/utils/sessionScanner';
 import { getProjectPath } from '@/claude/utils/path';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { configuration } from '@/configuration';
@@ -10,6 +10,10 @@ import type { ClaudeSessionProtocolState } from '@/claude/utils/sessionProtocolM
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { inputEvidenceMetadata, resolveRecoveredInputEvidenceEnvironment } from '@/utils/inputEvidenceSettings';
 import { mergeReconnectSessionMetadata } from '@/utils/reconnectSessionMetadata';
+import { applyLinkedPullRequestChange, parsePullRequestUrl } from '@/claude/utils/linkedPullRequestTools';
+import { updateClaudePromptSuggestion } from '@/claude/promptSuggestionMetadata';
+import { applySessionModelPinPatch } from '@/utils/sessionModelPin';
+import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
 import { SessionStateWrites } from './sessionStateWrites';
 import { SessionStorageBarrier } from './sessionStorageBarrier';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,8 +23,11 @@ import { buildInitialPromptUserRecord } from '@/utils/initialPrompt';
 import { decodeBase64, decrypt, decryptBlob, encodeBase64, encrypt } from './encryption';
 import type { Metadata, Update } from './types';
 import { logger } from '@/ui/logger';
+import { createClaudeUsageEvent, createCodexUsageEvent } from '@/usage/providerUsageAdapters';
 import { RECONNECT_NOT_READY_POLL_MS } from './reconnectCadence';
 import { TRUSTED_MACHINE_RUN_PROFILE_REGISTRY } from '@/modules/common/machineRunProfile';
+import { RuntimeProducerGate } from '@/sessionDrain/runtimeProducerGate';
+import { WorkMachineRenewalError } from '@/daemon/workMachineCredential';
 
 const {
     mockIo,
@@ -237,7 +244,10 @@ describe('ApiSessionClient v3 messages API migration', () => {
                 socketHandlers[event].push(handler);
             }),
             off: vi.fn(),
-            emit: vi.fn(),
+            // A server that stores every usage event it is sent; a test that needs another answer replaces this.
+            emit: vi.fn((event: string, _data: unknown, ack?: (error: Error | null, response?: unknown) => void) => {
+                if (event === 'provider-usage-report') ack?.(null, { success: true, eventId: 'stored' });
+            }),
             timeout: vi.fn(function (this: unknown) { return this; }),
             emitWithAck: vi.fn(async () => ({ result: 'error' })),
             volatile: {
@@ -247,6 +257,87 @@ describe('ApiSessionClient v3 messages API migration', () => {
         };
 
         mockIo.mockReturnValue(mockSocket);
+    });
+
+    it('passes only the host process admission dependency into its RPC handlers', async () => {
+        const admitSubprocess = vi.fn(async (_roots: readonly string[]) => { throw new Error('WORKSPACE_OWNER_UNCONFIRMED'); });
+        const client = Reflect.construct(ApiSessionClient, ['fake-token', session, undefined, { admitSubprocess }]) as ApiSessionClient;
+        try {
+            const options = registeredCommonHandlers.mock.calls.at(-1)?.[2];
+            expect(options.admitSubprocess).toBe(admitSubprocess);
+            await expect(options.admitSubprocess([session.metadata.path])).rejects.toThrow('WORKSPACE_OWNER_UNCONFIRMED');
+            expect(admitSubprocess).toHaveBeenCalledOnce();
+        } finally { await client.close(); }
+    });
+
+    it('keeps an admitted filesystem writer alive through shutdown and refuses late writes', async () => {
+        const gate = new RuntimeProducerGate({
+            hasUndeliveredInput: () => false, canFreezeInbound: () => true,
+            freezeInbound: () => true, stopLoop: () => {},
+        });
+        const withFilesystemMutation = <T,>(operation: () => Promise<T>) => gate.admit(operation, 'writer');
+        const client = Reflect.construct(ApiSessionClient, ['fake-token', session, undefined, { withFilesystemMutation }]) as ApiSessionClient;
+        let finish!: () => void;
+        const waiting = new Promise<void>(resolve => { finish = resolve; });
+        try {
+            const admitted = registeredCommonHandlers.mock.calls.at(-1)?.[2].withFilesystemMutation;
+            expect(admitted).toBeTypeOf('function');
+            const writing = admitted(async () => { await waiting; return 'stored'; });
+            let closed = false;
+            const closing = gate.closeAdmissionAndWait().then(() => { closed = true; gate.loopExited(); });
+            await Promise.resolve();
+            expect(closed).toBe(false);
+            const lateWrite = vi.fn(async () => 'must not write');
+            await expect(admitted(lateWrite)).rejects.toThrow('Runtime input is closed');
+            expect(lateWrite).not.toHaveBeenCalled();
+            finish();
+            await expect(writing).resolves.toBe('stored');
+            await closing;
+            expect(gate.hasLiveProducers()).toBe(false);
+        } finally { finish(); await client.close(); }
+    });
+
+    it.each([false, true])('isolated run rejects external text and attachments before queue admission (buffered=%s)', async buffered => {
+        session.id = 'automation-run:run-A';
+        const client = new ApiSessionClient('fake-token', session);
+        expect(registeredCommonHandlers.mock.calls.at(-1)?.[2].processExecution).toBe('disabled');
+        const onUser = vi.fn(), onFile = vi.fn();
+        const queueInput = vi.spyOn(client as any, 'queueInput');
+        if (!buffered) { client.onUserMessage(onUser); client.onFileEvent(onFile); }
+        try {
+            (client as any).routeIncomingMessage({ role: 'user', content: { type: 'text', text: 'injected manual input' } });
+            (client as any).routeIncomingMessage({ role: 'session', content: { type: 'session', data: { id: 'file-A', time: 1, role: 'user', ev: {
+                t: 'file', ref: 'private-blob', size: 3, name: 'private.txt',
+            } } } });
+            if (buffered) { client.onUserMessage(onUser); client.onFileEvent(onFile); }
+            expect(onUser).not.toHaveBeenCalled();
+            expect(onFile).not.toHaveBeenCalled();
+            expect(queueInput).not.toHaveBeenCalled();
+            expect(logger.warn).toHaveBeenCalled();
+        } finally { await client.close(); }
+    });
+
+    it.each([false, true])('persists full isolated final evidence without changing ordinary opt-in (isolated=%s)', async isolated => {
+        if (isolated) session.id = 'automation-run:run-A';
+        const client = new ApiSessionClient('fake-token', session);
+        const enqueue = vi.spyOn(client as any, 'enqueueMessage').mockImplementation(() => undefined);
+        const fullAnswer = 'answer '.repeat(500);
+        try {
+            client.sendClaudeSessionMessage({ type: 'assistant', uuid: 'assistant-A', message: { role: 'assistant',
+                content: [{ type: 'text', text: 'checking' }] } } as any);
+            client.sendFinalAnswerForChannelTurn(fullAnswer);
+            client.closeClaudeSessionTurn('completed');
+            const messages = enqueue.mock.calls.map(([message, , localId]) => ({ message: message as any, localId }));
+            const final = messages.find(({ message }) => message.content?.ev.t === 'final-answer');
+            if (!isolated) { expect(final).toBeUndefined(); return; }
+            expect(final?.message.content.ev).toEqual({ t: 'final-answer', text: fullAnswer });
+            const boundaries = messages.filter(({ message }) => ['turn-start', 'final-answer', 'turn-end'].includes(message.content?.ev.t));
+            expect(boundaries.map(({ message }) => message.content.ev.t)).toEqual(['turn-start', 'final-answer', 'turn-end']);
+            expect(new Set(boundaries.map(({ message }) => message.content.turn)).size).toBe(1);
+            for (const { message, localId } of boundaries) {
+                expect(localId).toBe(`automation-evidence:run-A:${message.content.id}`);
+            }
+        } finally { await client.close(); }
     });
 
     async function evidenceMetadataHost(enabled = true, flavor = 'claude') {
@@ -1006,6 +1097,96 @@ describe('ApiSessionClient v3 messages API migration', () => {
         });
     });
 
+    // aplus-dev-studio-desktop specs/linked-pull-requests T4 — Desktop and this CLI share the array.
+    describe('linkedPullRequests', () => {
+        const happy = parsePullRequestUrl('https://github.com/buzzni/happy/pull/1125')!;
+        const desktopEntry = {
+            url: 'https://github.com/buzzni/aplus-dev-studio-desktop/pull/2275', repo: 'buzzni/aplus-dev-studio-desktop', number: 2275,
+            linkedAt: 1, linkedBy: 'user', watch: { requested: true, requestedAt: 1, requestedBy: 'user',
+                owner: { clientId: 'desktop-1', claimedAt: 2, heartbeatAt: 3 }, state: 'watching', updatedAt: 3 },
+        };
+        const linkHappy = (metadata: Metadata) => applyLinkedPullRequestChange(metadata, { kind: 'link', pr: happy, by: 'agent', at: 10 }).metadata;
+
+        it('replays a link on the newest document after a version mismatch, keeping the Desktop owner', async () => {
+            const newer = { ...session.metadata, linkedPullRequests: [desktopEntry], summary: { text: 'Desktop title', updatedAt: 2 } };
+            mockSocket.emitWithAck
+                .mockResolvedValueOnce({ result: 'version-mismatch', version: 1, metadata: encryptContent(session, newer) })
+                .mockImplementationOnce(async (_event: string, payload: { metadata: string }) => ({ result: 'success', version: 2, metadata: payload.metadata }));
+            const client = new ApiSessionClient('fake-token', session);
+            client.updateMetadata(linkHappy);
+            await waitForCheck(() => expect(mockSocket.emitWithAck).toHaveBeenCalledTimes(2));
+            const written = decrypt(session.encryptionKey, session.encryptionVariant, decodeBase64(mockSocket.emitWithAck.mock.calls[1][1].metadata)) as Metadata;
+            expect(written).toEqual({ ...newer, linkedPullRequests: [desktopEntry,
+                { url: happy.url, repo: 'buzzni/happy', number: 1125, linkedAt: 10, linkedBy: 'agent' }] });
+            expect(linkHappy(written)).toBe(written);
+            expect(client.getMetadata()).toEqual(written);
+        });
+
+        it('sends nothing when the replayed change is already there (skipUnchanged)', async () => {
+            const newer = { ...session.metadata, linkedPullRequests: [linkHappy(session.metadata).linkedPullRequests as unknown[]].flat() };
+            mockSocket.emitWithAck.mockResolvedValueOnce({ result: 'version-mismatch', version: 1, metadata: encryptContent(session, newer) });
+            const client = new ApiSessionClient('fake-token', session);
+            const stored = vi.fn();
+            client.updateMetadata(linkHappy, { skipUnchanged: true, onStored: stored });
+            await waitForCheck(() => expect(stored).toHaveBeenCalledTimes(1));
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(mockSocket.emitWithAck).toHaveBeenCalledTimes(1);
+            expect(client.getMetadata()).toEqual(newer);
+            // Unchanged from the start: no write at all.
+            client.updateMetadata(linkHappy, { skipUnchanged: true, onStored: stored });
+            await waitForCheck(() => expect(stored).toHaveBeenCalledTimes(2));
+            expect(mockSocket.emitWithAck).toHaveBeenCalledTimes(1);
+        });
+
+        it('calls onStored only after the server acknowledged the write', async () => {
+            let ack!: () => void;
+            mockSocket.emitWithAck.mockImplementationOnce((_event: string, payload: { metadata: string }) => new Promise(resolve => {
+                ack = () => resolve({ result: 'success', version: 1, metadata: payload.metadata });
+            }));
+            const client = new ApiSessionClient('fake-token', session);
+            const stored = vi.fn();
+            client.updateMetadata(linkHappy, { skipUnchanged: true, onStored: stored });
+            await waitForCheck(() => expect(mockSocket.emitWithAck).toHaveBeenCalledTimes(1));
+            expect(stored).not.toHaveBeenCalled();
+            ack();
+            await waitForCheck(() => expect(stored).toHaveBeenCalledTimes(1));
+        });
+
+        it('survives the other metadata writes of a running session', async () => {
+            const linked = { ...session.metadata, linkedPullRequests: [desktopEntry] };
+            let server: Metadata = linked;
+            let version = 0;
+            mockSocket.emitWithAck.mockImplementation(async (_event: string, payload: { expectedVersion: number; metadata: string }) => {
+                server = decrypt(session.encryptionKey, session.encryptionVariant, decodeBase64(payload.metadata)) as Metadata;
+                return { result: 'success', version: ++version, metadata: payload.metadata };
+            });
+            const client = new ApiSessionClient('fake-token', { ...session, metadata: linked });
+            client.updateMetadata(metadata => ({ ...metadata, summary: { text: 'CLI title', updatedAt: 4 } }));
+            client.updateMetadata(metadata => ({ ...metadata, permissionMode: 'plan', permissionModeUpdatedAt: 5 }));
+            client.updateMetadata(metadata => updateClaudePromptSuggestion(metadata, 'next', 6));
+            client.updateMetadata(metadata => applySessionModelPinPatch(metadata, { currentModelCode: 'opus', currentThoughtLevelCode: null }));
+            client.updateMetadata(metadata => mergeAcpSessionConfigIntoMetadata(metadata, { currentModeId: 'plan' }));
+            client.updateMetadata(metadata => inputEvidenceMetadata(metadata, false));
+            client.updateMetadata(metadata => ({ ...metadata, lifecycleState: 'archived', lifecycleStateSince: 7, archivedBy: 'cli' }));
+            await waitForCheck(() => expect(version).toBe(7));
+            expect(server).toMatchObject({ summary: { text: 'CLI title' }, permissionMode: 'plan', currentModelCode: 'opus', lifecycleState: 'archived' });
+            expect(server.linkedPullRequests).toEqual([desktopEntry]);
+        });
+
+        it.each(['claude', 'codex'] as const)('keeps the array when a %s runner resumes the session', (flavor) => {
+            const original: Metadata = { ...session.metadata, linkedPullRequests: [desktopEntry],
+                runtimeCapabilities: { saycodeSystemPromptPreference: true, linkedPullRequests: 1 } };
+            const fresh: Metadata = { ...makeSession().metadata, hostPid: 99, runtimeCapabilities: { saycodeSystemPromptPreference: true } };
+            const startup = runnerStartupTransforms(flavor, false, original, fresh);
+            for (const resumed of [startup.metadata, startup.refresh(original)]) {
+                expect(resumed.linkedPullRequests).toEqual([desktopEntry]);
+                expect(resumed.hostPid).toBe(99);
+                // The capability is this runtime's: a runner without the tools does not inherit it.
+                expect(resumed.runtimeCapabilities).not.toHaveProperty('linkedPullRequests');
+            }
+        });
+    });
+
     it('retries after initial socket connection error', async () => {
         vi.useFakeTimers();
         mockSocket.connected = false;
@@ -1473,6 +1654,300 @@ describe('ApiSessionClient v3 messages API migration', () => {
         await client.close();
     });
 
+    it('restores history without charging it or suppressing the next result fallback', async () => {
+        const client = new ApiSessionClient('fake-token', session);
+        const body = {
+            type: 'assistant', uuid: 'history-row', timestamp: 1_788_000_000_000,
+            message: { id: 'history-msg', model: 'claude-sonnet-4-5', content: [],
+                usage: { input_tokens: 5, output_tokens: 3, cache_read_input_tokens: 100 } },
+        } as any;
+        await client.sendClaudeSessionMessageFromLocalTranscript(body, { historical: true });
+        expect((client as any).providerTokens).toBe(0);
+        expect((client as any).contextUsage.hasValue()).toBe(true);
+        const reports = () => mockSocket.emit.mock.calls.filter(([name]: [string]) => name === 'provider-usage-report');
+        expect(reports()).toHaveLength(0);
+        expect(mockSocket.emit.mock.calls.filter(([name]: [string]) => name === 'usage-report')).toHaveLength(0);
+        client.applyClaudeTurnResult({ uuid: 'new-result', usage: { input_tokens: 7, output_tokens: 2 } });
+        expect(reports().map(([, event]: [string, any]) => event.tokens.total)).toEqual([9]);
+        await client.sendClaudeSessionMessageFromLocalTranscript({ ...body, uuid: 'live-row', message: { ...body.message, id: 'live-msg' } });
+        expect(reports().map(([, event]: [string, any]) => event.tokens.total)).toEqual([9, 108]);
+        await client.close();
+    });
+
+    describe('usage of an assistant message handed over by the SDK stream', () => {
+        const streamed = (usage: Record<string, number>) => ({
+            type: 'assistant', uuid: 'stream-row', timestamp: 1_788_000_000_000,
+            message: { id: 'msg-stream', model: 'claude-sonnet-4-5', content: [], usage },
+        }) as any;
+        const stream = (client: ApiSessionClient, event: Record<string, unknown>) =>
+            client.noteClaudeStreamEvent({ parent_tool_use_id: null, event });
+        const reports = (): Array<{ id: string; quality: string; tokens: Record<string, number> }> => mockSocket.emit.mock.calls
+            .filter(([name]: [string]) => name === 'provider-usage-report')
+            .map(([, event]: [string, any]) => ({ id: event.sourceEventId, quality: event.quality, tokens: event.tokens }));
+        const legacy = () => mockSocket.emit.mock.calls
+            .filter(([name]: [string]) => name === 'usage-report')
+            .map(([, report]: [string, any]) => report.tokens.total);
+
+        it('marks a streaming placeholder without a native message ID as estimated', async () => {
+            const client = new ApiSessionClient('fake-token', session);
+            const body = streamed({ input_tokens: 10, output_tokens: 0 });
+            delete body.message.id;
+            client.sendClaudeSessionMessage(body, undefined, undefined, 'streaming');
+            expect(reports()).toEqual([{ id: 'test-session-id:anthropic:stream-row', quality: 'estimated',
+                tokens: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 10 } }]);
+            await client.close();
+        });
+
+        it('is reported once the response ends, with the usage it ended on, and the turn result adds nothing', async () => {
+            const client = new ApiSessionClient('fake-token', session);
+            stream(client, { type: 'message_start', message: { id: 'msg-stream' } });
+            client.sendClaudeSessionMessage(streamed({ input_tokens: 10, output_tokens: 0 }), undefined, undefined, 'streaming');
+            expect(reports()).toEqual([]);
+            expect(legacy()).toEqual([]);
+            expect((client as any).providerTokens).toBe(0);
+
+            stream(client, { type: 'message_delta', usage: { output_tokens: 5 } });
+            const final = { id: 'test-session-id:anthropic:msg-stream', quality: 'exact',
+                tokens: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 15 } };
+            expect(reports()).toEqual([final]);
+            expect(legacy()).toEqual([15]);
+            expect((client as any).providerTokens).toBe(15);
+
+            client.applyClaudeTurnResult({ uuid: 'stream-result', usage: { input_tokens: 10, output_tokens: 5 } });
+            expect(reports()).toEqual([final]);
+            await client.close();
+        });
+
+        it.each([
+            ['the turn result', (client: ApiSessionClient) => client.applyClaudeTurnResult({ uuid: 'cut-result', usage: { input_tokens: 10, output_tokens: 5 } })],
+            ['the turn closing', (client: ApiSessionClient) => client.closeClaudeSessionTurn('cancelled')],
+            ['the session closing', (client: ApiSessionClient) => client.close()],
+        ])('is reported as an estimate, once, when %s finds its response never ended', async (_name, end) => {
+            const client = new ApiSessionClient('fake-token', session);
+            stream(client, { type: 'message_start', message: { id: 'msg-stream' } });
+            client.sendClaudeSessionMessage(streamed({ input_tokens: 10, output_tokens: 2 }), undefined, undefined, 'streaming');
+
+            await end(client);
+            if (_name !== 'the session closing') {
+                expect(reports()).toEqual([]);
+                await client.finishClaudeUsageExecution();
+            }
+            expect(reports()).toEqual([{ id: 'test-session-id:anthropic:msg-stream', quality: 'estimated',
+                tokens: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 12 } }]);
+            await client.close();
+        });
+
+        it('collects a no-stream background child final across results without recharging history or duplicate blocks', async () => {
+            const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+            const { tmpdir } = await import('node:os');
+            const { join } = await import('node:path');
+            const root = await mkdtemp(join(tmpdir(), 'api-claude-final-'));
+            const client = new ApiSessionClient('fake-token', session);
+            try {
+                client.setClaudeUsageTranscript(root, 'native');
+                const child = { ...streamed({ input_tokens: 10, output_tokens: 2 }), parent_tool_use_id: 'tool-agent' };
+                client.sendClaudeSessionMessage(child, undefined, undefined, 'streaming');
+                client.applyClaudeTurnResult({ uuid: 'first-turn', usage: { input_tokens: 100, output_tokens: 50 } });
+                client.closeClaudeSessionTurn();
+                expect(reports()).toEqual([]);
+                await mkdir(join(root, 'native', 'subagents'), { recursive: true });
+                // A damaged parent history must not prevent a later background child's final.
+                await writeFile(join(root, 'native.jsonl'), '{interrupted historical row}\n');
+                const row = { ...child, message: { ...child.message, usage: { input_tokens: 12, output_tokens: 7 } } };
+                await writeFile(join(root, 'native', 'subagents', 'agent-child.jsonl'), [
+                    JSON.stringify({ ...row, message: { ...row.message, id: 'historical' } }),
+                    JSON.stringify(row), JSON.stringify(row),
+                ].join('\n'));
+                await client.reconcileClaudeTranscriptUsage();
+                client.applyClaudeTurnResult({ uuid: 'next-turn', usage: { input_tokens: 100, output_tokens: 50 } });
+                client.sendClaudeSessionMessage(child, undefined, undefined, 'streaming');
+                await client.finishClaudeUsageExecution();
+                expect(reports()).toEqual([{ id: 'test-session-id:anthropic:msg-stream', quality: 'exact',
+                    tokens: { input: 12, output: 7, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 19 } }]);
+                expect(legacy()).toEqual([19]);
+            } finally { await client.close(); await rm(root, { recursive: true, force: true }); }
+        });
+
+        it('still falls back to the turn result when the stream reported no tokens at all', async () => {
+            const client = new ApiSessionClient('fake-token', session);
+            stream(client, { type: 'message_start', message: { id: 'msg-stream' } });
+            client.sendClaudeSessionMessage(streamed({ input_tokens: 0, output_tokens: 0 }), undefined, undefined, 'streaming');
+            stream(client, { type: 'message_delta', usage: { output_tokens: 0 } });
+
+            client.applyClaudeTurnResult({ uuid: 'zero-result', usage: { input_tokens: 7, output_tokens: 2 } });
+            expect(reports().map(({ id, tokens }) => [id, tokens.total])).toEqual([
+                ['test-session-id:anthropic:msg-stream', 0],
+                ['test-session-id:anthropic:turn:zero-result', 9],
+            ]);
+            await client.close();
+        });
+    });
+
+    describe('plan tier stamping (aplus specs/org-member-ai-plan-usage P1)', () => {
+        const usageEvent = () => createCodexUsageEvent({
+            sessionId: 'test-session-id', responseId: 'plan-1', occurredAt: 1_788_000_000_000, model: 'gpt-test',
+            usage: { totalTokens: 15, inputTokens: 10, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 5, reasoningOutputTokens: 0 },
+        });
+        const sentEvents = (): Record<string, unknown>[] => mockSocket.emit.mock.calls
+            .filter(([name]: [string]) => name === 'provider-usage-report')
+            .map(([, event]: [string, Record<string, unknown>]) => event);
+
+        it('stamps the run plan tier for the event provider', async () => {
+            const client = new ApiSessionClient('fake-token', session);
+            client.setAiPlanTierSource({ current: (provider) => (provider === 'openai' ? 'chatgpt:plus' : null) });
+            client.sendProviderUsageEvent(usageEvent());
+            expect(sentEvents()[0]).toMatchObject({ planTier: 'chatgpt:plus' });
+            await client.close();
+        });
+
+        it('stamps a Claude event with the windows the session already holds (P10)', async () => {
+            const client = new ApiSessionClient('fake-token', session);
+            (client as unknown as { agentState: unknown }).agentState = {
+                usageLimits: { capturedAt: 1, windows: [{ id: 'five_hour', utilization: 72, resetsAt: '2026-11-24T05:00:00.000Z' }] },
+            };
+            client.sendProviderUsageEvent(createClaudeUsageEvent({
+                sessionId: 'test-session-id', occurredAt: 1_788_000_000_000, messageId: 'rl-1', transcriptUuid: 'rl-1',
+                model: 'claude-test', usage: { input_tokens: 10, output_tokens: 5 }, env: {},
+            }));
+            expect(sentEvents()[0]).toMatchObject({
+                rateLimits: { fiveHour: { usedPercent: 72, resetsAt: Date.parse('2026-11-24T05:00:00.000Z') } },
+            });
+            await client.close();
+        });
+
+        it('leaves the event exactly as an older CLI sends it when no plan is known', async () => {
+            const client = new ApiSessionClient('fake-token', session);
+            client.setAiPlanTierSource({ current: () => null });
+            client.sendProviderUsageEvent(usageEvent());
+            client.setAiPlanTierSource(null);
+            client.sendProviderUsageEvent(createCodexUsageEvent({
+                sessionId: 'test-session-id', responseId: 'plan-2', occurredAt: 1_788_000_000_000, model: 'gpt-test',
+                usage: { totalTokens: 15, inputTokens: 10, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 5, reasoningOutputTokens: 0 },
+            }));
+            expect(sentEvents().map((event) => 'planTier' in event)).toEqual([false, false]);
+            // A Codex event never takes Claude's session windows.
+            expect(sentEvents().map((event) => 'rateLimits' in event)).toEqual([false, false]);
+            await client.close();
+        });
+    });
+
+    describe('a provider usage event the server has not confirmed', () => {
+        type UsageAck = (error: Error | null, response?: unknown) => void;
+        const usageEvent = (responseId: string) => createCodexUsageEvent({
+            sessionId: 'test-session-id', responseId, occurredAt: 1_788_000_000_000, model: 'gpt-test',
+            usage: { totalTokens: 15, inputTokens: 10, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 5, reasoningOutputTokens: 0 },
+        });
+        /** A server whose answers the test gives itself. */
+        const answers = () => {
+            const acks: UsageAck[] = [];
+            mockSocket.emit.mockImplementation((event: string, _data: unknown, ack?: UsageAck) => {
+                if (event === 'provider-usage-report' && ack) acks.push(ack);
+            });
+            return acks;
+        };
+        const sentIds = () => mockSocket.emit.mock.calls
+            .filter(([name]: [string]) => name === 'provider-usage-report')
+            .map(([, event]: [string, { sourceEventId: string }]) => event.sourceEventId);
+        const closeWarnings = () => vi.mocked(logger.warn).mock.calls
+            .filter(([message]) => String(message).includes('unconfirmed at close'));
+
+        it('delivers usage through the API socket despite local disk failure', async () => {
+            const event = usageEvent('disk-failed');
+            const store = { load: () => [], put: vi.fn(() => { throw new Error('disk full'); }), remove: vi.fn() };
+            const acks = answers();
+            const client = new ApiSessionClient('fake-token', session, undefined, { providerUsageStore: store });
+            client.sendProviderUsageEvent(event);
+            expect(sentIds()).toEqual([event.sourceEventId]);
+            acks[0](null, { success: true });
+            await client.close();
+            expect(closeWarnings()).toEqual([]);
+        });
+
+        it('recovers persisted usage on connect and removes it only after server acknowledgement', async () => {
+            const event = usageEvent('recovered');
+            const store = { load: vi.fn(() => [event]), put: vi.fn(), remove: vi.fn() };
+            const acks = answers();
+            const client = new ApiSessionClient('fake-token', session, undefined, { providerUsageStore: store });
+            emitSocketEvent('connect');
+            expect(sentIds()).toEqual([event.sourceEventId]);
+            expect(store.put).not.toHaveBeenCalled();
+            expect(store.remove).not.toHaveBeenCalled();
+            acks[0](null, { success: true });
+            expect(store.remove).toHaveBeenCalledWith(event.sourceEventId);
+            await client.close();
+        });
+
+        it('is sent again on reconnect until it is confirmed, never while its answer is still owed', async () => {
+            const acks = answers();
+            const client = new ApiSessionClient('fake-token', session);
+            client.sendProviderUsageEvent(usageEvent('resp-1'));
+            expect(mockSocket.timeout).toHaveBeenCalledWith(10_000);
+            expect(sentIds()).toEqual(['test-session-id:openai:resp-1']);
+
+            emitSocketEvent('connect');
+            expect(sentIds()).toHaveLength(1);
+
+            acks[0](new Error('operation has timed out'));
+            emitSocketEvent('connect');
+            expect(sentIds()).toEqual(Array(2).fill('test-session-id:openai:resp-1'));
+
+            acks[1](null, { success: true, eventId: 'stored' });
+            emitSocketEvent('connect');
+            expect(sentIds()).toHaveLength(2);
+            await client.close();
+            expect(closeWarnings()).toEqual([]);
+        });
+
+        it('waits with it while disconnected and sends it once the socket is back', async () => {
+            answers();
+            const client = new ApiSessionClient('fake-token', session);
+            mockSocket.connected = false;
+            client.sendProviderUsageEvent(usageEvent('resp-offline'));
+            expect(sentIds()).toEqual([]);
+            expect((client as any).providerTokens).toBe(15);
+
+            mockSocket.connected = true;
+            emitSocketEvent('connect');
+            expect(sentIds()).toEqual(['test-session-id:openai:resp-offline']);
+            mockSocket.connected = false;
+            await client.close();
+        });
+
+        it('keeps the socket open at close for the answer it is owed', async () => {
+            const acks = answers();
+            const client = new ApiSessionClient('fake-token', session);
+            client.sendProviderUsageEvent(usageEvent('resp-closing'));
+
+            const closing = client.close();
+            await Promise.resolve();
+            expect(mockSocket.close).not.toHaveBeenCalled();
+
+            acks[0](null, { success: true, eventId: 'stored' });
+            await closing;
+            expect(mockSocket.close).toHaveBeenCalledTimes(1);
+            expect(closeWarnings()).toEqual([]);
+        });
+
+        it('closes after a bounded wait and reports the event it could not confirm', async () => {
+            answers();
+            const client = new ApiSessionClient('fake-token', session);
+            client.sendProviderUsageEvent(usageEvent('resp-lost'));
+            vi.useFakeTimers();
+            try {
+                const closing = client.close();
+                await vi.advanceTimersByTimeAsync(1999);
+                expect(mockSocket.close).not.toHaveBeenCalled();
+                await vi.advanceTimersByTimeAsync(1);
+                await closing;
+            } finally {
+                vi.useRealTimers();
+            }
+            expect(mockSocket.close).toHaveBeenCalledTimes(1);
+            expect(closeWarnings()).toEqual([[expect.any(String),
+                { count: 1, reasons: { unanswered: 1 }, sourceEventIds: ['test-session-id:openai:resp-lost'], neverPersistedCount: 1, neverPersistedSourceEventIds: ['test-session-id:openai:resp-lost'] }]]);
+        });
+    });
+
     it('reports an observed org deployment login only on the events it was handed with', async () => {
         const client = new ApiSessionClient('fake-token', session);
         mockAxiosPost.mockImplementation(async (_url: string, payload: { messages: Array<{ localId: string }> }) => ({
@@ -1792,6 +2267,20 @@ describe('ApiSessionClient v3 messages API migration', () => {
         }));
     });
 
+    // aplus specs/work-machine-migration 5.4: a stopped work machine's export reads the provider
+    // conversation from the daemon's record, which is written before the provider names it.
+    it('reports the provider conversation identity so the daemon record can name it', () => {
+        const client = new ApiSessionClient('fake-token', { ...session, metadata: { ...session.metadata,
+            claudeSessionId: '11111111-2222-4333-8444-555555555555', codexThreadId: '019a0000-0000-7000-8000-000000000001' } });
+
+        client.keepAlive(true, 'remote');
+
+        expect(mockNotifyDaemonSessionRuntime).toHaveBeenCalledWith('test-session-id', expect.objectContaining({
+            claudeSessionId: '11111111-2222-4333-8444-555555555555',
+            codexThreadId: '019a0000-0000-7000-8000-000000000001',
+        }));
+    });
+
     // The daemon uses this as the resume skip-baseline: report the seq actually
     // delivered to the agent loop, or dead-period messages get swallowed.
     it('reports the delivered message seq as the resume skip-baseline', () => {
@@ -1873,6 +2362,43 @@ describe('ApiSessionClient v3 messages API migration', () => {
         });
     });
 
+    // A forked Claude session replays its whole copied transcript at start (runClaude
+    // fork backfill). Every replayed tool call used to fire its own runtime report
+    // without waiting, 1,391 at once in the 2026-11-01 fork of a 16 MB conversation:
+    // the daemon's control server timed out on all of them, the session's
+    // /session-started report with them, and the daemon gave up on the spawn.
+    it('keeps at most a few runtime reports in flight and sends the latest state after a burst', async () => {
+        const client = new ApiSessionClient('fake-token', session);
+        const release: Array<() => void> = [];
+        mockNotifyDaemonSessionRuntime.mockImplementation(() => new Promise((resolve) => {
+            release.push(() => resolve({ status: 'ok' }));
+        }));
+        try {
+            client.keepAlive(true, 'remote');
+
+            for (let i = 0; i < 1000; i++) {
+                client.sendSessionProtocolMessage(createEnvelope('agent', {
+                    t: 'tool-call-start', call: `tool-${i}`, name: 'Bash', title: 'Bash', description: 'Run command', args: {},
+                }, { turn: 'turn-1' }));
+                client.sendSessionProtocolMessage(createEnvelope('agent', { t: 'tool-call-end', call: `tool-${i}` }, { turn: 'turn-1' }));
+            }
+
+            expect(mockNotifyDaemonSessionRuntime.mock.calls.length).toBeLessThanOrEqual(4);
+
+            while (release.length > 0) {
+                release.shift()!();
+                await new Promise((resolve) => setImmediate(resolve));
+            }
+
+            expect(mockNotifyDaemonSessionRuntime.mock.calls.length).toBeLessThanOrEqual(5);
+            expect(mockNotifyDaemonSessionRuntime).toHaveBeenLastCalledWith('test-session-id', expect.objectContaining({
+                thinking: true, hasOpenToolCall: false,
+            }));
+        } finally {
+            mockNotifyDaemonSessionRuntime.mockImplementation(async () => ({ status: 'ok' }));
+        }
+    });
+
     it('stamps and reports lastTurnEndAt when the agent finishes a turn (busy → idle)', () => {
         const client = new ApiSessionClient('fake-token', session);
 
@@ -1925,6 +2451,38 @@ describe('ApiSessionClient v3 messages API migration', () => {
                 args: { command: 'train.sh', run_in_background: true }
             }
         });
+
+        expect(mockNotifyDaemonSessionRuntime).toHaveBeenLastCalledWith('test-session-id', expect.objectContaining({
+            launchedBackgroundJob: true,
+        }));
+    });
+
+    it('flags launchedBackgroundJob at turn end once a Codex sub-agent marks the conversation', () => {
+        const client = new ApiSessionClient('fake-token', session);
+        client.keepAlive(true, 'remote');
+        client.markLaunchedBackgroundJob();
+        mockNotifyDaemonSessionRuntime.mockClear();
+
+        // The main turn ends while the sub-agent keeps running.
+        client.keepAlive(false, 'remote');
+
+        expect(mockNotifyDaemonSessionRuntime).toHaveBeenLastCalledWith('test-session-id', expect.objectContaining({
+            lastTurnEndAt: expect.any(Number),
+            launchedBackgroundJob: true,
+        }));
+    });
+
+    it('sends a mark made after the turn-end report with the next periodic report', () => {
+        vi.useFakeTimers();
+        const client = new ApiSessionClient('fake-token', session);
+        client.keepAlive(true, 'remote');
+        client.keepAlive(false, 'remote');
+        // The sub-agent list can land just after the main turn ended (its first listing waits up to 1.5 s).
+        client.markLaunchedBackgroundJob();
+        mockNotifyDaemonSessionRuntime.mockClear();
+
+        vi.setSystemTime(Date.now() + 30_000);
+        client.keepAlive(false, 'remote');
 
         expect(mockNotifyDaemonSessionRuntime).toHaveBeenLastCalledWith('test-session-id', expect.objectContaining({
             launchedBackgroundJob: true,
@@ -2223,6 +2781,9 @@ describe('ApiSessionClient v3 messages API migration', () => {
         expect(delivered.content.text).toContain('Do not create, register, or resume a schedule');
         expect(delivered.content.text).toContain('current occurrence');
         expect(delivered.content.text.endsWith(original.content.text)).toBe(true);
+        // Saycode specs/scheduled-missed-run-policy R1·R2: the run time reaches the model, never the stored message.
+        const machineZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        expect(delivered.content.text).toMatch(new RegExp(`\\n\\[CURRENT RUN TIME: \\w+day, \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} \\(${machineZone}, UTC[+-]\\d{2}:\\d{2}\\)\\]\\nOriginal task:\\n`));
         expect(original.content.text).toBe('1시간마다 철학적인 문구 하나씩 해줘');
         expect(mockAxiosPost).not.toHaveBeenCalled();
         expect(mockAxiosPut).not.toHaveBeenCalled();
@@ -2593,6 +3154,277 @@ describe('ApiSessionClient v3 messages API migration', () => {
         });
         expect((client as any).lastSeq).toBe(2);
         expect(mockAxiosGet).not.toHaveBeenCalled();
+    });
+
+    describe('on a work machine session credential', () => {
+        // aplus specs/work-machine-migration plan 5.1: a frozen generation runs nothing. Its socket
+        // can stay open after the freeze, so only the server's per-request read authorization decides.
+        const bound = (permitTurn: () => Promise<void> = async () => {}) => {
+            const credential = { token: 'wmx_session_for_tests', expiresAt: Date.now() + 300_000 };
+            const client = new ApiSessionClient(credential.token, session);
+            client.bindWorkMachineCredential({ sessionId: session.id, initial: credential, renew: async () => credential }, () => {}, permitTurn);
+            const onUserMessage = vi.fn();
+            client.onUserMessage(onUserMessage);
+            (client as any).lastSeq = 1;
+            return { client, onUserMessage };
+        };
+        const userMessage = { role: 'user', content: { type: 'text', text: 'sent while the generation is frozen' } };
+        const sessionEvent = { role: 'agent', content: { type: 'event', id: 'event-2', data: { type: 'message', message: 'note' } } };
+        const fileEvent = { role: 'session', content: { type: 'session', data: {
+            id: 'file-event', time: 1000, role: 'user', ev: { t: 'file', ref: 'sessions/s/attachments/a.enc', name: 'a.png', size: 64, mimeType: 'image/png' },
+        } } };
+        /** The server's durable rows; each read returns those after the requested cursor. */
+        const serveRows = (rows: Array<{ seq: number; body: unknown }>) => mockAxiosGet.mockImplementation(async (_url: string, config: { params: { after_seq: number } }) => ({
+            data: { hasMore: false, messages: rows.filter(row => row.seq > config.params.after_seq).map(row => ({
+                id: `msg-${row.seq}`, seq: row.seq, localId: null,
+                content: { t: 'encrypted', c: encryptContent(session, row.body) }, createdAt: 1000, updatedAt: 1000,
+            })) },
+        }));
+
+        // aplus specs/work-machine-migration plan 5.1: drain refuses new turns. A still-running
+        // generation reads while draining, so a fetched user message must not start a turn here.
+        it('leaves a fetched user message and its attachments on the server while the permit to start a turn is refused', async () => {
+            const permitTurn = vi.fn<() => Promise<void>>()
+                .mockRejectedValueOnce(new Error('Work machine session execution was not authorized'))
+                .mockResolvedValue(undefined);
+            const { client, onUserMessage } = bound(permitTurn);
+            const onOtherMessage = vi.fn();
+            const onFileEvent = vi.fn();
+            client.on('message', onOtherMessage);
+            client.onFileEvent(onFileEvent);
+            serveRows([{ seq: 2, body: sessionEvent }, { seq: 3, body: fileEvent }, { seq: 4, body: userMessage }]);
+
+            await (client as any).fetchMessages();
+
+            expect(onOtherMessage).toHaveBeenCalledTimes(1);
+            expect(onFileEvent).not.toHaveBeenCalled();
+            expect(onUserMessage).not.toHaveBeenCalled();
+            expect((client as any).lastSeq).toBe(2);
+
+            await (client as any).fetchMessages();
+
+            expect(permitTurn).toHaveBeenCalledTimes(2);
+            expect(onFileEvent).toHaveBeenCalledTimes(1);
+            expect(onUserMessage).toHaveBeenCalledTimes(1);
+            expect(onUserMessage).toHaveBeenCalledWith(expect.objectContaining({ serverSeq: 4 }));
+            expect(onOtherMessage).toHaveBeenCalledTimes(1);
+            expect((client as any).lastSeq).toBe(4);
+            await client.close();
+        });
+
+        it('keeps an attachment whose message has not arrived yet on the server, then delivers both', async () => {
+            const permitTurn = vi.fn(async () => {});
+            const { client, onUserMessage } = bound(permitTurn);
+            const onFileEvent = vi.fn();
+            client.onFileEvent(onFileEvent);
+            serveRows([{ seq: 2, body: fileEvent }]);
+
+            await (client as any).fetchMessages();
+
+            expect(onFileEvent).not.toHaveBeenCalled();
+            expect((client as any).lastSeq).toBe(1);
+
+            serveRows([{ seq: 2, body: fileEvent }, { seq: 3, body: userMessage }]);
+            await (client as any).fetchMessages();
+
+            expect(onFileEvent).toHaveBeenCalledTimes(1);
+            expect(onUserMessage).toHaveBeenCalledTimes(1);
+            expect((client as any).lastSeq).toBe(3);
+            await client.close();
+        });
+
+        it('asks for the permit for an attachment followed by other rows and keeps both on refusal', async () => {
+            const permitTurn = vi.fn<() => Promise<void>>().mockRejectedValue(new Error('Work machine session execution was not authorized'));
+            const { client } = bound(permitTurn);
+            const onOtherMessage = vi.fn();
+            const onFileEvent = vi.fn();
+            client.on('message', onOtherMessage);
+            client.onFileEvent(onFileEvent);
+            serveRows([{ seq: 2, body: fileEvent }, { seq: 3, body: sessionEvent }]);
+
+            await (client as any).fetchMessages();
+
+            expect(permitTurn).toHaveBeenCalledTimes(1);
+            expect(onFileEvent).not.toHaveBeenCalled();
+            expect(onOtherMessage).not.toHaveBeenCalled();
+            expect((client as any).lastSeq).toBe(1);
+            await client.close();
+        });
+
+        it('routes a fetched user message once the permit to start a turn is granted', async () => {
+            const permitTurn = vi.fn(async () => {});
+            const { client, onUserMessage } = bound(permitTurn);
+            serveRows([{ seq: 2, body: userMessage }, { seq: 3, body: { ...userMessage, content: { type: 'text', text: 'second' } } }]);
+
+            await (client as any).fetchMessages();
+
+            expect(permitTurn).toHaveBeenCalledTimes(1);
+            expect(onUserMessage).toHaveBeenCalledTimes(2);
+            expect((client as any).lastSeq).toBe(3);
+            await client.close();
+        });
+
+        it('does not ask for a turn permit for a fetched batch without user messages', async () => {
+            const permitTurn = vi.fn(async () => {});
+            const { client } = bound(permitTurn);
+            const onOtherMessage = vi.fn();
+            client.on('message', onOtherMessage);
+            serveRows([{ seq: 2, body: sessionEvent }]);
+
+            await (client as any).fetchMessages();
+
+            expect(permitTurn).not.toHaveBeenCalled();
+            expect(onOtherMessage).toHaveBeenCalledTimes(1);
+            expect((client as any).lastSeq).toBe(2);
+            await client.close();
+        });
+
+        it('routes a fetched user message on an unprotected session without a turn permit', async () => {
+            const client = new ApiSessionClient('fake-token', session);
+            const onUserMessage = vi.fn();
+            client.onUserMessage(onUserMessage);
+            (client as any).lastSeq = 1;
+            serveRows([{ seq: 2, body: userMessage }]);
+
+            await (client as any).fetchMessages();
+
+            expect(onUserMessage).toHaveBeenCalledTimes(1);
+            expect((client as any).lastSeq).toBe(2);
+            expect(mockAxiosPost).not.toHaveBeenCalledWith(expect.stringContaining('work-machine-permit'), expect.anything(), expect.anything());
+            await client.close();
+        });
+
+        it('does not take input from a socket push the server would no longer let it read', async () => {
+            const { client, onUserMessage } = bound();
+            mockAxiosGet.mockRejectedValue(Object.assign(new Error('Request failed with status code 403'), { response: { status: 403 } }));
+
+            emitSocketEvent('update', createNewMessageUpdate(2, encryptContent(session, userMessage)));
+            await waitForCheck(() => expect(mockAxiosGet).toHaveBeenCalled());
+
+            expect(onUserMessage).not.toHaveBeenCalled();
+            expect((client as any).lastSeq).toBe(1);
+            await client.close();
+        });
+
+        describe('stop record', () => {
+            // aplus specs/work-machine-migration requirement 6: the export signs what the session
+            // process itself recorded at exit, never the daemon's last (30 s throttled) cursor.
+            let home: string;
+            beforeEach(async () => { home = await mkdtemp(join(tmpdir(), 'wm-session-stop-')); });
+            afterEach(async () => { await rm(home, { recursive: true, force: true }); });
+
+            /** A protected client whose user messages go into a real loop queue. */
+            let signalListeners: Function[];
+            beforeEach(() => { signalListeners = process.listeners('SIGTERM'); });
+            const protectedLoop = (stopRecord: string, expiresIn = 300_000, renew?: () => Promise<{ token: string; expiresAt: number }>) => {
+                const credential = { token: 'wmx_session_for_tests', expiresAt: Date.now() + expiresIn };
+                const client = new ApiSessionClient(credential.token, session);
+                client.bindWorkMachineCredential({ sessionId: session.id, initial: credential, renew: renew ?? (async () => credential), stopRecord },
+                    () => {}, async () => {});
+                const queue = new MessageQueue2<string>(mode => mode);
+                client.configureInputQueue(queue, 'remote', false);
+                client.onUserMessage(message => queue.push(message.content.text, 'default', undefined, undefined, undefined, undefined, client.queueInput(message)));
+                (client as any).lastSeq = 10;
+                return { client, queue };
+            };
+            const text = (value: string) => ({ role: 'user', content: { type: 'text', text: value } });
+            const readStop = async (path: string) => JSON.parse(await readFile(path, 'utf8'));
+
+            it('records the cursor of a message a finished turn ran after the last throttled daemon write', async () => {
+                const stopRecord = join(home, 'work-machine-sessions', `${session.id}.json`);
+                const { client, queue } = protectedLoop(stopRecord);
+                serveRows([{ seq: 11, body: text('first') }, { seq: 12, body: text('second') }]);
+                await (client as any).fetchMessages();
+                await queue.waitForMessagesAndGetAsString();
+                client.keepAlive(true, 'remote');
+                client.keepAlive(false, 'remote');
+
+                await client.close();
+
+                expect(await readStop(stopRecord)).toEqual(expect.objectContaining({
+                    sessionId: session.id, cleanStop: true, lastProcessedSeq: 12, turnInFlight: false, inputSkipped: false,
+                }));
+            });
+
+            it('lowers the cursor below a message queued behind the running turn and records the turn in flight', async () => {
+                const stopRecord = join(home, 'work-machine-sessions', `${session.id}.json`);
+                const { client, queue } = protectedLoop(stopRecord);
+                serveRows([{ seq: 11, body: text('running') }]);
+                await (client as any).fetchMessages();
+                await queue.waitForMessagesAndGetAsString();
+                client.keepAlive(true, 'remote');
+                serveRows([{ seq: 11, body: text('running') }, { seq: 12, body: text('waiting') }]);
+                await (client as any).fetchMessages();
+
+                await client.close();
+
+                expect(await readStop(stopRecord)).toEqual(expect.objectContaining({ lastProcessedSeq: 11, turnInFlight: true }));
+            });
+
+            it('records a turn that was running when the process was told to stop, even if it ended before exit', async () => {
+                const stopRecord = join(home, 'work-machine-sessions', `${session.id}.json`);
+                const { client, queue } = protectedLoop(stopRecord);
+                serveRows([{ seq: 11, body: text('running') }]);
+                await (client as any).fetchMessages();
+                await queue.waitForMessagesAndGetAsString();
+                client.keepAlive(true, 'remote');
+                // The runner's own handler (runClaude/runCodex) is there in production; it aborts the turn on the way out.
+                const runnerHandler = () => client.keepAlive(false, 'remote');
+                process.on('SIGTERM', runnerHandler);
+                try {
+                    for (const listener of process.listeners('SIGTERM').filter(listener => !signalListeners.includes(listener))) {
+                        (listener as (signal: NodeJS.Signals) => void)('SIGTERM');
+                    }
+                } finally {
+                    process.off('SIGTERM', runnerHandler);
+                }
+                await client.close();
+
+                expect(await readStop(stopRecord)).toEqual(expect.objectContaining({ lastProcessedSeq: 11, turnInFlight: true }));
+                expect(process.listeners('SIGTERM')).toEqual(signalListeners);
+            });
+
+            it('records the turn a revoked (frozen) credential stopped', async () => {
+                const stopRecord = join(home, 'work-machine-sessions', `${session.id}.json`);
+                let revoke: (() => void) | undefined;
+                // Expiring within the refresh margin: the renewal starts at once and waits for the server.
+                const { client, queue } = protectedLoop(stopRecord, 60_000,
+                    () => new Promise((_, reject) => { revoke = () => reject(new WorkMachineRenewalError(true)); }));
+                serveRows([{ seq: 11, body: text('running') }]);
+                await (client as any).fetchMessages();
+                await queue.waitForMessagesAndGetAsString();
+                client.keepAlive(true, 'remote');
+                await waitForCheck(() => expect(revoke).toBeDefined());
+                revoke!();
+                await waitForCheck(() => expect((client as any).shutdownReceiveSeq).toBe(11));
+                client.keepAlive(false, 'remote');
+                await client.close();
+
+                expect(await readStop(stopRecord)).toEqual(expect.objectContaining({ lastProcessedSeq: 11, turnInFlight: true }));
+            });
+
+            it('removes the previous process record when it binds', async () => {
+                const stopRecord = join(home, 'work-machine-sessions', `${session.id}.json`);
+                await mkdir(join(home, 'work-machine-sessions'), { recursive: true });
+                await writeFile(stopRecord, '{}');
+                const { client } = protectedLoop(stopRecord);
+
+                await expect(readFile(stopRecord)).rejects.toMatchObject({ code: 'ENOENT' });
+                await client.close();
+            });
+        });
+
+        it('delivers a pushed message once the authorized read returns it', async () => {
+            const { client, onUserMessage } = bound();
+            mockAxiosGet.mockResolvedValue({ data: { hasMore: false, messages: [{ id: 'msg-2', seq: 2, localId: null,
+                content: { t: 'encrypted', c: encryptContent(session, userMessage) }, createdAt: 1000, updatedAt: 1000 }] } });
+
+            emitSocketEvent('update', createNewMessageUpdate(2, encryptContent(session, userMessage)));
+            await waitForCheck(() => expect(onUserMessage).toHaveBeenCalledTimes(1));
+
+            expect((client as any).lastSeq).toBe(2);
+            await client.close();
+        });
     });
 
     it('routes a message once when polling and the socket deliver the same seq concurrently', async () => {

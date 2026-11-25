@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const services = vi.hoisted(() => ({
+    lockLegacyWorkMachineExecution: vi.fn(),
     ackAutomationSync: vi.fn(),
     claimAutomationRun: vi.fn(),
     heartbeatAutomationRun: vi.fn(),
+    MAX_MISSED_RUN_COUNT: 1000,
+    MISSED_RUN_FAILURE_CODES: ['MISSED_OFFLINE', 'MISSED_COLLAPSED'],
+    recordMissedAutomationRuns: vi.fn(),
     registerAutomationMachineKey: vi.fn(),
     reportAutomationRun: vi.fn(),
     startAutomationRun: vi.fn(),
@@ -26,15 +30,63 @@ vi.mock('@/app/automation/sessionFollowupUpdate', () => ({
     emitSessionFollowupMessageUpdate: services.emitSessionFollowupMessageUpdate,
 }));
 vi.mock('@/storage/inTx', () => ({ inTx: (callback: (tx: unknown) => unknown) => callback({}) }));
+vi.mock('@/app/machine/workMachineExecution', () => ({
+    // These sockets carry no device credential: the worker lock is the legacy one.
+    lockWorkMachineWorker: (tx: unknown, worker: { accountId: string; machineId: string }, device: unknown) => {
+        if (device) throw new Error('device credentials are covered by the pglite spec');
+        return services.lockLegacyWorkMachineExecution(tx, worker.accountId, worker.machineId);
+    },
+}));
 
 import { automationSocketHandler } from './automationSocketHandler';
 
 describe('automationSocketHandler', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        services.lockLegacyWorkMachineExecution.mockResolvedValue(true);
         process.env.SAYCODE_AUTOMATION_ENABLED = 'true';
     });
     afterEach(() => delete process.env.SAYCODE_AUTOMATION_ENABLED);
+
+    it('checks current authority inside the worker transaction before claiming a scheduled run', async () => {
+        const handlers = new Map<string, Function>();
+        const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
+        services.lockLegacyWorkMachineExecution.mockResolvedValueOnce(false);
+        services.claimAutomationRun.mockResolvedValue({ ok: true, value: { projectId: 'p1' } });
+        automationSocketHandler('account-1', 'machine-1', socket as never);
+        const callback = vi.fn();
+        await handlers.get('automation-claim')!({ automationId: 'a1', generation: 1, scheduledFor: 0 }, callback);
+        expect(services.lockLegacyWorkMachineExecution).toHaveBeenCalledWith({}, 'account-1', 'machine-1');
+        expect(services.claimAutomationRun).not.toHaveBeenCalled();
+        expect(callback).toHaveBeenCalledWith({ ok: false, error: 'forbidden' });
+    });
+
+    it.each([undefined, 0, 1, 99])('validates explicit isolation readiness on authenticated key registration (%s)', async contextIsolationVersion => {
+        const handlers = new Map<string, Function>();
+        const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
+        services.registerAutomationMachineKey.mockResolvedValue({ ok: true, value: { keyVersion: 1 } });
+        automationSocketHandler('account-1', 'machine-1', socket as never);
+        const callback = vi.fn();
+        await handlers.get('automation-key-register')!({ expectedKeyVersion: 0, publicKey: Buffer.alloc(32).toString('base64'),
+            protocolVersion: 99, ...(contextIsolationVersion === undefined ? {} : { contextIsolationVersion }), accountId: 'foreign', machineId: 'foreign' }, callback);
+        if (contextIsolationVersion === 99) {
+            expect(services.registerAutomationMachineKey).not.toHaveBeenCalled();
+            expect(callback).toHaveBeenCalledWith({ ok: false, error: 'invalid-input' });
+        } else expect(services.registerAutomationMachineKey).toHaveBeenCalledWith({}, 'account-1', 'machine-1', {
+            expectedKeyVersion: 0, publicKey: new Uint8Array(32), protocolVersion: 99, contextIsolationVersion: contextIsolationVersion ?? 0,
+        });
+    });
+
+    it('accepts the isolated codec advertisement without accepting retired execution semantics', async () => {
+        const handlers = new Map<string, Function>();
+        const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
+        services.syncAutomations.mockResolvedValue({ ok: true, value: { changes: [], nextSeq: 0n } });
+        automationSocketHandler('account-1', 'machine-1', socket as never);
+        const callback = vi.fn();
+        await handlers.get('automation-sync')!({ afterSeq: '0', limit: 100, payloadVersions: [1, 4, 6] }, callback);
+        expect(services.syncAutomations).toHaveBeenCalledWith({}, 'account-1', 'machine-1', { afterSeq: 0n, limit: 100, payloadVersions: [1, 4, 6] });
+        expect(callback).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
+    });
 
     it('fails closed when the global rollout flag is disabled', async () => {
         process.env.SAYCODE_AUTOMATION_ENABLED = 'false';
@@ -60,7 +112,7 @@ describe('automationSocketHandler', () => {
         automationSocketHandler('account-1', 'machine-1', socket as never);
 
         expect([...handlers.keys()].sort()).toEqual([
-            'automation-claim', 'automation-conversation-deliver', 'automation-key-register', 'automation-run-heartbeat',
+            'automation-claim', 'automation-conversation-deliver', 'automation-key-register', 'automation-missed-record', 'automation-run-heartbeat',
             'automation-run-report', 'automation-run-start', 'automation-sync', 'automation-sync-ack',
             'session-followup-claim', 'session-followup-deliver', 'session-followup-evaluate',
             'session-followup-sync',
@@ -72,6 +124,17 @@ describe('automationSocketHandler', () => {
             nextSeq: '2',
             changes: [expect.objectContaining({ payloadCiphertext: 'AQ==', machineKeyEnvelope: 'Ag==' })],
         }) });
+    });
+
+    it('keeps legacy sync available to a withdrawn .383 client advertising the retired codec', async () => {
+        const handlers = new Map<string, Function>();
+        const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
+        services.syncAutomations.mockResolvedValue({ ok: true, value: { serverTime: new Date(10), nextSeq: 0n, changes: [] } });
+        automationSocketHandler('account-1', 'machine-1', socket as never);
+        const callback = vi.fn();
+        await handlers.get('automation-sync')!({ afterSeq: '0', limit: 100, payloadVersions: [1, 4, 5] }, callback);
+        expect(callback).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
+        expect(services.syncAutomations).toHaveBeenCalledWith({}, 'account-1', 'machine-1', { afterSeq: 0n, limit: 100, payloadVersions: [1, 4, 5] });
     });
 
     it('registers run-now protocol support and treats an older daemon as version 1', async () => {
@@ -98,6 +161,38 @@ describe('automationSocketHandler', () => {
         expect(services.emitProjectAutomationUpdate).toHaveBeenCalledWith(
             'project-1', { projectId: 'project-1', reason: 'sync' }, 'account-1',
         );
+    });
+
+    it('accepts a pending historical NO_CHANGE report without restoring v5 execution', async () => {
+        const handlers = new Map<string, Function>();
+        const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
+        services.reportAutomationRun.mockResolvedValue({ ok: true, value: { idempotent: true, projectId: 'project-1' } });
+        automationSocketHandler('account-1', 'machine-1', socket as never);
+        const callback = vi.fn();
+        await handlers.get('automation-run-report')!({ runId: 'old', claimToken: 'claim', reportId: 'report', status: 'COMPLETED', outcome: 'NO_CHANGE', sessionId: null, detailCiphertext: null }, callback);
+        expect(callback).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
+        expect(services.reportAutomationRun).toHaveBeenCalledWith({}, 'account-1', 'machine-1', expect.objectContaining({ outcome: 'NO_CHANGE' }));
+    });
+
+    it.each([undefined, null, 'WORKSPACE_BUSY'])('preserves the heartbeat state field without accepting body identity (%s)', async holdCode => {
+        const handlers = new Map<string, Function>();
+        const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
+        services.heartbeatAutomationRun.mockResolvedValue({ ok: true, value: { runLeaseExpiresAt: new Date(1000) } });
+        automationSocketHandler('account-1', 'machine-1', socket as never);
+        const input = { runId: 'run-1', claimToken: 'claim', ...(holdCode !== undefined ? { holdCode } : {}) }, callback = vi.fn();
+        await handlers.get('automation-run-heartbeat')!({ ...input, machineId: 'foreign', accountId: 'foreign' }, callback);
+        expect(services.heartbeatAutomationRun).toHaveBeenCalledWith({}, 'account-1', 'machine-1', input);
+        expect(callback).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
+    });
+
+    it.each(['private diagnostic', 1])('rejects an invalid heartbeat state before invoking storage (%s)', async holdCode => {
+        const handlers = new Map<string, Function>();
+        const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
+        automationSocketHandler('account-1', 'machine-1', socket as never);
+        const callback = vi.fn();
+        await handlers.get('automation-run-heartbeat')!({ runId: 'run-1', claimToken: 'claim', holdCode }, callback);
+        expect(callback).toHaveBeenCalledWith({ ok: false, error: 'invalid-heartbeat' });
+        expect(services.heartbeatAutomationRun).not.toHaveBeenCalled();
     });
 
     it('accepts a safe automation failure code and rejects unstructured values', async () => {
@@ -289,6 +384,23 @@ describe('automationSocketHandler', () => {
         );
     });
 
+    it('forwards a catch-up claim only when the daemon sends an explicit true', async () => {
+        // specs/scheduled-missed-run-policy R11 — a truthy string or number must not widen the claim window.
+        const handlers = bind();
+        services.claimAutomationRun.mockResolvedValue({ ok: false, error: 'claim-denied' });
+        const claimInputs = () => services.claimAutomationRun.mock.calls.map((call: unknown[]) => call[3]);
+
+        await handlers.get('automation-claim')!({ automationId: 'automation-1', generation: 3, scheduledFor: 1000, catchUp: true }, vi.fn());
+        await handlers.get('automation-claim')!({ automationId: 'automation-1', generation: 3, scheduledFor: 1000, catchUp: 'true' }, vi.fn());
+        await handlers.get('automation-claim')!({ automationId: 'automation-1', generation: 3, scheduledFor: 1000 }, vi.fn());
+
+        expect(claimInputs()).toEqual([
+            { automationId: 'automation-1', generation: 3, scheduledFor: new Date(1000), catchUp: true },
+            { automationId: 'automation-1', generation: 3, scheduledFor: new Date(1000) },
+            { automationId: 'automation-1', generation: 3, scheduledFor: new Date(1000) },
+        ]);
+    });
+
     it('acknowledges the daemon before the project update fan-out settles', async () => {
         // 데몬의 자동화 tick 은 이 ack 를 기다린다. fan-out 이 늦으면 ack 도 늦었고,
         // 2026-10-24 에는 ack 하나가 영영 오지 않아 한 머신의 자동화가 재시작 전까지 멈췄다.
@@ -393,6 +505,73 @@ describe('automationSocketHandler', () => {
         await handlers.get('automation-run-report')!(report, vi.fn());
         expect(services.emitProjectAutomationUpdate).not.toHaveBeenCalled();
         expect(services.emitAutomationUpdate).not.toHaveBeenCalled();
+    });
+
+    it('records a missed gap for the socket machine, scoped to its project, silent on a replay', async () => {
+        const handlers = bind();
+        services.recordMissedAutomationRuns.mockResolvedValue({
+            ok: true, value: { runId: 'run-9', idempotent: false, countRaised: false, projectId: 'project-7' },
+        });
+        const gap = {
+            automationId: 'automation-1', generation: 3, firstMissedAt: 1000, missedCount: 8,
+            failureCode: 'MISSED_OFFLINE', machineId: 'foreign', projectId: 'attacker-supplied-project',
+        };
+        const callback = vi.fn();
+
+        await handlers.get('automation-missed-record')!(gap, callback);
+        expect(services.recordMissedAutomationRuns).toHaveBeenCalledWith({}, 'account-1', 'machine-1', {
+            automationId: 'automation-1', generation: 3, firstMissedAt: new Date(1000), missedCount: 8,
+            failureCode: 'MISSED_OFFLINE',
+        });
+        expect(callback).toHaveBeenCalledWith({ ok: true, value: { runId: 'run-9', idempotent: false, countRaised: false, projectId: 'project-7' } });
+        expect(services.emitProjectAutomationUpdate).toHaveBeenCalledWith(
+            'project-7',
+            { projectId: 'project-7', automationId: 'automation-1', reason: 'run' },
+            'account-1',
+        );
+
+        services.emitProjectAutomationUpdate.mockClear();
+        services.recordMissedAutomationRuns.mockResolvedValue({
+            ok: true, value: { runId: 'run-9', idempotent: true, countRaised: false, projectId: 'project-7' },
+        });
+        await handlers.get('automation-missed-record')!(gap, vi.fn());
+        expect(services.emitProjectAutomationUpdate).not.toHaveBeenCalled();
+
+        // A replay that raised the stored count changed what the history shows.
+        services.recordMissedAutomationRuns.mockResolvedValue({
+            ok: true, value: { runId: 'run-9', idempotent: true, countRaised: true, projectId: 'project-7' },
+        });
+        await handlers.get('automation-missed-record')!(gap, vi.fn());
+        expect(services.emitProjectAutomationUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    it('answers record-failed, not invalid-input, when storing the gap fails so the daemon retries', async () => {
+        const handlers = bind();
+        services.recordMissedAutomationRuns.mockRejectedValue(new Error('connection terminated'));
+        const callback = vi.fn();
+        await handlers.get('automation-missed-record')!({
+            automationId: 'automation-1', generation: 3, firstMissedAt: 1000, missedCount: 8, failureCode: 'MISSED_OFFLINE',
+        }, callback);
+        expect(callback).toHaveBeenCalledWith({ ok: false, error: 'record-failed' });
+        expect(services.emitProjectAutomationUpdate).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        { failureCode: 'SOMETHING_ELSE' },
+        { missedCount: 0 },
+        { missedCount: 1001 },
+        { firstMissedAt: 'yesterday' },
+        { firstMissedAt: 8_640_000_000_000_001 },
+        { generation: 0 },
+    ])('rejects a malformed missed gap %o before touching the database', async (patch) => {
+        const handlers = bind();
+        const callback = vi.fn();
+        await handlers.get('automation-missed-record')!({
+            automationId: 'automation-1', generation: 3, firstMissedAt: 1000, missedCount: 8, failureCode: 'MISSED_OFFLINE',
+            ...patch,
+        }, callback);
+        expect(callback).toHaveBeenCalledWith({ ok: false, error: 'invalid-input' });
+        expect(services.recordMissedAutomationRuns).not.toHaveBeenCalled();
     });
 
     it('keeps the machine-key rotation account-wide', async () => {

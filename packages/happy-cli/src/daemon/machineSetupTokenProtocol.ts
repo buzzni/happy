@@ -1,6 +1,7 @@
 /** Pinned, device-authenticated Studio protocol. No request-supplied origin or public key. */
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { logger } from '@/ui/logger'
 import {
   DAEMON_ROTATION_PATHS, DaemonRotationRequestBodySchema, MachineSetupTokenBindingV2DocumentSchema,
   SessionExecutionTicketSchema, parseCanonicalOrgSetupTokenJson, rotationDecodeBinary,
@@ -8,6 +9,7 @@ import {
   type DaemonRotationRequestBody, type MachineSetupTokenBindingV2Document,
 } from '@slopus/happy-wire'
 import type { DeviceKeys } from './deviceKeys'
+import { studioMachineRouteUrl } from './studioMachineRoutes'
 import type { DeviceOrgPin } from './deviceOrgPinStore'
 
 export class MachineRotationError extends Error {
@@ -15,7 +17,11 @@ export class MachineRotationError extends Error {
 }
 export type MachineRotationConfig = { companyId: string; machineId: string; studioOrigin: string; happyOrigin: string; studioPublicKey: string }
 const resultSchema = z.object({ version: z.literal(2), operationId: z.string().min(1).max(128),
-  state: z.enum(['pending', 'claimed', 'committed', 'exhausted', 'recorded']), tier: z.enum(['available', 'unknown', 'exhausted']).optional(),
+  state: z.enum(['pending', 'claimed', 'committed', 'exhausted', 'recorded', 'start']), tier: z.enum(['available', 'unknown', 'exhausted']).optional(),
+  admission: z.discriminatedUnion('state', [
+    z.object({ state: z.literal('allowed'), validForMs: z.number().int().positive().max(15000) }).strict(),
+    z.object({ state: z.literal('wait'), retryAfterMs: z.number().int().positive().max(600000), preferredAccountIds: z.array(z.string()) }).strict(),
+  ]).optional(),
   observationId: z.string().optional(), binding: MachineSetupTokenBindingV2DocumentSchema.optional(), executionTicket: SessionExecutionTicketSchema.optional(),
 }).strict()
 export type MachineRotationResult = z.infer<typeof resultSchema>
@@ -63,12 +69,16 @@ export function createMachineSetupTokenProtocol(deps: {
     const raw = await boundedJson(response)
     if (!response.ok) {
       const code = (raw as { error?: unknown })?.error
+      const safeCode = typeof code === 'string' && /^SETUP_TOKEN_DAEMON_[A-Z_]+$/.test(code) ? code : 'UNKNOWN'
+      logger.debug(`[setup-token-switch] ${body.action} refused: HTTP ${response.status} ${safeCode}`)
+      if (body.action === 'start' && response.status === 409 && code === 'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED') throw new MachineRotationError('START_ACCOUNT_EXHAUSTED')
       if (response.status === 429) {
         const value = response.headers.get('Retry-After'), seconds = value && /^\d+$/.test(value) ? Number(value) * 1000 : value ? Date.parse(value) - now() : 60000
         throw new MachineRotationError('STUDIO_BUDGET', Number.isFinite(seconds) ? Math.max(1000, Math.min(seconds, 1800000)) : 60000)
       }
       if (code === 'SETUP_TOKEN_DAEMON_OPERATION_NOT_FOUND') throw new MachineRotationError('OPERATION_NOT_FOUND')
       if (code === 'SETUP_TOKEN_DAEMON_APPLY_REQUIRED') throw new MachineRotationError('APPLY_REQUIRED')
+      if (typeof code === 'string' && code.includes('CAPACITY_')) throw new MachineRotationError('CAPACITY_ACTOR_REQUIRED')
       if (code === 'SETUP_TOKEN_DAEMON_UNSUPPORTED') throw new MachineRotationError('UNSUPPORTED')
       throw new MachineRotationError(response.status === 401 || response.status === 403 ? 'FORBIDDEN' : 'REQUEST_FAILED')
     }
@@ -85,7 +95,7 @@ export function createMachineSetupTokenProtocol(deps: {
       const result = tail.then(() => postOnce(body, recovered, signal)); tail = result.catch(() => undefined); return result
     },
     async checkPublicKey() {
-      const response = await fetcher(config.studioOrigin + '/api/claude-setup-token/daemon/v2/public-key', {
+      const response = await fetcher(studioMachineRouteUrl(config.studioOrigin, 'daemon/v2/public-key'), {
         redirect: 'error', signal: AbortSignal.timeout(15000), headers: { accept: 'application/json' } })
       const value = await boundedJson(response) as Record<string, unknown>
       if (!response.ok || value.version !== 2 || value.algorithm !== 'Ed25519' || value.publicKey !== config.studioPublicKey

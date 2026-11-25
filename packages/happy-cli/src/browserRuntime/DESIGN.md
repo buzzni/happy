@@ -160,10 +160,23 @@ Saydo `specs/agent-browser-deploy/` D3 (verify), D4, D8, D9, D10 (Runtime side).
     Its windows still count toward `maxAgentWindows`.
   - A tab blocking unload stays open, is recorded in `reclaimBlockedTabs` and reported, and
     is retried on each pass.
-  - Operator: admin socket `GET /admin/spaces` (owner session, tasks, tabs, age, counted)
+  - Tabs kept for the user (2026-10-29): see "Tab provenance and tabs kept for the user"
+    below. Reclamation never closes them; a space holding one stays open (reclaiming) and
+    every pass reports them as `retainedTabs`.
+  - Operator: admin socket `GET /admin/spaces` (owner session, tasks, tabs, kept tabs, age, counted)
     and `POST /admin/close-space { taskSpaceId, force? }` (cancel, then close; `force`
-    also closes a space with unknown-outcome tasks, whose records stay for reconcile).
+    also closes a space with unknown-outcome tasks, whose records stay for reconcile, and
+    tabs kept for the user).
     TODO (S6 installer stream): wire `abp-stack spaces list|close <id> [--force]` to these.
+- Imported site cookies (personal desktop only, 2026-11-10, Desktop ADR-087): Saycode Desktop
+  decrypts the cookies its user chose for one host and sends them through the daemon's
+  Desktop-only control routes `/browser/desktop-login/cookies/{set,remove,list}` (capability
+  `cookieImport: 1`) to the admin socket's `POST /admin/cookies/set|remove` and
+  `GET /admin/cookies`. The runtime starts the browser if needed and writes each cookie with
+  `Storage.setCookies` into the default context (host-only cookies by URL so they stay
+  host-only), and keeps `cookie-imports.json` in the state dir with keys only, never values.
+  Removal writes the recorded keys expired. No agent grant, interactive capability or
+  `/v1/ops` operation reaches these; values go in and never come back out.
 - Retention (`retentionDays`, config mode, at start and hourly): terminal tasks without
   uncertain actions whose last change is older than the retention are deleted
   (`BrowserRuntime.purgeExpiredTasks`). Their still-open browser tabs are closed first and
@@ -294,6 +307,74 @@ in the browser image. Accounting (review P1-8): one reservation per target — t
 with every request of it failed. Whether this meets the 30-minute soak criterion is measured by
 `soak.mjs`, which reports cgroup memory and the Chromium process RSS sum separately.
 
+### Tab provenance and tabs kept for the user (2026-10-29)
+
+Provenance. A space tab is the agent's only because `openPage` created it; its disposition
+(`SpaceRecord.tabDispositions[tabId]`, optional, compatible) records `createdBy: 'agent'`, and
+`adoptedAtMs` when a restarted Runtime re-took it by its persisted targetId (adoption is not
+creation). Everything else is of unknown origin and is never closed by task cleanup: popups
+(their opener is known from CDP, their cause is not — a page timer or an earlier user popup can
+open one during an agent click), and pages the user opens. The driver's existing security and
+quota closes (disallowed origin, failed interception, over the window cap) are unchanged. No
+popup, active tab or window position ever makes a page the agent's.
+
+Kept for the user. From the moment a tab is handed to the user — a hand-off (`waitReason:
+'handoff'`), a page that lands on a login or captcha wait — or a user takes it over, its
+disposition carries `retained { reason, taskId, atMs }`, written before that step is acknowledged
+(a failed write fails the takeover or the step). A takeover writes it first and then checks
+again — credential, task not terminal or waiting for an approval, tab still open in its space,
+lease epoch, in-flight driver call — and fences with no await in between: of two takeovers with
+the same epoch one succeeds and one gets `STALE_LEASE`, and a task cancelled meanwhile is not
+taken over. A refused takeover leaves the (sticky) record. The store's metadata queue only
+serializes space writes; it does not lock the tab's lifecycle (driver events, and other work
+after the write completes, can still run before the takeover continues), which is why the
+final synchronous checks, not the queue, make the fence safe. The record is sticky: giving control back, resuming,
+finishing, cancelling, the session ending, idling, expiring or a restart do not clear it. Such a
+tab keeps its task, space, target, lease epoch and disposition records and stays counted against
+`maxActiveTabs` and `maxAgentWindows`, and its task record is not purged:
+
+- reclamation (session end, idle, operator without `force`) closes the space's other tabs and
+  reports the kept ones as `retainedTabs`; the space stays open (reclaiming, counted beyond the
+  reserve) and is reported on every pass;
+- retention keeps the expired task; a local client's end completes without waiting for it;
+- the agent's `closePage` and `closeSpace` refuse it (CONFLICT); only the operator's forced
+  `close-space` closes it;
+- once the user closed its window, the next cleanup drops it with its disposition (the space can
+  then close and stop counting) — but only when the browser it was opened in, connected and of the
+  same instance, no longer lists its persisted targetId (`BrowserDriver.targetExists`). The
+  driver's own view is not evidence: a detached session, a crashed renderer or a remembered close
+  leave a kept tab in place; while that cannot be asked (connection lost, another instance, no
+  answer) it stays and is retried. Nothing is ever sent to such a tab;
+- a restart re-adopts it in the same browser with the disposition unchanged; a replaced browser
+  or a vanished target drops it (and its disposition) as before — nothing is re-attached by URL,
+  active tab or window position;
+- a tab without a disposition comes from a Runtime before dispositions. Its tasks only show a
+  hand-off that is still current (a release, resume or finish clears it), so their silence proves
+  nothing: at restart it gets `retained` when a current user wait or user control on it is shown,
+  otherwise `retentionUnknown: true`. That `retained` reason can be inferred from task-level
+  state (a task paused for user control marks each of its tabs), so it is not proof that the
+  user controlled that particular tab. Either way the tab is kept exactly like a retained tab (also across further
+  restarts, reclamation, agent close, local client end and retention), but not labelled a
+  hand-off. Until that repair a missing disposition counts as kept too. Tabs this Runtime opens
+  always carry their own disposition and close normally unless handed over.
+
+Not covered: after a task is terminal, the user cannot take over a kept tab again (takeover and
+the console listing still exclude finished tasks); the tab stays open in the profile's browser
+until the operator closes it. A profile reassignment (another owner or assignment) ends the
+previous assignment's spaces as before, kept tabs included. Stopping the browser stack still
+ends every page.
+
+Downgrade risk: a Runtime from before dispositions ignores them and closes kept tabs on its next
+cleanup. Before running one on this state: fence new work, stop the Runtime only (keep the
+browser), keep the state volume and the inventory of kept browserInstanceId/targetId pairs, and
+either run a dispositions-aware Runtime or get an explicit decision for those targets. Do not
+erase dispositions, lower quotas or stop the whole stack to make a downgrade look clean. No
+command automates this.
+
+Known gap, unchanged here: a popup opened before a Runtime restart is released
+at the new connection's attach, so its requests are no longer checked (observed 2026-10-29: a
+POST to a disallowed origin was sent after restart).
+
 ### Destinations before requests (review P0-3)
 
 The driver auto-attaches every new page at browser level, paused (`waitForDebuggerOnStart`).
@@ -364,6 +445,36 @@ still allowed). Fault-injection hook: `testHooks.guardFailure`.
   login *detection* is still the fixture's `/login` path rule.
 - Harness mode: `testing/fixtureSitePolicy.ts` reproduces the PoC classifier for the synthetic origins.
 
+### Hand-off reasons and returning a hand-off (2026-10-29)
+
+- `TaskView.handoff` and `BatchResult.handoff` (optional `HandoffDetail { reason, tabId, actionId, atMs }`) come with
+  `waitReason: 'handoff'`. The reason is only what the Runtime decided or the driver reported: `permission` (a
+  navigation the site policy holds), `manual-control` (a form the digest cannot bind; a target the driver cannot
+  verify, such as a transformed frame — `BrowserRuntimeError.handoff`), `file-chooser` (a gated driver's receipt
+  reported `Page.fileChooserOpened` during the write: the write stays confirmed and the batch stops after it), `unknown`
+  (a driver hand-off without a stated cause). A reader maps any other value, or no detail (an older Runtime), to the
+  general hand-off.
+- Not detected: browser permission prompts (camera, location, notifications) and OS dialogs, which no CDP event the
+  driver uses reports; no native API is added for them. Nor a chooser opened after the call ended, during a click
+  that waits for its postcondition, or on a driver without receipts. A reported chooser is not proof the write opened it.
+- The detail is shown while the hand-off lasts (waiting, under the user's control or released until resumed, parked
+  for a grant, recovering); the view hides it otherwise and an expiry drops it from the record. It only describes the
+  wait: nothing reads it to decide what may run.
+- A hand-off (and a login or captcha wait) goes back to the agent only by an explicit resume of the current state:
+  the user's takeover, release (current lease epoch) and resume (current `stateVersion`, the task's stored grant
+  valid), or the agent's resume after that release with a live grant. Never by a prompt closing (no event is acted
+  on), a reconnect, a Runtime restart or a new grant:
+  - a user wait parked for its expired grant goes back to `awaiting-user` on the agent's resume with a new grant
+    (before: `awaiting-agent`, and the agent's next write ran without the user);
+  - a task whose connection dropped while it was not running gets back the state it had (`statusAfterDisconnect`)
+    also when the Runtime restarts before the reconnect, or a sweep finds it still `recovering` (before: `awaiting-agent`);
+  - a wait lost with a replaced browser is cleared on resume, so a later grant expiry cannot restore it;
+  - a wait the user already gave back (released, not resumed) stays given back when only its grant ended, in the
+    sweep and in restart recovery, also while the connection was down: the agent resumes it with a new grant (a
+    login still needs its site condition). A revoked running segment, a pending write or a replaced browser decide
+    as before.
+- The console names the known reasons and shows the general text otherwise; the user's control state comes first.
+
 ## Task-scoped Auto (2026-10-23 source candidate)
 
 `approve` accepts either the existing bound action decision or a separate human-only
@@ -405,3 +516,91 @@ clicks that actually gained permission from Auto, preserving manual/site-auto be
 ### Desktop approval entry
 
 The console advertises task-scoped controls with `window.__abpTaskAutoControls === 1`. Desktop scoped launches withhold the interactive capability until this marker is confirmed. An older console never receives it through that path. `agentSessionId` is a UI selection hint, not authority: the task API still checks the capability owner/profile. An empty scope clears the previous selection and never picks another conversation. Approval cards share the explicit scope dialog; changing mode does not answer their pending approval.
+
+## Agent observation output (2026-10-29)
+
+`agentTools.ts` `wrapObservation` shapes the `Observation` DTO for the model in the observe tool,
+in the direct `result.steps[]` of submit_batch and in `getTask`'s last batch. The DTO, the DOM
+collector, refs and `sanitizeObservation` are unchanged; submit_batch's nested `task.lastBatch`
+is passed through as before.
+
+- Elements leave out `visible: true` and a `frameOrigin` equal to the origin of `url`. Applying
+  the note's two rules gives back the DTO's elements exactly.
+- Frame text is sent once when the frames' texts are the whole page text: the top document's
+  text was collected (`frames[0]`, which the driver lists first) and `text` is the join of the
+  non-empty frame texts, or `''` because a frame was denied. Then `pageText` is the top
+  document's text and each other frame keeps its own `frames[].pageText`; a frame without
+  `pageText` had no text collected. Otherwise (partial per-frame text, a fake driver) `pageText`
+  stays the whole page text and frames keep theirs, as before, so no text is dropped. The note
+  says which of the two the output is.
+
+`cdpDriver.poc.test.ts` "agent observation output" checks this on real same- and cross-origin
+frames. Measured through the real Runtime and tool handler on local fixtures, the observe tool
+output is 40–52% smaller (bytes and local tokenizer estimates); a whole submit_batch response
+shrinks less (18–25%) because `task.lastBatch` is unchanged. The longer note makes an observation
+with a denied frame and fewer than about four elements slightly larger. The collector path is
+untouched: timing the registered observe tool in-process (MCP client to response, through the
+Runtime and CDP collection) against the code before this change on the same fixtures, in eight
+interleaved rounds, gave the same median latency (within 1%) and overlapping p95 ranges.
+Transport, network, UI and model latency were not measured.
+
+## Input boundary and action receipts (2026-10-29)
+
+A write step (navigate/click/fill) is split at its input: before it, a failure or fence is a
+recoverable failure; from it on, an unknown outcome (`outcome-unknown`, operator reconcile) that
+is never sent again. The durable intent, actionId reuse refusal and lease fencing are unchanged.
+
+- Driver: navigate/click/fill send the write's input (pointer press and release, typed text or
+  keys, the navigation) only through `OpContext.markDispatch(opts.validateDispatch)`; scroll,
+  hover, focus and selecting the field's text come before it and are not treated as the write.
+  `CdpDriver.gatesInputOnValidateDispatch` declares this. From the first input on, every failure
+  (connection closed, timeout, abort, a session reported gone because the frame was replaced, a
+  page check) is `mayHaveSideEffects: true, retryable: false`; navigate counts as side-effecting
+  too. After typing, fill checks the field is still in the document; a field the page replaced
+  meanwhile is `OUTCOME_UNKNOWN` instead of a success.
+- The driver body can outlive a call that was given up (timeout, abort, a closed connection). So
+  every further command of a write whose input began (the mouse release after the press, the key
+  up after the key down) first checks the call was not given up and calls `validateDispatch`
+  again, and every command that changes page state while preparing it (scroll into view, hover,
+  focus and text selection, installing the submission guard) checks the same with
+  `validateDispatch('prepare')`, which does not open the gate. Reads are not checked. After a
+  fence (cancel, takeover, grant, another task's user control of the profile) nothing more is
+  sent. What was already sent cannot be taken back: a press without its release, or a key down
+  without its key up, may leave the page's pointer or key state pressed. The driver does not send
+  a release or key up once control has passed, and the outcome stays unknown.
+- Runtime: each write step has an in-memory input gate. `validateDispatch` (always passed for
+  writes, not only for Auto, and again before each further command of the write) checks, with
+  nothing awaited before the input: the gate is current,
+  the worker not aborted, the task running and not cancelled, the intent still committed, the
+  grant live, no disconnect since the intent (a per-profile connection epoch, so an input prepared
+  on a lost connection is never sent on the next one), the browser instance, the tab's lease
+  (including a user holding any tab of the profile) and Auto. Passing opens the gate.
+- Fences (cancel, user takeover, grant revocation/expiry in sweep, driver disconnect) close the
+  path to the gate first, then mark an intent whose gate never opened `skipped` instead of
+  uncertain; the task ends `cancelled`, `user-control`, `grant-expired` or recovers to
+  `awaiting-agent` without an unknown outcome. A worker's late result uses the same knowledge,
+  and affirmative evidence wins: the driver call returned, the gate opened, or a fence already
+  kept the action unknown. A destination refused after the input began (a blocked redirect), or
+  an APPROVAL_REQUIRED after it (a later origin read that needs the user), is therefore an unknown
+  outcome, not a safe failure or a hand-off; refusals and hand-offs before the input stay
+  side-effect free. When a reconnect left the task running, the late result pauses it.
+- Only a driver that declares the gate is trusted this way. For any other driver, or after a
+  Runtime restart (the gate is not persisted), an interrupted intent stays an unknown outcome, as
+  before: such a driver may have sent input before asking, so the Runtime's own refusal at the
+  gate is no evidence, whichever of the late result and the fence's record comes first.
+- Receipts: `StepResult.receipt` (and the `receipt` field of the step's driver-call or failure
+  event) for gated drivers: `input` (`sent` once the gate opened) and what the driver saw during
+  the call on that tab: dialogs (type only; the driver asks to dismiss them and does not await
+  that), pages the tab opened (origin as known when
+  the call ended, '' if not yet; `closed`), file choosers (mode). Bounded to 20 entries each.
+  File choosers are observed with `Page.enable({ enableFileChooserOpenedEvent: true })` only; the
+  driver does not intercept, answer or cancel them. A browser without that option reports none.
+  The event can follow the answer to the release; one more round trip at the end of an observed
+  click makes it likelier to be seen during the call, but that is a mitigation, not a protocol
+  guarantee: an absent entry proves nothing.
+  A receipt is what was observed, not causation: a page or the user can open a popup at the same
+  time, and a page can react after the call. It never decides tab ownership or cleanup.
+
+Not covered: exactly-once at the site; distinguishing, after a Runtime crash, an intent that never
+reached its input (that would need a durable write before every input); an async popup, dialog or
+chooser after the call ended; a page moving focus between the focus check and typing.

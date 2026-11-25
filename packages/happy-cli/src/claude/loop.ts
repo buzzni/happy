@@ -25,15 +25,22 @@ import type { PermissionMode } from "@/api/types"
 import type { ClaudeTitleBridge } from './claudeOffTurnTitle'
 import type { ClaudeOutputFormat } from './structuredOutput'
 import type { QueryOptions } from './sdk/types'
+import type { ClaudeAppProfile } from './appProfile'
+import type { ClaudeOrgRequirements, OrgModelRequest } from './claudeOrgRequirements'
+import { assertRemoteOnlyForOrgEndpoint } from './utils/orgEndpointLocalMode'
 
 export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface EnhancedMode {
+    setupTokenCapacityActor?: import('./setupTokenUserCapacity').SetupTokenCapacityActor;
+    setupTokenCapacityRetry?: true;
     permissionMode: PermissionMode;
     model?: string;
     fallbackModel?: string;
     customSystemPrompt?: string;
     appendSystemPrompt?: string;
+    /** Tokens of the client-turn blocks in `appendSystemPrompt` that belong to this turn only; not part of the mode hash. */
+    turnOnlyPromptTokens?: string[];
     saycodeSystemPromptEnabled?: boolean;
     /** Per-block overrides; default-on blocks stay enabled, while other missing blocks inherit the master. */
     saycodePromptBlocks?: SaycodePromptBlockOverrides;
@@ -41,6 +48,11 @@ export interface EnhancedMode {
     disallowedTools?: string[];
     /** Effort level passed through to the Claude Agent SDK as the `effort` option. */
     effort?: ClaudeEffort;
+    /**
+     * The model this batch asked for before runtime substitution, for the organization gate
+     * (codexcli-org-requirements R10.2). Batched only while an organization restricts models.
+     */
+    orgModel?: OrgModelRequest;
 }
 
 interface LoopOptions {
@@ -85,6 +97,8 @@ interface LoopOptions {
     /** Called after /clear actually resets the provider context. */
     onSessionReset?: () => void
     onActiveUserInputAccepted?: (text: string) => void
+    /** Called when a queued batch is handed to the provider, with the text of each input it joins. */
+    onUserInputDelivered?: (texts: string[]) => void
     /**
      * Called when a collected batch's mode becomes the settings of an engine
      * query — the engine-applied boundary. Carries every client request the
@@ -101,10 +115,14 @@ interface LoopOptions {
     exitAfterFirstTurn?: boolean
     /** Session-scoped structured output from the spawn seed (specs/claude-cli-benchmark-followups R2). */
     outputFormat?: ClaudeOutputFormat
+    /** aplus-dev-studio specs/agent-app-api T5 — the app profile from the spawn seed, fixed for the process. */
+    appProfile?: ClaudeAppProfile
     getSaycodeSystemPromptEnabled: () => boolean | undefined
     getSaycodePromptBlocks: () => SaycodePromptBlockOverrides | undefined
     /** codexcli-approval-session-binding R10a — the run's turn attendance. */
     turnAttendance?: TurnAttendanceState
+    /** codexcli-org-requirements — absent outside any organization and with HAPPY_ORG_REQUIREMENTS=off. */
+    orgRequirements?: ClaudeOrgRequirements
 }
 
 export async function loop(opts: LoopOptions): Promise<number> {
@@ -134,6 +152,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
         onModeChange: opts.onModeChange,
         onAbort: opts.onAbort,
         onActiveUserInputAccepted: opts.onActiveUserInputAccepted,
+        onUserInputDelivered: opts.onUserInputDelivered,
         onModeResolved: opts.onModeResolved,
         onModeApplied: opts.onModeApplied,
         onSessionReset: opts.onSessionReset,
@@ -143,7 +162,9 @@ export async function loop(opts: LoopOptions): Promise<number> {
         startingMode: opts.startingMode,
         exitAfterFirstTurn: opts.exitAfterFirstTurn,
         outputFormat: opts.outputFormat,
+        appProfile: opts.appProfile,
         turnAttendance: opts.turnAttendance,
+        orgRequirements: opts.orgRequirements,
         lessons: opts.lessons,
         lessonProposalTurn: opts.lessonProposalTurn,
         turnCards: opts.turnCards,
@@ -160,11 +181,14 @@ export async function loop(opts: LoopOptions): Promise<number> {
         }
 
         if (opts.scopeProcessSandbox && mode !== 'remote') throw new Error('Scope approval supports Claude remote mode only');
+        // Backstop behind the switch refusal and the start check: an endpoint session never runs the terminal's Claude.
+        assertRemoteOnlyForOrgEndpoint(process.env, mode);
         switch (mode) {
             case 'local': {
                 if (opts.piiExecution) throw new Error('pii-execution-unavailable');
-                // The terminal draws no card.
+                // The terminal draws no card and archives nothing.
                 opts.turnCards?.set(false);
+                opts.turnCards?.setArchives(false);
                 const result = await claudeLocalLauncher(session, {
                     saycodeSystemPromptEnabled: opts.getSaycodeSystemPromptEnabled(),
                     saycodePromptBlocks: opts.getSaycodePromptBlocks(),

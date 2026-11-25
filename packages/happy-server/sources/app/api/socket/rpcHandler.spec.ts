@@ -9,7 +9,11 @@ beforeEach(() => sessionLookup.mockReset().mockResolvedValue(null));
 // The handler now asks the database that question before choosing a path, and
 // answering it here keeps these cases on the path they are written for.
 vi.mock('@/storage/db', () => ({
-    db: { session: { findFirst: sessionLookup }, managedSessionGrant: { findFirst: async () => null } },
+    db: {
+        session: { findFirst: sessionLookup },
+        managedSessionGrant: { findFirst: async () => null },
+        workMachineExecution: { findFirst: async () => null },
+    },
 }));
 
 class FakeSocket {
@@ -66,6 +70,14 @@ function fakeScopedIo(targetsByRoom: Map<string, FakeSocket[]>) {
 }
 
 describe('rpcHandler relay timeout', () => {
+    it('gives only endpoint execution-bound creation the negotiated 630-second relay window', async () => {
+        for (const [method, expected] of [['spawn-org-endpoint-subagent', 630000], ['org-endpoint-subagent-root-start', 630000], ['bash', 600000], ['spawn-happy-session', 600000]]) {
+            const caller = new FakeSocket('caller'), target = new FakeSocket('target');
+            rpcHandler('u1', caller as any, fakeIo([target]) as any);
+            await caller.trigger('rpc-call', { method: `machine-1:${method}`, params: 'encrypted', timeoutMs: 999999 }, vi.fn());
+            expect(target.timeoutCalls).toEqual([expected]);
+        }
+    });
     it('uses caller-provided timeoutMs when forwarding rpc-request to the target socket', async () => {
         const caller = new FakeSocket('caller');
         const target = new FakeSocket('target');
@@ -590,7 +602,7 @@ describe('protected session RPC delivery', () => {
         await caller.trigger('rpc-call', { method: 'protected:read', params: 'encrypted' }, callback);
         expect(target.timeoutCalls).toEqual([30000]);
         expect(sessionLookup).toHaveBeenCalledWith({
-            where: { id: 'protected', accountId: 'u1' }, select: { piiProtection: true },
+            where: { id: 'protected', accountId: 'u1' }, select: { piiProtection: true, workMachineId: true },
         });
         expect(callback).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
     });

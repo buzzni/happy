@@ -26,22 +26,31 @@ export const piiOneShotResultSchema = z.union([
   z.object({ ok: z.literal(true), text: z.string().min(1).max(262_144) }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(['invalid-request', 'generation-failed', 'cancelled', 'timeout', 'cleanup-unconfirmed']) }).strict(),
 ]);
-export const launchCommandSchema = z.discriminatedUnion('type', [
+const drainCommands = [
   z.object({ type: z.literal('drain'), nonce: id, sessionBudgetMs: z.number().finite().positive().max(30000),
     releaseBudgetMs: z.number().finite().positive().max(10000) }).strict(),
   z.object({ type: z.literal('release'), nonce: id }).strict(),
   z.object({ type: z.literal('ack'), nonce: id }).strict(),
   z.object({ type: z.literal('abandon'), nonce: id }).strict(),
+] as const;
+/** The drain protocol alone, for channels that never carry protected one-shot frames (workspace context control). */
+export const drainCommandSchema = z.discriminatedUnion('type', [...drainCommands]);
+export const launchCommandSchema = z.discriminatedUnion('type', [
+  ...drainCommands,
   z.object({ type: z.literal('pii-one-shot-verified'), nonce: id, ok: z.boolean() }).strict(),
   // The child exits successfully only after this: its result is then settled before the Job can be empty.
   z.object({ type: z.literal('pii-one-shot-received') }).strict(),
 ]);
-export const launchReplySchema = z.discriminatedUnion('type', [
+const drainReplies = [
   z.object({ type: z.literal('ready'), instanceId: id, launchId: id }).strict(),
   z.object({ type: z.literal('receipt'), nonce: id, launchId: id, stored: z.boolean(),
     ownership: z.enum(['none', 'held', 'unknown']), reason: z.string().max(128).nullable() }).strict(),
   z.object({ type: z.literal('intent'), nonce: id, launchId: id }).strict(),
   z.object({ type: z.literal('outcome'), nonce: id, launchId: id, decision: z.enum(['none', 'confirmed', 'blocked']) }).strict(),
+] as const;
+export const drainReplySchema = z.discriminatedUnion('type', [...drainReplies]);
+export const launchReplySchema = z.discriminatedUnion('type', [
+  ...drainReplies,
   z.object({ type: z.literal('pii-one-shot-verify'), nonce: id, launchId: id }).strict(),
   z.object({ type: z.literal('pii-one-shot-result'), launchId: id, result: piiOneShotResultSchema }).strict(),
 ]);

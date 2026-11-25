@@ -1,5 +1,6 @@
 import { createLaunchReadinessGate } from './resumeGuards'
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import * as codexStartup from './codexStartupHealth'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -41,9 +42,11 @@ describe('controlServer port allocation endpoints', () => {
   let baseUrl: string
   let stopServer: () => Promise<void>
   let controlSecret = ''
+  let canRefreshCodexRunner: boolean | null
   const fetch = makeAuthedFetch(() => controlSecret)
 
   beforeEach(async () => {
+    canRefreshCodexRunner = null
     dir = mkdtempSync(path.join(tmpdir(), 'control-server-'))
     const registry = createPortRegistry({
       filePath: path.join(dir, 'port-registry.json'),
@@ -58,6 +61,7 @@ describe('controlServer port allocation endpoints', () => {
       requestShutdown: () => {},
       onHappySessionWebhook: () => {},
       portRegistry: registry,
+      canRefreshCodexRunner: () => canRefreshCodexRunner,
     })
     baseUrl = `http://127.0.0.1:${port}`
     stopServer = stop
@@ -91,6 +95,25 @@ describe('controlServer port allocation endpoints', () => {
     const res = await fetch(`${baseUrl}/port-registry`)
     return { status: res.status, body: (await res.json()) as { entries: Array<{ projectId: string; port: number; allocatedAt: number }> } }
   }
+
+  it('requires loopback authentication before checking Codex startup', async () => {
+    expect((await realFetch(`${baseUrl}/codex-startup-health`, { method: 'POST' })).status).toBe(401)
+  })
+
+  it.skipIf(process.platform !== 'darwin')('reports Codex readiness and defers repair while the runner has work', async () => {
+    const probe = vi.spyOn(codexStartup, 'codexStartupHealth').mockResolvedValue('managed-preferences')
+    const check = async () => (await fetch(`${baseUrl}/codex-startup-health`, { method: 'POST' })).json()
+    try {
+      expect(await check()).toEqual({ status: 'starting' })
+      expect(probe).not.toHaveBeenCalled()
+      canRefreshCodexRunner = false
+      expect(await check()).toEqual({ status: 'busy' })
+      canRefreshCodexRunner = true
+      expect(await check()).toEqual({ status: 'managed-preferences' })
+    } finally {
+      probe.mockRestore()
+    }
+  })
 
   it('POST /allocate-port returns a fresh port for a new projectId', async () => {
     const { status, body } = await allocate('proj-a')
@@ -322,7 +345,7 @@ describe('controlServer POST /session-runtime', () => {
   let stopServer: () => Promise<void>
   let runtimeReports: Array<{
     sessionId: string
-    runtime: { thinking?: boolean; hasOpenToolCall?: boolean; updatedAt: number }
+    runtime: { thinking?: boolean; hasOpenToolCall?: boolean; updatedAt: number; providerIdentity?: { claudeSessionId?: string; codexThreadId?: string } }
     reporter?: { hostPid?: number }
   }>
   let controlSecret = ''
@@ -381,6 +404,17 @@ describe('controlServer POST /session-runtime', () => {
       },
     })
     expect(runtimeReports[0].runtime.updatedAt).toBeGreaterThan(0)
+  })
+
+  it('forwards the provider conversation identity the session reports', async () => {
+    const res = await fetch(`${baseUrl}/session-runtime`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'session-1', claudeSessionId: '11111111-2222-4333-8444-555555555555' }),
+    })
+
+    expect(res.status).toBe(200)
+    expect(runtimeReports[0].runtime).toMatchObject({ providerIdentity: { claudeSessionId: '11111111-2222-4333-8444-555555555555' } })
   })
 
   it('refuses a fractional turn-end timestamp at the door rather than merging it', async () => {
@@ -627,6 +661,7 @@ describe('controlServer POST /start-server', () => {
   let stopServer: () => Promise<void>
   const spawnedPids: number[] = []
   let controlSecret = ''
+  let admitSubprocess = vi.fn(async (_roots: readonly string[]) => undefined)
   const fetch = makeAuthedFetch(() => controlSecret)
 
   const kill = (pid: number) => {
@@ -634,6 +669,7 @@ describe('controlServer POST /start-server', () => {
   }
 
   beforeEach(async () => {
+    admitSubprocess = vi.fn(async (_roots: readonly string[]) => undefined)
     dir = mkdtempSync(path.join(tmpdir(), 'control-server-'))
     const registry = createPortRegistry({
       filePath: path.join(dir, 'port-registry.json'),
@@ -641,14 +677,16 @@ describe('controlServer POST /start-server', () => {
       portMax: 30010,
       isPortBindable: async () => true,
     })
-    const { port, stop, controlSecret: secret } = await startDaemonControlServer({
+    const input = {
       getChildren: () => [],
-      stopSession: () => ({ stopped: false, reason: 'not-found' }),
-      spawnSession: async () => ({ type: 'error', errorMessage: 'unused' }),
+      stopSession: () => ({ stopped: false as const, reason: 'not-found' as const }),
+      spawnSession: async () => ({ type: 'error' as const, errorMessage: 'unused' }),
       requestShutdown: () => {},
       onHappySessionWebhook: () => {},
       portRegistry: registry,
-    })
+      admitSubprocess,
+    }
+    const { port, stop, controlSecret: secret } = await startDaemonControlServer(input)
     baseUrl = `http://127.0.0.1:${port}`
     stopServer = stop
     controlSecret = secret
@@ -673,6 +711,22 @@ describe('controlServer POST /start-server', () => {
     require('node:fs').writeFileSync(p, `setTimeout(() => process.exit(0), ${ms})`)
     return p
   }
+
+  it('returns the workspace refusal without spawning and permits a later admitted retry', async () => {
+    const script = writeSleepScript(1000)
+    admitSubprocess.mockRejectedValueOnce(new Error('WORKSPACE_BUSY'))
+    const refused = await post({ command: `node ${script}`, cwd: dir })
+    const first = await refused.json() as { pid?: number; code?: string; error?: string }
+    if (first.pid) spawnedPids.push(first.pid)
+    expect(refused.status).toBe(500)
+    expect(first).toEqual({ code: 'WORKSPACE_UNAVAILABLE', error: 'WORKSPACE_BUSY' })
+    expect(admitSubprocess).toHaveBeenCalledWith([dir])
+    const accepted = await post({ command: `node ${script}`, cwd: dir })
+    const second = await accepted.json() as { success: boolean; pid: number }
+    spawnedPids.push(second.pid)
+    expect(accepted.status).toBe(200)
+    expect(second.success).toBe(true)
+  })
 
   it('spawns and returns 200 with the pid', async () => {
     const script = writeSleepScript(1500)
@@ -1410,3 +1464,21 @@ describe('scope approval diagnostic transport', () => {
     } finally { await server.stop(); rmSync(directory, { recursive: true, force: true }); }
   });
 });
+
+// The Desktop relay descriptor is accepted only on the daemon's authenticated local control channel.
+it('protects Desktop-login capability and attach and does not expose issuer errors', async () => {
+  const server = await startDaemonControlServer({ getChildren: () => [], stopSession: () => ({ stopped: false, reason: 'not-found' }),
+    spawnSession: async () => ({ type: 'error', errorMessage: 'unused' }), requestShutdown: () => {}, onHappySessionWebhook: () => {},
+    portRegistry: {} as any, desktopBrowserLogin: { status: () => ({ protocol: 1, machineId: 'm' }), attach: async () => { throw Error('private issuer detail') }, adminSocket: () => undefined } })
+  const url = `http://127.0.0.1:${server.port}/browser/desktop-login/`
+  try {
+    for (const path of ['capability', 'attach', 'cookies/list', 'cookies/remove']) expect((await realFetch(url + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status).toBe(401)
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${server.controlSecret}` }
+    expect(await (await realFetch(url + 'capability', { method: 'POST', headers, body: '{}' })).json()).toMatchObject({ protocol: 1, machineId: 'm' })
+    const reply = await realFetch(url + 'attach', { method: 'POST', headers, body: '{}' })
+    expect(reply.status).toBe(403); expect(await reply.text()).not.toContain('private issuer detail')
+    // Without a configured personal runtime the cookie routes say so instead of failing open.
+    const cookies = await realFetch(url + 'cookies/list', { method: 'POST', headers, body: '{}' })
+    expect(cookies.status).toBe(503); expect(await cookies.json()).toEqual({ error: 'AI_BROWSER_UNAVAILABLE' })
+  } finally { await server.stop() }
+})

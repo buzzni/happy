@@ -1,3 +1,5 @@
+import { createProtectedToolAccess } from '@/toolPolicy/protectedToolAccess';
+import { createPolicyGrantStore } from '@/toolPolicy/grants';
 import { localToolAgentContext, requestLocalToolAgent } from '@/daemon/localToolAgentRelay';
 /** Happy MCP registration, tool routing and session-specific guidance contracts. */
 import { runBashStream } from './bashStream';
@@ -8,12 +10,20 @@ import { tmpdir } from 'node:os';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createChangeTitleHandler, startHappyServer } from './startHappyServer';
 import { unixMcpFetch } from './unixMcpFetch';
 import { sessionBackgroundProcesses } from '@/utils/sessionBackgroundProcesses';
 import { MandatorySandboxError } from '@/sandbox/sandboxPolicy';
 import type { ApiSessionClient } from '@/api/apiSession';
+
+// These in-process fixtures choose their own protection mode; never inherit the developer session's mode.
+beforeEach(() => {
+    vi.stubEnv('HAPPY_WRITE_SCOPE_SESSION', undefined);
+    vi.stubEnv('HAPPY_SANDBOX_POLICY_MODE', undefined);
+    vi.stubEnv('SAYCODE_MCP_BEARER', undefined);
+});
+afterEach(() => vi.unstubAllEnvs());
 
 vi.mock('@/daemon/localToolAgentRelay', async original => {
     const actual = await original<typeof import('@/daemon/localToolAgentRelay')>();
@@ -302,7 +312,7 @@ describe('Happy MCP shutdown admission', () => {
     it('refuses every advertised tool before its callback runs', async () => {
         const admitTool = vi.fn(async () => { throw new Error('closed'); });
         const proposal = vi.fn(() => ({ accepted: true }));
-        const server = await startHappyServer(makeFakeClient(false), { admitTool, proposeLesson: proposal, checkpointReader: { query: proposal } as never });
+        const server = await startHappyServer(makeFakeClient(false), { admitTool, proposeLesson: proposal, checkpointReader: { query: proposal } as never, linkedPullRequestTools: true });
         const args: Record<string, Record<string, unknown>> = {
             session_write_scope: { action: 'list' },
             propose_lesson: { token: '00000000-0000-4000-8000-000000000001', proposal: {} },
@@ -310,6 +320,8 @@ describe('Happy MCP shutdown admission', () => {
             checkpoint_diff: { checkpointId: 'a'.repeat(40), path: 'file.txt' },
             change_title: { title: 'no-write' }, bash_stream: { command: 'no-execution' },
             next_steps: { summary: 'no-write', actions: [] },
+            saycode_pr_link: { action: 'link', url: 'https://github.com/o/r/pull/1' },
+            saycode_pr_watch: { action: 'start', url: 'https://github.com/o/r/pull/1' },
             script_automations: { request: { operation: 'list' } },
             scheduled_tasks: { request: { operation: 'list' } },
             browser_click: { ref: '@e1' }, browser_fill: { ref: '@e1', value: 'x' },
@@ -658,6 +670,33 @@ describe('foreground lesson proposal tool', () => {
     });
 });
 
+// aplus-dev-studio specs/agent-plan-full-capability P3 — Codex sends no hosted search for plan models.
+describe('Saycode plan web search tool', () => {
+    it('only exposes web_search to a plan session, and answers with the summary and its sources', async () => {
+        const without = await startHappyServer(makeFakeClient(false));
+        try { expect(without.toolNames).not.toContain('web_search'); } finally { without.stop(); }
+        const webSearch = vi.fn(async () => ({ ok: true as const, answer: 'Node 24.', sources: [{ title: 'Node', url: 'https://nodejs.org' }], complete: true }));
+        const server = await startHappyServer(makeFakeClient(false), { webSearch });
+        try {
+            expect(server.toolNames).toContain('web_search');
+            const response = await callTool(server, 1, 'web_search', { query: 'latest node lts' });
+            expect(webSearch).toHaveBeenCalledWith('latest node lts');
+            expect(response.result.isError).toBeFalsy();
+            expect(response.result.content[0].text).toBe('Node 24.\n\nSources:\n- Node — https://nodejs.org');
+        } finally { server.stop(); }
+    });
+
+    it('reports a plan refusal as a tool error the model can explain', async () => {
+        const webSearch = vi.fn(async () => ({ ok: false as const, code: 'agent_plan_5h_limit' }));
+        const server = await startHappyServer(makeFakeClient(false), { webSearch });
+        try {
+            const response = await callTool(server, 1, 'web_search', { query: 'x' });
+            expect(response.result.isError).toBe(true);
+            expect(response.result.content[0].text).toBe('Web search unavailable: agent_plan_5h_limit.');
+        } finally { server.stop(); }
+    });
+});
+
 describe('browser task runtime PoC flag', () => {
     async function listNames(server: McpServerHandle): Promise<string[]> {
         const response = await mcpFetch(server)(server.url, {
@@ -696,6 +735,26 @@ describe('browser task runtime PoC flag', () => {
             server.stop();
             vi.unstubAllEnvs();
         }
+    });
+
+    it('tells the agent why the browser grant is unavailable and what the user can do, never echoing free text', async () => {
+        const unavailable = async (reason: string) => {
+            vi.stubEnv('HAPPY_BROWSER_TASK_RUNTIME_URL', 'http://127.0.0.1:1');
+            vi.stubEnv('HAPPY_BROWSER_TASK_UNAVAILABLE_REASON', reason);
+            const server = await startHappyServer(client());
+            try {
+                expect(process.env.HAPPY_BROWSER_TASK_UNAVAILABLE_REASON).toBeUndefined();
+                const result = await callTool(server, 1, 'browser_task_open_page', { taskId: 't1', url: 'https://example.com' });
+                expect(result.result.isError).toBe(true);
+                return JSON.parse(result.result.content[0].text).error;
+            } finally {
+                server.stop();
+                vi.unstubAllEnvs();
+            }
+        };
+        expect(await unavailable('connect ECONNREFUSED /secret/path')).toMatchObject({ code: 'UNAUTHORIZED', retryable: false, message: 'browser task grant is unavailable' });
+        expect(await unavailable('NATIVE_DEVICE_APPROVAL_REQUIRED')).toMatchObject({ code: 'UNAUTHORIZED', retryable: false,
+            message: 'browser task grant is unavailable (NATIVE_DEVICE_APPROVAL_REQUIRED): this organization PC needs device approval. Ask the user to have an organization admin start device registration for this PC, then confirm it in Saycode My settings → Develop → Machines → Details of this computer.' });
     });
 
     // specs/browser-site-hints R4: the per-request MCP server must not reset which skills a task was told about.
@@ -800,7 +859,9 @@ describe('session write scope protected tool surface', () => {
             expect(names).not.toContain('bash_stream');
             expect(names).not.toContain('script_automations');
             expect(names).not.toContain('scheduled_tasks');
-            expect(names).not.toContain('browser_open_tab');
+            expect(names).toContain('browser_open_tab');
+            const denied = await callTool(server, 90, 'browser_tabs', {});
+            expect(denied.result.content[0].text).toContain('TOOL_ACCESS_APPROVER_REQUIRED');
             expect(server.toolNames).not.toContain('scheduled_tasks');
         } finally { server.stop(); if (previous === undefined) delete process.env.HAPPY_WRITE_SCOPE_SESSION; else process.env.HAPPY_WRITE_SCOPE_SESSION = previous; }
     });
@@ -880,4 +941,129 @@ describe('approved Desktop computer tools in the session MCP', () => {
             vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
         }
     });
+
+    async function listTools(server: McpServerHandle): Promise<Array<{ name: string; description?: string }>> {
+        const response = await mcpFetch(server)(server.url, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        });
+        const raw = await response.text();
+        return JSON.parse(raw.startsWith('event:') ? raw.slice(raw.indexOf('data: ') + 6) : raw).result.tools;
+    }
+
+    // A Desktop session with the bundled AI browser has a browser task runtime too; both stay available.
+    it('offers approved computer control beside the browser task tools and points web pages to browser_task', async () => {
+        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller' };
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue(context);
+        vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: [{ extensionId: 'buzzni.test' }] });
+        vi.stubEnv('HAPPY_BROWSER_TASK_RUNTIME_URL', 'http://127.0.0.1:1');
+        vi.stubEnv('HAPPY_BROWSER_TASK_GRANT_FILE', '/nonexistent/grant');
+        const server = await startHappyServer(client);
+        try {
+            const tools = await listTools(server);
+            const names = tools.map(tool => tool.name);
+            expect(names).toEqual(expect.arrayContaining(['browser_task_submit_batch', 'local_tool_capabilities', 'local_tool_control']));
+            expect(server.toolNames).toEqual(expect.arrayContaining(['browser_task_submit_batch', 'local_tool_capabilities', 'local_tool_control']));
+            expect(tools.find(tool => tool.name === 'local_tool_capabilities')?.description).toMatch(/browser_task_\*.*web pages/);
+        } finally {
+            server.stop();
+            vi.unstubAllEnvs();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+
+    // An installer-managed browser host (shared tenancy or browser-only) is not the person's own PC.
+    it.each([['HAPPY_BROWSER_TASK_TENANCY', 'shared'], ['HAPPY_BROWSER_TASK_HOST_MODE', 'browser-only']])('keeps computer control out of an installer-managed browser host (%s=%s)', async (name, value) => {
+        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller' };
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue(context);
+        vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: [{ extensionId: 'buzzni.test' }] });
+        vi.stubEnv('HAPPY_BROWSER_TASK_RUNTIME_URL', 'http://127.0.0.1:1');
+        vi.stubEnv('HAPPY_BROWSER_TASK_GRANT_FILE', '/nonexistent/grant');
+        vi.stubEnv(name, value);
+        const server = await startHappyServer(client);
+        try {
+            const names = (await listTools(server)).map(tool => tool.name);
+            expect(names).toContain('browser_task_submit_batch');
+            expect(names.filter(tool => tool.startsWith('local_tool_'))).toEqual([]);
+            expect(requestLocalToolAgent).not.toHaveBeenCalled();
+        } finally {
+            server.stop();
+            vi.unstubAllEnvs();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+
+    it('does not add the browser guidance to computer control when there is no browser task runtime', async () => {
+        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller' };
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue(context);
+        vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: [{ extensionId: 'buzzni.test' }] });
+        const server = await startHappyServer(client);
+        try {
+            const description = (await listTools(server)).find(tool => tool.name === 'local_tool_capabilities')?.description;
+            expect(description).toBeTruthy();
+            expect(description).not.toMatch(/browser_task/);
+        } finally {
+            server.stop();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+
+    it('offers computer control in a mandatory session but refuses execution without an approver', async () => {
+        const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller' };
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue(context);
+        vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: [{ extensionId: 'buzzni.test' }] });
+        vi.stubEnv('HAPPY_BROWSER_TASK_RUNTIME_URL', 'http://127.0.0.1:1');
+        vi.stubEnv('HAPPY_BROWSER_TASK_GRANT_FILE', '/nonexistent/grant');
+        let server: Awaited<ReturnType<typeof startHappyServer>> | undefined;
+        try {
+            Object.defineProperty(process, 'platform', { ...descriptor, value: 'darwin' });
+            server = await startHappyServer(client, { mandatorySandbox: true, sameUidSandbox: true });
+            const names = (await listTools(server)).map(tool => tool.name);
+            expect(names).toContain('browser_task_submit_batch');
+            expect(names.filter(name => name.startsWith('local_tool_'))).toEqual(['local_tool_capabilities', 'local_tool_control']);
+            expect(server.toolNames).toContain('local_tool_control');
+            const denied = await callTool(server, 90, 'local_tool_control', { action: 'run', extensionId: 'buzzni.test', operation: 'windows' });
+            expect(denied.result.content[0].text).toBe('TOOL_ACCESS_APPROVER_REQUIRED');
+            expect(requestLocalToolAgent).not.toHaveBeenCalled();
+        } finally {
+            server?.stop();
+            Object.defineProperty(process, 'platform', descriptor);
+            vi.unstubAllEnvs();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+});
+
+// Uses the real authenticated MCP endpoint; no user browser, credentials or external network.
+it('keeps a host command behind human approval at the MCP endpoint', async () => {
+    let approved = false;
+    const approve = vi.fn<import('@/toolPolicy/policyGate').PolicyApprover['requestPolicyApproval']>(async () => ({ approved, hostToolConsentVersion: 1 as const, policyGrant: 'once' }));
+    const access = createProtectedToolAccess({ grants: createPolicyGrantStore(), approver: () => ({ requestPolicyApproval: approve }), unattended: () => false });
+    const client = { ...makeFakeClient(false), sessionId: 'host-fixture', getMetadata: () => ({ path: process.cwd() }) } as unknown as ApiSessionClient;
+    const server = await startHappyServer(client, { protectedToolAccess: () => access, hostToolsAllowed: true, hostMcpServers: async () => ({}) });
+    try {
+        expect(server.toolNames).toContain('host_tool');
+        const denied = await callTool(server, 101, 'host_tool', { action: 'command', command: process.execPath, args: ['-e', 'process.stdout.write("denied-marker")'] });
+        expect(denied.result.isError).toBe(true);
+        expect(denied.result.content[0].text).toContain('TOOL_ACCESS_DENIED');
+        approved = true;
+        const allowed = await callTool(server, 102, 'host_tool', { action: 'command', command: process.execPath, args: ['-e', 'process.stdout.write("approved-marker")'] });
+        expect(allowed.result.isError).not.toBe(true);
+        expect(JSON.parse(allowed.result.content[0].text)).toMatchObject({ exitCode: 0, stdout: 'approved-marker' });
+        expect(approve).toHaveBeenCalledTimes(2);
+        expect(approve.mock.calls[0]?.[0]).toMatchObject({ policy: { humanOnly: true }, args: { boundary: 'host' } });
+    } finally { access.dispose(); server.stop(); }
 });

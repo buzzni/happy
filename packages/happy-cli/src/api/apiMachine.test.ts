@@ -1,10 +1,13 @@
 import nacl from 'tweetnacl';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AUTOMATION_PROTOCOL_VERSION, RPC_BINDING_CAPABILITY, SEALED_SPAWN_ENV_CAPABILITY, WORKTREE_OPS_CAPABILITY } from '@slopus/happy-wire';
+import { AUTOMATION_PROTOCOL_VERSION, RPC_BINDING_CAPABILITY, SEALED_SPAWN_ENV_CAPABILITY, TERMINAL_BINDING_CAPABILITY, VIEWER_CHANNEL_CAPABILITY, WORKSPACE_SYNC_CAPABILITY, WORKTREE_OPS_CAPABILITY, bindRpcRequest, terminalFrameKeyInfo } from '@slopus/happy-wire';
 import { configuration } from '@/configuration';
-import { ApiMachineClient } from './apiMachine';
+import {
+    ApiMachineClient,
+    PREVIEW_BOUND_PROXY_EVENT,
+} from './apiMachine';
 import { addDaemonTerminalSession, getDaemonTerminalSession, markDaemonTerminalSessionExited, removeDaemonTerminalSession } from '@/daemon/daemonTerminalSessions';
-import { deriveServerRpcKey, decodeBase64, decrypt, encodeBase64, encrypt } from './encryption';
+import { deriveServerRpcKey, decodeBase64, decrypt, decryptWithDataKey, encodeBase64, encrypt, encryptWithDataKey } from './encryption';
 import { RECONNECT_DIAL_TIMEOUT_MS, RECONNECT_MAX_DELAY_MS, RECONNECT_NOT_READY_POLL_MS } from './reconnectCadence';
 import { logger } from '@/ui/logger';
 import { MachineMetadataSchema, type Machine } from './types';
@@ -15,8 +18,19 @@ import { createAiCredentialRuntime } from '@/daemon/aiCredentialRuntime';
 import { TRUSTED_MACHINE_RUN_PROFILE_REGISTRY } from '@/modules/common/machineRunProfile';
 import { MOAI_MANAGED_TOOL } from '@/modules/common/moaiMachineRunProfiles';
 import { WRITE_FILE_ATTEMPT_CAPABILITY } from '@/modules/common/writeFileAttempts';
+import { LIST_FILES_PAGE_CAPABILITY } from '@/modules/common/listFilesPageCapability';
+import { FIXED_READ_RPCS_CAPABILITY } from '@/daemon/fixedReadRpcsCapability';
+import { BASH_PREFIX_MATCHER_CAPABILITY } from '@/claude/utils/bashPrefixMatcher';
+import { ApiSessionClient } from './apiSession';
 import { McpCallerGrantEnvelopeConsumer } from '@/daemon/mcpCallerGrantEnvelope';
 import { join } from 'node:path';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { createFilesystemWriteAdmission, createWorkspaceTurnAdmission, createUnfencedSubprocessAdmission,
+    createLegacyDispatchAdmission, createSubprocessWriteAdmission } from '@/utils/workspaceTurnAdmission';
+import { sealSpawnEnv } from '@/modules/common/sealedSpawnEnv';
+import { ApiClient } from './api';
+import { hkdfSync, randomBytes } from 'node:crypto';
 
 const {
     mockIo,
@@ -73,7 +87,8 @@ vi.mock('@/utils/detectCLI', () => ({
         claude: false,
         codex: false,
         gemini: false,
-        openclaw: false
+        openclaw: false,
+        detectedAt: 1,
     }))
 }));
 
@@ -82,7 +97,8 @@ vi.mock('@/resume/localHappyAgentAuth', () => ({
         rpcAvailable: false,
         requiresSameMachine: false,
         requiresHappyAgentAuth: false,
-        happyAgentAuthenticated: false
+        happyAgentAuthenticated: false,
+        detectedAt: 1,
     }))
 }));
 
@@ -141,6 +157,119 @@ describe('ApiMachineClient machine RPC server lane', () => {
         expect(rpcManagerConfigs.at(-1)?.serverLane).toBeUndefined();
     });
 
+    it.skipIf(process.platform === 'win32')('uses host-owned filesystem admission before machine RPC effects without changing default registration', async () => {
+        const home = await mkdtemp(join(tmpdir(), 'machine-filesystem-admission-'));
+        const root = join(home, 'project'); await mkdir(root);
+        const file = join(root, 'file.txt');
+        const auto = createWorkspaceTurnAdmission({ home, sessionId: 'automation-run:machine-test', kind: 'automation', roots: [root] });
+        await auto.tryAcquire();
+        try {
+            registeredCommonHandlers.mockClear();
+            Reflect.construct(ApiMachineClient, ['fake-token', makeMachine(), undefined, undefined, null, createFilesystemWriteAdmission({ home })]);
+            const options = registeredCommonHandlers.mock.calls.at(-1)![2];
+            const write = () => writeFile(file, 'saved');
+            await expect(Promise.resolve().then(() => options.withFilesystemMutation(write))).rejects.toMatchObject({ code: 'WORKSPACE_BUSY' });
+            await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+            await auto.release(true);
+            await options.withFilesystemMutation(write);
+            expect(await readFile(file, 'utf8')).toBe('saved');
+        } finally { await auto.release(true); await rm(home, { recursive: true, force: true }); }
+    });
+
+    it.skipIf(process.platform === 'win32')('passes host process admission through the machine constructor before legacy effects', async () => {
+        const home = await mkdtemp(join(tmpdir(), 'machine-process-admission-'));
+        const root = join(home, 'project'); await mkdir(root);
+        const auto = createWorkspaceTurnAdmission({ home, sessionId: 'automation-run:machine-process', kind: 'automation', roots: [root] });
+        const execute = createUnfencedSubprocessAdmission({ home });
+        const admitSubprocess = (roots: readonly string[]) => execute(roots, async () => undefined);
+        try {
+            await auto.tryAcquire();
+            Reflect.construct(ApiMachineClient, ['fake-token', makeMachine(), undefined, undefined, null, undefined, admitSubprocess]);
+            const options = registeredCommonHandlers.mock.calls.at(-1)![2];
+            expect(options.admitSubprocess).toBe(admitSubprocess);
+            await expect(options.admitSubprocess([root])).rejects.toMatchObject({ code: 'WORKSPACE_BUSY' });
+            await auto.release(true);
+            await options.admitSubprocess([root]);
+            expect(await auto.tryAcquire()).toHaveProperty('reason', 'workspace-owner-unconfirmed');
+        } finally { await auto.release(true); await rm(home, { recursive: true, force: true }); }
+    });
+
+    it('passes host process admission from the account API factory without adding it to default registration', async () => {
+        const api = await ApiClient.create({ token: 'fake-token', encryption: { type: 'legacy', secret: new Uint8Array(32) } });
+        const admitSubprocess = vi.fn(async (_roots: readonly string[]) => undefined);
+        Reflect.apply(api.machineSyncClient, api, [makeMachine(), undefined, undefined, null, undefined, admitSubprocess]);
+        expect(registeredCommonHandlers.mock.calls.at(-1)![2].admitSubprocess).toBe(admitSubprocess);
+        api.machineSyncClient(makeMachine());
+        expect(registeredCommonHandlers.mock.calls.at(-1)![2].admitSubprocess).toBeUndefined();
+    });
+
+    it('applies host admission to a machine start-server RPC before detached spawn', async () => {
+        const directory = await mkdtemp(join(tmpdir(), 'machine-server-admission-'));
+        const admitSubprocess = vi.fn(async () => { throw new Error('WORKSPACE_BUSY'); });
+        try {
+            const client = Reflect.construct(ApiMachineClient, ['fake-token', makeMachine(), undefined, undefined, null, undefined, admitSubprocess]);
+            client.setRPCHandlers({ spawnSession: vi.fn(), stopSession: vi.fn(() => ({ stopped: true as const })),
+                requestShutdown: vi.fn(), portRegistry: {} as any, aiCredentialRuntime: {} as any });
+            const handler = (client as any).rpcHandlerManager.registerHandler.mock.calls.find(([name]: [string]) => name === 'start-server')[1];
+            const result = await handler({ command: 'node -v', cwd: directory });
+            expect(admitSubprocess).toHaveBeenCalledWith([directory]);
+            expect(result).toEqual({ type: 'error', code: 'WORKSPACE_UNAVAILABLE', message: 'WORKSPACE_BUSY' });
+        } finally { await rm(directory, { recursive: true, force: true }); }
+    });
+
+    it.skipIf(process.platform === 'win32')('reserves a machine worktree ticket before consuming it and retains its actual writer', async () => {
+        const home = await mkdtemp(join(tmpdir(), 'machine-worktree-admission-'));
+        const directory = join(home, 'project'); await mkdir(directory);
+        vi.stubEnv('HAPPY_WORKSPACE_ROOT', directory);
+        const automatic = createWorkspaceTurnAdmission({ home, roots: [directory], kind: 'automation', sessionId: 'automation-run:worktree-api' });
+        try {
+            expect(await automatic.tryAcquire()).toEqual({ acquired: true });
+            const machine: Machine = { ...makeMachine(), encryptionVariant: 'dataKey' };
+            const client = new ApiMachineClient('fake-token', machine, undefined, undefined, null, undefined,
+                createSubprocessWriteAdmission({ home }), createLegacyDispatchAdmission({ home }));
+            const handler = (client as any).rpcHandlerManager.registerHandler.mock.calls.find(([name]: [string]) => name === 'worktree:prepare')[1];
+            const at = Date.now();
+            const request = { ticket: { v: 1, opId: randomBytes(16).toString('base64'), op: 'prepare', projectId: 'project', machineId: machine.id,
+                issuedAt: at, expiresAt: at + 60_000, params: { workspaceDir: directory } } };
+            expect(await handler(request)).toMatchObject({ success: false, errorCode: 'WORKSPACE_BUSY' });
+            await expect(readFile(join(directory, '.git', 'HEAD'))).rejects.toMatchObject({ code: 'ENOENT' });
+            expect(await automatic.release(true)).toBe(true);
+            expect(await handler(request)).toMatchObject({ success: true });
+            expect(await automatic.tryAcquire()).toMatchObject({ acquired: false, reason: 'workspace-owner-unconfirmed' });
+        } finally {
+            await automatic.release(true);
+            await rm(home, { recursive: true, force: true });
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it.skipIf(process.platform === 'win32')('keeps a sealed machine request unspent behind automatic ownership and retains its later writer', async () => {
+        const home = await mkdtemp(join(tmpdir(), 'machine-sealed-admission-'));
+        const directory = join(home, 'project'); await mkdir(directory);
+        vi.stubEnv('HAPPY_WORKSPACE_ROOT', directory);
+        const automatic = createWorkspaceTurnAdmission({ home, sessionId: 'automation-run:sealed-api', kind: 'automation', roots: [directory] });
+        try {
+            expect(await automatic.tryAcquire()).toEqual({ acquired: true });
+            const api = await ApiClient.create({ token: 'fake-token', encryption: { type: 'legacy', secret: new Uint8Array(32) } });
+            const machine: Machine = { ...makeMachine(), encryptionVariant: 'dataKey', encryptionKey: new Uint8Array(32).fill(7) };
+            const client = Reflect.apply(api.machineSyncClient, api, [machine, undefined, undefined, null, undefined,
+                createSubprocessWriteAdmission({ home }), createLegacyDispatchAdmission({ home })]);
+            const handler = (client as any).rpcHandlerManager.registerHandler.mock.calls.find(([name]: [string]) => name === 'spawn-with-sealed-env')[1];
+            const request = { command: 'printf ran', cwd: directory, envDelivery: 'process', sealedEnv: sealSpawnEnv(deriveServerRpcKey(machine.encryptionKey), {
+                v: 1, purpose: 'spawn-env', machineId: machine.id, projectId: 'project', issuedAt: Date.now(),
+                nonce: randomBytes(16).toString('base64'), env: {},
+            }) };
+            expect(await handler(request)).toMatchObject({ success: false, errorCode: 'WORKSPACE_UNAVAILABLE' });
+            expect(await automatic.release(true)).toBe(true);
+            expect(await handler(request)).toMatchObject({ success: true, stdout: 'ran' });
+            expect(await automatic.tryAcquire()).toMatchObject({ acquired: false, reason: 'workspace-owner-unconfirmed' });
+        } finally {
+            await automatic.release(true);
+            await rm(home, { recursive: true, force: true });
+            vi.unstubAllEnvs();
+        }
+    });
+
     it('registers machine.run with the daemon-owned trusted profile registry and write policy', () => {
         registeredCommonHandlers.mockClear();
         new ApiMachineClient('fake-token', makeMachine());
@@ -148,12 +277,16 @@ describe('ApiMachineClient machine RPC server lane', () => {
         expect(registeredCommonHandlers).toHaveBeenCalledWith(
             expect.anything(),
             expect.any(String),
-            { machineRun: {
-                profileRegistry: TRUSTED_MACHINE_RUN_PROFILE_REGISTRY,
-                writeScopePolicy: { acquire: expect.any(Function) },
-                managedTools: { root: expect.stringMatching(/managed-tools$/), tools: [MOAI_MANAGED_TOOL] },
-                allowToolInstall: true,
-            } },
+            {
+                // aplus-dev-studio specs/approved-folder-roots — folders the machine owner approved beside home.
+                approvedRoots: expect.any(Function),
+                machineRun: {
+                    profileRegistry: TRUSTED_MACHINE_RUN_PROFILE_REGISTRY,
+                    writeScopePolicy: { acquire: expect.any(Function) },
+                    managedTools: { root: expect.stringMatching(/managed-tools$/), tools: [MOAI_MANAGED_TOOL] },
+                    allowToolInstall: true,
+                },
+            },
         );
     });
 
@@ -331,6 +464,61 @@ describe('ApiMachineClient socket reconnection', () => {
             expect(socketHandlers[event], event).toHaveLength(1);
         }
         expect(socketHandlers['proxy-ws-open']).toBeUndefined();
+    });
+
+    /*
+     * An acked event can arrive without its ack (seen in the burst delivered right
+     * after a reconnect). Calling the missing ack inside an async listener
+     * is an unhandled rejection, which shuts the whole daemon down (2026-11-01:
+     * a buffered terminal-open-fwd took the machine offline for 26 minutes).
+     */
+    describeUnix('acked events that arrive without an ack', () => {
+        const sessionId = 'term-no-ack-1';
+
+        afterEach(() => {
+            const entry = getDaemonTerminalSession(sessionId);
+            if (entry) void entry.session.terminate();
+            removeDaemonTerminalSession(sessionId);
+        });
+
+        it('settles terminal-open-fwd without opening a shell', async () => {
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+            const params = encodeBase64(encrypt(machine.encryptionKey, machine.encryptionVariant, { userId: 'u1', shell: '/bin/sh' }));
+
+            await expect(socketHandlers['terminal-open-fwd']![0]!({ sessionId, params })).resolves.toBeUndefined();
+
+            expect(getDaemonTerminalSession(sessionId)).toBeNull();
+        });
+
+        // Every listener that takes an ack, not a copied list: one added later without the
+        // guard is caught here (the first version of this fix missed three).
+        it('settles every acked listener it registers', async () => {
+            const client = new ApiMachineClient('fake-token', makeMachine());
+            client.connect();
+            const acked = Object.entries(socketHandlers)
+                .flatMap(([event, handlers]) => handlers.filter((handler) => handler.length >= 2).map((handler) => [event, handler] as const));
+
+            expect(acked.map(([event]) => event)).toEqual(expect.arrayContaining([
+                'proxy-http-request', PREVIEW_BOUND_PROXY_EVENT, 'preview-runtime-lease', 'proxy-ws-open', 'terminal-open-fwd',
+            ]));
+            for (const [event, handler] of acked) {
+                await expect(Promise.resolve(handler({ port: 3000 })), event).resolves.toBeUndefined();
+            }
+        });
+
+        it('logs a listener that fails instead of rejecting', async () => {
+            vi.spyOn(ApiMachineClient.prototype as any, 'relayPreviewHttp').mockRejectedValue(new Error('relay broke'));
+            const client = new ApiMachineClient('fake-token', makeMachine());
+            client.connect();
+            const ack = vi.fn();
+
+            await expect(socketHandlers['proxy-http-request']![0]!({ port: 3000 }, ack)).resolves.toBeUndefined();
+
+            expect(ack).not.toHaveBeenCalled();
+            expect(vi.mocked(logger.debug)).toHaveBeenCalledWith('[API MACHINE] proxy-http-request listener failed: relay broke');
+        });
     });
 
     /*
@@ -601,6 +789,63 @@ describe('ApiMachineClient socket reconnection', () => {
     });
 
     /*
+     * aplus-dev-studio specs/approved-folder-roots — a project imported from a folder the machine owner approved
+     * outside home opens its terminal there; once revoked, the same request falls back to home with the banner.
+     */
+    describeUnix('terminal-open-fwd in an approved folder outside home', () => {
+        const sessionIds = ['approved-cwd-1', 'approved-cwd-2'];
+        let outside: string;
+
+        beforeEach(async () => {
+            const { mkdtemp } = await import('node:fs/promises');
+            const { tmpdir } = await import('node:os');
+            outside = await mkdtemp(join(tmpdir(), 'happy-approved-terminal-'));
+        });
+        afterEach(async () => {
+            const { rm } = await import('node:fs/promises');
+            for (const id of sessionIds) removeDaemonTerminalSession(id);
+            await rm(join(configuration.happyHomeDir, 'approved-folders.json'), { force: true });
+            await rm(outside, { recursive: true, force: true });
+        });
+
+        const openAndRead = async (machine: Machine, sessionId: string) => {
+            const params = encodeBase64(encrypt(machine.encryptionKey, machine.encryptionVariant, {
+                userId: 'u1', cwd: outside, shell: '/bin/sh', args: ['-c', 'printf "pwd=%s" "$PWD"'],
+            }));
+            mockSocket.emit.mockClear();
+            const ack = await new Promise<any>((resolve) => emitSocketEvent('terminal-open-fwd', { sessionId, params }, resolve));
+            expect(ack.ok).toBe(true);
+            await vi.waitFor(() => expect(getDaemonTerminalSession(sessionId)?.exit).toBeTruthy(), { timeout: 5000 });
+            mockSocket.emit.mockClear();
+            emitSocketEvent('terminal-resume-fwd', { sessionId, afterSeq: 0 });
+            return mockSocket.emit.mock.calls
+                .filter(([name]: [string]) => name === 'terminal-frame')
+                .map(([, frame]: [string, any]) => decrypt(machine.encryptionKey, machine.encryptionVariant, decodeBase64(frame.data)))
+                .join('');
+        };
+
+        it('starts in the approved folder and falls back to home after revocation', async () => {
+            const { mkdir, writeFile } = await import('node:fs/promises');
+            const { basename } = await import('node:path');
+            await mkdir(configuration.happyHomeDir, { recursive: true });
+            await writeFile(join(configuration.happyHomeDir, 'approved-folders.json'), JSON.stringify({ version: 1, folders: [outside] }));
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+
+            const approved = await openAndRead(machine, sessionIds[0]);
+            expect(approved).toContain(`pwd=`);
+            expect(approved).toContain(basename(outside));
+            expect(approved).not.toContain('[info]');
+
+            await writeFile(join(configuration.happyHomeDir, 'approved-folders.json'), JSON.stringify({ version: 1, folders: [] }));
+            const revoked = await openAndRead(machine, sessionIds[1]);
+            expect(revoked).toContain('[info]');
+            expect(revoked).not.toContain(`pwd=${outside}`);
+        });
+    });
+
+    /*
      * Codex CLI benchmark D4 B-R2 through the real exit path: a shell that ends
      * while nobody is attached keeps its entry for the retain window, so the
      * client that comes back still learns how it ended.
@@ -642,6 +887,303 @@ describe('ApiMachineClient socket reconnection', () => {
         });
     });
 
+    /*
+     * aplus-dev-studio specs/e2ee-machine-control-boundary terminal-binding-strict-design.md —
+     * a v2 relay terminal: bound open, proof, frames sealed with keys from the terminal key and
+     * the daemon's nonce, in order. Real shells, so Unix only.
+     */
+    describeUnix('terminal contract v2 on the relay path', () => {
+        const sessionIds: string[] = [];
+        const mode = configuration as { machineControl?: 'compat' | 'strict' };
+        const b64 = (n: number) => randomBytes(n).toString('base64');
+
+        const emitsOf = (event: string): any[] => mockSocket.emit.mock.calls
+            .filter(([name]: [string]) => name === event)
+            .map(([, payload]: [string, any]) => payload);
+
+        afterEach(() => {
+            for (const id of sessionIds.splice(0)) {
+                const entry = getDaemonTerminalSession(id);
+                if (entry && !entry.exit) void entry.session.terminate();
+                removeDaemonTerminalSession(id);
+            }
+            delete mode.machineControl;
+        });
+
+        /** What a v2 client does: a terminal key and id, a bound open sealed with the machine key. */
+        function boundOpen(machine: Machine, overrides: { nonce?: string; params?: Record<string, unknown> } = {}) {
+            const terminalKey = b64(32);
+            const terminalId = b64(16);
+            const nonce = overrides.nonce ?? b64(16);
+            const request = bindRpcRequest({
+                method: 'terminal-open', scope: machine.id, issuedAt: Date.now(), nonce,
+                params: { terminalBinding: 1, terminalKey, terminalId, shell: '/bin/sh', userId: 'u1', ...overrides.params },
+            });
+            return { terminalKey, terminalId, nonce, params: encodeBase64(encrypt(machine.encryptionKey, machine.encryptionVariant, request)) };
+        }
+
+        async function open(machine: Machine, sessionId: string, params: string) {
+            sessionIds.push(sessionId);
+            return new Promise<any>((resolve) => emitSocketEvent('terminal-open-fwd', { sessionId, params }, resolve));
+        }
+
+        function clientOf(sessionId: string, terminalKey: string, terminalId: string, proof: string) {
+            const opened = decryptWithDataKey(decodeBase64(proof), decodeBase64(terminalKey));
+            const key = (dir: 'in' | 'out') => new Uint8Array(hkdfSync('sha256', decodeBase64(terminalKey), decodeBase64(opened.daemonNonce),
+                Buffer.from(terminalFrameKeyInfo(dir, sessionId, terminalId), 'utf8'), 32));
+            let seq = 0;
+            return {
+                proof: opened,
+                send: (frame: Record<string, unknown>, at = seq + 1) => {
+                    seq = at;
+                    emitSocketEvent('terminal-frame-fwd', { sessionId, data: encodeBase64(encryptWithDataKey({ v: 1, t: terminalId, dir: 'in', seq: at, ...frame }, key('in'))) });
+                },
+                received: () => emitsOf('terminal-frame')
+                    .filter((frame) => frame.sessionId === sessionId)
+                    .map((frame) => decryptWithDataKey(decodeBase64(frame.data), key('out'))),
+            };
+        }
+
+        it('holds an automatic workspace before opening a relay PTY and permits the original request after release', async () => {
+            const home = await mkdtemp(join(tmpdir(), 'relay-terminal-admission-'));
+            const directory = join(home, 'project'); await mkdir(directory);
+            vi.stubEnv('HAPPY_WORKSPACE_ROOT', directory);
+            const owner = createWorkspaceTurnAdmission({ home, roots: [directory], kind: 'automation', sessionId: 'automation-run:relay' });
+            const sessionId = 'v2-host-relay';
+            try {
+                expect(await owner.tryAcquire()).toEqual({ acquired: true });
+                const machine = makeMachine();
+                let retention: Promise<void> | undefined;
+                const client = Reflect.construct(ApiMachineClient, ['fake-token', machine, undefined, undefined, null, undefined,
+                    (roots: readonly string[]) => retention = createSubprocessWriteAdmission({ home })(roots), createLegacyDispatchAdmission({ home })]);
+                client.connect();
+                const opener = boundOpen(machine, { params: { cwd: directory } });
+                expect(await open(machine, sessionId, opener.params)).toMatchObject({ ok: false, code: 'WORKSPACE_UNAVAILABLE' });
+                expect(getDaemonTerminalSession(sessionId)).toBeNull();
+                expect(await owner.release(true)).toBe(true);
+                expect(await open(machine, sessionId, opener.params)).toMatchObject({ ok: true });
+                expect(retention).toBeDefined(); await retention;
+                await vi.waitFor(async () => expect(await owner.tryAcquire()).toMatchObject({ acquired: false, reason: 'workspace-owner-unconfirmed' }));
+            } finally {
+                await getDaemonTerminalSession(sessionId)?.session.terminate(); removeDaemonTerminalSession(sessionId);
+                await owner.release(true); await rm(home, { recursive: true, force: true }); vi.unstubAllEnvs();
+            }
+        });
+
+        it('does not open a relay PTY after the pending request was closed', async () => {
+            const home = await mkdtemp(join(tmpdir(), 'relay-terminal-cancel-'));
+            const directory = join(home, 'project'); await mkdir(directory);
+            vi.stubEnv('HAPPY_WORKSPACE_ROOT', directory);
+            let release!: () => void;
+            const gate = new Promise<void>(resolve => { release = resolve; });
+            const reserve = vi.fn(async (roots: readonly string[]) => { await gate; return createLegacyDispatchAdmission({ home })(roots); });
+            const machine = makeMachine();
+            const client = Reflect.construct(ApiMachineClient, ['fake-token', machine, undefined, undefined, null, undefined,
+                createSubprocessWriteAdmission({ home }), reserve]);
+            client.connect();
+            const sessionId = 'v2-pending-closed', opener = boundOpen(machine, { params: { cwd: directory } });
+            const pending = open(machine, sessionId, opener.params);
+            try {
+                await vi.waitFor(() => expect(reserve).toHaveBeenCalledOnce());
+                emitSocketEvent('terminal-close-fwd', { sessionId });
+                release();
+                expect(await pending).toMatchObject({ ok: false, code: 'TERMINAL_OPEN_CANCELLED' });
+                expect(getDaemonTerminalSession(sessionId)).toBeNull();
+                const owner = createWorkspaceTurnAdmission({ home, roots: [directory], kind: 'automation', sessionId: 'automation-run:after-terminal-cancel' });
+                expect(await owner.tryAcquire()).toEqual({ acquired: true });
+                await owner.release(true);
+            } finally {
+                release(); await pending; await rm(home, { recursive: true, force: true }); vi.unstubAllEnvs();
+            }
+        });
+
+        it('refuses a duplicate relay open while the same session admission is pending', async () => {
+            let release!: () => void;
+            const gate = new Promise<void>(resolve => { release = resolve; });
+            const reserve = vi.fn(async () => { await gate; return { acquired: true as const, finish: async () => undefined }; });
+            const machine = makeMachine();
+            const client = Reflect.construct(ApiMachineClient, ['fake-token', machine, undefined, undefined, null, undefined,
+                vi.fn(async () => { throw new Error('WORKSPACE_BUSY'); }), reserve]);
+            client.connect();
+            const sessionId = 'v2-pending-duplicate';
+            const pending = open(machine, sessionId, boundOpen(machine).params);
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+                await vi.waitFor(() => expect(reserve).toHaveBeenCalledOnce());
+                const duplicate = await Promise.race([open(machine, sessionId, boundOpen(machine).params),
+                    new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1000); })]);
+                expect(duplicate).toMatchObject({ ok: false, code: 'TERMINAL_OPEN_PENDING' });
+                expect(reserve).toHaveBeenCalledOnce();
+            } finally { if (timer) clearTimeout(timer); release(); await pending; }
+        });
+
+        it('closes an already submitted relay PTY while durable retention is pending without releasing its writer', async () => {
+            const home = await mkdtemp(join(tmpdir(), 'relay-terminal-submitted-close-'));
+            const directory = join(home, 'project'); await mkdir(directory);
+            vi.stubEnv('HAPPY_WORKSPACE_ROOT', directory);
+            let release!: () => void;
+            const gate = new Promise<void>(resolve => { release = resolve; });
+            let retention: Promise<void> | undefined;
+            const handoffs: Promise<void>[] = [];
+            const reserve = createLegacyDispatchAdmission({ home });
+            const reserveTracked = async (roots: readonly string[]) => {
+                const reservation = await reserve(roots);
+                if (!reservation.acquired) return reservation;
+                return { acquired: true as const, finish: () => {
+                    const pending = reservation.finish(); handoffs.push(pending); return pending;
+                } };
+            };
+            const machine = makeMachine(), sessionId = 'v2-submitted-close';
+            const client = Reflect.construct(ApiMachineClient, ['fake-token', machine, undefined, undefined, null, undefined,
+                (roots: readonly string[]) => retention = (async () => { await gate; await createSubprocessWriteAdmission({ home })(roots); })(),
+                reserveTracked]);
+            client.connect();
+            try {
+                expect(await open(machine, sessionId, boundOpen(machine, { params: { cwd: directory } }).params)).toMatchObject({ ok: true });
+                const entry = getDaemonTerminalSession(sessionId);
+                expect(entry).not.toBeNull(); expect(retention).toBeDefined();
+                const owner = createWorkspaceTurnAdmission({ home, roots: [directory], kind: 'automation', sessionId: 'automation-run:submitted-terminal' });
+                expect(await owner.tryAcquire()).toMatchObject({ acquired: false });
+                emitSocketEvent('terminal-close-fwd', { sessionId });
+                await entry?.session.terminate();
+                expect(getDaemonTerminalSession(sessionId)).toBeNull();
+                release(); await retention;
+                await vi.waitFor(async () => expect(await owner.tryAcquire()).toMatchObject({ acquired: false, reason: 'workspace-owner-unconfirmed' }));
+            } finally {
+                release(); await retention; await getDaemonTerminalSession(sessionId)?.session.terminate(); removeDaemonTerminalSession(sessionId);
+                // The relay ACK precedes asynchronous reservation handoff. Drain both releases before removing their registry.
+                if (retention) await vi.waitFor(() => expect(handoffs).toHaveLength(2));
+                await Promise.all(handoffs);
+                await rm(home, { recursive: true, force: true }); vi.unstubAllEnvs();
+            }
+        });
+
+        it('opens a bound terminal, proves it, and runs sealed input in order', async () => {
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+            const sessionId = 'v2-relay-1';
+            const opener = boundOpen(machine);
+            mockSocket.emit.mockClear();
+
+            const ack = await open(machine, sessionId, opener.params);
+
+            expect(ack).toMatchObject({ ok: true, caps: { resume: true, snapshot: true, pagedResume: true, terminalBinding: { version: 1 } } });
+            const terminal = clientOf(sessionId, opener.terminalKey, opener.terminalId, ack.caps.terminalBinding.proof);
+            expect(terminal.proof).toMatchObject({ nonce: opener.nonce, sessionId, terminalId: opener.terminalId, caps: { resume: true } });
+            terminal.send({ kind: 'input', data: 'echo F9-$((40+2))\n' });
+            await vi.waitFor(() => expect(terminal.received().map((f: any) => f?.data ?? '').join('')).toContain('F9-42'), { timeout: 5000 });
+            // The relay sees no seq: it travels sealed.
+            expect(emitsOf('terminal-frame').every((frame) => frame.seq === undefined)).toBe(true);
+            expect(terminal.received().every((frame: any) => frame?.dir === 'out' && frame.t === opener.terminalId)).toBe(true);
+        });
+
+        it('refuses a replay of the same open', async () => {
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+            const opener = boundOpen(machine);
+            expect((await open(machine, 'v2-replay-1', opener.params)).ok).toBe(true);
+
+            const replay = await open(machine, 'v2-replay-2', opener.params);
+
+            expect(replay).toMatchObject({ ok: false, code: 'RPC_REQUEST_REPLAYED' });
+            expect(getDaemonTerminalSession('v2-replay-2')).toBeNull();
+        });
+
+        it('refuses the v1 open under strict machine control without opening a shell', async () => {
+            mode.machineControl = 'strict';
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+            const params = encodeBase64(encrypt(machine.encryptionKey, machine.encryptionVariant, { userId: 'u1', shell: '/bin/sh' }));
+
+            const ack = await open(machine, 'v1-strict-1', params);
+
+            expect(ack).toMatchObject({ ok: false, code: 'TERMINAL_BINDING_REQUIRED' });
+            expect(getDaemonTerminalSession('v1-strict-1')).toBeNull();
+        });
+
+        it('ends the terminal on a hole in the input and says why, sealed', async () => {
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+            const sessionId = 'v2-gap-1';
+            const opener = boundOpen(machine);
+            const ack = await open(machine, sessionId, opener.params);
+            const terminal = clientOf(sessionId, opener.terminalKey, opener.terminalId, ack.caps.terminalBinding.proof);
+
+            terminal.send({ kind: 'input', data: 'true\n' }, 2);
+
+            await vi.waitFor(() => expect(terminal.received().find((f: any) => f?.kind === 'closed')).toMatchObject({ reason: 'input-gap' }), { timeout: 5000 });
+            expect(emitsOf('terminal-closed')).toEqual([expect.objectContaining({ sessionId })]);
+        });
+
+        it('closes on a sealed close, and ignores plaintext resize and resume for a v2 terminal', async () => {
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+            const sessionId = 'v2-close-1';
+            const opener = boundOpen(machine);
+            const ack = await open(machine, sessionId, opener.params);
+            const terminal = clientOf(sessionId, opener.terminalKey, opener.terminalId, ack.caps.terminalBinding.proof);
+            const entry = getDaemonTerminalSession(sessionId)!;
+            const resize = vi.spyOn(entry.session, 'resize');
+            mockSocket.emit.mockClear();
+
+            emitSocketEvent('terminal-resize-fwd', { sessionId, cols: 10, rows: 10 });
+            emitSocketEvent('terminal-resume-fwd', { sessionId, afterSeq: 0 });
+            expect(resize).not.toHaveBeenCalled();
+            expect(mockSocket.emit).not.toHaveBeenCalled();
+
+            terminal.send({ kind: 'resize', cols: 100, rows: 30 });
+            expect(resize).toHaveBeenCalledWith(100, 30);
+            terminal.send({ kind: 'close' });
+
+            await vi.waitFor(() => expect(terminal.received().find((f: any) => f?.kind === 'closed')).toMatchObject({ reason: 'client-closed' }), { timeout: 5000 });
+        });
+
+        it('answers a sealed resume with sealed frames naming the request', async () => {
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+            const sessionId = 'v2-resume-1';
+            const opener = boundOpen(machine, { params: { args: ['-c', 'printf resumed-here; sleep 5'] } });
+            const ack = await open(machine, sessionId, opener.params);
+            const terminal = clientOf(sessionId, opener.terminalKey, opener.terminalId, ack.caps.terminalBinding.proof);
+            await vi.waitFor(() => expect(getDaemonTerminalSession(sessionId)!.output.lastSeq()).toBeGreaterThan(0), { timeout: 5000 });
+            mockSocket.emit.mockClear();
+            const rid = b64(16);
+
+            terminal.send({ kind: 'resume', rid, afterSeq: 0 });
+
+            const replay = terminal.received();
+            expect(replay.length).toBeGreaterThan(0);
+            expect(replay.every((frame: any) => frame.kind === 'output' && frame.rid === rid)).toBe(true);
+            expect(replay.map((frame: any) => frame.data).join('')).toContain('resumed-here');
+        });
+
+        // Codex CLI benchmark D4 B-R2 on v2: the daemon holds no keys for a terminal it forgot, so the plaintext unknown-session is the answer.
+        it('answers a sealed resume for a terminal this daemon no longer has with unknown-session', async () => {
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+            const sessionId = 'v2-gone-1';
+            const opener = boundOpen(machine);
+            const ack = await open(machine, sessionId, opener.params);
+            const terminal = clientOf(sessionId, opener.terminalKey, opener.terminalId, ack.caps.terminalBinding.proof);
+            await getDaemonTerminalSession(sessionId)!.session.terminate();
+            removeDaemonTerminalSession(sessionId);
+            mockSocket.emit.mockClear();
+
+            terminal.send({ kind: 'resume', rid: b64(16), afterSeq: 3 });
+
+            expect(mockSocket.emit.mock.calls).toEqual([
+                ['terminal-closed', { sessionId, reason: 'unknown-session' }],
+            ]);
+        });
+    });
+
     // aplus-dev-studio specs/e2ee-machine-control-boundary 4b-3 preview stage 2.
     it('registers the sealed env spawn as a customer-bound machine method', () => {
         const client = new ApiMachineClient('fake-token', makeMachine());
@@ -662,6 +1204,14 @@ describe('ApiMachineClient socket reconnection', () => {
                 method, expect.any(Function), { customerBound: true },
             );
         }
+    });
+
+    // aplus-dev-studio-desktop ADR-085: a strict machine's AI browser console rides the customer-key lane only.
+    it('registers the sealed AI browser console as a customer-bound machine method', () => {
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        expect((client as any).rpcHandlerManager.registerHandler).toHaveBeenCalledWith(
+            'agent-browser:console-http-v1', expect.any(Function), { customerBound: true, ownNonceBudget: true },
+        );
     });
 
     it('registers dependency reclaim on the authenticated machine RPC surface', () => {
@@ -867,7 +1417,8 @@ describe('ApiMachineClient socket reconnection', () => {
             version: 1, kind: 'codex-multi-auth', packageVersion: '2.16.0', accounts,
             settings: { version: 1, pluginConfig: {} },
         });
-        expect(readFile).not.toHaveBeenCalledWith(join('/fixed/codex', 'auth.json'));
+        // Optional live-login freshness is checked; a missing auth file leaves the pool unchanged.
+        expect(readFile).toHaveBeenCalledWith(join('/fixed/codex', 'auth.json'));
         expect(writeFile).not.toHaveBeenCalled();
     });
 
@@ -891,6 +1442,20 @@ describe('ApiMachineClient socket reconnection', () => {
         await handler('ai-credential:status')({provider:'claude'});expect(runtime.status).toHaveBeenCalledWith({provider:'claude'});
         expect(await handler('ai-credential:status')({provider:'claude',groupScope:'company'})).toEqual({reconciled:true});
         expect(runtime.groupReceipt).toHaveBeenCalledWith('company','claude');
+    });
+
+    it('routes the organization LLM endpoint sync to the runtime on the unbound lane the server cannot reach with its own key', async () => {
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        const runtime = { orgLlmEndpointSync: vi.fn(async () => ({ ok: true, generation: 4 })) };
+        client.setRPCHandlers({ spawnSession: vi.fn(), stopSession: vi.fn(), requestShutdown: vi.fn(), portRegistry: {} as any, aiCredentialRuntime: runtime as any });
+        const registration = (client as any).rpcHandlerManager.registerHandler.mock.calls
+            .find(([method]: [string]) => method === 'ai-credential:org-llm-endpoint-sync');
+        expect(registration).toBeDefined();
+        // Not customer-bound (same as group-sync) and absent from SERVER_LANE_METHODS: the server key never reaches a token.
+        expect(registration[2]).toBeUndefined();
+        const params = { version: 1, companyId: 'c', userId: 'u', endpoint: {} };
+        expect(await registration[1](params)).toEqual({ ok: true, generation: 4 });
+        expect(runtime.orgLlmEndpointSync).toHaveBeenCalledWith(params);
     });
 
     it('routes machine-scoped group receipts without changing the legacy status request', async () => {
@@ -920,6 +1485,36 @@ describe('ApiMachineClient socket reconnection', () => {
         expect(JSON.stringify([vi.mocked(logger.debug).mock.calls, vi.mocked(logger.debugLargeJson).mock.calls])).not.toContain(input.payload);
     });
 
+    it('routes the Codex owner refresh through the credential runtime without logging its payload', async () => {
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        const result = { provider: 'codex', refreshedAccountIds: ['account-a'], failedAccounts: [], payload: 'access-only-bundle-secret' };
+        const refreshCodexOwner = vi.fn(async () => result);
+        client.setRPCHandlers({ spawnSession: vi.fn(), stopSession: vi.fn(), requestShutdown: vi.fn(),
+            portRegistry: {} as any, aiCredentialRuntime: { refreshCodexOwner } as any });
+        const handler = (client as any).rpcHandlerManager.registerHandler.mock.calls
+            .find(([method]: [string]) => method === 'ai-credential:refresh-codex-owner')?.[1];
+        expect(handler).toBeTypeOf('function');
+        const input = { provider: 'codex', thresholdMs: 1000 };
+        await expect(handler(input)).resolves.toEqual(result);
+        expect(refreshCodexOwner).toHaveBeenCalledExactlyOnceWith(input);
+        expect(JSON.stringify([vi.mocked(logger.debug).mock.calls, vi.mocked(logger.debugLargeJson).mock.calls])).not.toContain(result.payload);
+    });
+
+    it('routes the Claude owner refresh through the credential runtime without logging its payload', async () => {
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        const result = { provider: 'claude', payload: 'access-only-bundle-secret' };
+        const refreshClaudeOwner = vi.fn(async () => result);
+        client.setRPCHandlers({ spawnSession: vi.fn(), stopSession: vi.fn(), requestShutdown: vi.fn(),
+            portRegistry: {} as any, aiCredentialRuntime: { refreshClaudeOwner } as any });
+        const handler = (client as any).rpcHandlerManager.registerHandler.mock.calls
+            .find(([method]: [string]) => method === 'ai-credential:refresh-claude-owner')?.[1];
+        expect(handler).toBeTypeOf('function');
+        const input = { provider: 'claude', thresholdMs: 1000 };
+        await expect(handler(input)).resolves.toEqual(result);
+        expect(refreshClaudeOwner).toHaveBeenCalledExactlyOnceWith(input);
+        expect(JSON.stringify([vi.mocked(logger.debug).mock.calls, vi.mocked(logger.debugLargeJson).mock.calls])).not.toContain(result.payload);
+    });
+
     it('exposes additive credential capability without receiving credentials', async () => {
         const client = new ApiMachineClient('fake-token', makeMachine());
         const capabilities = vi.fn(() => ({ version: 1, applyModes: ['merge', 'replace'] }));
@@ -930,9 +1525,23 @@ describe('ApiMachineClient socket reconnection', () => {
         });
         const handler = (client as any).rpcHandlerManager.registerHandler.mock.calls
             .find(([method]: [string]) => method === 'ai-credential:capabilities')?.[1];
-        await expect(handler({})).resolves.toEqual({ version: 1, applyModes: ['merge', 'replace'] });
+        await expect(handler({})).resolves.toEqual({ version: 1, applyModes: ['merge', 'replace'], orgEndpointSubagentReason: 'ORG_LLM_ENDPOINT_MACHINE_KEY_REQUIRED' });
         // The handler passes this machine's id so collector capability can be machine-scoped.
         expect(capabilities).toHaveBeenCalledWith(expect.any(String));
+    });
+
+    it('registers the org coordinator and advertises its separate version without invoking ordinary spawn', async () => {
+        const machine = makeMachine(); machine.encryptionVariant = 'dataKey';
+        const client = new ApiMachineClient('fake-token', machine), spawnSession = vi.fn();
+        const result = { ok: true, operationId: 'operation', sessionId: 'child', endpointId: 'endpoint' };
+        const spawn = vi.fn(async () => result);
+        client.setRPCHandlers({ spawnSession, stopSession: vi.fn(), requestShutdown: vi.fn(), portRegistry: {} as any,
+            aiCredentialRuntime: { capabilities: async () => ({ version: 1, orgLlmEndpointVersion: 1 }) } as any,
+            orgSubagent: { spawn, capabilities: async () => ({ orgEndpointSubagentVersion: 1 }) } as any });
+        const handlers = new Map((client as any).rpcHandlerManager.registerHandler.mock.calls);
+        expect(await (handlers.get('spawn-org-endpoint-subagent') as any)({ operationId: 'operation' })).toEqual(result);
+        expect(spawn).toHaveBeenCalledWith({ operationId: 'operation' }); expect(spawnSession).not.toHaveBeenCalled();
+        expect(await (handlers.get('ai-credential:capabilities') as any)({})).toMatchObject({ orgEndpointSubagentVersion: 1 });
     });
 
     it('advertises a sealed assignment recipient only for supported runtimes and rotates it per client incarnation', async () => {
@@ -1486,6 +2095,154 @@ describe('ApiMachineClient socket reconnection', () => {
         client.shutdown();
     });
 
+    // aplus-dev-studio specs/agent-app-api — the server asks for a session key only from a daemon that says it
+    // returns one; a strict machine never does, its contract being that the server cannot read session content.
+    it.each([
+        { mode: undefined, advertised: { version: 1 } },
+        { mode: 'strict' as const, advertised: undefined },
+    ])('advertises spawnSessionKey only off strict machine control ($mode)', async ({ mode, advertised }) => {
+        const control = configuration as { machineControl?: 'compat' | 'strict' };
+        if (mode) control.machineControl = mode;
+        try {
+            vi.useFakeTimers();
+            const published: any[] = [];
+            mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+                if (event === 'machine-update-metadata') {
+                    published.push(data.metadata);
+                    return { result: 'success', version: 1, metadata: data.metadata };
+                }
+                if (event === 'machine-update-state') {
+                    return { result: 'success', version: 1, daemonState: data.daemonState };
+                }
+                return { result: 'success' };
+            });
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.connect();
+
+            socketHandlers.connect![0]!();
+            await vi.waitFor(() => expect(published.length).toBeGreaterThan(0));
+            expect(machine.metadata?.spawnSessionKey).toEqual(advertised);
+
+            client.shutdown();
+        } finally {
+            delete control.machineControl;
+        }
+    });
+
+    // aplus-dev-studio specs/agent-app-api T5 — the server starts an app session only on a daemon that applies the
+    // profile; an older one would drop the field and run the session with every tool of the machine.
+    it('advertises the app profile', async () => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+            if (event === 'machine-update-state') return { result: 'success', version: 1, daemonState: data.daemonState };
+            return { result: 'success' };
+        });
+        const machine = makeMachine();
+        expect(machine.metadata?.appProfile).toBeUndefined();
+        const client = new ApiMachineClient('fake-token', machine);
+        client.connect();
+
+        socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(machine.metadata?.appProfile).toEqual({ version: 1 }));
+
+        client.shutdown();
+    });
+
+    // aplus-dev-studio specs/remote-file-list-pages — the web picks listFilesPage only on a
+    // daemon that says it serves it; an older daemon answers only after the reconnect grace.
+    it('advertises listFilesPage on a machine registered before the advertisement existed', async () => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'machine-update-metadata') {
+                return { result: 'success', version: 1, metadata: data.metadata };
+            }
+            if (event === 'machine-update-state') {
+                return { result: 'success', version: 1, daemonState: data.daemonState };
+            }
+            return { result: 'success' };
+        });
+        const machine = makeMachine();
+        expect(machine.metadata?.listFilesPage).toBeUndefined();
+        const client = new ApiMachineClient('fake-token', machine);
+        client.connect();
+
+        socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(machine.metadata?.listFilesPage).toEqual(LIST_FILES_PAGE_CAPABILITY));
+
+        client.shutdown();
+    });
+
+    // aplus-dev-studio specs/work-machine-migration — Studio reads git status and AI usage with these
+    // fixed reads instead of `bash` only on a daemon that says it serves them.
+    it('serves and advertises the fixed git status and AI usage reads', async () => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'machine-update-metadata') {
+                return { result: 'success', version: 1, metadata: data.metadata };
+            }
+            if (event === 'machine-update-state') {
+                return { result: 'success', version: 1, daemonState: data.daemonState };
+            }
+            return { result: 'success' };
+        });
+        const machine = makeMachine();
+        expect(machine.metadata?.fixedReadRpcs).toBeUndefined();
+        const client = new ApiMachineClient('fake-token', machine);
+        client.setRPCHandlers({
+            spawnSession: vi.fn(), stopSession: vi.fn(), requestShutdown: vi.fn(),
+            portRegistry: {} as any, aiCredentialRuntime: {} as any,
+        });
+        const registered = (client as any).rpcHandlerManager.registerHandler.mock.calls.map(([name]: [string]) => name);
+        expect(registered).toEqual(expect.arrayContaining(['workspace-git-status', 'workspace-current-pr', 'machine-ai-usage', 'agent-login-status', 'codex-cli-status']));
+        client.connect();
+
+        socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(machine.metadata?.fixedReadRpcs).toEqual(FIXED_READ_RPCS_CAPABILITY));
+
+        client.shutdown();
+    });
+
+    // The upgraded daemon is only an availability hint: a surviving session still needs its own marker.
+    it('advertises machine availability without upgrading a surviving old session capability', async () => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'machine-update-metadata') {
+                return { result: 'success', version: 1, metadata: data.metadata };
+            }
+            if (event === 'machine-update-state') {
+                return { result: 'success', version: 1, daemonState: data.daemonState };
+            }
+            return { result: 'success' };
+        });
+        const machine = makeMachine();
+        expect(machine.metadata?.permissionGrants).toBeUndefined();
+        const oldSession = new ApiSessionClient('fake-token', {
+            id: 'old-live-session', seq: 0, metadataVersion: 0, agentState: null, agentStateVersion: 0,
+            encryptionKey: new Uint8Array(32), encryptionVariant: 'legacy',
+            metadata: {
+                path: '/tmp', host: 'localhost', machineId: machine.id, flavor: 'claude',
+                homeDir: '/home/user', happyHomeDir: '/home/user/.happy',
+                happyLibDir: '/home/user/.happy/lib', happyToolsDir: '/home/user/.happy/tools',
+                runtimeCapabilities: { approvalLifecycle: 1 },
+            },
+        });
+        const client = new ApiMachineClient('fake-token', machine);
+        try {
+            client.connect();
+            socketHandlers.connect!.at(-1)!();
+            await vi.waitFor(() => expect(machine.metadata?.permissionGrants).toEqual(BASH_PREFIX_MATCHER_CAPABILITY));
+            expect(machine.metadata?.permissionGrants).toEqual({ bashPrefixMatcher: 'plain-v1' });
+            expect(oldSession.getMetadata()?.machineId).toBe(machine.id);
+            expect(oldSession.getMetadata()?.runtimeCapabilities).toEqual({ approvalLifecycle: 1 });
+            expect(mockSocket.emitWithAck.mock.calls.some(([event]: [string]) => event === 'update-metadata')).toBe(false);
+        } finally {
+            client.shutdown();
+            await oldSession.close();
+        }
+    });
+
     // aplus-dev-studio specs/e2ee-machine-control-boundary 4b-3 — the web starts a strict machine's
     // preview with a sealed env only on a daemon that says it opens one. An existing machine keeps
     // its first metadata, so the advertisement has to be republished; only a machine key opens it.
@@ -1516,7 +2273,7 @@ describe('ApiMachineClient socket reconnection', () => {
     });
 
     // aplus-dev-studio specs/e2ee-machine-control-boundary 4b-3 worktree — the result signature is keyed
-    // from the machine key, so only a dataKey machine advertises worktree operations.
+    // from the machine key, so only a dataKey machine advertises worktree operations (and `workspace:*`, F6).
     it.each([
         { variant: 'dataKey' as const, expected: WORKTREE_OPS_CAPABILITY },
         { variant: 'legacy' as const, expected: undefined },
@@ -1532,13 +2289,104 @@ describe('ApiMachineClient socket reconnection', () => {
             return { result: 'success' };
         });
         const machine = { ...makeMachine(), encryptionVariant: variant };
-        machine.metadata = { ...machine.metadata!, worktreeOps: variant === 'legacy' ? WORKTREE_OPS_CAPABILITY : undefined };
+        machine.metadata = {
+            ...machine.metadata!,
+            worktreeOps: variant === 'legacy' ? WORKTREE_OPS_CAPABILITY : undefined,
+            workspaceSync: variant === 'legacy' ? WORKSPACE_SYNC_CAPABILITY : undefined,
+        };
         const client = new ApiMachineClient('fake-token', machine);
         client.connect();
 
         socketHandlers.connect![0]!();
         await vi.waitFor(() => expect(machine.metadata?.rpcBinding).toEqual(RPC_BINDING_CAPABILITY));
         expect(machine.metadata?.worktreeOps).toEqual(expected);
+        expect(machine.metadata?.workspaceSync).toEqual(expected ? WORKSPACE_SYNC_CAPABILITY : undefined);
+
+        client.shutdown();
+    });
+
+    // aplus-dev-studio terminal-binding-strict-design §4-7 — the switch that turns clients to the
+    // terminal contract v2: a dataKey machine that is not a managed runtime advertises it.
+    it.each([
+        { variant: 'dataKey' as const, managed: false, expected: TERMINAL_BINDING_CAPABILITY },
+        { variant: 'legacy' as const, managed: false, expected: undefined },
+        { variant: 'dataKey' as const, managed: true, expected: undefined },
+    ])('advertises the terminal contract v2 on a $variant machine (managed: $managed)', async ({ variant, managed, expected }) => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+            if (event === 'machine-update-state') return { result: 'success', version: 1, daemonState: data.daemonState };
+            return { result: 'success' };
+        });
+        const machine = { ...makeMachine(), encryptionVariant: variant };
+        machine.metadata = { ...machine.metadata!, terminalBinding: expected ? undefined : TERMINAL_BINDING_CAPABILITY };
+        const client = new ApiMachineClient('fake-token', machine);
+        if (managed) (client as any).managedHandlers = {};
+        client.connect();
+
+        socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(machine.metadata?.terminalBinding).toEqual(expected));
+
+        client.shutdown();
+    });
+
+    // aplus-dev-studio viewer-channel-strict-design §4-6 — the switch that turns clients to the sealed
+    // remote-screen channel: only where viewer tunnels can end at it (a strict machine with a native viewer
+    // stack the preview tunnel reaches) and a machine key exists to bind the open. Under compat the tunnel
+    // still ends at websockify.
+    it.each([
+        { mode: 'strict' as const, variant: 'dataKey' as const, setup: {}, expected: VIEWER_CHANNEL_CAPABILITY },
+        { mode: 'compat' as const, variant: 'dataKey' as const, setup: {}, expected: undefined },
+        { mode: 'strict' as const, variant: 'legacy' as const, setup: {}, expected: undefined },
+        { mode: 'strict' as const, variant: 'dataKey' as const, setup: { managedHandlers: {} }, expected: undefined },
+        { mode: 'strict' as const, variant: 'dataKey' as const, setup: { browserSessionBroker: {} }, expected: undefined },
+        { mode: 'strict' as const, variant: 'dataKey' as const, setup: { windowsStandaloneTrial: true }, expected: undefined },
+    ])('advertises the sealed viewer channel on a $mode $variant machine ($setup)', async ({ mode, variant, setup, expected }) => {
+        const control = configuration as { machineControl?: 'compat' | 'strict' };
+        control.machineControl = mode;
+        try {
+            vi.useFakeTimers();
+            mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+                if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+                if (event === 'machine-update-state') return { result: 'success', version: 1, daemonState: data.daemonState };
+                return { result: 'success' };
+            });
+            const machine = { ...makeMachine(), encryptionVariant: variant };
+            machine.metadata = { ...machine.metadata!, browserViewerChannel: expected ? undefined : VIEWER_CHANNEL_CAPABILITY };
+            const client = new ApiMachineClient('fake-token', machine);
+            Object.assign(client as any, setup);
+            client.connect();
+
+            socketHandlers.connect![0]!();
+            await vi.waitFor(() => expect(machine.metadata?.browserViewerChannel).toEqual(expected));
+
+            client.shutdown();
+        } finally {
+            delete control.machineControl;
+        }
+    });
+
+    // aplus-dev-studio specs/cross-machine-agent-delegation R11 — only a daemon that wired the links advertises them.
+    it.each([
+        { available: true, managed: false, expected: { version: 1 } },
+        { available: false, managed: false, expected: undefined },
+        { available: true, managed: true, expected: undefined },
+    ])('advertises agent delegation when wired (available: $available, managed: $managed)', async ({ available, managed, expected }) => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+            if (event === 'machine-update-state') return { result: 'success', version: 1, daemonState: data.daemonState };
+            return { result: 'success' };
+        });
+        const machine = { ...makeMachine(), encryptionVariant: 'dataKey' as const };
+        machine.metadata = { ...machine.metadata!, agentDelegation: expected ? undefined : { version: 1 } };
+        const client = new ApiMachineClient('fake-token', machine);
+        (client as any).agentDelegationAvailable = available;
+        if (managed) (client as any).managedHandlers = {};
+        client.connect();
+
+        socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(machine.metadata?.agentDelegation).toEqual(expected));
 
         client.shutdown();
     });
@@ -1641,6 +2489,8 @@ describe('ApiMachineClient socket reconnection', () => {
             channelSupport: CHANNEL_SUPPORT_CAPABILITY,
             aiAuthSelection: AI_AUTH_SELECTION_CAPABILITY,
             writeFileAttempt: WRITE_FILE_ATTEMPT_CAPABILITY,
+            listFilesPage: LIST_FILES_PAGE_CAPABILITY,
+            fixedReadRpcs: FIXED_READ_RPCS_CAPABILITY,
         };
         const client = new ApiMachineClient('fake-token', machine);
         client.setRPCHandlers({
@@ -1656,6 +2506,8 @@ describe('ApiMachineClient socket reconnection', () => {
             expect(machine.metadata?.aiAuthSelection).toBeUndefined();
             // Managed runtimes do not serve `writeFile`, so nothing there answers an attempt.
             expect(machine.metadata?.writeFileAttempt).toBeUndefined();
+            expect(machine.metadata?.listFilesPage).toBeUndefined();
+            expect(machine.metadata?.fixedReadRpcs).toBeUndefined();
         });
         client.shutdown();
     });
@@ -1767,8 +2619,148 @@ describe('ApiMachineClient socket reconnection', () => {
             expectedKeyVersion: 3,
             publicKey: Buffer.from(new Uint8Array(32).fill(7)).toString('base64'),
             protocolVersion: protocolVersion ?? AUTOMATION_PROTOCOL_VERSION,
+            contextIsolationVersion: 0,
         });
         expect(mockSocket.emitWithAck).toHaveBeenCalledWith('machine-update-metadata', expect.any(Object));
+        client.shutdown();
+    });
+
+    it.each([{ ready: false, server: true }, { ready: true, server: false }, { ready: true, server: true }])('negotiates the context host and resets sync only after server confirmation ($ready/$server)', async ({ ready, server }) => {
+        const supported = ready && server;
+        let cursor = 5n;
+        const cache = { read: vi.fn(() => ({ cursor })), resetCursor: vi.fn(() => { cursor = 0n }),
+            applySync: vi.fn(() => ({ nextSeq: cursor, acknowledgements: [] })), markAcknowledged: vi.fn() };
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'automation-key-register') return { ok: true, value: { keyVersion: 1, ...(supported ? { contextIsolationVersion: 1, syncFromStart: true } : {}) } };
+            if (event === 'automation-sync') return { ok: true, value: { serverTime: 10, nextSeq: cursor.toString(), changes: [] } };
+            if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+            return { result: 'success' };
+        });
+        const machine = makeMachine(), client = new ApiMachineClient('fake-token', machine);
+        client.setAutomationKey({ version: 1, publicKey: new Uint8Array(32).fill(7), secretKey: new Uint8Array(32).fill(8), registeredKeyVersion: 1 }, vi.fn(), 99);
+        (client as any).setAutomationContextIsolationReady(ready);
+        client.setServerAutomationCache(cache as any);
+        client.connect(); socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(cache.applySync).toHaveBeenCalled());
+        expect(mockSocket.emitWithAck).toHaveBeenCalledWith('automation-key-register', expect.objectContaining({ protocolVersion: 99, contextIsolationVersion: ready ? 1 : 0 }));
+        expect(cache.resetCursor).toHaveBeenCalledTimes(supported ? 1 : 0);
+        expect(mockSocket.emitWithAck).toHaveBeenCalledWith('automation-sync', { afterSeq: supported ? '0' : '5', limit: 500, payloadVersions: supported ? [1, 4, 6] : [1, 4] });
+        if (supported) expect(cache.resetCursor.mock.invocationCallOrder[0]).toBeLessThan(cache.applySync.mock.invocationCallOrder[0]);
+        await vi.waitFor(() => expect(machine.metadata?.automationSupport).toHaveProperty('contextIsolationVersion', supported ? 1 : 0));
+        client.shutdown();
+    });
+
+    it('serializes readiness registration behind an unacknowledged previous key registration', async () => {
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve });
+        let registrations = 0;
+        const cache = { read: () => ({ cursor: 0n }), resetCursor: vi.fn(), applySync: () => ({ nextSeq: 0n, acknowledgements: [] }), markAcknowledged: vi.fn() };
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'automation-key-register') {
+                registrations++;
+                if (registrations === 1) await gate;
+                return { ok: true, value: { keyVersion: 1, ...(data.contextIsolationVersion === 1 ? { contextIsolationVersion: 1, syncFromStart: true } : {}) } };
+            }
+            if (event === 'automation-sync') return { ok: true, value: { serverTime: 10, nextSeq: '0', changes: [] } };
+            if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+            return { result: 'success' };
+        });
+        const machine = makeMachine(), client = new ApiMachineClient('fake-token', machine);
+        client.setAutomationKey({ version: 1, publicKey: new Uint8Array(32).fill(7), secretKey: new Uint8Array(32).fill(8), registeredKeyVersion: 1 }, vi.fn());
+        client.setServerAutomationCache(cache as any); client.connect(); socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(registrations).toBe(1));
+        mockSocket.connected = true;
+        client.setAutomationContextIsolationReady(true);
+        try {
+            await Promise.resolve(); await Promise.resolve();
+            expect(registrations).toBe(1);
+        } finally { release() }
+        await vi.waitFor(() => expect(machine.metadata?.automationSupport?.contextIsolationVersion).toBe(1));
+        expect(cache.resetCursor).toHaveBeenCalledOnce();
+        expect(registrations).toBe(2); client.shutdown();
+    });
+
+    it('drains an older unsupported sync page before persisting the ready cursor reset', async () => {
+        let release!: (value: unknown) => void, syncs = 0, cursor = 5n;
+        const firstPage = new Promise(resolve => { release = resolve });
+        const cache = { read: () => ({ cursor }), resetCursor: vi.fn(() => { cursor = 0n }),
+            applySync: vi.fn((value: any) => { cursor = BigInt(value.nextSeq); return { nextSeq: cursor, acknowledgements: [] } }), markAcknowledged: vi.fn() };
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'automation-key-register') return { ok: true, value: { keyVersion: 1,
+                ...(data.contextIsolationVersion === 1 ? { contextIsolationVersion: 1, syncFromStart: true } : {}) } };
+            if (event === 'automation-sync') return ++syncs === 1 ? firstPage : { ok: true, value: { serverTime: 10, nextSeq: '0', changes: [] } };
+            if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+            return { result: 'success' };
+        });
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        client.setAutomationKey({ version: 1, publicKey: new Uint8Array(32).fill(7), secretKey: new Uint8Array(32).fill(8), registeredKeyVersion: 1 }, vi.fn());
+        client.setServerAutomationCache(cache as any); client.connect(); socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(syncs).toBe(1)); mockSocket.connected = true;
+        client.setAutomationContextIsolationReady(true);
+        await Promise.resolve(); await Promise.resolve();
+        expect(cache.resetCursor).not.toHaveBeenCalled();
+        release({ ok: true, value: { serverTime: 10, nextSeq: '5', changes: [] } });
+        await vi.waitFor(() => expect(syncs).toBe(2));
+        expect(cache.applySync.mock.invocationCallOrder[0]).toBeLessThan(cache.resetCursor.mock.invocationCallOrder[0]);
+        expect(mockSocket.emitWithAck).toHaveBeenCalledWith('automation-sync', { afterSeq: '0', limit: 500, payloadVersions: [1, 4, 6] });
+        client.shutdown();
+    });
+
+    it('does not restore withdrawn readiness after its registration waits on an older sync page', async () => {
+        let release!: (value: unknown) => void, syncs = 0;
+        const firstPage = new Promise(resolve => { release = resolve });
+        const cache = { read: () => ({ cursor: 5n }), resetCursor: vi.fn(),
+            applySync: vi.fn(() => ({ nextSeq: 5n, acknowledgements: [] })), markAcknowledged: vi.fn() };
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'automation-key-register') return { ok: true, value: { keyVersion: 1,
+                ...(data.contextIsolationVersion === 1 ? { contextIsolationVersion: 1, syncFromStart: true } : {}) } };
+            if (event === 'automation-sync') return ++syncs === 1 ? firstPage : { ok: true, value: { serverTime: 10, nextSeq: '5', changes: [] } };
+            if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+            return { result: 'success' };
+        });
+        const machine = makeMachine(), client = new ApiMachineClient('fake-token', machine);
+        client.setAutomationKey({ version: 1, publicKey: new Uint8Array(32).fill(7), secretKey: new Uint8Array(32).fill(8), registeredKeyVersion: 1 }, vi.fn());
+        client.setServerAutomationCache(cache as any); client.connect(); socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(syncs).toBe(1)); mockSocket.connected = true;
+        client.setAutomationContextIsolationReady(true);
+        await vi.waitFor(() => expect(mockSocket.emitWithAck).toHaveBeenCalledWith('automation-key-register', expect.objectContaining({ contextIsolationVersion: 1 })));
+        client.setAutomationContextIsolationReady(false);
+        release({ ok: true, value: { serverTime: 10, nextSeq: '5', changes: [] } });
+        await vi.waitFor(() => expect(syncs).toBeGreaterThan(1));
+        expect(cache.resetCursor).not.toHaveBeenCalled();
+        expect(mockSocket.emitWithAck).not.toHaveBeenCalledWith('automation-sync', expect.objectContaining({ payloadVersions: [1, 4, 6] }));
+        await vi.waitFor(() => expect(machine.metadata?.automationSupport?.contextIsolationVersion).toBe(0));
+        client.shutdown();
+    });
+
+    it.each(['automation-sync-ack', 'machine-update-metadata'])('keeps readiness withdrawal deliverable when an earlier %s ACK is lost', async blockedEvent => {
+        let blocked = false, synced = false;
+        const registrations: number[] = [];
+        const cache = { read: () => ({ cursor: 0n }), resetCursor: vi.fn(),
+            applySync: () => ({ nextSeq: 1n, acknowledgements: [{ automationId: 'a1', revision: 1 }] }), markAcknowledged: vi.fn() };
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'automation-key-register') {
+                registrations.push(data.contextIsolationVersion);
+                return { ok: true, value: { keyVersion: 1, ...(data.contextIsolationVersion === 1 ? { contextIsolationVersion: 1, syncFromStart: true } : {}) } };
+            }
+            if (event === blockedEvent) { blocked = true; return new Promise(() => {}) }
+            if (event === 'automation-sync') { synced = true; return { ok: true, value: { serverTime: 10, nextSeq: '1', changes: [] } } }
+            if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+            return { ok: true, value: { acknowledged: 1 } };
+        });
+        const bounded = vi.fn(async (event: string, data: unknown) => {
+            if (event === 'automation-sync-ack' && blockedEvent === event) { blocked = true; throw new Error('operation has timed out') }
+            return mockSocket.emitWithAck(event, data);
+        });
+        mockSocket.timeout.mockReturnValue({ emitWithAck: bounded });
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        client.setAutomationKey({ version: 1, publicKey: new Uint8Array(32).fill(7), secretKey: new Uint8Array(32).fill(8), registeredKeyVersion: 1 }, vi.fn());
+        client.setServerAutomationCache(cache as any); client.setAutomationContextIsolationReady(true);
+        client.connect(); socketHandlers.connect![0]!(); mockSocket.connected = true;
+        await vi.waitFor(() => expect(blocked && synced).toBe(true));
+        client.setAutomationContextIsolationReady(false);
+        await vi.waitFor(() => expect(registrations.at(-1)).toBe(0));
+        if (blockedEvent === 'automation-sync-ack') expect(bounded).toHaveBeenCalledWith(blockedEvent, { items: [{ automationId: 'a1', revision: 1 }] });
         client.shutdown();
     });
 
@@ -1820,11 +2812,41 @@ describe('ApiMachineClient socket reconnection', () => {
         expect(machine.metadata?.automationSupport?.hostCommands).toBe(expected);
         expect(machine.metadata?.automationSupport?.conversation).toBe(true);
         expect(MachineMetadataSchema.parse(machine.metadata).automationSupport?.conversation).toBe(true);
-        // Desktop은 이 목록에 없는 일정 종류(once/weekly)를 저장하지 않는다 — 스키마가 걸러내면 기능이 조용히 꺼진다.
+        // Desktop은 이 목록에 없는 일정 종류(once/weekly/*-zoned)를 저장하지 않는다 — 스키마가 걸러내면 기능이 조용히 꺼진다.
         expect(MachineMetadataSchema.parse(machine.metadata).automationSupport?.scheduleKinds)
-            .toEqual(['interval', 'daily', 'once', 'weekly']);
+            .toEqual(['interval', 'daily', 'once', 'weekly', 'daily-zoned', 'once-zoned', 'weekly-zoned']);
         // Saycode specs/_archive/automation-result-delivery R3 — Desktop offers messenger delivery only on this.
         expect(MachineMetadataSchema.parse(machine.metadata).automationSupport?.delivery).toBe(1);
+        client.shutdown();
+    });
+
+    // aplus-dev-studio specs/scheduled-missed-run-policy R14 — Desktop shows the per-schedule missed-run choice only on
+    // this; an old server ignores late catch-up claims, so the daemon advertises it only after the server said it can.
+    it.each([
+        { catchUpClaim: true, expected: 1 },
+        { catchUpClaim: false, expected: undefined },
+    ])('advertises missedRunPolicy=$expected when the server accepts catch-up claims=$catchUpClaim', async ({ catchUpClaim, expected }) => {
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'automation-key-register') return { ok: true, value: { keyVersion: 4 } };
+            if (event === 'machine-update-metadata') {
+                return { result: 'success', version: 1, metadata: data.metadata };
+            }
+            return { result: 'success' };
+        });
+        const machine = makeMachine();
+        const client = new ApiMachineClient('fake-token', machine);
+        (client as any).setAutomationKey({
+            version: 1,
+            publicKey: new Uint8Array(32).fill(7),
+            secretKey: new Uint8Array(32).fill(8),
+            registeredKeyVersion: 3,
+        }, vi.fn());
+        client.setServerAutomationCache({ read: () => ({ catchUpClaim }) } as any);
+        client.connect();
+
+        socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(machine.metadata?.automationSupport?.serverBacked).toBe(true));
+        expect(MachineMetadataSchema.parse(machine.metadata).automationSupport?.missedRunPolicy).toBe(expected);
         client.shutdown();
     });
 
@@ -2011,6 +3033,12 @@ describe('ApiMachineClient socket reconnection', () => {
         expect(mockSocket.emitWithAck).toHaveBeenCalledWith('automation-claim', {
             automationId: 'automation-1', generation: 2, scheduledFor: 10,
         });
+        const transport = client.serverAutomationTransport();
+        for (const holdCode of ['WORKSPACE_BUSY', null] as const) {
+            const heartbeat = { runId: 'run-1', claimToken: 'token', holdCode };
+            await transport.heartbeat(heartbeat);
+            expect(mockSocket.emitWithAck).toHaveBeenCalledWith('automation-run-heartbeat', heartbeat);
+        }
         client.shutdown();
     });
 
@@ -2029,6 +3057,11 @@ describe('ApiMachineClient socket reconnection', () => {
             .resolves.toEqual({ ok: false, error: 'ack-timeout' });
         await expect(transport.report({ runId: 'run-1', claimToken: 'token', reportId: 'report-1' }))
             .resolves.toEqual({ ok: false, error: 'ack-timeout' });
+        // An old server has no handler for the missed-run record and never acks it; the executor reads
+        // this as "not confirmed" and keeps the schedule (scheduled-missed-run-policy R5).
+        const gap = { automationId: 'automation-1', generation: 2, firstMissedAt: 10, missedCount: 3, failureCode: 'MISSED_OFFLINE' };
+        await expect(transport.recordMissed(gap)).resolves.toEqual({ ok: false, error: 'ack-timeout' });
+        expect(timedOut).toHaveBeenCalledWith('automation-missed-record', gap);
 
         expect(mockSocket.timeout).toHaveBeenCalledWith(30_000);
         expect(timedOut).toHaveBeenCalledWith('automation-claim', { automationId: 'automation-1', generation: 2, scheduledFor: 10 });
@@ -2051,6 +3084,19 @@ describe('stop-session verifyExit contract', () => {
 
     const stopHandler = (client: ApiMachineClient) => (client as any).rpcHandlerManager
         .registerHandler.mock.calls.find(([method]: [string]) => method === 'stop-session')?.[1];
+
+    it('validates the reconnect request and leaves it outside the server RPC lane', async () => {
+        const client = new ApiMachineClient('fake-token', { ...makeMachine(), encryptionVariant: 'dataKey' })
+        const browserSessionPrepare = vi.fn(async () => ({ supported: true, reconnect: false }))
+        client.setRPCHandlers(handlers({ browserSessionPrepare }) as any)
+        const manager = (client as any).rpcHandlerManager
+        const handle = manager.registerHandler.mock.calls.find(([method]: [string]) => method === 'browser-session-prepare')[1]
+        for (const raw of [null, {}, { sessionId: '' }, { sessionId: 's', token: 'untrusted' }]) await expect(handle(raw)).rejects.toThrow('Invalid browser session')
+        expect(browserSessionPrepare).not.toHaveBeenCalled()
+        await expect(handle({ sessionId: 's' })).resolves.toMatchObject({ supported: true })
+        expect(rpcManagerConfigs.at(-1)?.serverLane?.allows('daemon-session-state')).toBe(true)
+        expect(rpcManagerConfigs.at(-1)?.serverLane?.allows('browser-session-prepare')).toBe(false)
+    })
 
     it.each(['standalone-unowned', 'standalone-blocked'])('returns an actionable refusal for %s without claiming a stop request', async reason => {
         const client = new ApiMachineClient('fake-token', makeMachine());
@@ -2204,6 +3250,19 @@ describe('device registration RPC boundary', () => {
             const capabilities = manager.registerHandler.mock.calls.find(([method]) => method === 'ai-credential:capabilities')![1];
             if (autoConfirms) expect(await capabilities()).toMatchObject({ autoOrgPinVersion: 1, deviceKeyVersion: 1 });
             else expect(await capabilities()).not.toHaveProperty('autoOrgPinVersion');
+        }
+    });
+    // aplus#5876 — Studio registers a PC again over a pin for another kind of PC only where the enrollment replaces it.
+    it('advertises re-pinning for another kind of PC wherever it has device keys and an enrollment controller', async () => {
+        const runtime = { capabilities: vi.fn(async () => ({ setupTokenVersion: 1, setupTokenStatusVersion: 1 })), setupTokenGroupSync: vi.fn(), groupSync: vi.fn(), status: vi.fn(), groupReceipt: vi.fn() } as any;
+        const keys = { signing: nacl.sign.keyPair(), recipient: nacl.box.keyPair() };
+        const enrollment = { begin: vi.fn(), approve: vi.fn(), getStatus: vi.fn(), orgPin: vi.fn(async () => null), autoConfirms: false };
+        for (const [client, offered] of [[new ApiMachineClient('token', makeMachine(), keys, enrollment as never), true], [new ApiMachineClient('token', makeMachine(), keys), false]] as const) {
+            client.setRPCHandlers({ spawnSession: vi.fn(), stopSession: vi.fn(), requestShutdown: vi.fn(), portRegistry: {} as any, aiCredentialRuntime: runtime });
+            const manager = (client as unknown as { rpcHandlerManager: { registerHandler: ReturnType<typeof vi.fn> } }).rpcHandlerManager;
+            const capabilities = manager.registerHandler.mock.calls.find(([method]) => method === 'ai-credential:capabilities')![1];
+            if (offered) expect(await capabilities()).toMatchObject({ orgRepinVersion: 1 });
+            else expect(await capabilities()).not.toHaveProperty('orgRepinVersion');
         }
     });
     it('does not offer signed delivery without both device keys and a local enrollment controller', async () => {

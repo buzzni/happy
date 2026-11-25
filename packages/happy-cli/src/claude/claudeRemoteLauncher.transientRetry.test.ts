@@ -6,6 +6,7 @@ import type { RawJSONLines } from './types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { claudeRemoteLauncher } from './claudeRemoteLauncher';
+import * as authObservation from './aiAuthObservation';
 import type { Session } from './session';
 import type { EnhancedMode } from './loop';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
@@ -13,12 +14,22 @@ import { hashObject } from '@/utils/deterministicJson';
 import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import { RuntimeProducerGate } from '@/sessionDrain/runtimeProducerGate';
 import { ClaudeStandaloneDrain } from './claudeStandaloneDrain';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createOrgRequirementsGate } from '@/orgRequirements/gate';
+import { createClaudeOrgRequirements } from './claudeOrgRequirements';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => ({
     ...await original<typeof import('@anthropic-ai/claude-agent-sdk')>(),
     query: vi.fn(),
 }));
 vi.mock('./utils/claudeCheckSession', () => ({ claudeCheckSession: () => true }));
+// This suite exercises launcher scheduling; credentialPin's real SDK boundary has separate integration coverage.
+vi.mock('./sdk/credentialPin', async original => ({
+    ...await original<typeof import('./sdk/credentialPin')>(),
+    queryWithPinnedEndpoint: (create: typeof query, params: Parameters<typeof query>[0]) => create(params),
+}));
 // Real ladder, test-sized waits. `delay` is read when a test configures it.
 const ladder = vi.hoisted(() => ({ delays: [20, 20, 20, 20, 20] as number[] }));
 vi.mock('./claudeTransientRetry', async (original) => {
@@ -29,6 +40,7 @@ vi.mock('./claudeTransientRetry', async (original) => {
 afterEach(() => {
     ladder.delays = [20, 20, 20, 20, 20];
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
 });
 
 const MODE: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5' };
@@ -49,6 +61,7 @@ const okResult = (uuid: string) => ({ type: 'result', subtype: 'success', is_err
 
 type Step = (prompt: string, index: number) => Promise<'fail' | 'fail-then-exit' | 'answer' | 'answer-then-fail'>;
 type Options = {
+    beforeSwitch?: () => void;
     /** Queues the first input; a plain 'hello' otherwise. */
     first?: (queue: MessageQueue2<EnhancedMode>) => void;
     session?: (queue: MessageQueue2<EnhancedMode>) => Record<string, unknown>;
@@ -123,6 +136,7 @@ async function runLauncher(step: Step, done: (prompts: string[]) => boolean, set
                 }
                 if (done(prompts)) {
                     await sleep(settleMs);
+                    options.beforeSwitch?.();
                     void handlers.get('switch')!();
                     return;
                 }
@@ -242,6 +256,35 @@ describe('Claude transient API failure retry in the remote launcher (specs/claud
         expect(retryStates(harness.client)).toEqual([expect.objectContaining({ attempt: 1 }), null]);
     });
 
+    it('lets a message the organization refuses during the wait replace the retry as well', async () => {
+        ladder.delays = [200];
+        const home = mkdtempSync(join(tmpdir(), 'retry-org-'));
+        const gate = createOrgRequirementsGate({ agent: 'claude', happyHomeDir: home, serverUrl: 'https://s', accountKey: 'a',
+            sessionId: () => 'happy-session-1', projectHint: null, publish: () => {}, refresh: async () => {} });
+        gate.onRequirements({ kind: 'response', status: 'ok', requirements: { schemaVersion: 1, companyId: 'c1', revision: 2, modelPolicyUpdatedAt: null, issuedAt: 1,
+            items: { 'ai.models': { kind: 'allowedSet', values: ['claude:claude-sonnet-5'], default: null, source: 'organization' } } } });
+        const orgRequirements = createClaudeOrgRequirements(gate, { normalizeModel: (model) => model, attendance: () => 'attended', initialPermissionMode: () => 'default' });
+        let queueRef: MessageQueue2<EnhancedMode> | null = null;
+        try {
+            const harness = await runLauncher(async (_prompt, index) => {
+                if (index === 0) {
+                    // Refused: a failed turn of its own. The person has spoken; the earlier turn is not continued.
+                    setTimeout(() => queueRef!.push('on a model the organization refuses', { ...MODE, model: 'claude-opus-5-5', orgModel: { requested: 'claude-opus-5-5', origin: 'explicit' } }), 30);
+                    setTimeout(() => queueRef!.push('then this', MODE), 450);
+                    return 'fail';
+                }
+                return 'answer';
+            }, (prompts) => prompts.includes('then this'), 0, { session: () => ({ orgRequirements }) });
+            queueRef = harness.queue;
+            await harness.run;
+
+            expect(harness.prompts).toEqual(['hello', 'then this']);
+            expect(retryStates(harness.client)).toEqual([expect.objectContaining({ attempt: 1 }), null]);
+        } finally {
+            rmSync(home, { recursive: true, force: true });
+        }
+    });
+
     it('sends only the user message when it is queued as the retry falls due', async () => {
         // Barrier: the retry is due immediately and the user message is already waiting.
         ladder.delays = [0];
@@ -324,6 +367,38 @@ describe('Claude transient API failure retry in the remote launcher (specs/claud
 
         expect(harness.prompts).toEqual(['hello', CLAUDE_TRANSIENT_CONTINUE_PROMPT]);
         expect(harness.generations()).toBe(2);
+    });
+
+    it('detects an account switch after the first turn of a provider was an automatic retry', async () => {
+        const account = { email: 'first@example.test', organizationUuid: 'org', organizationName: 'Org' };
+        const readAccount = vi.spyOn(authObservation, 'readLiveOauthAccount').mockResolvedValue(account);
+        try {
+            const harness = await runLauncher(async (_prompt, index) => {
+                if (index === 0) return 'fail-then-exit';
+                if (index === 1) setTimeout(() => {
+                    readAccount.mockResolvedValue({ ...account, email: 'second@example.test' });
+                    harness.queue.push('after account switch', MODE);
+                }, 10);
+                return 'answer';
+            }, prompts => prompts.length === 3);
+            await harness.run;
+            expect(harness.prompts).toEqual(['hello', CLAUDE_TRANSIENT_CONTINUE_PROMPT, 'after account switch']);
+            expect(harness.generations()).toBe(3);
+        } finally {
+            readAccount.mockRestore();
+        }
+    });
+
+    it.each(['platform-plan', 'platform-plan-pending'])('does not re-dispatch a %s 503 turn outside the gateway', async source => {
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', source);
+        const harness = await runLauncher(async () => 'fail', prompts => prompts.length === 1, 100, {
+            // End the fixture without the production plan-to-terminal refusal. Keep the pin until after its turn.
+            beforeSwitch: () => vi.stubEnv('HAPPY_AI_AUTH_SOURCE', ''),
+        });
+        await harness.run;
+        expect(harness.prompts).toEqual(['hello']);
+        expect(retryStates(harness.client)).toEqual([]);
+        expect(harness.client.noteTransientRetryDispatched).not.toHaveBeenCalled();
     });
 
     it('does not retry a channel request', async () => {

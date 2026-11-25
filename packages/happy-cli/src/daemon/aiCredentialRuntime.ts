@@ -1,3 +1,4 @@
+import { containsClaudeRefreshSecret, hasClaudeSubscriptionAccounts, claudeOwnerEnvironment, holdsNoClaudeRefreshToken, hasClaudeOwnerAccounts, isClaudeOwnerAccount, newerClaudeOwnerAccounts } from './claudeOwnerBundle'
 import { createHash } from 'node:crypto'
 import { createPersonalProbeScheduler } from './personalProbeScheduler'
 import { createTokenProbe, personalProbeSupported, readTokenRuntime } from './tokenProbe'
@@ -15,7 +16,9 @@ import { createClaudeSwapPythonResolver, findClaudeSwapPython, routeClaudeSwapTh
 import { spawn } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
+import { withNpmGlobalBinOnPath } from './npmGlobalBin'
+import { withUvToolBinOnPath } from './uvToolBin'
 import { logger } from '@/ui/logger'
 import { credentialFileLockPath, withCredentialLock } from '@/utils/credentialLock'
 import {
@@ -36,11 +39,29 @@ import {
   serializeInvalidatedClaudeProvenance,
 } from './aiCredentialProvenance'
 import { SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_SHARED_ACCOUNT_ENV, formatSetupTokenBinding, overlayManagedCredentialEnvironment, type AiAuthSelection, type SetupTokenBinding, type MachineSetupTokenBindingRecord, isMachineSetupTokenBinding } from './sessionEnv'
+import { parseOrgLlmModelBinding } from './orgLlmModelBinding'
+import { formatOrgEndpointBinding, ORG_ENDPOINT_BINDING_ENV, parseOrgEndpointBinding } from './sessionEnv'
 import { readTrustedStudioOrigin, setupTokenCredentialMatches, type SetupTokenBindingVerifier } from './setupTokenBindingProof'
 import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from '@/claude/utils/claudeAuthOverrideEnv'
+import { setupTokenWindowUsedUp } from '@/claude/setupTokenUsageTracker'
 import { openSetupTokenAssignment, type SetupTokenAssignmentRecipient } from './setupTokenAssignmentWire'
 import { HAPPY_AI_AUTH_SOURCE_ENV } from '@/usage/aiAuthSource'
 import { readClaudePersonalLogin, type ClaudePersonalLogin } from './claudePersonalLogin'
+import {
+  isOrgLlmEndpointSyncConflict,
+  OrgLlmEndpointError,
+  parseOrgLlmEndpointStore,
+  parseOrgLlmEndpointSync,
+  probeOrgLlmEndpointTarget,
+  replaceOrgLlmEndpoint,
+  resolveOrgLlmEndpointLaunch,
+  type OrgLlmEndpointFetch,
+  type OrgLlmEndpointStore,
+} from './orgLlmEndpoint'
+import { CODEX_LOGIN_REFRESH_DRIVER } from './codexLoginRefreshDriver'
+import { CODEX_OWNER_MANAGED_REFRESH_TOKEN } from '@/codex/codexOwnerManagedLogin'
+
+export { CODEX_OWNER_MANAGED_REFRESH_TOKEN }
 import type { SetupTokenUsageObservation } from './setupTokenAccountSwitch'
 import {
   cswapAtLeastPinned, isManagedSetupTokenAccount, managedSetupTokenEmail, managedSetupTokenId, parseCswapVersion, sameManagedSetupToken,
@@ -49,14 +70,14 @@ import {
 
 const MAX_PAYLOAD_BYTES = 1024 * 1024
 const CLAUDE_SWAP_PACKAGE = 'saycode-claude-swap'
-const CLAUDE_SWAP_VERSION = '0.27.0b3'
+const CLAUDE_SWAP_VERSION = '0.27.0b4'
 /** Windows: the daemon's claude-swap calls and `cswap auto` run through this verified base Python (RE8). */
 export const claudeSwapPython = createClaudeSwapPythonResolver({ platform: process.platform, find: () => findClaudeSwapPython(CLAUDE_SWAP_PACKAGE, process.env), verify: verifyClaudeSwapPython })
 const CLAUDE_STATUS_TIMEOUT_MS = 120_000
-/** Either window at this share means the account is used up; the session tracker's and Studio's rule. */
-const SHARED_ACCOUNT_USED_UP_PCT = 95
 /** A used-up shared account without a known reset is skipped for one 5-hour window. */
 const SHARED_ACCOUNT_UNKNOWN_RESET_MS = 5 * 60 * 60_000
+/** How long a roster read proves shared accounts for start requests (one per turn). */
+const SHARED_START_ROSTER_MS = 60_000
 // Keep readable historical bundles separate from supported installed runtimes.
 // Bundles from supported runtimes are readable; parseCodexMultiAuthBundle still
 // requires the OAuth account v3 / settings v1 contract.
@@ -65,6 +86,42 @@ function isReadableCodexMultiAuthBundleVersion(version: string): boolean {
   return READABLE_HISTORICAL_CODEX_MULTI_AUTH_BUNDLE_VERSIONS.has(version) || isSupportedCodexMultiAuthVersion(version)
 }
 const CODEX_MULTI_AUTH_THRESHOLD = 5
+
+const CODEX_OWNER_REFRESH_DEFAULT_THRESHOLD_MS = 3 * 86_400_000
+const CODEX_OWNER_REFRESH_MAX_THRESHOLD_MS = 9 * 86_400_000
+
+/** Expiry in ms from a ChatGPT access token's `exp` claim; undefined when it is not a readable JWT. */
+function codexAccessTokenExpiry(token: unknown): number | undefined {
+  try {
+    const claims: unknown = JSON.parse(Buffer.from(String(token).split('.')[1] || '', 'base64url').toString())
+    return isObject(claims) && typeof claims.exp === 'number' ? claims.exp * 1000 : undefined
+  } catch { return undefined }
+}
+
+/** Same account: by accountId when both have one, otherwise by email; two missing identities never match. */
+function sameCodexAccount(left: CodexMultiAuthAccount, right: CodexMultiAuthAccount): boolean {
+  if (typeof left.accountId === 'string' && left.accountId && typeof right.accountId === 'string' && right.accountId) {
+    return left.accountId === right.accountId
+  }
+  return typeof left.email === 'string' && !!left.email && typeof right.email === 'string'
+    && left.email.toLowerCase() === right.email.toLowerCase()
+}
+
+/** A pool entry's expiry: its recorded `expiresAt`, else its access token's own, else 0 (unknown sorts oldest). */
+function codexAccountExpiry(account: CodexMultiAuthAccount): number {
+  return typeof account.expiresAt === 'number' ? account.expiresAt : codexAccessTokenExpiry(account.accessToken) ?? 0
+}
+
+function withoutCodexRefreshTokens(payload: string): string {
+  const bundle = parseCodexMultiAuthBundle(payload)
+  if (!bundle) throw new AiCredentialRuntimeError('CODEX_MULTI_AUTH_PAYLOAD_INVALID')
+  const recovery = (JSON.parse(payload) as { recoveryAuth?: { tokens?: Record<string, unknown> } }).recoveryAuth
+  return JSON.stringify({
+    ...JSON.parse(payload),
+    accounts: { ...bundle.accounts, accounts: bundle.accounts.accounts.map(account => ({ ...account, refreshToken: CODEX_OWNER_MANAGED_REFRESH_TOKEN })) },
+    ...(recovery?.tokens ? { recoveryAuth: { ...recovery, tokens: { ...recovery.tokens, refresh_token: CODEX_OWNER_MANAGED_REFRESH_TOKEN } } } : {}),
+  })
+}
 
 export type AiCredentialProvider = 'claude' | 'codex' | 'zai'
 
@@ -146,6 +203,8 @@ export type AiCredentialRuntimeDependencies = {
   syncDirectory?(path: string): Promise<void>
   /** Unexpected but non-fatal conditions, e.g. a provenance record that could not be written. */
   warn?(message: string): void
+  /** The organization LLM endpoint status probe (aplus specs/org-llm-endpoints C5); defaults to the global fetch. */
+  fetch?: OrgLlmEndpointFetch
   supervisor: Supervisor
   codexProxyStatus?: () => { activeRoutes: number }
   /** Present only when the daemon has a trusted Studio origin configured. */
@@ -179,6 +238,14 @@ export class AiCredentialRuntimeError extends Error {
       + (applyGeneration === undefined ? '' : ` [applyGeneration=${applyGeneration}]`),
     )
     if (probe) this.probe = probe
+  }
+}
+
+/** A sync older than the stored endpoint; `storedGeneration` tells the sender what this machine holds. */
+class OrgLlmEndpointStaleGenerationError extends AiCredentialRuntimeError {
+  constructor(readonly storedGeneration: number) {
+    super('ORG_LLM_ENDPOINT_STALE_GENERATION')
+    this.message += ` [storedGeneration=${storedGeneration}]`
   }
 }
 
@@ -417,7 +484,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
 
   function warnCodexCaptureReadFailure(
-    fileName: 'openai-codex-accounts.json' | 'settings.json',
+    fileName: 'openai-codex-accounts.json' | 'settings.json' | 'auth.json',
     error: unknown,
   ): void {
     const errorCode = (error as NodeJS.ErrnoException | undefined)?.code
@@ -431,86 +498,258 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     } catch {}
   }
 
-  async function capture(input: { provider: AiCredentialProvider; codexRecovery?: boolean }) {
+  type CaptureInput = { provider: AiCredentialProvider; codexRecovery?: boolean; refreshOwner?: boolean }
+
+  async function capture(input: CaptureInput) {
     const selected = provider(input?.provider)
-    return serialize(() => withSafeErrors(`${selected.toUpperCase()}_CAPTURE_FAILED`, async () => {
-      if (selected === 'zai') {
-        throw new AiCredentialRuntimeError('ZAI_CAPTURE_UNSUPPORTED')
-      }
-      let payload: string
-      if (selected === 'claude') {
-        const result = await deps.execFile('cswap', ['export', '-'], { maxOutputBytes: MAX_PAYLOAD_BYTES })
-        payload = result.stdout
-      } else {
-        const packageVersion = await assertSupportedCodexMultiAuthInstalled()
-        let accounts: unknown
-        try {
-          accounts = JSON.parse(await deps.readFile(join(codexMultiAuthDir(), 'openai-codex-accounts.json')))
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-            warnCodexCaptureReadFailure('openai-codex-accounts.json', error)
-            throw error
-          }
-          throw new AiCredentialRuntimeError('CODEX_FILE_STORE_REQUIRED')
+    return serialize(() => withSafeErrors(`${selected.toUpperCase()}_CAPTURE_FAILED`, () => captureNow(selected, input)))
+  }
+
+  // Runs inside an operation already holding the credential queue; `capture` is the queued entry point.
+  async function captureNow(selected: AiCredentialProvider, input: CaptureInput) {
+    if (selected === 'zai') {
+      throw new AiCredentialRuntimeError('ZAI_CAPTURE_UNSUPPORTED')
+    }
+    let payload: string
+    if (selected === 'claude') {
+      if (input.refreshOwner) await assertClaudeRefreshOwner()
+      const result = await deps.execFile('cswap', input.refreshOwner ? ['oauth-owner', 'export'] : ['export', '-'], { maxOutputBytes: MAX_PAYLOAD_BYTES })
+      payload = result.stdout
+      // Only subscription logins are rotated on this source; API keys and setup tokens need no Claude CLI.
+      if (input.refreshOwner && hasClaudeOwnerAccounts(payload)) await assertClaudeOwnerCli()
+      // A subscription login's access token shares the setup-token prefix, so the refresh grant itself decides.
+      if (!input.refreshOwner && (hasClaudeSubscriptionAccounts(payload) || containsClaudeRefreshSecret(payload))) throw new AiCredentialRuntimeError('CLAUDE_REFRESH_OWNER_UNSUPPORTED')
+      if (input.refreshOwner && !holdsNoClaudeRefreshToken(payload)) throw new AiCredentialRuntimeError('CLAUDE_REFRESH_TOKEN_EXPORTED')
+    } else {
+      const packageVersion = await assertSupportedCodexMultiAuthInstalled()
+      let accounts: unknown
+      const accountsPath = join(codexMultiAuthDir(), 'openai-codex-accounts.json')
+      let accountsRaw: string
+      try {
+        accountsRaw = await deps.readFile(accountsPath)
+        accounts = JSON.parse(accountsRaw)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          warnCodexCaptureReadFailure('openai-codex-accounts.json', error)
+          throw error
         }
-        let settings: unknown = { version: 1, pluginConfig: {} }
-        try {
-          settings = JSON.parse(await deps.readFile(join(codexMultiAuthDir(), 'settings.json')))
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-            warnCodexCaptureReadFailure('settings.json', error)
-            throw error
-          }
-        }
-        payload = JSON.stringify({
-          version: 1,
-          kind: 'codex-multi-auth',
-          packageVersion,
-          accounts,
-          settings,
-        })
+        throw new AiCredentialRuntimeError('CODEX_FILE_STORE_REQUIRED')
       }
-      if (selected === 'codex' && input.codexRecovery === true) {
+      let settings: unknown = { version: 1, pluginConfig: {} }
+      try {
+        settings = JSON.parse(await deps.readFile(join(codexMultiAuthDir(), 'settings.json')))
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          warnCodexCaptureReadFailure('settings.json', error)
+          throw error
+        }
+      }
+      payload = JSON.stringify({
+        version: 1,
+        kind: 'codex-multi-auth',
+        packageVersion,
+        accounts,
+        settings,
+      })
+      if (input.codexRecovery !== true) {
         const bundle = parseCodexMultiAuthBundle(payload)
         if (!bundle) throw new AiCredentialRuntimeError('CODEX_MULTI_AUTH_PAYLOAD_INVALID')
         const livePath = deps.env.CODEX_CLI_AUTH_PATH || join(codexHome(), 'auth.json')
-        const raw = await deps.readFile(livePath)
-        const live = JSON.parse(raw)
-        const tokens = live?.tokens
-        if (!isObject(tokens) || ['account_id', 'access_token', 'refresh_token', 'id_token'].some(key => typeof tokens[key] !== 'string' || !tokens[key])) {
-          throw new AiCredentialRuntimeError('CODEX_REAUTH_REQUIRED')
+        // The live login only refreshes a pool entry; an unusable auth.json (e.g. mid-rewrite) means none.
+        let liveRaw: string | null = null
+        let live: Record<string, unknown> | null = null
+        try {
+          liveRaw = await readOptionalText(deps, livePath)
+          live = parseOptionalCredentialJson(liveRaw)
+        } catch (error) {
+          warnCodexCaptureReadFailure('auth.json', error)
         }
-        const indexes = bundle.accounts.accounts.map((account, index) => ({ account, index }))
-          .filter(({ account }) => account.accountId === tokens.account_id)
-        const sameUser = bundle.accounts.accounts.map((account, index) => ({ account, index }))
-          .filter(({ account }) => tokenSubject(account.accessToken) !== null && tokenSubject(account.accessToken) === tokenSubject(tokens.access_token))
-        const match = indexes.length === 1 ? indexes[0] : sameUser.length === 1 ? sameUser[0] : undefined
-        if (!match) throw new AiCredentialRuntimeError('CODEX_ACTIVE_CREDENTIAL_MISMATCH')
-        const claims = JSON.parse(Buffer.from(String(tokens.access_token).split('.')[1] || '', 'base64url').toString())
-        const active: CodexMultiAuthAccount = { ...match.account, accountId: String(tokens.account_id), accessToken: String(tokens.access_token),
-          refreshToken: String(tokens.refresh_token), ...(typeof claims.exp === 'number' ? { expiresAt: claims.exp * 1000 } : {}),
-          accountIdSource: 'token', workspaces: undefined, currentWorkspaceIndex: undefined }
-        const verified = await verifyLocalAiAccounts(deps, 'codex', [{ accountId: tokens.account_id as string }], [active], { budgetMs: 60_000 })
-        if (!verified.accounts[0]?.ok) throw new AiCredentialRuntimeError(
-          verified.accounts[0]?.errorKind === 'AUTHENTICATION_FAILED' ? 'CODEX_AUTHENTICATION_FAILED' : 'CODEX_SOURCE_VERIFICATION_FAILED')
-        if (await deps.readFile(livePath) !== raw) throw new AiCredentialRuntimeError('ACTIVE_ACCOUNT_CHANGED')
-        bundle.accounts.accounts[match.index] = active
-        bundle.accounts.activeIndex = match.index
-        payload = JSON.stringify({ ...bundle, recoveryAuth: {
-          auth_mode: 'chatgpt', OPENAI_API_KEY: null, last_refresh: live.last_refresh,
-          tokens: { account_id: tokens.account_id, access_token: tokens.access_token, refresh_token: tokens.refresh_token, id_token: tokens.id_token },
-        } })
+        const tokens = isObject(live?.tokens) ? live.tokens : null
+        if (tokens && typeof tokens.account_id === 'string'
+          && typeof tokens.access_token === 'string' && typeof tokens.refresh_token === 'string' && tokens.refresh_token) {
+          const subject = tokenSubject(tokens.access_token)
+          const claims = tokenClaims(tokens.access_token)
+          const expiresAt = typeof claims.exp === 'number' && Number.isFinite(claims.exp) ? claims.exp * 1000 : 0
+          const matches = bundle.accounts.accounts.filter(account => account.accountId === tokens.account_id)
+          const account = matches.length === 1 ? matches[0] : undefined
+          const storedClaims = tokenClaims(account?.accessToken)
+          const storedExpiresAt = typeof storedClaims.exp === 'number' && Number.isFinite(storedClaims.exp) ? storedClaims.exp * 1000 : 0
+          // A re-login can leave the exported pool behind. Refresh only an existing, exact
+          // workspace AND user; never import a different live login or regress a newer pool.
+          if (account && subject !== null && subject === tokenSubject(account.accessToken)
+            && expiresAt > deps.now() && expiresAt > storedExpiresAt) {
+            account.accessToken = tokens.access_token
+            account.refreshToken = tokens.refresh_token
+            account.expiresAt = expiresAt
+            await assertCredentialsUnchanged(deps, [{ path: livePath, expected: liveRaw }, { path: accountsPath, expected: accountsRaw }])
+            payload = JSON.stringify(bundle)
+          }
+        }
       }
-      assertPayloadSize(payload)
-      return { provider: selected, payload }
-    }))
+    }
+    if (selected === 'codex' && input.codexRecovery === true) {
+      const bundle = parseCodexMultiAuthBundle(payload)
+      if (!bundle) throw new AiCredentialRuntimeError('CODEX_MULTI_AUTH_PAYLOAD_INVALID')
+      const livePath = deps.env.CODEX_CLI_AUTH_PATH || join(codexHome(), 'auth.json')
+      const raw = await deps.readFile(livePath)
+      const live = JSON.parse(raw)
+      const tokens = live?.tokens
+      if (!isObject(tokens) || ['account_id', 'access_token', 'refresh_token', 'id_token'].some(key => typeof tokens[key] !== 'string' || !tokens[key])) {
+        throw new AiCredentialRuntimeError('CODEX_REAUTH_REQUIRED')
+      }
+      const indexes = bundle.accounts.accounts.map((account, index) => ({ account, index }))
+        .filter(({ account }) => account.accountId === tokens.account_id)
+      const sameUser = bundle.accounts.accounts.map((account, index) => ({ account, index }))
+        .filter(({ account }) => tokenSubject(account.accessToken) !== null && tokenSubject(account.accessToken) === tokenSubject(tokens.access_token))
+      const match = indexes.length === 1 ? indexes[0] : sameUser.length === 1 ? sameUser[0] : undefined
+      if (!match) throw new AiCredentialRuntimeError('CODEX_ACTIVE_CREDENTIAL_MISMATCH')
+      const claims = JSON.parse(Buffer.from(String(tokens.access_token).split('.')[1] || '', 'base64url').toString())
+      const active: CodexMultiAuthAccount = { ...match.account, accountId: String(tokens.account_id), accessToken: String(tokens.access_token),
+        refreshToken: String(tokens.refresh_token), ...(typeof claims.exp === 'number' ? { expiresAt: claims.exp * 1000 } : {}),
+        accountIdSource: 'token', workspaces: undefined, currentWorkspaceIndex: undefined }
+      const verified = await verifyLocalAiAccounts(deps, 'codex', [{ accountId: tokens.account_id as string }], [active], { budgetMs: 60_000 })
+      if (!verified.accounts[0]?.ok) throw new AiCredentialRuntimeError(
+        verified.accounts[0]?.errorKind === 'AUTHENTICATION_FAILED' ? 'CODEX_AUTHENTICATION_FAILED' : 'CODEX_SOURCE_VERIFICATION_FAILED')
+      if (await deps.readFile(livePath) !== raw) throw new AiCredentialRuntimeError('ACTIVE_ACCOUNT_CHANGED')
+      bundle.accounts.accounts[match.index] = active
+      bundle.accounts.activeIndex = match.index
+      payload = JSON.stringify({ ...bundle, recoveryAuth: {
+        auth_mode: 'chatgpt', OPENAI_API_KEY: null, last_refresh: live.last_refresh,
+        tokens: { account_id: tokens.account_id, access_token: tokens.access_token, refresh_token: tokens.refresh_token, id_token: tokens.id_token },
+      } })
+    }
+    if (selected === 'codex' && input.refreshOwner === true) payload = withoutCodexRefreshTokens(payload)
+    assertPayloadSize(payload)
+    return { provider: selected, payload }
   }
 
   function tokenSubject(token: unknown): string | null {
+    const claims = tokenClaims(token)
+    return typeof claims.sub === 'string' && claims.sub ? claims.sub : null
+  }
+
+  function tokenClaims(token: unknown): Record<string, unknown> {
     try {
       const claims = JSON.parse(Buffer.from(String(token).split('.')[1] || '', 'base64url').toString())
-      return typeof claims.sub === 'string' && claims.sub ? claims.sub : null
-    } catch { return null }
+      return isObject(claims) ? claims : {}
+    } catch { return {} }
+  }
+
+  /**
+   * Source side of a refresh-owner bundle (specs/codex-oauth-refresh-owner T6): this machine alone rotates the
+   * refresh tokens. A live login newer than its pool copy is adopted first, so a later switch cannot write the
+   * stale copy back; accounts close to expiry are rotated by Codex itself (the active one in the live home, so
+   * running sessions read it on their next 401); the result is the access-only bundle to deliver.
+   */
+  async function assertClaudeRefreshOwner(): Promise<void> {
+    // Desktop never upgrades an installed claude-swap, so every owner operation brings it up to the pin first.
+    try { await ensureClaudeSwap(true, CLAUDE_SWAP_VERSION) } catch { /* The capability check below reports it. */ }
+    let supported = false
+    try { supported = JSON.parse((await deps.execFile('cswap', ['oauth-owner', 'capabilities'], {
+      maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
+    })).stdout).claudeRefreshOwnerVersion === 1 } catch {}
+    if (!supported) throw new AiCredentialRuntimeError('CLAUDE_REFRESH_OWNER_UNSUPPORTED')
+  }
+
+  async function assertClaudeOwnerCli(): Promise<void> {
+    // cswap's credential locks follow the protocol verified in 2.1.218; later releases keep rotating rather than stopping every source.
+    const version = (await deps.execFile('claude', ['--version'], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })).stdout.match(/\b(\d+)\.(\d+)\.(\d+)\b/)
+    const [major, minor, patch] = version ? version.slice(1).map(Number) : []
+    if (!version || major! < 2 || major === 2 && (minor! < 1 || minor === 1 && patch! < 218)) throw new AiCredentialRuntimeError('CLAUDE_REFRESH_OWNER_UNSUPPORTED')
+  }
+
+  async function refreshClaudeOwner(input: { provider: 'claude'; thresholdMs?: number }) {
+    return serialize(() => withSafeErrors('CLAUDE_OWNER_REFRESH_FAILED', async () => {
+      if (input?.provider !== 'claude') throw new AiCredentialRuntimeError('INVALID_PROVIDER')
+      const threshold = input.thresholdMs ?? 3_600_000
+      if (!Number.isInteger(threshold) || threshold < 0 || threshold > 86_400_000) throw new AiCredentialRuntimeError('INVALID_THRESHOLD')
+      await assertClaudeRefreshOwner()
+      await assertClaudeOwnerCli()
+      const { stdout } = await deps.execFile('cswap', ['oauth-owner', 'refresh', '--threshold-ms', String(threshold)], {
+        maxOutputBytes: MAX_PAYLOAD_BYTES, timeoutMs: 300_000,
+      })
+      if (!holdsNoClaudeRefreshToken(stdout)) throw new AiCredentialRuntimeError('CLAUDE_REFRESH_TOKEN_EXPORTED')
+      return { provider: 'claude' as const, payload: stdout }
+    }))
+  }
+
+  async function refreshCodexOwner(input: { provider: 'codex'; thresholdMs?: number }) {
+    if (provider(input?.provider) !== 'codex') throw new AiCredentialRuntimeError('CODEX_OWNER_REFRESH_UNSUPPORTED')
+    const thresholdMs = typeof input.thresholdMs === 'number' && Number.isFinite(input.thresholdMs) && input.thresholdMs > 0
+      ? Math.min(input.thresholdMs, CODEX_OWNER_REFRESH_MAX_THRESHOLD_MS) : CODEX_OWNER_REFRESH_DEFAULT_THRESHOLD_MS
+    return serialize(() => withSafeErrors('CODEX_OWNER_REFRESH_FAILED', async () => {
+      await assertSupportedCodexMultiAuthInstalled()
+      const accountsPath = join(codexMultiAuthDir(), 'openai-codex-accounts.json')
+      const livePath = deps.env.CODEX_CLI_AUTH_PATH || join(codexHome(), 'auth.json')
+      const readPool = async () => JSON.parse(await deps.readFile(accountsPath)) as CodexMultiAuthBundle['accounts']
+      const readTokens = async (path: string) => {
+        const auth = parseOptionalCredentialJson(await readOptionalText(deps, path))
+        return auth && isObject(auth.tokens) ? auth.tokens : null
+      }
+      // Writes rotated tokens into the pool entry, unless another writer replaced that entry's refresh token meanwhile
+      // or the tokens belong to another login (the live home can switch accounts while the driver runs).
+      const adopt = (accountId: string, expected: readonly string[], tokens: Record<string, unknown>) => deps.lockCredentialFile(accountsPath, async () => {
+        const pool = await readPool()
+        const entry = pool.accounts.find(account => account.accountId === accountId)
+        if (!entry || !expected.includes(entry.refreshToken) || tokens.account_id !== accountId) return false
+        const subject = tokenSubject(entry.accessToken)
+        if (subject !== null && tokenSubject(tokens.access_token) !== subject) return false
+        Object.assign(entry, { accessToken: tokens.access_token, refreshToken: tokens.refresh_token,
+          ...(codexAccessTokenExpiry(tokens.access_token) ? { expiresAt: codexAccessTokenExpiry(tokens.access_token) } : {}) })
+        await writeAtomicFile(deps, accountsPath, JSON.stringify(pool))
+        return true
+      })
+
+      const live = await readTokens(livePath)
+      if (live && typeof live.account_id === 'string' && typeof live.refresh_token === 'string' && live.refresh_token
+        && live.refresh_token !== CODEX_OWNER_MANAGED_REFRESH_TOKEN) {
+        const entry = (await readPool()).accounts.find(account => account.accountId === live.account_id)
+        if (entry && entry.refreshToken !== live.refresh_token && (codexAccessTokenExpiry(live.access_token) ?? 0) > codexAccountExpiry(entry)) {
+          await adopt(entry.accountId as string, [entry.refreshToken], live)
+        }
+      }
+
+      const refreshedAccountIds: string[] = []
+      const failedAccounts: Array<{ accountId: string; errorKind: string }> = []
+      for (const account of (await readPool()).accounts) {
+        const accountId = account.accountId
+        if (typeof accountId !== 'string' || account.enabled === false || !account.refreshToken
+          || account.refreshToken === CODEX_OWNER_MANAGED_REFRESH_TOKEN || codexAccountExpiry(account) - deps.now() > thresholdMs) continue
+        const liveTokens = await readTokens(livePath)
+        const inLiveHome = liveTokens?.account_id === accountId
+        const home = inLiveHome ? dirname(livePath) : await deps.makeTempDir()
+        const before = inLiveHome ? String(liveTokens!.refresh_token) : account.refreshToken
+        const failureKind = (error: unknown) => error instanceof AiCredentialRuntimeError ? error.kind : 'CODEX_OWNER_REFRESH_FAILED'
+        try {
+          let driverFailure: string | null = null
+          try {
+            if (!inLiveHome) {
+              await deps.writeFile(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', OPENAI_API_KEY: null,
+                last_refresh: new Date(deps.now()).toISOString(), tokens: { id_token: account.idToken ?? account.accessToken,
+                  access_token: account.accessToken, refresh_token: account.refreshToken, account_id: accountId } }), { mode: 0o600 })
+            }
+            await deps.execFile(process.execPath, ['-e', CODEX_LOGIN_REFRESH_DRIVER], {
+              environment: { ...deps.env, CODEX_HOME: home }, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS, terminateProcessTree: true })
+          } catch (error) { driverFailure = failureKind(error) }
+          // Codex may rotate the login and the driver still fail (a timeout after the answer). The rotated token is the
+          // only valid one left, so read the file in both outcomes before the temporary home is removed.
+          const after = await readTokens(join(home, 'auth.json'))
+          if (!after || typeof after.refresh_token !== 'string' || !after.refresh_token || after.refresh_token === before) {
+            failedAccounts.push({ accountId, errorKind: driverFailure ?? 'CODEX_OWNER_REFRESH_NOT_ROTATED' })
+          } else if (await adopt(accountId, [account.refreshToken, before], after)) {
+            refreshedAccountIds.push(accountId)
+          } else {
+            failedAccounts.push({ accountId, errorKind: 'CODEX_OWNER_REFRESH_RACED' })
+          }
+        } catch (error) {
+          failedAccounts.push({ accountId, errorKind: failureKind(error) })
+        } finally {
+          if (!inLiveHome) await deps.rm(home, { recursive: true, force: true })
+        }
+      }
+      const { payload } = await captureNow('codex', { provider: 'codex', refreshOwner: true })
+      return { provider: 'codex' as const, refreshedAccountIds, failedAccounts, payload }
+    }))
   }
 
   async function repairCodex(input: { provider: 'codex'; payload: string }) {
@@ -642,10 +881,10 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     try { return parseCswapVersion((await deps.execFile('cswap', ['--version'])).stdout) } catch { return null }
   }
 
-  async function ensureClaudeSwap(preserveSettings = false): Promise<void> {
+  async function ensureClaudeSwap(preserveSettings = false, minimum?: string): Promise<void> {
     await deps.execFile('uv', ['--version'])
     // A newer installed build is kept: replacing it with the pin would be a silent downgrade.
-    if (!cswapAtLeastPinned(await installedClaudeSwapVersion())) {
+    if (!cswapAtLeastPinned(await installedClaudeSwapVersion(), minimum)) {
       // Only an install needs a Python. Desktop installs cswap on its own pinned Windows Python, which uv cannot discover;
       // looking for one before every apply failed every group sync there (2026-10-12 hmrepo, Error:ENOENT).
       const python = await claudeSwapPython()
@@ -666,7 +905,28 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     } catch { return false }
   }
 
+  /**
+   * Whether Claude Code's default Keychain items (OAuth login, managed API key) are both absent. Attribute-only
+   * lookups: nothing is decrypted, so no prompt. Only exit 44 ("no such item") counts; a locked or denied
+   * Keychain, a timeout and a redirected store (hashed service names) answer false.
+   */
+  async function claudeKeychainEmpty(): Promise<boolean> {
+    const secure = deps.env.CLAUDE_SECURESTORAGE_CONFIG_DIR
+    if (secure || (secure === undefined && deps.env.CLAUDE_CONFIG_DIR)) return false
+    for (const service of ['Claude Code-credentials', 'Claude Code']) {
+      const result = await deps.execFile('/usr/bin/security', ['find-generic-password', '-s', service], {
+        acceptNonZeroExit: true, maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS }).catch(() => null)
+      if (result?.exitCode !== 44) return false
+    }
+    return true
+  }
+
   async function applyClaudeAdditive(payload: string, knownCompanyIdentities: Set<string>, groupOwned: ReadonlySet<string> = new Set()) {
+    if (containsClaudeRefreshSecret(payload)) throw new AiCredentialRuntimeError('CLAUDE_REFRESH_TOKEN_EXPORTED')
+    if (hasClaudeOwnerAccounts(payload)) {
+      await assertClaudeRefreshOwner()
+      if (!holdsNoClaudeRefreshToken(payload)) throw new AiCredentialRuntimeError('CLAUDE_REFRESH_TOKEN_EXPORTED')
+    }
     const incoming = claudeImportedAccountIdentities(payload)
     if (!incoming) throw new AiCredentialRuntimeError('AI_CREDENTIAL_MERGE_UNSUPPORTED')
     let managed: Array<Record<string, unknown> & { email: string }>
@@ -727,10 +987,18 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       const live = await readOptionalJson(join(credentialHome || join(deps.homeDir, '.claude'), '.credentials.json'))
       // Windows has no macOS Keychain fallback. ENOENT alone proves this is only a stale identity;
       // unreadable/malformed/existing stores still require capture, as do explicit environment credentials.
-      const staleWindowsIdentity = (deps.platform ?? process.platform) === 'win32' && live === null
+      // A Mac also needs the Keychain to say so (claudeKeychainEmpty); otherwise every apply stopped here (2026-11-09).
+      const platform = deps.platform ?? process.platform
+      const staleIdentity = async () => live === null
         && !['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'].some(key => deps.env[key])
-      if ((unregistered && !staleWindowsIdentity) || isObject(live?.claudeAiOauth)) {
-        await deps.execFile('cswap', ['add'], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })
+        && (platform === 'win32' || (platform === 'darwin' && config?.primaryApiKey === undefined && await claudeKeychainEmpty()))
+      if ((unregistered && !await staleIdentity()) || isObject(live?.claudeAiOauth)) {
+        await deps.execFile('cswap', ['add'], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS }).catch((error: unknown) => {
+          // Not saved, so nothing may replace the live login; name the step instead of a bare command failure.
+          const required = new AiCredentialRuntimeError('AI_CREDENTIAL_PERSONAL_CAPTURE_REQUIRED')
+          required.failureCause = error instanceof AiCredentialRuntimeError ? error.kind : safeFailureCause(error)
+          throw required
+        })
         before = await list()
         if (before.activeAccountNumber === null) throw new AiCredentialRuntimeError('AI_CREDENTIAL_PERSONAL_CAPTURE_REQUIRED')
       }
@@ -739,8 +1007,42 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     let repairRequestedAccountCount = 0
     const repairedIdentities = new Set<string>()
     // Managed setup-token slots are replaced by generation below; they never take the inference repair path.
+    const owners = envelope.accounts.filter(isClaudeOwnerAccount)
+    if (owners.length > 0) {
+      const local = await exportedAccounts()
+      const updates = newerClaudeOwnerAccounts(owners, local).filter(account => {
+        const stored = local.find(slot => claudeListAccountIdentity(slot as { email: string }) === claudeListAccountIdentity(account as { email: string }))
+        if (stored && !isClaudeOwnerAccount(stored) && ![...knownCompanyIdentities].some(identity => {
+          const [email, org] = JSON.parse(identity)
+          return email === account.email && (org || '') === (account.organizationUuid || '')
+        }) && !groupOwned.has(groupAccountIdentity('claude', account))) {
+          throw new AiCredentialRuntimeError('AI_GROUP_CREDENTIAL_CONFLICT')
+        }
+        return !!stored
+      })
+      await deps.mkdir(join(deps.homeDir, '.happy'), { recursive: true, mode: 0o700 })
+      await writeAtomicFile(deps, join(deps.homeDir, '.happy', 'claude-owner-target.v1.json'), JSON.stringify({ version: 1 }))
+      if (updates.length) {
+        const directory = await deps.makeTempDir()
+        try {
+          const file = join(directory, 'claude-owner.json')
+          await deps.writeFile(file, JSON.stringify({ ...envelope, accounts: updates }), { mode: 0o600 })
+          await deps.execFile('cswap', ['oauth-owner', 'import', '--file', file])
+          const active = before.accounts.find(slot => slot.number === before.activeAccountNumber)
+          if (active && updates.some(account => claudeListAccountIdentity(account as { email: string }) === claudeListAccountIdentity(active))) {
+            await deps.execFile('cswap', ['switch', String(active.number), '--force', '--json'], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })
+          }
+          const installed = await exportedAccounts()
+          for (const account of updates) {
+            const actual = installed.find(slot => claudeListAccountIdentity(slot as { email: string }) === claudeListAccountIdentity(account as { email: string }))
+            if (!actual || !isClaudeOwnerAccount(actual) || newerClaudeOwnerAccounts([account], [actual]).length) throw new AiCredentialRuntimeError('CLAUDE_APPLY_VERIFICATION_FAILED')
+            knownCompanyIdentities.add(JSON.stringify([account.email, account.organizationUuid ?? '', account.organizationName ?? '']))
+          }
+        } finally { await deps.rm(directory, { recursive: true, force: true }) }
+      }
+    }
     const duplicates: Array<Record<string, unknown> & { email: string }> = envelope.accounts.filter((account: { email: string }) =>
-      managedSetupTokenId(account.email) === null && before.accounts.some(local => claudeListAccountIdentity(local) === claudeListAccountIdentity(account) && local.disabled !== true))
+      !isClaudeOwnerAccount(account) && managedSetupTokenId(account.email) === null && before.accounts.some(local => claudeListAccountIdentity(local) === claudeListAccountIdentity(account) && local.disabled !== true))
     if (duplicates.length > 0) {
       const exported = JSON.parse((await deps.execFile('cswap', ['export', '-'], { maxOutputBytes: MAX_PAYLOAD_BYTES })).stdout)
       if (exported.version !== 1 || exported.encrypted === true || !Array.isArray(exported.accounts)) throw new AiCredentialRuntimeError('CLAUDE_APPLY_VERIFICATION_FAILED')
@@ -931,6 +1233,13 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       maxOutputBytes: MAX_PAYLOAD_BYTES, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
     })).stdout)
     const { before, envelope, requested, verification } = prepared
+    const ownerRepair = envelope.accounts.some(isClaudeOwnerAccount)
+    if (ownerRepair) {
+      await assertClaudeRefreshOwner()
+      if (!holdsNoClaudeRefreshToken(JSON.stringify(envelope))) throw new AiCredentialRuntimeError('CLAUDE_REFRESH_TOKEN_EXPORTED')
+      await deps.mkdir(join(deps.homeDir, '.happy'), { recursive: true, mode: 0o700 })
+      await writeAtomicFile(deps, join(deps.homeDir, '.happy', 'claude-owner-target.v1.json'), JSON.stringify({ version: 1 }))
+    }
     const restoreRotation = deps.supervisor.status().state !== 'stopped'
     let rotationStopped = false
     const tempDir = await deps.makeTempDir()
@@ -956,7 +1265,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       const file = join(tempDir, 'claude-swap.json')
       await deps.writeFile(file, JSON.stringify(envelope), { mode: 0o600 })
       await deps.chmod(file, 0o600)
-      await deps.execFile('cswap', ['import', file, '--force'])
+      await deps.execFile('cswap', ownerRepair ? ['oauth-owner', 'import', '--file', file] : ['import', file, '--force'])
       const repairedIdentities = new Set(envelope.accounts.map(claudeListAccountIdentity))
       const active = before.accounts.find(account => account.number === before.activeAccountNumber)
       if (active && repairedIdentities.has(claudeListAccountIdentity(active))) {
@@ -991,6 +1300,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
 
   async function applyClaude(payload: string) {
+    if (hasClaudeOwnerAccounts(payload)) return applyClaudeAdditive(payload, new Set())
     await purgeManagedProvider('zai')
     const apiKeyTargetEmail = claudeApiKeyTargetEmail(payload)
     const importedAccountIdentities = claudeImportedAccountIdentities(payload)
@@ -1248,16 +1558,30 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     return isSupportedCodexMultiAuthVersion(installed.cli) && installed.cli === installed.global ? installed.cli : null
   }
 
+  // codex-multi-auth runs from npm's global bin, beside the package the proxy and group adapters load.
+  // 2026-11-03 Mac: that bin was not on PATH, so every pinned install missed the CLI found first.
+  async function resolveNpmGlobalRoot(): Promise<string | null> {
+    return deps.execFile('npm', ['root', '--global']).then((result) => nonEmptyTrimmed(result.stdout), () => null)
+  }
+
+  async function runCodexMultiAuth(args: string[], options: CommandOptions = {}, globalRoot?: string | null): Promise<AiCredentialCommandResult> {
+    const root = globalRoot === undefined ? await resolveNpmGlobalRoot() : globalRoot
+    return deps.execFile('codex-multi-auth', args, root
+      ? { ...options, environment: withNpmGlobalBinOnPath(options.environment ?? deps.env, root, deps.platform) }
+      : options)
+  }
+
   async function inspectCodexMultiAuthInstallation(): Promise<{ cli: string; global: string }> {
+    // Resolve once per inspection so CLI selection and metadata use the same current prefix.
+    const root = await resolveNpmGlobalRoot()
     const installed = { cli: 'unknown', global: 'unknown' }
     const safeVersion = (value: unknown): string => typeof value === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(value) ? value : 'unknown'
     try {
-      installed.cli = safeVersion((await deps.execFile('codex-multi-auth', ['--version'])).stdout.trim())
+      installed.cli = safeVersion((await runCodexMultiAuth(['--version'], {}, root)).stdout.trim())
     } catch {
       // Preserve unknown for the diagnostic; never include command output or secrets.
     }
     try {
-      const root = nonEmptyTrimmed((await deps.execFile('npm', ['root', '--global'])).stdout)
       if (root) {
         const packageJson = JSON.parse(await deps.readFile(join(root, 'codex-multi-auth', 'package.json'))) as unknown
         installed.global = isObject(packageJson) ? safeVersion(packageJson.version) : 'unknown'
@@ -1333,20 +1657,28 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
         ? { accountId: account.accountId } : { email: typeof account.email === 'string' ? account.email : undefined }
       const matching = (account: CodexMultiAuthAccount, other: CodexMultiAuthAccount) => account.accountId
         ? account.accountId === other.accountId : account.email === other.email
-      const duplicates = bundle.accounts.accounts.filter(incoming => current.accounts.accounts.some(local => matching(local, incoming)
+      // An owner-managed account is rotated only on its source machine: a strictly newer delivery replaces any copied
+      // refresh token here, and nothing older or equal replaces anything — so the owner, whose own login is always at
+      // least as new as what it delivered, never loses its refresh token (specs/codex-oauth-refresh-owner R4, R7).
+      const ownerManaged = (account: CodexMultiAuthAccount) => account.refreshToken === CODEX_OWNER_MANAGED_REFRESH_TOKEN
+      const takesOver = (local: CodexMultiAuthAccount, incoming: CodexMultiAuthAccount) => matching(local, incoming)
+        && codexAccountExpiry(incoming) > codexAccountExpiry(local)
+      const deliveries = bundle.accounts.accounts.filter(ownerManaged)
+      const duplicates = bundle.accounts.accounts.filter(incoming => !ownerManaged(incoming) && current.accounts.accounts.some(local => matching(local, incoming)
         && local.enabled !== false && (local.accessToken !== incoming.accessToken || local.refreshToken !== incoming.refreshToken)))
       const localCheck = await verifyLocalAiAccounts(deps, 'codex', duplicates.map(identity), current.accounts.accounts, { budgetMs: 60_000 })
       const invalid = duplicates.filter((_account, index) => localCheck.accounts[index]?.errorKind === 'AUTHENTICATION_FAILED')
       const sharedCheck = await verifyLocalAiAccounts(deps, 'codex', invalid.map(identity), invalid, { budgetMs: 60_000 })
       const accepted = invalid.filter((_account, index) => sharedCheck.accounts[index]?.ok)
       const refreshed = { ...current.accounts, accounts: current.accounts.accounts.map(local => {
-        const incoming = accepted.find(account => matching(local, account))
+        const incoming = accepted.find(account => matching(local, account)) ?? deliveries.find(account => takesOver(local, account))
         return incoming ? { ...local, refreshToken: incoming.refreshToken, accessToken: incoming.accessToken,
           expiresAt: incoming.expiresAt } : local
       }) }
-      const repairedActive = accepted.some(account => {
+      const repairedActive = [...accepted, ...deliveries].some(account => {
         const active = current.accounts.accounts[current.accounts.activeIndex]
-        return active && matching(active, account) && !!live && isObject(live.tokens) && live.tokens.account_id === active.accountId
+        return active && (accepted.includes(account) ? matching(active, account) : takesOver(active, account))
+          && !!live && isObject(live.tokens) && live.tokens.account_id === active.accountId
       })
       const merged = mergeCodexAccounts(refreshed, bundle.accounts)
       // A refresh/login performed while probing wins over our older snapshot: the write below compares the pool
@@ -1362,7 +1694,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       })
       if (repairedActive) {
         // Refresh the same live identity, never switch a valid personal login to another account.
-        await deps.execFile('codex-multi-auth', ['switch', String(merged.activeIndex + 1)], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })
+        await runCodexMultiAuth(['switch', String(merged.activeIndex + 1)], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })
         // Read what the switch left and write it back under one lock hold, so nothing lands in between.
         await deps.lockCredentialFile(accountsPath, async () => {
           const selected = JSON.parse(await deps.readFile(accountsPath)) as CodexMultiAuthBundle['accounts']
@@ -1372,11 +1704,21 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       }
       return { provider: 'codex' as const, configured: true, accountCount: merged.accounts.length }
     }
+    // A replace must not take the refresh token from a machine that owns it either: an owner-managed delivery that is
+    // not strictly newer keeps this machine's own login for that account (specs/codex-oauth-refresh-owner).
+    const localRaw = await readOptionalText(deps, accountsPath)
+    let localAccounts: CodexMultiAuthAccount[] = []
+    try { if (localRaw) localAccounts = parseCodexMultiAuthBundle(JSON.stringify({ ...bundle, accounts: JSON.parse(localRaw) }))?.accounts.accounts ?? [] } catch { /* an unreadable pool owns nothing to keep */ }
+    const replacement = { ...bundle.accounts, accounts: bundle.accounts.accounts.map(incoming => {
+      const own = incoming.refreshToken === CODEX_OWNER_MANAGED_REFRESH_TOKEN && localAccounts.find(local => sameCodexAccount(local, incoming)
+        && local.refreshToken !== CODEX_OWNER_MANAGED_REFRESH_TOKEN && codexAccountExpiry(local) >= codexAccountExpiry(incoming))
+      return own ? { ...incoming, accessToken: own.accessToken, refreshToken: own.refreshToken, expiresAt: own.expiresAt } : incoming
+    }) }
     const applied = await replaceCodexMultiAuthFiles(deps, [
-      { path: accountsPath, content: JSON.stringify(bundle.accounts) },
+      { path: accountsPath, content: JSON.stringify(replacement) },
       { path: settingsPath, content: JSON.stringify(settings) },
     ], async (ownWrite) => {
-      await deps.execFile('codex-multi-auth', ['forecast', '--live', '--json'], {
+      await runCodexMultiAuth(['forecast', '--live', '--json'], {
         maxOutputBytes: MAX_PAYLOAD_BYTES,
         timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
       })
@@ -1411,7 +1753,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
         await writeAtomicFile(deps, accountsPath, sortedContent)
         return { selection, accountCount: currentBundle.accounts.accounts.length }
       })
-      await deps.execFile('codex-multi-auth', ['check'], {
+      await runCodexMultiAuth(['check'], {
         maxOutputBytes: MAX_PAYLOAD_BYTES,
         timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
       })
@@ -1603,12 +1945,12 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       const verified = await verifyLocalAiAccounts(deps, selected, [identity], before.accounts, { budgetMs: 60_000 })
       if (!verified.accounts[0]?.ok) throw new AiCredentialRuntimeError('AI_CREDENTIAL_ACTIVE_INVALID')
       try {
-        await deps.execFile('codex-multi-auth', ['switch', String(index + 1)], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })
+        await runCodexMultiAuth(['switch', String(index + 1)], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })
         const after = JSON.parse(await deps.readFile(path))
         if (after.activeIndex !== index) throw new AiCredentialRuntimeError('AI_CREDENTIAL_ACTIVE_INVALID')
         await assertCodexLiveAccount(after.accounts[index])
       } catch (error) {
-        await deps.execFile('codex-multi-auth', ['switch', String(before.activeIndex + 1)], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS }).catch(() => undefined)
+        await runCodexMultiAuth(['switch', String(before.activeIndex + 1)], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS }).catch(() => undefined)
         await writeAtomicFile(deps, path, JSON.stringify(before))
         if (previousLive !== null) await writeAtomicFile(deps, livePath, previousLive)
         else await deps.rm(livePath, { force: true })
@@ -1632,6 +1974,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       throw new AiCredentialRuntimeError('INVALID_PAYLOAD')
     }
     assertPayloadSize(input.payload)
+    if (selected === 'claude' && containsClaudeRefreshSecret(input.payload)) throw new AiCredentialRuntimeError('CLAUDE_REFRESH_TOKEN_EXPORTED')
     const applyMode = input.applyMode ?? 'replace'
     if (applyMode !== 'merge' && applyMode !== 'replace' && applyMode !== 'repair') throw new AiCredentialRuntimeError('INVALID_PAYLOAD')
     if (input.activeAccountIndex !== undefined && (applyMode !== 'merge' || selected === 'zai')) throw new AiCredentialRuntimeError('INVALID_PAYLOAD')
@@ -1980,7 +2323,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
         }))
         if (!bundle) throw new AiCredentialRuntimeError('CODEX_MULTI_AUTH_PAYLOAD_INVALID')
         await assertSupportedCodexMultiAuthInstalled()
-        await deps.execFile('codex-multi-auth', ['check'], {
+        await runCodexMultiAuth(['check'], {
           maxOutputBytes: MAX_PAYLOAD_BYTES,
           timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
         })
@@ -2293,7 +2636,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
    * `account`: exactly the account a prepared launch runs on; `moveFrom`: another usable account for a
    * session leaving that one. Either is null when there is none.
    */
-  async function sharedMachineSessionEnvironment(choice?: { account: string | undefined } | { moveFrom: string } | { prefer: string }): Promise<Record<string, string> | null> {
+  async function sharedMachineSessionEnvironment(choice?: { account: string | undefined } | { moveFrom: string; among?: string[] } | { prefer: string }): Promise<Record<string, string> | null> {
     const held = await sharedMachineCandidates()
     if (!held) return null
     return withSafeErrors('CLAUDE_SETUP_TOKEN_MACHINE_DEFAULT_UNAVAILABLE', async () => {
@@ -2303,7 +2646,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       const chosen = !choice ? usable[0] ?? candidates[0]
         : 'account' in choice ? candidates.find(candidate => candidate.managedAccountId === choice.account)
         : 'prefer' in choice ? candidates.find(candidate => candidate.managedAccountId === choice.prefer) ?? usable[0] ?? candidates[0]
-        : usable.find(candidate => candidate.managedAccountId !== choice.moveFrom)
+        : usable.find(candidate => candidate.managedAccountId !== choice.moveFrom && (!choice.among || choice.among.includes(candidate.managedAccountId)))
       if (!chosen) {
         if (choice) return null
         throw new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_MACHINE_DEFAULT_UNAVAILABLE')
@@ -2385,7 +2728,8 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     sharedAccountUsage.set(managedAccountId, usage)
     let full = false
     for (const window of observation.windows) {
-      const usedUp = window.pct !== null && window.pct >= SHARED_ACCOUNT_USED_UP_PCT
+      // The session tracker's and Studio's rule.
+      const usedUp = setupTokenWindowUsedUp(window.kind, window.pct)
       full ||= usedUp
       if ((usage.windows.get(window.kind)?.observedAt ?? -Infinity) > observation.observedAt) continue
       usage.windows.set(window.kind, { observedAt: observation.observedAt,
@@ -2415,6 +2759,37 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       logger.debug(`[setup-token-switch] Studio chose ${studio}, which this PC does not hold; choosing locally`)
     }
     return serializeLaunch('prepare', () => sharedMachineSessionEnvironment({ moveFrom: managedAccountId }))
+  }
+  /**
+   * Saycode specs/shared-pc-start-budget — what a shared-PC session proves when it asks Studio to start a turn: the company
+   * and generation this PC holds the account at. Every turn asks, so the roster read is reused for a minute; a stale
+   * generation is only refused by Studio, and a refused start still runs (decision D1).
+   */
+  type SharedStartRoster = { readAt: number; companyId: string | null; generations: Map<string, number> }
+  let sharedStartRoster: SharedStartRoster | null = null
+  let sharedStartRosterRefresh: Promise<SharedStartRoster> | null = null
+  async function sharedMachineStartProof(managedAccountId: string): Promise<{ companyId: string; credentialGeneration: number } | null> {
+    let roster = sharedStartRoster
+    if (!roster || deps.now() - roster.readAt > SHARED_START_ROSTER_MS) {
+      // Starts share a refresh, and its credential reads cannot overlap group sync or launch preparation.
+      sharedStartRosterRefresh ??= serialize(async () => {
+        const held = await sharedMachineCandidates()
+        const candidates = held ? (await held.read()).candidates : []
+        return sharedStartRoster = { readAt: deps.now(), companyId: held?.companyId ?? null,
+          generations: new Map(candidates.map(candidate => [candidate.managedAccountId, candidate.credentialGeneration])) }
+      }).finally(() => { sharedStartRosterRefresh = null })
+      roster = await sharedStartRosterRefresh
+    }
+    const credentialGeneration = roster.generations.get(managedAccountId)
+    return roster.companyId && credentialGeneration !== undefined && Number.isSafeInteger(credentialGeneration)
+      ? { companyId: roster.companyId, credentialGeneration } : null
+  }
+  /**
+   * Saycode specs/shared-pc-start-budget — a session waiting for start budget moves onto a held, usable account among
+   * those Studio said have budget left. Not a refusal: the account it leaves is not held as used up. Null when none.
+   */
+  function sharedMachineStartBudgetMove(managedAccountId: string, preferred: string[]) {
+    return serializeLaunch('prepare', () => sharedMachineSessionEnvironment({ moveFrom: managedAccountId, among: preferred }))
   }
   /** The environment of exactly that shared account, for a session catching up with a move; null when it is gone. */
   function sharedMachineAccountEnvironment(managedAccountId: string) {
@@ -2478,7 +2853,138 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     if (pending) throw unresolved()
   }
 
+  /**
+   * aplus specs/org-llm-endpoints C4 — the organization LLM endpoints Studio pushed here. One owner-only file
+   * beside the other managed credentials; a sync replaces only its own endpoint's entry.
+   */
+  function orgLlmEndpointStorePath(): string {
+    return join(deps.homeDir, '.happy', 'org-llm-endpoints.json')
+  }
+
+  async function readOrgLlmEndpointStore(): Promise<OrgLlmEndpointStore | undefined> {
+    let raw: string
+    try {
+      raw = await deps.readFile(orgLlmEndpointStorePath())
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === 'ENOENT') return undefined
+      throw error
+    }
+    return parseOrgLlmEndpointStore(raw)
+  }
+
+  /** The endpoint module's fixed codes become this runtime's error kind; anything else stays unexpected. */
+  function withOrgLlmEndpointErrors<T>(kind: string, operation: () => Promise<T>): Promise<T> {
+    return withSafeErrors(kind, async () => {
+      try {
+        return await operation()
+      } catch (error) {
+        if (error instanceof OrgLlmEndpointError) throw new AiCredentialRuntimeError(error.code)
+        throw error
+      }
+    })
+  }
+
+  function orgLlmEndpointSync(params: unknown) {
+    return withOrgLlmEndpointErrors('ORG_LLM_ENDPOINT_SYNC_FAILED', async () => {
+      const entry = parseOrgLlmEndpointSync(params)
+      return serialize(async () => {
+        let current: OrgLlmEndpointStore | undefined
+        try {
+          current = await readOrgLlmEndpointStore()
+        } catch (error) {
+          // The server re-sends an endpoint on every session start, so an unreadable file is replaced rather than
+          // left to refuse every later sync. Say so: other endpoints' sessions can no longer resume from it.
+          if (!(error instanceof OrgLlmEndpointError)) throw error
+          deps.warn?.('org-llm-endpoints store was unreadable and is replaced by the synced endpoint only')
+        }
+        // A prepare that read the endpoint before an admin change can arrive after the one that read it after:
+        // the older view must not bring back a removed address or a replaced token.
+        const stored = current?.endpoints[entry.id]
+        if (stored && entry.generation < stored.generation) throw new OrgLlmEndpointStaleGenerationError(stored.generation)
+        if (isOrgLlmEndpointSyncConflict(current, entry)) throw new OrgLlmEndpointError('ORG_LLM_ENDPOINT_GENERATION_CONFLICT')
+        await deps.mkdir(join(deps.homeDir, '.happy'), { recursive: true, mode: 0o700 })
+        await writeAtomicFile(deps, orgLlmEndpointStorePath(), JSON.stringify(replaceOrgLlmEndpoint(current, entry)))
+        return { ok: true as const, generation: entry.generation }
+      })
+    })
+  }
+
+  /**
+   * A spawn (or a resume, `selection.resume`) on an organization LLM endpoint. Reads the local copy and probes
+   * the candidates outside the credential queue: a probe can take seconds and must not hold group sync or other
+   * launches behind it. Claude only; never a substitute credential.
+   */
+  function orgLlmModelBindingSync(params:unknown) {
+    return withOrgLlmEndpointErrors('ORG_LLM_ENDPOINT_SYNC_FAILED',async()=>{
+      const binding=parseOrgLlmModelBinding(params)
+      if(binding.machineId!==deps.machineId) throw new OrgLlmEndpointError('ORG_LLM_ENDPOINT_BINDING_MISMATCH')
+      return serialize(async()=>{
+        const path=join(deps.homeDir,'.happy','org-llm-model-bindings',`${binding.bindingId}.json`)
+        try {
+          const old=await deps.readFile(path)
+          if(old!==JSON.stringify(params)) throw new OrgLlmEndpointError('ORG_LLM_ENDPOINT_SNAPSHOT_MISMATCH')
+        } catch(error) {if((error as {code?:string}).code!=='ENOENT') throw error}
+        const directory=join(deps.homeDir,'.happy','org-llm-model-bindings')
+        await deps.mkdir(directory,{recursive:true,mode:0o700})
+        const sameEndpoint:{name:string,generation:number}[]=[]
+        for(const name of await deps.readdir(directory)) {
+          if(!/^[A-Za-z0-9_-]{1,128}\.json$/.test(name) || name===`${binding.bindingId}.json`) continue
+          let old:ReturnType<typeof parseOrgLlmModelBinding>
+          try {old=parseOrgLlmModelBinding(JSON.parse(await deps.readFile(join(directory,name))))}
+          catch {deps.warn?.('org-llm-endpoint binding cleanup skipped an unreadable record');continue}
+          if(old.entry.companyId===binding.entry.companyId && old.entry.id===binding.entry.id) sameEndpoint.push({name,generation:old.entry.generation})
+        }
+        // As in orgLlmEndpointSync: a binding prepared before an admin change must not bring back a replaced token.
+        const stored=Math.max(...sameEndpoint.map(record=>record.generation))
+        if(binding.entry.generation<stored) throw new OrgLlmEndpointStaleGenerationError(stored)
+        await writeAtomicFile(deps,path,JSON.stringify(params))
+        for(const record of sameEndpoint) if(record.generation<binding.entry.generation) await deps.rm(join(directory,record.name),{force:true})
+        return {ok:true as const,bindingId:binding.bindingId,snapshotId:binding.snapshotId,selectedModel:binding.selectedModel}
+      })
+    })
+  }
+
+  function orgLlmEndpointSessionEnvironment(agent: string | undefined, selection: Extract<AiAuthSelection, { kind: 'org-endpoint' }>) {
+    if (agent !== undefined && agent !== 'claude') throw new AiCredentialRuntimeError('ORG_LLM_ENDPOINT_AGENT_UNSUPPORTED')
+    return withOrgLlmEndpointErrors('ORG_LLM_ENDPOINT_UNAVAILABLE', async () => {
+      if(selection.snapshotId) {
+        const raw=await deps.readFile(join(deps.homeDir,'.happy','org-llm-model-bindings',`${selection.bindingId}.json`))
+        const binding=parseOrgLlmModelBinding(JSON.parse(raw))
+        if(binding.snapshotId!==selection.snapshotId || binding.bindingId!==selection.bindingId || binding.entry.id!==selection.endpointId || binding.entry.generation!==selection.generation || binding.machineId!==deps.machineId) throw new OrgLlmEndpointError('ORG_LLM_ENDPOINT_SNAPSHOT_MISMATCH')
+        if(!selection.resume) {
+          const origin=readTrustedStudioOrigin(deps.env)
+          if(!origin) throw new OrgLlmEndpointError('ORG_LLM_ENDPOINT_UNAVAILABLE')
+          const response=await (deps.fetch ?? fetch)(`${origin}/api/org-llm-endpoints/daemon/start-authorize`,{method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),headers:{Authorization:`Bearer ${binding.launchSecret}`,'Content-Type':'application/json'},body:JSON.stringify({bindingId:binding.bindingId,snapshotId:binding.snapshotId,machineId:binding.machineId,targetId:selection.candidates[0]})})
+          if(!response.ok) {
+            let code='ORG_LLM_ENDPOINT_UNAVAILABLE'
+            const reader=response.body?.getReader();let text=''
+            try {if(reader) for(;;){const part=await reader.read();if(part.done)break;text+=new TextDecoder().decode(part.value);if(text.length>4096)break}
+              if(text.length<=4096){const error=JSON.parse(text)?.error;const allowed=['ORG_LLM_ENDPOINT_MODEL_NOT_ALLOWED','ORG_LLM_ENDPOINT_CATALOG_AUTH_FAILED','ORG_LLM_ENDPOINT_CATALOG_RATE_LIMITED','ORG_LLM_ENDPOINT_CATALOG_UNAVAILABLE','ORG_LLM_ENDPOINT_CATALOG_INVALID'];if(allowed.includes(error))code=error}
+            } catch {} finally {await reader?.cancel().catch(()=>undefined)}
+            throw new OrgLlmEndpointError(code)
+          }
+          const result=await response.json() as {ok?:boolean}
+          if(result.ok!==true) throw new OrgLlmEndpointError('ORG_LLM_ENDPOINT_UNAVAILABLE')
+        }
+        const environment=await resolveOrgLlmEndpointLaunch({store:{version:1,endpoints:{[binding.entry.id]:binding.entry}},selection,probe:async()=>({ok:true})})
+        environment.CLAUDE_CODE_MAX_OUTPUT_TOKENS=String(binding.maxOutputTokens)
+        const marker=parseOrgEndpointBinding(environment[ORG_ENDPOINT_BINDING_ENV]!)!
+        environment[ORG_ENDPOINT_BINDING_ENV]=formatOrgEndpointBinding({...marker,snapshotId:binding.snapshotId,selectedModel:binding.selectedModel})
+        return environment
+      }
+      return resolveOrgLlmEndpointLaunch({
+      store: await readOrgLlmEndpointStore(),
+      selection,
+      probe: ({ url, token }) => probeOrgLlmEndpointTarget({ fetch: deps.fetch ?? fetch, url, ...(token ? { token } : {}) }),
+      // Target ids and a reason only: the address and the token stay out of the log.
+      onProbeFailure: (targetId, reason) => deps.warn?.(`org-llm-endpoint target ${targetId} did not answer (${reason})`),
+    })
+    })
+  }
+
   async function sessionEnvironment(agent: string | undefined, selection?: AiAuthSelection, recorded?: SetupTokenBinding): Promise<Record<string, string>> {
+    if (selection?.kind === 'personal-endpoint') throw new AiCredentialRuntimeError('PERSONAL_ENDPOINT_RUNTIME_REQUIRES_BROKER')
+    if (selection?.kind === 'org-endpoint') return orgLlmEndpointSessionEnvironment(agent, selection)
     if (selection?.kind === 'claude-setup-token') return serializeLaunch('prepare', () => withSafeErrors('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE',
       () => setupTokenSessionEnvironment(agent, selection, recorded)))
     if (agent !== undefined && agent !== 'claude') return {}
@@ -2504,7 +3010,13 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
         return shared
       }
       await refuseUnboundManagedDefault()
-      const environment = {}
+      let environment: Record<string, string> = {}
+      if (await readOptionalJson(join(deps.homeDir, '.happy', 'claude-owner-target.v1.json'))) {
+        try {
+        const exported = await deps.execFile('cswap', ['oauth-owner', 'active'], { maxOutputBytes: MAX_PAYLOAD_BYTES, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })
+        environment = claudeOwnerEnvironment(exported.stdout, deps.now())
+        } catch { throw new AiCredentialRuntimeError('CLAUDE_OWNER_REFRESH_REQUIRED') }
+      }
       defaultSessionLaunches.add(environment)
       return environment
     })
@@ -2584,6 +3096,8 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       personalRefEpochs.set(ref, (personalRefEpochs.get(ref) ?? 0) + 1)
     } else personalCancelEpoch++
     personalScheduler.cancel(ref)
+    // A revocation or credential change makes the roster the scheduler reuses stale.
+    personalScheduler.invalidate()
     if (personalCommand && (!ref || personalCommand.ref === ref)) personalCommand.controller.abort()
   }
   async function tokenProbe(input: unknown, signal?: AbortSignal) {
@@ -2607,6 +3121,8 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       } finally {
         signal?.removeEventListener('abort', abort)
         if (personalCommand === flight) personalCommand = null
+        // A consent the scheduler has not read yet is picked up on its next tick.
+        if (request?.operation === 'consent') personalScheduler.invalidate()
       }
     })
   }
@@ -2647,7 +3163,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     if (entries.length !== 1 || entries[0].pending) throw new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_ASSIGNMENT_UNRESOLVED')
     return entries[0].scope
   })
-  return { sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined)), purge, status, verify, rotation, sessionEnvironment,
+  return { orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined)), purge, status, verify, rotation, sessionEnvironment,
     /** The proven login behind a personal environment this runtime prepared, for gateway custody only. */
     personalCredential: (environment: Record<string, string>): ClaudePersonalLogin | undefined => {
       const login = personalLaunches.get(environment) ?? defaultPersonalProofs.get(environment)
@@ -2680,7 +3196,8 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     if (machineId && origin && metadata.artifact === 'saycode-setup-token-runtime-v1' && metadata.organizationCollectorVersion === 1) {
       try { collector = await collectorVerificationReady(origin) } catch {}
     }
-    return { version: 1, codexRecoveryVersion: 1, ...(personal ? { tokenProbeVersion: 1 } : {}), ...(collector ? { collectorProbeVersion: 1, collectorMachinePrincipalVersion: 1 } : {}), groupAssignmentVersion: 1, sharedMachineAssignmentVersion: 1, setupTokenResumeRequirementVersion: 1, activeSelectionVersion: 1, verificationVersion: 1, verificationScopes: ['accounts', 'active'], applyModes: ['merge', 'replace', 'repair'],
+    // claudeRefreshOwnerVersion: this daemon brings claude-swap up to the owner contract before any owner operation.
+    return { version: 1, codexRecoveryVersion: 1, codexRefreshOwnerVersion: 1, claudeRefreshOwnerVersion: 1, orgLlmEndpointVersion: 1, orgLlmEndpointModelBindingVersion: 1, personalLlmEndpointVersion: 1, credentialDeliveryVersion: 1, ...(personal ? { tokenProbeVersion: 1 } : {}), ...(collector ? { collectorProbeVersion: 1, collectorMachinePrincipalVersion: 1 } : {}), groupAssignmentVersion: 1, sharedMachineAssignmentVersion: 1, setupTokenResumeRequirementVersion: 1, activeSelectionVersion: 1, verificationVersion: 1, verificationScopes: ['accounts', 'active'], applyModes: ['merge', 'replace', 'repair'],
     // Managed setup-token import with metadata verification, only on the marked cswap token runtime.
     ...(setupToken ? { setupTokenVersion: 1, setupTokenStatusVersion: 1 } : {}),
     // Advertised only when a server-signed binding proof can actually be verified here.
@@ -3130,7 +3647,7 @@ async function writeAtomicFile(
 }
 
 // Group journal and provider adapters throw their own fixed codes as plain Errors; those name the real failure.
-const GROUP_FAILURE_CODE = /^AI_GROUP_[A-Z0-9_]{1,64}$/
+const GROUP_FAILURE_CODE = /^(?:AI_GROUP_|CLAUDE_OWNER_)[A-Z0-9_]{1,64}$/
 
 async function withSafeErrors<T>(kind: string, operation: () => Promise<T>): Promise<T> {
   try {
@@ -3320,27 +3837,6 @@ export function runAiCredentialCommand(
       child.stdin?.end(options.input)
     }
   })
-}
-
-export function withUvToolBinOnPath(
-  environment: NodeJS.ProcessEnv = process.env,
-  homeDir: string = homedir(),
-  command: 'uv' | 'cswap' = 'cswap',
-): NodeJS.ProcessEnv {
-  const toolBin = (command === 'uv' ? environment.UV_INSTALL_DIR : environment.UV_TOOL_BIN_DIR)
-    || environment.XDG_BIN_HOME
-    || (environment.XDG_DATA_HOME
-      ? join(environment.XDG_DATA_HOME, '..', 'bin')
-      : join(homeDir, '.local', 'bin'))
-  const pathKey = Object.keys(environment).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH'
-  const currentPath = environment[pathKey] ?? ''
-  const remainingPath = currentPath
-    .split(delimiter)
-    .filter((entry) => entry && entry !== toolBin)
-  return {
-    ...environment,
-    [pathKey]: [toolBin, ...remainingPath].join(delimiter),
-  }
 }
 
 export type AiCredentialRuntime = ReturnType<typeof createAiCredentialRuntime>

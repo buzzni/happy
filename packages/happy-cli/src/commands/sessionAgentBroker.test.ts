@@ -3,7 +3,7 @@ import { promisify } from 'node:util'
 import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAgentHostExecutor, startSessionAgentBroker, compatibleAgentHostEntrypoint } from './sessionAgentBroker'
 import { startAgentBroker } from './agentBroker'
 import { filterCredentialsFromEnv } from '@/sandbox/config'
@@ -16,6 +16,48 @@ async function fixture() {
   return root
 }
 describe('trusted session agent execution', () => {
+  it('allows org spawn only with the separate bundle capability and supplies a trusted host mark', async () => {
+    const root = await fixture(), entrypoint = join(root, 'index.mjs')
+    await writeFile(entrypoint, `console.log(JSON.stringify({exitCode:0,stdout:JSON.stringify({ok:true,mark:process.env.SAYCODE_ORG_ENDPOINT_SUBAGENT_HOST})}))`)
+    await writeFile(join(root, 'package.json'), JSON.stringify({ saycodeAgentBrokerProtocol: 1, orgEndpointSubagentVersion: 1, bin: { saycode: './index.mjs' } }))
+    const execute = createAgentHostExecutor({ sessionId: 'current', directory: root, env: { HAPPY_AI_AUTH_SOURCE: 'org-endpoint' }, entrypoint })
+    expect(JSON.parse((await execute(['spawn', '--prompt', 'x'], new AbortController().signal)).stdout)).toEqual({ ok: true, mark: '1' })
+  })
+  it('refuses personal endpoint children even when the bundle supports organization subagents', async () => {
+    const root = await fixture(), entrypoint = join(root, 'index.mjs')
+    await writeFile(entrypoint, `console.log(JSON.stringify({exitCode:0,stdout:JSON.stringify({ok:true})}))`)
+    await writeFile(join(root, 'package.json'), JSON.stringify({ saycodeAgentBrokerProtocol: 1, orgEndpointSubagentVersion: 1, bin: { saycode: './index.mjs' } }))
+    const execute = createAgentHostExecutor({ sessionId: 'current', directory: root, env: { HAPPY_AI_AUTH_SOURCE: 'personal-endpoint' }, entrypoint })
+    const refused = await execute(['spawn', '--prompt', 'x'], new AbortController().signal)
+    expect(refused.exitCode).toBe(3)
+    expect(JSON.parse(refused.stdout)).toMatchObject({ ok: false, error: 'org_endpoint_spawn_refused' })
+  })
+  it('routes only typed owner requests over private IPC without exposing adapter errors', async () => {
+    const root = await fixture(), entrypoint = join(root, 'owner-cli.mjs')
+    await writeFile(entrypoint, `process.on('message', m => { console.log(JSON.stringify({exitCode:0,stdout:JSON.stringify({ok:true,response:m})})); process.disconnect() }); process.send({type:'owner-contact-v1',requestId:'request',request:{v:1,entry:'chat',operation:'lookup-readable-sessions',payload:{sessionIds:[]}}})`)
+    let received: unknown
+    const execute = createAgentHostExecutor({ sessionId: 'current', directory: root, env: {}, entrypoint,
+      ownerContact: { call: async request => { received = request; throw new Error('secret-bearer') }, close() {} } })
+    const output = JSON.parse((await execute(['chat'], new AbortController().signal)).stdout)
+    expect(received).toMatchObject({ v: 1, entry: 'chat', operation: 'lookup-readable-sessions' })
+    expect(output.response).toEqual({ type: 'owner-contact-v1-result', requestId: 'request', error: 'owner-contact-unavailable' })
+    expect(JSON.stringify(output)).not.toContain('secret-bearer')
+  })
+  // aplus specs/org-llm-endpoints r3 — a child would start under the machine's default source.
+  it('refuses a spawn from an organization LLM endpoint session without running the CLI, and runs every other verb', async () => {
+    const root = await fixture(), entrypoint = join(root, 'cli.mjs')
+    await writeFile(entrypoint, `console.log(JSON.stringify({exitCode:0,stdout:JSON.stringify({ok:true,argv:process.argv.slice(2)})}))`)
+    const execute = createAgentHostExecutor({ sessionId: 'current', directory: root, env: { HAPPY_AI_AUTH_SOURCE: 'org-endpoint' }, entrypoint })
+    for (const argv of [['spawn', '--prompt', 'x'], ['spawn', '--handoff']]) {
+      const refused = await execute(argv, new AbortController().signal)
+      expect(refused.exitCode).toBe(3)
+      expect(JSON.parse(refused.stdout)).toMatchObject({ ok: false, error: 'org_endpoint_spawn_refused' })
+    }
+    expect(JSON.parse((await execute(['ls'], new AbortController().signal)).stdout)).toMatchObject({ ok: true })
+    const ordinary = createAgentHostExecutor({ sessionId: 'current', directory: root, env: { HAPPY_AI_AUTH_SOURCE: 'org-bundle' }, entrypoint })
+    expect(JSON.parse((await ordinary(['spawn', '--prompt', 'x'], new AbortController().signal)).stdout)).toMatchObject({ ok: true })
+  })
+
   it('fixes identity, cwd and environment before caller execution and preserves the session capability through filtering', async () => {
     const root = await fixture(), entrypoint = join(root, 'cli.mjs')
     await writeFile(entrypoint, `console.log(JSON.stringify({exitCode:0,stdout:JSON.stringify({ok:true,id:process.env.APLUS_SESSION_ID,root:process.env.SAYCODE_AGENT_ROOT,args:process.argv.slice(2),broker:process.env.SAYCODE_AGENT_BROKER_CAPABILITY})}))`)
@@ -56,6 +98,19 @@ describe('trusted session agent execution', () => {
     // Unknown here: the inherited value is not passed on.
     attendance = null
     expect(await read()).toBeNull()
+  })
+  // D2-R4-01: the CLI decides from this mark whether broker IPC carries owner contact; the socket env is
+  // set only after the broker starts, so the broker's own copy of the env never has it.
+  it.each([
+    ['marks the bundled CLI when this host serves an owner contact', true, {}, '1'],
+    ['leaves the mark out without an owner contact', false, {}, null],
+    ['drops an inherited mark when this host has no owner contact', false, { SAYCODE_OWNER_CONTACT_BROKER_IPC: '1' }, null],
+  ] as const)('%s (D2-R4-01)', async (_name, served, env, expected) => {
+    const root = await fixture(), entrypoint = join(root, 'cli.mjs')
+    await writeFile(entrypoint, `console.log(JSON.stringify({exitCode:0,stdout:JSON.stringify({ok:true,mark:process.env.SAYCODE_OWNER_CONTACT_BROKER_IPC ?? null})}))`)
+    const execute = createAgentHostExecutor({ sessionId: 'current', directory: root, env: { ...env }, entrypoint,
+      ownerContact: served ? { call: async () => { throw new Error('unused') }, close() {} } : undefined })
+    expect(JSON.parse((await execute(['chat'], new AbortController().signal)).stdout).mark).toBe(expected)
   })
   it('rotates the contact on resume, clears it on close and honors the runtime admission gate', async () => {
     const env: NodeJS.ProcessEnv = { SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: process.cwd() }
@@ -147,4 +202,31 @@ it('uses private host IPC for fresh personal ownership, never provider env claim
     env: { SAYCODE_AGENT_PERSONAL: 'true' }, entrypoint })
   expect(JSON.parse((await missing(['prompt', 'sibling', 'hello'], new AbortController().signal)).stdout).ownership)
     .toMatchObject({ relation: 'unknown' })
+})
+
+it('answers a batched ownership request in one authority call and never vouches for the host itself', async () => {
+  const root = await fixture(), entrypoint = join(root, 'owner-batch-cli.mjs')
+  await writeFile(entrypoint, `
+    process.on('message', response => {
+      console.log(JSON.stringify({exitCode:0,stdout:JSON.stringify({ok:true,ownerships:response.ownerships ?? null})}));
+      process.disconnect();
+    });
+    process.send({type:'agent-ownership-v1',requestId:'request',targetSessionIds:JSON.parse(process.argv[3])});
+  `)
+  const own = { relation: 'own-sibling' as const, proof: 'personal-same-account' as const, reason: 'same-account' }
+  const inspectMany = vi.fn(async (ids: string[]) => Object.fromEntries(ids.map(id => [id, own])))
+  const inspect = vi.fn(async () => own)
+  const execute = createAgentHostExecutor({ sessionId: 'current', directory: root, env: {}, entrypoint, identityAuthority: { inspect, inspectMany } })
+  const run = async (ids: unknown) => JSON.parse((await execute([JSON.stringify(ids)], new AbortController().signal)).stdout).ownerships
+  expect(await run(['a', 'current', 'b'])).toEqual({ a: own, b: own,
+    current: { relation: 'unknown', proof: null, reason: 'identity-unavailable' } })
+  expect(inspectMany).toHaveBeenCalledTimes(1)
+  expect(inspectMany).toHaveBeenCalledWith(['a', 'b'])
+  expect(inspect).not.toHaveBeenCalled()
+  const single = createAgentHostExecutor({ sessionId: 'current', directory: root, env: {}, entrypoint, identityAuthority: { inspect } })
+  expect(JSON.parse((await single([JSON.stringify(['a', 'b'])], new AbortController().signal)).stdout).ownerships).toEqual({ a: own, b: own })
+  for (const invalid of [[], Array.from({ length: 101 }, (_, i) => 's' + i), [''], [1]]) {
+    const host = await execute([JSON.stringify(invalid)], AbortSignal.timeout(1_000))
+    expect(host.stdout).not.toContain('ownerships":{')
+  }
 })

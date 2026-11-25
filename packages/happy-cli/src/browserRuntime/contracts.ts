@@ -1,3 +1,4 @@
+import type { PageViewApi, PageViewDriver } from './pageViewContracts'
 /**
  * Agent Browser PoC — shared contract v1.
  *
@@ -70,6 +71,7 @@ export interface RuntimeErrorBody {
     message: string
     retryable: boolean
     mayHaveSideEffects: boolean
+    quotaKind?: 'spaces' | 'tabs' | 'windows' | 'time' | 'journal'
 }
 
 export class BrowserRuntimeError extends Error {
@@ -78,13 +80,16 @@ export class BrowserRuntimeError extends Error {
         message: string,
         readonly retryable = false,
         readonly mayHaveSideEffects = false,
+        readonly quotaKind?: RuntimeErrorBody['quotaKind'],
+        /** APPROVAL_REQUIRED from a driver: why the action goes to the user. Absent: 'unknown'. Not a wire field. */
+        readonly handoff?: HandoffReason,
     ) {
         super(message)
         this.name = 'BrowserRuntimeError'
     }
 
     toBody(): RuntimeErrorBody {
-        return { code: this.code, message: this.message, retryable: this.retryable, mayHaveSideEffects: this.mayHaveSideEffects }
+        return { code: this.code, message: this.message, retryable: this.retryable, mayHaveSideEffects: this.mayHaveSideEffects, ...(this.quotaKind ? {quotaKind:this.quotaKind} : {}) }
     }
 }
 
@@ -96,7 +101,8 @@ export class BrowserRuntimeError extends Error {
 export type Operation =
     | 'createSpace' | 'createTask' | 'openPage' | 'closePage' | 'observe' | 'screenshot'
     | 'submitBatch' | 'finishTask' | 'getTask' | 'subscribe' | 'approve' | 'takeOver'
-    | 'releaseControl' | 'resume' | 'cancel' | 'closeSpace' | 'viewerTicket' | 'listTasks' | 'listSpaces' | 'joinSpace'
+    | 'setSpaceQuota' | 'releaseControl' | 'resume' | 'cancel' | 'closeSpace' | 'viewerTicket' | 'listTasks' | 'listSpaces' | 'joinSpace'
+    | 'pageViewInfo' | 'openPageView' | 'getPageFrame' | 'dispatchPageInput' | 'closePageView'
 
 /** Operations an agent task grant may carry. approve/takeOver/releaseControl never. */
 export const AGENT_OPERATIONS: readonly Operation[] = [
@@ -104,7 +110,8 @@ export const AGENT_OPERATIONS: readonly Operation[] = [
     'submitBatch', 'finishTask', 'getTask', 'resume', 'cancel', 'closeSpace', 'listSpaces', 'joinSpace',
 ]
 /** Operations that require an interactive (human UI) capability. */
-export const INTERACTIVE_OPERATIONS: readonly Operation[] = ['approve', 'takeOver', 'releaseControl', 'viewerTicket']
+export const INTERACTIVE_OPERATIONS: readonly Operation[] = ['approve', 'takeOver', 'releaseControl', 'viewerTicket', 'setSpaceQuota',
+    'pageViewInfo', 'openPageView', 'getPageFrame', 'dispatchPageInput', 'closePageView']
 
 export interface AgentGrant {
     kind: 'agent-grant'
@@ -139,6 +146,8 @@ export interface InteractiveCapability {
     operations: Operation[]
     issuedAtMs: number
     expiresAtMs: number
+    /** Signed restriction, never evidence of task ownership. */
+    pageViewScope?: { schemaVersion: 1; agentSessionId: string; runtimeBindingId: string }
     /** abp2 only: the Happy machineId the capability is for (must equal the Runtime's configured machineId). */
     aud?: string
     /** abp2 only: always INTERACTIVE_CAPABILITY_ISSUER. */
@@ -200,6 +209,33 @@ export type PauseReason = (typeof PAUSE_REASONS)[number]
 /** handoff: the user performs an action the agent may not (it cannot be bound for approval or verified) */
 export type WaitReason = 'approval' | 'login' | 'captcha' | 'handoff'
 
+/**
+ * Why a hand-off (`waitReason: 'handoff'`) gives the page to the user, only from what the Runtime decided or the
+ * browser reported to the driver — never inferred from what the page, the browser UI or the OS might be showing:
+ * - permission: the site policy does not let the agent do the action (a navigation it holds);
+ * - file-chooser: the browser reported a file chooser during the agent's write, which the agent cannot answer
+ *   (seen during the call, not proof the write opened it);
+ * - manual-control: the action cannot be bound or verified for the agent (a form whose content cannot be bound,
+ *   a target the driver cannot verify), so it is done by hand;
+ * - unknown: a hand-off whose cause was not stated.
+ * A reader treats any other value, or a hand-off without a detail (an older Runtime), as 'unknown'.
+ */
+export const HANDOFF_REASONS = ['permission', 'file-chooser', 'manual-control', 'unknown'] as const
+export type HandoffReason = (typeof HANDOFF_REASONS)[number]
+
+/**
+ * The current hand-off: set with `waitReason: 'handoff'` and kept while it lasts (waiting, under the user's control,
+ * released until resumed, parked for a grant, across a reconnect); gone once it is resumed, expired or the task ended.
+ * It never resumes anything: a task goes back to the agent only by an explicit resume (see DESIGN.md).
+ */
+export interface HandoffDetail {
+    reason: HandoffReason
+    tabId: TabId
+    /** The step the hand-off stopped at (a file-chooser hand-off: the write during which the chooser was reported) */
+    actionId: ActionId
+    atMs: number
+}
+
 export type ActionState = 'planned' | 'intent-committed' | 'dispatched' | 'confirmed' | 'uncertain' | 'failed' | 'skipped'
 
 export type StepKind = 'navigate' | 'observe' | 'screenshot' | 'fill' | 'click' | 'waitFor'
@@ -240,6 +276,28 @@ export interface StepResult {
     /** observe/screenshot payload summary; never raw secrets */
     observation?: Observation
     screenshot?: ScreenshotResult
+    /** navigate/click/fill on a driver that gates its input (BrowserDriver.gatesInputOnValidateDispatch) */
+    receipt?: ActionReceipt
+}
+
+/**
+ * What one navigate/click/fill driver call observed. Only what the browser reported to the driver
+ * during that call: an entry does not prove the action caused it (a page or the user can open a
+ * popup at the same time), and a missing entry does not prove nothing happened (a page can react
+ * later). Never an ownership or cleanup decision.
+ */
+export interface ActionObservations {
+    /** JavaScript dialogs the tab opened (type only; the message is page text). The driver asks to dismiss each; it does not await that. */
+    dialogs?: Array<{ type: string }>
+    /** Pages the tab opened (origin as known when the call ended, '' if not yet; closed = stopped by destination enforcement or the window cap). */
+    popups?: Array<{ origin: string; closed: boolean }>
+    /** File choosers the tab opened, observed only: the driver does not intercept, answer or cancel them. */
+    fileChoosers?: Array<{ mode: string }>
+}
+
+export interface ActionReceipt extends ActionObservations {
+    /** 'sent' once the driver passed the Runtime's input gate (began the input); the page may not have received it. */
+    input: 'not-sent' | 'sent'
 }
 
 export interface BatchResult {
@@ -254,6 +312,8 @@ export interface BatchResult {
     /** When outcome = awaiting-user */
     pendingApproval?: PendingApprovalSummary
     waitReason?: WaitReason
+    /** When waitReason = handoff (absent on older Runtimes) */
+    handoff?: HandoffDetail
 }
 
 export interface PendingApprovalSummary {
@@ -277,6 +337,8 @@ export interface TaskView {
     status: TaskStatus
     pauseReason?: PauseReason
     waitReason?: WaitReason
+    /** While a hand-off is current (absent on older Runtimes) */
+    handoff?: HandoffDetail
     cancelRequested: boolean
     stateVersion: number
     highWatermarkSeq: number
@@ -447,11 +509,27 @@ export interface DriverOptions {
     timeoutMs: number
     /** click only */
     expect?: DispatchExpectation
-    /** In-process authorization fence, called immediately before actual input. Never a wire field. */
-    validateDispatch?: () => void
+    /**
+     * In-process authorization fence, called immediately before actual input (and before each further
+     * command of it). With 'prepare': only checks, before a preparation step that changes page state
+     * (scroll, hover, focus); a driver may skip those calls. Never a wire field.
+     */
+    validateDispatch?: (phase?: 'prepare') => void
+    /** navigate/click/fill: in-process sink for what the driver observed during the call. Never a wire field. */
+    observed?: ActionObservations
 }
 
 export interface BrowserDriver {
+    readonly pageView?: PageViewDriver
+    /**
+     * True only for a driver whose navigate/click/fill send none of the write's input (pointer press
+     * and release, typed text or keys, the navigation) before `validateDispatch` has returned, and
+     * none when it throws. Preparation the Runtime does not treat as the write (scroll, hover, focus,
+     * selecting the field's text) may come first. Only for such a driver may the Runtime conclude,
+     * from a callback that was never reached, that an interrupted write never left; for any other
+     * driver that write stays an unknown outcome.
+     */
+    readonly gatesInputOnValidateDispatch?: boolean
     /** Identity of the browser process this driver is connected to. */
     browserInstanceId(): BrowserInstanceId
     openTab(url: string, allowedOrigins: string[], opts: DriverOptions): Promise<DriverTabHandle>
@@ -464,6 +542,11 @@ export interface BrowserDriver {
      * no longer exists. Refs from before the restart stay invalid.
      */
     adoptTab?(tabId: TabId, targetId: string, allowedOrigins: string[], opts: DriverOptions): Promise<boolean>
+    /**
+     * Whether the connected browser has a target with this id, asked of the browser itself (not of
+     * what the driver remembers); undefined when that cannot be told (not connected, no answer).
+     */
+    targetExists?(targetId: string, opts: DriverOptions): Promise<boolean | undefined>
     /**
      * Describe the element a ref of `snapshotId` points to in the CURRENT document,
      * without taking a new snapshot (so the agent's refs stay valid). Throws
@@ -541,8 +624,18 @@ export type InputOwner =
     | { kind: 'user'; principalId: PrincipalId; viewerSessionId: string }
     | { kind: 'none' }
 
-export interface BrowserRuntimeApi {
-    listSpaces(auth: AuthContext, req: { profileId: ProfileId }): Promise<{ spaces: Array<{ taskSpaceId: TaskSpaceId; profileId: ProfileId; createdAtMs: number; closed: boolean; tabs: TabId[]; memberSessionIds: string[]; membershipEvents: Array<{ type: 'created' | 'joined'; agentSessionId: string; atMs: number }> }> }>
+export interface SpaceQuotaPreference { ceiling: number | null; revision: number }
+export interface SpaceListResult {
+    quota?: { used: number; reclaimingReserve?: number; limit: number; hidden: number; reason: string; mode: 'automatic' | 'fixed'; preference: SpaceQuotaPreference }
+    spaces: Array<{ taskSpaceId: TaskSpaceId; profileId: ProfileId; createdAtMs: number; closed: boolean; tabs: TabId[];
+        memberSessionIds: string[]; membershipEvents: Array<{ type:'created' | 'joined'; agentSessionId:string; atMs:number }>;
+        reclaiming?: boolean; lastActivityAtMs?: number;
+        tasks?: Array<{taskId:TaskId; status:TaskStatus; pauseReason?:string; pendingApproval:boolean; uncertain:boolean; inFlight:boolean}> }>
+}
+
+export interface BrowserRuntimeApi extends PageViewApi {
+    listSpaces(auth: AuthContext, req: { profileId: ProfileId }): Promise<SpaceListResult>
+    setSpaceQuota(auth: AuthContext, req: { profileId: ProfileId; ceiling: number | null; expectedRevision: number }): Promise<SpaceQuotaPreference>
     joinSpace(auth: AuthContext, req: { taskSpaceId: TaskSpaceId; requestId: RequestId }): Promise<{ taskSpaceId: TaskSpaceId; memberSessionIds: string[] }>
     createSpace(auth: AuthContext, req: CreateSpaceRequest): Promise<{ taskSpaceId: TaskSpaceId }>
     createTask(auth: AuthContext, req: CreateTaskRequest): Promise<TaskView>

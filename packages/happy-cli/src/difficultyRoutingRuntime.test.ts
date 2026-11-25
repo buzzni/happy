@@ -272,6 +272,49 @@ describe('difficulty routing runtime', () => {
     expect(asDecision(decision).pending.base).toMatchObject({ difficulty: 'hard', model: 'gpt-6.1-sol', effort: 'high' })
   })
 
+  // A routing table moves to a model before an organization allows it. An allowed
+  // pair of the same tier keeps the tier, ahead of the current or default model.
+  it('substitutes an allowed pair of the routed tier before the current or default model', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      ...grantResponse(),
+      aiModelPolicy: {
+        source: 'organization',
+        allowedSelectionKeys: ['codex:gpt-5.5', 'codex:gpt-6-sol'],
+        defaultSelectionKey: 'codex:gpt-5.5',
+      },
+    })))
+
+    const decision = await resolveDifficultyRouting({
+      ...baseInput,
+      agent: 'codex',
+      contentText: 'refactor the payment module',
+      current: { model: 'gpt-5.5', effort: 'high' },
+    })
+
+    expect(asDecision(decision).route).toMatchObject({ model: 'gpt-6-sol', effort: 'high', difficulty: 'hard' })
+  })
+
+  // The same rule for the current table's shared model.
+  it('substitutes the current table model shared by hard and escalated at the hard pair', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      ...grantResponse(),
+      aiModelPolicy: {
+        source: 'member',
+        allowedSelectionKeys: ['codex:gpt-6.2-sol'],
+        defaultSelectionKey: 'codex:gpt-6.2-sol',
+      },
+    })))
+
+    const decision = await resolveDifficultyRouting({
+      ...baseInput,
+      agent: 'codex',
+      current: { model: 'gpt-6.2-sol', effort: 'low' },
+    })
+
+    expect(asDecision(decision).route).toMatchObject({ model: 'gpt-6.2-sol', effort: 'high' })
+    expect(asDecision(decision).pending.base).toMatchObject({ difficulty: 'hard', model: 'gpt-6.2-sol', effort: 'high' })
+  })
+
   it('falls back to the allowed default model when the current model is also disallowed', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({
       ...grantResponse(),
@@ -375,7 +418,8 @@ describe('difficulty routing runtime', () => {
     expect(asDecision(decision).pending.decisionReasons).toContain('sticky-floor-maintained')
   })
 
-  it('retains the exact supported base pair even when its catalog tier changes', async () => {
+  // Fable 5.2 교체(2026-11-10): 은퇴한 Fable id 만 후속 모델로 옮기고 tier·effort 는 그대로 이어 간다.
+  it('retains the supported base pair across a tier change, moving a retired Fable id to its successor', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json(grantResponse())))
     const decision = await resolveDifficultyRouting({
       ...baseInput,
@@ -384,9 +428,30 @@ describe('difficulty routing runtime', () => {
         provenance: 'engine-applied', policyVersion: 'prior-policy', policyRevision: 1, appliedAt: 1,
       } },
     })
-    expect(asDecision(decision).route.model).toBe('claude-fable-5-1')
-    expect(asDecision(decision).pending.base.model).toBe('claude-fable-5-1')
+    expect(asDecision(decision).route).toMatchObject({ model: 'claude-fable-5-2', effort: 'high' })
+    expect(asDecision(decision).pending.base).toMatchObject({ difficulty: 'hard', model: 'claude-fable-5-2', effort: 'high' })
     expect(asDecision(decision).pending.temporaryEscalation).toBe(false)
+  })
+
+  it('reads a model policy saved before Fable 5.2 as allowing its successor', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      ...grantResponse(),
+      aiModelPolicy: {
+        source: 'organization',
+        allowedSelectionKeys: ['claude:claude-opus-5-5', 'claude:claude-fable-5-1'],
+        defaultSelectionKey: 'claude:claude-opus-5-5',
+      },
+    })))
+    const decision = await resolveDifficultyRouting({
+      ...baseInput,
+      state: { stateVersion: 2, revision: 3, base: {
+        difficulty: 'hard', model: 'claude-fable-5-1', effort: 'high',
+        provenance: 'engine-applied', policyVersion: 'prior-policy', policyRevision: 1, appliedAt: 1,
+      } },
+    })
+    expect(asDecision(decision).route).toMatchObject({ model: 'claude-fable-5-2', effort: 'high' })
+    // Read as forbidden, the policy would swap in its default (Opus 5.5) instead.
+    expect(asDecision(decision).pending.base).toMatchObject({ model: 'claude-fable-5-2', effort: 'high' })
   })
 
   it('does not silently replace an unsupported stored base with a cheaper catalog model', async () => {
@@ -511,7 +576,7 @@ describe('difficulty routing runtime', () => {
       state: { difficulty: 'hard', hardTurns: 3, updatedAt: Date.now() - 1000 },
     })
 
-    expect(asDecision(decision).route.model).toBe('claude-fable-5-1')
+    expect(asDecision(decision).route.model).toBe('claude-fable-5-2')
     expect(asDecision(decision).pending.temporaryEscalation).toBe(true)
     expect(asDecision(decision).pending.base).toMatchObject({ difficulty: 'hard', model: 'claude-opus-5-5' })
     expect(asDecision(decision).pending.decisionReasons).toContain('temporary-escalation')
@@ -1522,7 +1587,7 @@ describe('cross-generation floor preservation (R2, R3)', () => {
       state: storedBase('routine', 'gpt-6-sol', 'low'),
     })
 
-    expect(asDecision(decision).route).toMatchObject({ model: 'gpt-6.1-sol', effort: 'high', difficulty: 'hard' })
+    expect(asDecision(decision).route).toMatchObject({ model: 'gpt-6.2-sol', effort: 'high', difficulty: 'hard' })
   })
 
   it('shouldEscalateAPreviousTableHardFloorToTheNewEscalatedRoute', async () => {
@@ -1538,10 +1603,33 @@ describe('cross-generation floor preservation (R2, R3)', () => {
       },
     })
 
-    expect(asDecision(decision).route).toMatchObject({ model: 'gpt-6.1-sol', effort: 'xhigh', difficulty: 'escalated' })
+    expect(asDecision(decision).route).toMatchObject({ model: 'gpt-6.2-sol', effort: 'xhigh', difficulty: 'escalated' })
     expect(asDecision(decision).pending.temporaryEscalation).toBe(true)
     // The floor underneath stays the stored pair; the escalation is one turn.
     expect(asDecision(decision).pending.base).toMatchObject({ difficulty: 'hard', model: 'gpt-6-sol', effort: 'high' })
+  })
+
+  // An org that allows 6.1 Sol but not yet 6.2: the escalation runs on 6.1 Sol/xhigh
+  // for one turn, and the floor stays hard — never an xhigh floor every later turn rides.
+  it('shouldKeepASameTierPolicySwapOfAnEscalationTemporary', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      ...grantResponse(),
+      aiModelPolicy: { source: 'organization', allowedSelectionKeys: ['codex:gpt-6.1-sol'], defaultSelectionKey: 'codex:gpt-6.1-sol' },
+    })))
+
+    const decision = await resolveDifficultyRouting({
+      ...baseInput,
+      agent: 'codex',
+      contentText: 'still broken, the same error again',
+      state: {
+        ...storedBase('hard', 'gpt-6.1-sol', 'high'),
+        escalation: { hardTurns: 3, updatedAt: Date.now() - 1000 },
+      },
+    })
+
+    expect(asDecision(decision).route).toMatchObject({ model: 'gpt-6.1-sol', effort: 'xhigh', difficulty: 'escalated' })
+    expect(asDecision(decision).pending.temporaryEscalation).toBe(true)
+    expect(asDecision(decision).pending.base).toMatchObject({ difficulty: 'hard', model: 'gpt-6.1-sol', effort: 'high' })
   })
 
   it('shouldStillRefuseAPairNoGenerationOffers', () => {
@@ -1638,7 +1726,7 @@ describe('previous actual applied route on the wire (R8)', () => {
       ...baseInput,
       contentText: 'refactor the auth module',
       state: stateWith({
-        model: 'claude-fable-5-1',
+        model: 'claude-fable-5-2',
         effort: 'high',
         difficulty: 'escalated',
         kind: 'auto',
@@ -1649,7 +1737,7 @@ describe('previous actual applied route on the wire (R8)', () => {
     // The base underneath the escalation was opus; what actually ran was fable.
     expect(asDecision(decision).event.ev).toMatchObject({
       t: 'difficulty-routing',
-      result: { previousApplied: { model: 'claude-fable-5-1', effort: 'high', difficulty: 'escalated' } },
+      result: { previousApplied: { model: 'claude-fable-5-2', effort: 'high', difficulty: 'escalated' } },
     })
   })
 
@@ -1728,7 +1816,7 @@ describe('org allowlist written before a table change', () => {
   // floor, so the whole conversation would stay there.
   it('shouldSubstituteAtThePairTheModelRanForTheRoutedTier (claude)', async () => {
     vi.stubGlobal('fetch', allowlistFetch(
-      ['claude:claude-haiku-4-5', 'claude:claude-opus-5-5', 'claude:claude-fable-5-1'],
+      ['claude:claude-haiku-4-5', 'claude:claude-opus-5-5', 'claude:claude-fable-5-2'],
       'claude:claude-opus-5-5',
     ))
 

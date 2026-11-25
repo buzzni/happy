@@ -4,7 +4,7 @@ import { log } from "@/utils/log";
 import { GitHubProfile } from "@/app/api/types";
 import { AccountProfile } from "@/types";
 import { getPublicUrl } from "@/storage/files";
-import type { SessionMessageContent } from "@slopus/happy-wire";
+import { isAutomationExecutionSessionId, type SessionMessageContent } from "@slopus/happy-wire";
 import { hasActiveUserScopedSocketIn, userScopedRoom } from "@/app/events/hasActiveUserScopedSocket";
 import { deliverManagedSession } from "@/app/api/socket/managed/managedDelivery";
 
@@ -50,6 +50,8 @@ export type ClientConnection = SessionScopedConnection | UserScopedConnection | 
 export type RecipientFilter =
     | { type: 'all-interested-in-session'; sessionId: string }
     | { type: 'user-scoped-only' }
+    /** Human clients plus the servers watching this session's stream (`watchSessionStream`). */
+    | { type: 'session-stream'; sessionId: string }
     | { type: 'machine-scoped-only'; machineId: string }  // For update-machine: sends to user-scoped + only the specific machine
     | { type: 'all-user-authenticated-connections' };
 
@@ -333,6 +335,17 @@ class EventRouter {
         }
     }
 
+    /**
+     * A transport-only server socket reads one session's stream (aplus-dev-studio specs/agent-app-api: an agent-app
+     * turn relays the answer as it is written). It joins that session's watch room, never the user-scoped room: there
+     * it would count as a human watching and hold back the account's push notifications.
+     */
+    watchSessionStream(userId: string, socket: Socket, sessionId: string): void {
+        const room = sessionStreamWatchRoom(userId, sessionId);
+        socket.join(room);
+        if (socket.data?.piiProtectionVersion === 1) socket.join(`${room}:pii-v1`);
+    }
+
     removeConnection(userId: string, connection: ClientConnection): void {
         const connections = this.userConnections.get(userId);
         if (connections) {
@@ -420,6 +433,8 @@ class EventRouter {
                 return [`user:${userId}`];
             case 'user-scoped-only':
                 return [userScopedRoom(userId)];
+            case 'session-stream':
+                return [userScopedRoom(userId), sessionStreamWatchRoom(userId, filter.sessionId)];
             case 'all-interested-in-session':
                 // Union: session watchers + user-scoped (Socket.IO deduplicates)
                 return [`user:${userId}:session:${filter.sessionId}`, userScopedRoom(userId)];
@@ -488,15 +503,25 @@ class EventRouter {
         recipientFilter: RecipientFilter;
         skipSenderConnection?: ClientConnection;
     }): void {
-        const rooms = this.getRoomsForFilter(params.userId, params.recipientFilter)
+        const body = params.payload?.body;
+        const sessionId = params.eventName === 'update'
+            ? body?.sid ?? body?.sessionId ?? (['new-session', 'update-session'].includes(body?.t) ? body?.id : undefined)
+            : params.payload?.sessionId ?? (['activity', 'stream', 'usage'].includes(params.payload?.type) ? params.payload?.id : undefined);
+        const internal = isAutomationExecutionSessionId(sessionId);
+        // A run owns this session. Ordinary clients read its result through the
+        // authorized run projection; generic fan-out must not create another chat.
+        const rooms = (internal ? [`user:${params.userId}:session:${sessionId}`]
+            : this.getRoomsForFilter(params.userId, params.recipientFilter))
             .map(room => params.sessionProtection ? `${room}:pii-v1` : room);
 
         // Managed children of this session, addressed explicitly. Each packet
         // is released by the replica holding the socket, after that replica
         // re-reads the grant.
-        if (!params.sessionProtection && params.recipientFilter.type === 'all-interested-in-session') {
+        const managedSessionId = internal ? sessionId
+            : params.recipientFilter.type === 'all-interested-in-session' ? params.recipientFilter.sessionId : null;
+        if (!params.sessionProtection && managedSessionId) {
             deliverManagedSession(this.managedIo, {
-                sessionId: params.recipientFilter.sessionId,
+                sessionId: managedSessionId,
                 accountId: params.userId,
                 event: params.eventName,
                 args: [params.payload],
@@ -509,6 +534,10 @@ class EventRouter {
 }
 
 export const eventRouter = new EventRouter();
+
+export function sessionStreamWatchRoom(userId: string, sessionId: string): string {
+    return `user:${userId}:session-stream:${sessionId}`;
+}
 
 // === EVENT BUILDER FUNCTIONS ===
 

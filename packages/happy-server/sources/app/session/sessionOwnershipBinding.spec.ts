@@ -1,3 +1,4 @@
+import { withSessionPiiModeMigration } from '@/testing/pgliteSessionModeFixture';
 import { beforeAll, beforeEach, afterEach, afterAll, describe, expect, it, vi } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { PrismaPGlite } from 'pglite-prisma-adapter';
@@ -41,12 +42,11 @@ beforeAll(async () => {
   const require = createRequire(resolve('package.json'));
   sql = (await promisify(execFile)(process.execPath, [require.resolve('prisma/build/index.js'), 'migrate', 'diff', '--from-empty', '--to-schema-datamodel', 'prisma/schema.prisma', '--script'],
     { env: { ...process.env, XDG_CACHE_HOME: '/tmp/happy-rotation-prisma-cache', DATABASE_URL: 'postgresql://unused:unused@localhost:5432/unused' }, maxBuffer: 1024 * 1024 })).stdout;
+  sql = await withSessionPiiModeMigration(sql);
   migration = await readFile('prisma/migrations/20261025000000_session_ownership/migration.sql', 'utf8');
 });
 beforeEach(async () => {
   pg = new PGlite(); await pg.exec(sql);
-  await pg.exec('ALTER TABLE "Session" DROP COLUMN "piiMode";');
-  await pg.exec(await readFile('prisma/migrations/20261105130000_session_pii_mode/migration.sql', 'utf8'));
   // Exercise the actual additive migration against preexisting owner/machine/session rows.
   await pg.exec('DROP TABLE "SessionOwnershipBinding";');
   // Adapter 0.7.2 returns Uint8Array bytea cells; Prisma's Rust bridge expects
@@ -314,6 +314,21 @@ describe('T4o creation ownership at the HTTP and SQL boundary', () => {
       headers: { 'x-test-account': account }, payload: { machineId: 'machine-1' } });
     expect((await query('company-account')).json().machine).toEqual({ machineId: 'machine-1', accountId: 'company-account' });
     expect((await query('personal-account')).json().machine).toBeNull();
+  });
+
+  it('rejects an existing signed legacy create proof once its target requires device execution authority', async () => {
+    const signed = await proof();
+    const before = await client.session.count();
+    await client.workMachineExecution.create({ data: {
+      machineId: 'machine-1', accountId: 'company-account', deviceId: 'current-device', generation: 1,
+    } });
+    expect((await create(signed)).statusCode).toBe(403);
+    for (const data of [{ drainingAt: new Date() }, { frozenAt: new Date() }]) {
+      await client.workMachineExecution.update({ where: { machineId: 'machine-1' }, data });
+      expect((await create(await proof())).statusCode).toBe(403);
+    }
+    expect(await client.session.count()).toBe(before);
+    expect(await client.sessionOwnershipBinding.count()).toBe(0);
   });
 });
 

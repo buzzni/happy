@@ -1,6 +1,7 @@
 {
   "name": "@buzzni/happy-cli",
-  "version": "1.1.10-aplus.364",
+    "version": "1.1.10-aplus.439",
+  "happyTerminalWorkerProtocol": 1,
   "description": "A+ Dev Studio fork of slopus/happy. Mobile and Web client for Claude Code and Codex.",
   "author": "Kirill Dubovitskiy (upstream), justinbuzzni (aplus fork)",
   "license": "MIT",
@@ -61,6 +62,9 @@
     "./browserSessionBrokerMain": {
       "import": "./dist/browserSessionBrokerMain.mjs"
     },
+    "./browserRuntime/runtimeMain": {
+      "import": "./dist/browserRuntime/runtimeMain.mjs"
+    },
     "./electronGuiPreload": {
       "require": "./dist/electronGuiPreload.cjs"
     },
@@ -100,23 +104,28 @@
     "bundle:server": "node scripts/bundle-server.cjs",
     "bundle:server:all": "node scripts/bundle-server.cjs --all-platforms",
     "bundle:webapp": "node scripts/bundle-webapp.cjs",
-    "build": "shx rm -rf dist && tsc --noEmit && pkgroll && node scripts/copy-browser-extension.cjs",
+    "build": "shx rm -rf dist && tsc --noEmit && pkgroll && node scripts/bundle-resident-session.mjs && node scripts/copy-browser-extension.cjs",
     "test": "pnpm run build && vitest run --project unit",
     "test:integration": "pnpm run build && vitest run --project integration-empty --project integration-plan-mode --project integration-authenticated",
+    "test:context-isolation-native": "vitest run --project integration-automation-context",
     "test:integration:write-scope": "cross-env HAPPY_SCOPE_SERVER_INTEGRATION=1 vitest run --project integration-write-scope",
     "cli:install": "node scripts/install-local.cjs",
     "cli:install:isolated": "node scripts/install-isolated.cjs",
     "prepare:publish": "node scripts/prepare-publish-package.cjs",
     "guard:publish": "node scripts/guard-publish-artifact.cjs",
     "prepublishOnly": "node scripts/assert-publish-tool.cjs && pnpm test && node scripts/guard-publish-artifact.cjs . --install-smoke",
-    "postinstall": "node scripts/verify-bundled-deps.cjs && node scripts/unpack-tools.cjs && node scripts/fix-node-pty-perms.cjs && node scripts/install-companion-tools.cjs"
+    "postinstall": "node scripts/verify-bundled-deps.cjs && node scripts/unpack-tools.cjs && node scripts/fix-node-pty-perms.cjs && node scripts/install-companion-tools.cjs",
+    "build:mac-browser-guardian": "node scripts/build-mac-browser-guardian.cjs",
+    "bundle:browser-native-runtime": "node scripts/build-native-browser-runtime.mjs",
+    "build:browser-native-host": "node scripts/build-browser-host.cjs",
+    "test:browser-native-host": "vitest run --project browser-native-host"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.14.1",
     "@anthropic-ai/claude-agent-sdk": "0.3.308",
     "@anthropic-ai/sandbox-runtime": "0.0.37",
     "@anthropic-ai/sdk": "0.96.0",
-    "@buzzni/saycode-cli": "0.9.8",
+    "@buzzni/saycode-cli": "0.9.19",
     "@modelcontextprotocol/sdk": "1.29.0",
     "@napi-rs/keyring": "2.1.2",
     "@noble/ed25519": "^3.0.0",
@@ -171,8 +180,10 @@
     "@types/ws": "^8.18.1",
     "cross-env": "^10.1.0",
     "dotenv": "^16.6.1",
+    "esbuild": "0.26.0",
     "eslint": "^9",
     "eslint-config-prettier": "^10",
+    "jsdom": "29.1.1",
     "pkgroll": "^2.14.2",
     "shx": "^0.3.3",
     "ts-node": "^10",

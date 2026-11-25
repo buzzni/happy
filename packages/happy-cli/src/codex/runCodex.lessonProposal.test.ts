@@ -13,6 +13,7 @@ const fixture = vi.hoisted(() => ({
     onSteer: null as null | (() => Promise<void>),
     proposal: { name: 'Verified recovery' },
     statusProbeFails: false,
+    authBlocked: null as null | 'limit-reached' | 'recovers',
     send: vi.fn(),
     startThread: vi.fn(),
     readThread: vi.fn(async (_options?: { threadId: string; includeTurns: boolean }) => ({ thread: { id: 'thread', path: '/tmp/native-rollout.jsonl' } })),
@@ -45,6 +46,17 @@ vi.mock('@/utils/MessageQueue2', async (original) => {
                 ...(fixture.channelRequestId ? { channelRequestId: fixture.channelRequestId } : {}),
             } : batch;
         }
+    } };
+});
+vi.mock('@/codex/codexAuthRecovery', async (original) => {
+    const actual = await original<typeof import('@/codex/codexAuthRecovery')>();
+    return { ...actual, CodexAuthRecovery: class extends actual.CodexAuthRecovery {
+        status = () => fixture.authBlocked ? { ...super.status(), state: 'failed' as const } : super.status();
+        prepareTurn = async () => {
+            if (fixture.authBlocked === 'recovers') { fixture.authBlocked = null; return; }
+            if (fixture.authBlocked) throw new actual.CodexAuthRecoveryError(fixture.authBlocked);
+            return super.prepareTurn();
+        };
     } };
 });
 vi.mock('@/utils/broadKillShims', () => ({ installBroadKillShims: vi.fn() }));
@@ -80,6 +92,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     setEventHandler = (handler: (event: unknown) => void) => { fixture.emit = handler; };
     supportsGoalActions = () => false;
     hasActiveThread = () => Boolean(this.threadId);
+    clearThreadState = () => { this.threadId = null; };
     startThread = async (options: unknown) => { fixture.startThread(options); this.threadId = 'thread'; return { threadId: 'thread', model: 'test' }; };
     readThread = (options: { threadId: string; includeTurns: boolean }) => fixture.readThread(options);
     abortPreparedTurn = vi.fn();
@@ -108,7 +121,7 @@ afterEach(() => {
     }
     fixture.readThread.mockReset().mockResolvedValue({ thread: { id: 'thread', path: '/tmp/native-rollout.jsonl' } });
     fixture.completedTurnId = 'native-completed-turn';
-    fixture.requestIds = undefined; fixture.channelRequestId = undefined; vi.unstubAllEnvs(); vi.restoreAllMocks(); vi.clearAllMocks(); fixture.submit = null; fixture.onSend = null; fixture.onSteer = null; fixture.steerText = ''; fixture.statusProbeFails = false; fixture.completedThread = null; fixture.session.sendTurnLatency.mockReset(); });
+    fixture.requestIds = undefined; fixture.channelRequestId = undefined; vi.unstubAllEnvs(); vi.restoreAllMocks(); vi.clearAllMocks(); fixture.submit = null; fixture.onSend = null; fixture.onSteer = null; fixture.steerText = ''; fixture.statusProbeFails = false; fixture.authBlocked = null; fixture.completedThread = null; fixture.session.sendTurnLatency.mockReset(); });
 
 // specs/checkpoint-local-history — Codex keeps its process across turns and records the folder
 // before dispatch and after the turn, including a turn the provider failed.
@@ -180,6 +193,32 @@ describe('Codex local history wiring', () => {
         expect(startHappyServer).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ checkpointReader: agentReader }));
         expect(fixture.startThread).toHaveBeenCalledWith(expect.objectContaining({ developerInstructions: expect.stringContaining('checkpoint test guidance') }));
         expect(calls).toEqual(['before', 'send', 'after']);
+    });
+});
+
+// aplus-dev-studio-desktop specs/linked-pull-requests R2-3 — the real start path decides once for both.
+describe('Codex linked pull request tools', () => {
+    it.each([['default', undefined, true], ['mandatory', 'mandatory', false]] as const)('follow the %s sandbox policy for registration and advertisement', async (_label, mode, exposed) => {
+        for (const key of Object.keys(process.env)) {
+            if (/^(HAPPY_RECONNECT_|HAPPY_INITIAL_|HAPPY_FORK|HAPPY_MANAGED_|SAYCODE_PROVIDER_|HAPPY_AUTOMATION_|HAPPY_SANDBOX_POLICY_MODE|HAPPY_WRITE_SCOPE_SESSION)/.test(key)) vi.stubEnv(key, undefined);
+        }
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_AUTOMATION_RUN_ONCE', '1');
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'Link the PR');
+        if (mode) {
+            vi.stubEnv('HAPPY_SANDBOX_POLICY_MODE', mode);
+            vi.stubEnv('HAPPY_PROJECT_SANDBOX_CONFIG', JSON.stringify({ enabled: true }));
+        }
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: !mode, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        const { startHappyServer } = await import('@/claude/utils/startHappyServer');
+        expect(startHappyServer).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ linkedPullRequestTools: exposed }));
+        const { ApiClient } = await import('@/api/api');
+        const api = await vi.mocked(ApiClient.create).mock.results[0].value as { getOrCreateSession: ReturnType<typeof vi.fn> };
+        const [{ metadata }] = api.getOrCreateSession.mock.calls[0] as [{ metadata: { runtimeCapabilities?: Record<string, unknown> } }];
+        expect(metadata.runtimeCapabilities?.linkedPullRequests).toBe(exposed ? 1 : undefined);
     });
 });
 
@@ -560,6 +599,56 @@ describe('Codex foreground lesson proposal wiring', () => {
         expect(review.reviewFinishedTurn).toHaveBeenCalledOnce();
         expect(fixture.session.sendSessionEvent.mock.calls.map(([event]) => event))
             .not.toContainEqual({ type: 'message', message: 'Process exited unexpectedly' });
+    });
+
+    it('does not dispatch into a session a failed sign-in or limit recovery blocked, and says why', async () => {
+        // A blocked session used to report every new message as a process crash, which also
+        // hid the recovery card Desktop shows for sign-in and usage limit failures.
+        fixture.authBlocked = 'limit-reached';
+        for (const key of Object.keys(process.env)) {
+            if (/^(HAPPY_RECONNECT_|HAPPY_INITIAL_|HAPPY_FORK|HAPPY_MANAGED_|SAYCODE_PROVIDER_|HAPPY_AUTOMATION_)/.test(key)) vi.stubEnv(key, undefined);
+        }
+        vi.stubEnv('HAPPY_AUTOMATION_RUN_ONCE', '1');
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'Summarize the memo list');
+        const { CODEX_AUTH_BLOCKED_NOTICES } = await import('@/codex/codexAuthRecovery');
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn: null, review: null, sessionKind: 'foreground' } });
+        expect(fixture.send).not.toHaveBeenCalled();
+        const events = fixture.session.sendSessionEvent.mock.calls.map(([event]) => event);
+        expect(events).toContainEqual({ type: 'message', message: CODEX_AUTH_BLOCKED_NOTICES.limitReached });
+        expect(events).not.toContainEqual({ type: 'message', message: 'Process exited unexpectedly' });
+    });
+
+    it.each([['recovers', true], ['limit-reached', false]] as const)('recovers a blocked session before deciding /clear (%s)', async (blocked, cleared) => {
+        // A blocked session used to skip the /clear branch; once the send-time recovery
+        // succeeded, the literal "/clear" went to Codex as a prompt.
+        fixture.authBlocked = blocked;
+        for (const key of Object.keys(process.env)) {
+            if (/^(HAPPY_RECONNECT_|HAPPY_INITIAL_|HAPPY_FORK|HAPPY_MANAGED_|SAYCODE_PROVIDER_|HAPPY_AUTOMATION_)/.test(key)) vi.stubEnv(key, undefined);
+        }
+        vi.stubEnv('HAPPY_AUTOMATION_RUN_ONCE', '1');
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', '/clear');
+        // A clear is not a turn, so a run-once session keeps waiting; end it once the clear landed.
+        fixture.session.sendSessionEvent.mockImplementation((event: { message?: string }) => {
+            if (event?.message === 'Context was reset') setTimeout(() => fixture.closeQueue?.());
+        });
+        const { CODEX_AUTH_BLOCKED_NOTICES } = await import('@/codex/codexAuthRecovery');
+        const { runCodex } = await import('./runCodex');
+        let events: unknown[] = [];
+        try {
+            await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+                noSandbox: true, lessons: { turn: null, review: null, sessionKind: 'foreground' } });
+        } finally {
+            events = fixture.session.sendSessionEvent.mock.calls.map(([event]) => event);
+            fixture.session.sendSessionEvent.mockReset();
+        }
+        expect(fixture.send).not.toHaveBeenCalled();
+        if (cleared) expect(events).toContainEqual({ type: 'message', message: 'Context was reset' });
+        else {
+            expect(events).not.toContainEqual({ type: 'message', message: 'Context was reset' });
+            expect(events).toContainEqual({ type: 'message', message: CODEX_AUTH_BLOCKED_NOTICES.limitReached });
+        }
     });
 });
 

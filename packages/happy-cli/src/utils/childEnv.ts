@@ -18,12 +18,15 @@
  *    version mismatch, and the daemon inherits the child's env — every session
  *    the daemon spawns afterwards reconnects to the same happy session. That is
  *    the 2026-07-19 incident: chats from every project queued into one session
- *    and replayed each other's prompts.
+ *    and replayed each other's prompts. CODEX_THREAD_ID, which Codex sets in
+ *    its own shells, names another session's thread in the same way.
  *  - `spawn-seed`: one-shot input to the runner of this spawn. 'HAPPY_INITIAL_'
  *    covers HAPPY_INITIAL_PROMPT(_LOCAL_ID) and the HAPPY_INITIAL_MODEL /
- *    HAPPY_INITIAL_EFFORT spawn seeds; HAPPY_AUTOMATION_* (run-once, resume
+ *    HAPPY_INITIAL_EFFORT spawn seeds; HAPPY_SIDE_CHAT marks one side-chat
+ *    spawn; HAPPY_AUTOMATION_* (run-once, resume
  *    prompt, browser continuation) is read by the runner before agent code runs;
- *    the browser task session secret is read once by the runner's MCP server;
+ *    the browser task session secret (or why there is none) is read once by
+ *    the runner's MCP server;
  *    HAPPY_APLUS_EXPECTED_* and HAPPY_APLUS_MCP_INITIAL_LIFECYCLE are the
  *    runner's connector config inputs.
  *  - `session-scope`: the current session's own identity, grants and policy.
@@ -44,30 +47,45 @@
  *    session child restarted, they would reach every spawn without an
  *    envelope.
  */
+import { ORG_ENDPOINT_OWNED_ENV_KEYS } from '@/claude/utils/orgEndpointEnvKeys'
 export type NonInheritableEnvKind = 'session-lineage' | 'spawn-seed' | 'session-scope'
 
 export type NonInheritableEnvEntry = { readonly prefix: string; readonly kind: NonInheritableEnvKind }
 
 export const NON_INHERITABLE_ENV: readonly NonInheritableEnvEntry[] = [
+    { prefix: 'HAPPY_ORG_LLM_SUBAGENT_', kind: 'session-scope' },
     { prefix: 'HAPPY_RECONNECT_', kind: 'session-lineage' },
     // Covers both `HAPPY_FORK_*` (the native session or thread to resume and
     // backfill from) and `HAPPY_FORKED_FROM_*` (the lineage recorded in metadata).
     { prefix: 'HAPPY_FORK', kind: 'session-lineage' },
     { prefix: 'HAPPY_CREATED_BY', kind: 'session-lineage' },
     { prefix: 'HAPPY_DEFERRED_CONTINUATION_', kind: 'session-lineage' },
+    // Codex puts its own thread id in its tool shells. A happy process (daemon, runner, `happy` command) that
+    // sees one was started from another session's shell, so no child of it may carry that thread.
+    { prefix: 'CODEX_THREAD_ID', kind: 'session-lineage' },
     { prefix: 'HAPPY_INITIAL_', kind: 'spawn-seed' },
+    // upstream's daemon marks one side-chat spawn with it; inherited, every later session would be one too.
+    { prefix: 'HAPPY_SIDE_CHAT', kind: 'spawn-seed' },
     { prefix: 'HAPPY_BROWSER_TASK_SESSION_SECRET', kind: 'spawn-seed' },
+    { prefix: 'HAPPY_BROWSER_TASK_UNAVAILABLE_REASON', kind: 'spawn-seed' },
     // Run-once, resume prompt, browser continuation: read by the runner before agent code runs (lessonSessionHost).
+    { prefix: 'HAPPY_WORKSPACE_CONTEXT_CONTROL_', kind: 'spawn-seed' },
+    { prefix: 'HAPPY_RESIDENT_MODULE_HOST', kind: 'spawn-seed' },
     { prefix: 'HAPPY_AUTOMATION_', kind: 'spawn-seed' },
     { prefix: 'HAPPY_SCOPE_REPORT_', kind: 'session-scope' },
     { prefix: 'HAPPY_PII_CHILD_', kind: 'session-scope' },
     { prefix: 'HAPPY_WRITE_SCOPE_', kind: 'session-scope' },
     { prefix: 'HAPPY_ADDITIONAL_DIRECTORIES', kind: 'session-scope' },
+    { prefix: 'HAPPY_APPROVED_WRITE_ROOTS', kind: 'session-scope' },
     { prefix: 'HAPPY_INPUT_EVIDENCE', kind: 'session-scope' },
     { prefix: 'HAPPY_CHECKPOINT_', kind: 'session-scope' },
     { prefix: 'HAPPY_AI_AUTH_', kind: 'session-scope' },
+    // The organization agent plan's local proxy client key (aplus specs/org-agent-plan §6.3-2): Codex needs it,
+    // a process that hosts another session must not carry it. The plan's spawn seeds are HAPPY_INITIAL_.
+    { prefix: 'HAPPY_AGENT_PLAN_', kind: 'session-scope' },
     { prefix: 'APLUS_SESSION_', kind: 'session-scope' },
     { prefix: 'SAYCODE_AGENT_', kind: 'session-scope' },
+    { prefix: 'HAPPY_DAEMON_AGENT_GRANT_', kind: 'session-scope' },
     // Per-session connector inputs the runner keeps in its own env
     // (fetchAplusMcpServers, refreshMcpCallerGrant). Not the whole HAPPY_APLUS_
     // prefix: HAPPY_APLUS_MCP_CONFIG_URL and HAPPY_APLUS_STUDIO_ORIGIN are
@@ -77,12 +95,18 @@ export const NON_INHERITABLE_ENV: readonly NonInheritableEnvEntry[] = [
     { prefix: 'HAPPY_BROWSER_VIEWER_', kind: 'session-scope' },
     { prefix: 'HAPPY_APLUS_EXPECTED_', kind: 'spawn-seed' },
     { prefix: 'HAPPY_APLUS_MCP_INITIAL_LIFECYCLE', kind: 'spawn-seed' },
+    // Which organization's last known good a runner falls back to (codexcli-org-requirements R16).
+    { prefix: 'HAPPY_ORG_SCOPE_', kind: 'spawn-seed' },
     // Read by CML's native hook inside the agent, so it stays in-session.
     { prefix: 'CLAUDE_MEMORY_LESSON_OWNER', kind: 'session-scope' },
     // The session's own MCP server: the TCP bearer the runner keeps in its env
     // for Claude to expand, and the socket/token the stdio bridge reads. Anyone
     // holding them reaches that session's tools, bash_stream included.
     { prefix: 'SAYCODE_MCP_', kind: 'session-scope' },
+    // The host's owner-contact socket: whoever reaches it signs as that session's source (T1c-b2 H2).
+    // The launch capability descriptor is read once by that host; neither crosses a session boundary.
+    { prefix: 'SAYCODE_OWNER_CONTACT_', kind: 'session-scope' },
+    { prefix: 'HAPPY_OWNER_CONTACT_FD', kind: 'spawn-seed' },
 ]
 
 /**
@@ -96,6 +120,7 @@ export const NON_INHERITABLE_ENV: readonly NonInheritableEnvEntry[] = [
  *    are dropped; the session's own scope stays.
  */
 export type ChildEnvBoundary = 'session' | 'in-session'
+export const RESIDENT_MODULE_HOST_ENV = 'HAPPY_RESIDENT_MODULE_HOST'
 
 /**
  * Secret-free record of which managed setup-token generation a session was started on.
@@ -103,6 +128,30 @@ export type ChildEnvBoundary = 'session' | 'in-session'
  * requested environments, so neither can forge or carry it to another session.
  */
 export const SETUP_TOKEN_BINDING_ENV = 'HAPPY_AI_AUTH_SETUP_TOKEN_BINDING'
+
+/**
+ * Secret-free record of which organization LLM endpoint target a session was started on
+ * (aplus specs/org-llm-endpoints C5): `<bindingId>:<endpointId>:<targetId>:<generation>`.
+ * Daemon-written only, scrubbed like the setup-token binding.
+ */
+export const ORG_ENDPOINT_BINDING_ENV = 'HAPPY_AI_AUTH_ORG_ENDPOINT_BINDING'
+
+/** The personal relay binding is session-scoped, like the organization endpoint binding. */
+export const PERSONAL_ENDPOINT_BINDING_ENV = 'HAPPY_AI_AUTH_PERSONAL_ENDPOINT_BINDING'
+export const ORG_SUBAGENT_LAUNCH_ENV = 'HAPPY_ORG_LLM_SUBAGENT_LAUNCH_ID'
+export const ORG_SUBAGENT_OPERATION_ENV = 'HAPPY_ORG_LLM_SUBAGENT_OPERATION_ID'
+
+/**
+ * `'1'` while the daemon's session-started report for an endpoint session has not reached Studio (r3). Kept in the
+ * session's persisted record so a lost report is sent again before a resume; daemon-written only, scrubbed like the binding.
+ */
+export const ORG_ENDPOINT_UNREPORTED_ENV = 'HAPPY_AI_AUTH_ORG_ENDPOINT_UNREPORTED'
+
+/**
+ * What an endpoint session's environment owns besides the marker. A daemon restarted by that session
+ * inherits all of it, and the next session would then talk to this endpoint with this endpoint's token.
+ */
+const ORG_ENDPOINT_OWNED_KEYS = new Set(ORG_ENDPOINT_OWNED_ENV_KEYS)
 
 export function nonInheritableEnvEntry(key: string): NonInheritableEnvEntry | undefined {
     const name = key.toUpperCase()
@@ -125,10 +174,13 @@ export function sanitizeChildEnv(
     // Inside the session the bound token is the one the agent must spend.
     const dropBoundBearer = boundary === 'session'
         && Object.keys(env).some((key) => key.toUpperCase() === SETUP_TOKEN_BINDING_ENV && env[key] !== undefined)
+    const dropEndpointRouting = boundary === 'session'
+        && Object.keys(env).some((key) => (key.toUpperCase() === ORG_ENDPOINT_BINDING_ENV || key.toUpperCase() === PERSONAL_ENDPOINT_BINDING_ENV) && env[key] !== undefined)
     const sanitized: Record<string, string> = {}
     for (const [key, value] of Object.entries(env)) {
         if (value === undefined || isDropped(key, boundary)) continue
         if (dropBoundBearer && key.toUpperCase() === 'CLAUDE_CODE_OAUTH_TOKEN') continue
+        if (dropEndpointRouting && ORG_ENDPOINT_OWNED_KEYS.has(key.toUpperCase())) continue
         sanitized[key] = value
     }
     return sanitized

@@ -101,6 +101,19 @@ describe('next_steps tool', () => {
         } finally { server.stop(); }
     });
 
+    // Saycode Desktop PR #2989: "say it now in a short closing message" read as a cue to write the answer again.
+    it('tells the model not to restate its answer after a card with no question', async () => {
+        const client = fakeClient();
+        const server = await startHappyServer(client, { turnCards: drawnTurn('claude') });
+        try {
+            const reply = await callTool(server, 'next_steps', { summary: 'The report is written above.', actions: [] });
+            const text = reply.result.content[0].text as string;
+            expect(text).toMatch(/^Shown/);
+            expect(text).toContain('Do not repeat your answer or the recap');
+            expect(text).not.toContain('say it now in a short closing message');
+        } finally { server.stop(); }
+    });
+
     it('refuses on a runner whose client does not draw the card (ACP)', async () => {
         const client = fakeClient();
         const server = await startHappyServer(client);
@@ -143,6 +156,55 @@ describe('next_steps on a turn whose client does not draw the card', () => {
             expect(reply.result?.isError ?? !!reply.error).toBe(true);
             expect(client.sendSessionProtocolMessage).not.toHaveBeenCalled();
         } finally { server.stop(); }
+    });
+});
+
+// specs/chat-agent-self-archive (Saycode Desktop): the user asked in chat to archive this conversation.
+describe('archive_conversation tool', () => {
+    it('records an archive request the client runs after the turn, only when this turn\'s client archives on request', async () => {
+        const client = fakeClient();
+        const cards = createTurnCardSwitch('claude');
+        const server = await startHappyServer(client, { turnCards: cards });
+        try {
+            const refused = await callTool(server, 'archive_conversation', {});
+            expect(refused.result.isError).toBe(true);
+            expect(refused.result.content[0].text).toMatch(/^ARCHIVE_UNSUPPORTED: /);
+            expect(client.sendSessionProtocolMessage).not.toHaveBeenCalled();
+
+            cards.setArchives(true);
+            const reply = await callTool(server, 'archive_conversation', {});
+            expect(reply.result.isError).toBeFalsy();
+            expect(reply.result.content[0].text).toMatch(/after your reply ends/);
+            expect(client.sendSessionProtocolMessage).toHaveBeenCalledTimes(1);
+            const envelope = client.sendSessionProtocolMessage.mock.calls[0][0];
+            expect(sessionEnvelopeSchema.safeParse(envelope).success).toBe(true);
+            expect(envelope.role).toBe('agent');
+            expect(envelope.ev).toEqual({ t: 'archive-request' });
+        } finally { server.stop(); }
+    });
+
+    // The card follows the Saycode instructions switch; archiving must not, or a user who turned
+    // those instructions off could never archive by asking.
+    it('does not depend on whether the turn draws the next-steps card', async () => {
+        const client = fakeClient();
+        const cards = drawnTurn('codex');
+        const server = await startHappyServer(client, { turnCards: cards });
+        try {
+            expect((await callTool(server, 'archive_conversation', {})).result.isError).toBe(true);
+            cards.set(false);
+            cards.setArchives(true);
+            expect((await callTool(server, 'archive_conversation', {})).result.isError).toBeFalsy();
+        } finally { server.stop(); }
+    });
+
+    it('is offered to both runners', async () => {
+        for (const runner of ['claude', 'codex'] as const) {
+            const server = await startHappyServer(fakeClient(), { turnCards: drawnTurn(runner) });
+            try {
+                expect(server.toolNames).toContain('archive_conversation');
+                expect(await listNames(server)).toContain('archive_conversation');
+            } finally { server.stop(); }
+        }
     });
 });
 

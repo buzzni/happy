@@ -1,23 +1,30 @@
 /** Durable browser task execution, logical-session continuity, approval validation and dispatch fences. */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { BrowserRuntimeError, POC_LIMITS, SCHEMA_VERSION, TERMINAL_STATUSES, type ActionId, type AgentGrant, type AuthContext, type BatchId,
     type BatchResult, type BatchStep, type BrowserDriver, type BrowserInstanceId, type BrowserRuntimeApi, type GrantId,
         type ApproveResult, type ControlResult, type RuntimeErrorBody, type SnapshotId, type InputOwner, type Operation,
             type PrincipalId, type ProfileId, type RequestId, type TaskEvent, type TaskId, type TaskSpaceId, type TaskView, type TaskStatus,
-                type TabId, type ApprovalId,
+                type TabId, type ApprovalId, type ActionObservations, type ActionReceipt, type HandoffDetail, type HandoffReason,
                 type DispatchExpectation, type ElementDescription, type ElementRef, type Observation, type ScreenshotResult, type SubscribeResult } from './contracts'
+import { PageViews } from './pageViews'
+import type { PageViewOpen, PageViewRequest, PageInputRequest } from './pageViewContracts'
 import { assertOperation } from './auth'
+import { quotaPreferenceKey, resourceAdmissionLimit, type QuotaReading } from './resourceQuota'
 import { approvalPayloadHash, createApproval } from './approvals'
 import { dispatchStep } from './batchWorker'
 import { systemClock, type RuntimeClock } from './clock'
 import { InputLeaseManager } from './inputLease'
 import { approvalBinding, assertAllowedOrigin, originAllowed, assertSiteAllowed, classifySiteAction, classifyUserWait, loginCompleted, payloadHash, redact, type SitePolicy } from './policy'
-import { RECLAIMING_SPACE_RESERVE, TaskStore, type SpaceRecord, type StoredTask, type StoreEventInput } from './taskStore'
+import { RECLAIMING_SPACE_RESERVE, TaskStore, type SpaceRecord, type StoredTask, type StoreEventInput, type TabDisposition } from './taskStore'
 import { browserInstanceMatches, inFlightWriteActions } from './recovery'
 import { transitionTask } from './stateMachine'
 /** Operations that only read a task's record: allowed on an earlier assignment's records for their owner. */
 const HISTORY_READ_OPERATIONS: ReadonlySet<Operation> = new Set<Operation>(['getTask', 'subscribe', 'listTasks'])
 export interface BrowserRuntimeOptions {
+    /** Personal PC only: a new, authorized task starts the owned browser on demand. */
+    ensureBrowser?: (profileId: ProfileId) => Promise<void>
+    /** Enabled only by the personal macOS GUI runtime wrapper. */
+    pageViewEnabled?: boolean
     store: TaskStore
     drivers: Map<ProfileId, BrowserDriver> | Record<string, BrowserDriver>
     clock?: RuntimeClock
@@ -25,6 +32,10 @@ export interface BrowserRuntimeOptions {
     sites: SitePolicy[]
     /** Open spaces per profile (runtime.json; the PoC limit without configuration). */
     maxSpacesPerProfile?: number
+    /** Profile-wide tab admission; excludes the space preference and fallback. */
+    resourceQuota?: (profileId: ProfileId) => QuotaReading
+    /** Space-unit resource admission, before applying the user ceiling. */
+    spaceResourceQuota?: (profileId: ProfileId) => QuotaReading
     /** Close spaces whose tasks are all finished after this long without activity; off when absent. */
     spaceIdleReclaimMs?: number
     /**
@@ -46,8 +57,10 @@ export interface SpaceReclaimReport {
     closedTabs: TabId[]
     /** beforeunload kept these open; retried on the next pass. */
     blockedTabs?: TabId[]
-    /** A user holds these, or the browser could not close them; retried. */
+    /** A user holds these, the browser could not close them, or a kept tab's browser could not be asked whether it is gone; retried. */
     failedTabs?: TabId[]
+    /** Kept for the user (handed to them or taken over): never closed automatically, so the space stays open. */
+    retainedTabs?: TabId[]
     /** Tasks with an unknown write outcome, kept (paused) for the user. */
     retained?: TaskId[]
     /** Cancelled tasks whose batch has not stopped yet. */
@@ -65,12 +78,23 @@ export interface SpaceSummary {
     counted: boolean
     reclaimReason?: SpaceRecord['reclaimReason']
     reclaimBlockedTabs?: TabId[]
+    /** Tabs kept for the user (see TabDisposition.retained). */
+    retainedTabs?: TabId[]
     tabs: TabId[]
     tasks: Array<{ taskId: TaskId; agentSessionId: string; status: TaskView['status']; pauseReason?: string; uncertainActions: number; updatedAtMs: number }>
 }
 type DriverWithAction = BrowserDriver & {
     armAction?: (actionId: string) => void
 }
+/**
+ * The write step a task's worker is running (one at a time per task). `started` once the driver
+ * called validateDispatch, i.e. began the input; `trusted` when the driver declares that nothing of
+ * the write is sent before that (BrowserDriver.gatesInputOnValidateDispatch). `refused` once
+ * validateDispatch refused: proof of nothing for a driver that is not trusted. `connection`: the
+ * profile's connection epoch when the intent was committed.
+ */
+type InputGate = { actionId: ActionId; started: boolean; trusted: boolean; refused: boolean; connection: number }
+const WRITE_KINDS: readonly string[] = ['navigate', 'click', 'fill']
 /** How a user wait is recognised as done (`task.waitCompletion`). */
 type UserWaitCompletion = {
     batchId?: string
@@ -86,17 +110,33 @@ type UserWaitCompletion = {
 /** Finished tasks are not offered to the console; the listing is bounded (D12). */
 const FINISHED_STATUSES: ReadonlySet<TaskStatus> = new Set(TERMINAL_STATUSES)
 const LIST_TASKS_LIMIT = 50
+/** The space's dispositions without `tabId` (it left the space). */
+function withoutDisposition(space: SpaceRecord, tabId: TabId): SpaceRecord['tabDispositions'] {
+    const { [tabId]: _gone, ...rest } = space.tabDispositions ?? {}
+    return rest
+}
 
 
 export class BrowserRuntime implements BrowserRuntimeApi {
     private localClientValidator: ((id: string) => boolean) | undefined
     setLocalClientValidator(check: (id: string) => boolean): void { this.localClientValidator = check }
     readonly leases = new InputLeaseManager()
+    readonly pageViews: PageViews
+    private readonly pageViewBoot = randomUUID()
     private readonly drivers: Map<ProfileId, BrowserDriver>
     private readonly clock: RuntimeClock
     private readonly controllers = new Map<TaskId, AbortController>()
     private readonly workers = new Map<TaskId, Promise<BatchResult>>()
     private readonly inFlightDriverCalls = new Set<TaskId>()
+    /** Kept after the step: an intent whose gate never opened cannot run again (its actionId is spent). */
+    private readonly inputGates = new Map<TaskId, InputGate>()
+    /** Bumped on every driver disconnect: an input prepared on a lost connection is never sent on the next one. */
+    private readonly connectionEpochs = new Map<ProfileId, number>()
+    /**
+     * Cancels per task that have revoked its leases but not yet recorded (or failed to record) the cancel;
+     * they persist the leases first. `settled` resolves once the last of them has ended.
+     */
+    private readonly cancelling = new Map<TaskId, { count: number; settled: Promise<void>; settle: () => void }>()
     private readonly latestAgentSnapshots = new Map<TabId, SnapshotId>()
     private readonly liveBatchSteps = new Map<BatchId, BatchStep[]>()
     /** Profiles between a driver disconnect and the end of its reconnect handling (which alone judges browser identity) */
@@ -117,11 +157,57 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             BrowserDriver
         ][])
         this.clock = options.clock ?? systemClock
+        this.pageViews = new PageViews({ now: () => this.clock.now(), binding: id => this.pageViewBinding(id),
+            authorize: async (auth, op, id) => { await this.recovery; await this.authorizeTask(auth, op, this.requireTask(id)) },
+            validate: (auth, op, id) => this.validatePageViewTask(auth, op, this.requireTask(id)),
+            task: id => this.requireTask(id), driver: id => options.pageViewEnabled ? this.drivers.get(id)?.pageView : undefined,
+            leases: this.leases, journal: (id, action, state) => this.journalPageInput(id, action, state) })
         // Both reject (every API call then fails RUNTIME_UNAVAILABLE) when another assignment's state could not be ended.
         this.cleanup = this.settleAssignments()
         this.cleanup.catch(() => undefined)
         this.recovery = this.cleanup.then(() => this.recoverExistingTasks().catch(() => undefined))
         this.recovery.catch(() => undefined)
+    }
+    async pageViewInfo(auth: AuthContext, req: { schemaVersion: 1; profileId: ProfileId }) {
+        await this.recovery
+        if (auth.credential.kind !== 'interactive') throw new BrowserRuntimeError('SCOPE_DENIED', 'Page views require interactive authority')
+        this.checkCredential(auth, 'pageViewInfo', req.profileId)
+        const supported = !!this.options.pageViewEnabled && !!this.drivers.get(req.profileId)?.pageView
+        return { schemaVersion: 1 as const, supported, input: supported, runtimeBindingId: this.pageViewBinding(req.profileId) }
+    }
+    openPageView(auth: AuthContext, req: PageViewOpen) { return this.pageViews.open(auth, req) }
+    getPageFrame(auth: AuthContext, req: PageViewRequest & { statusOnly?: boolean; afterFrameId?: string }) { return this.pageViews.frame(auth, req) }
+    dispatchPageInput(auth: AuthContext, req: PageInputRequest) { return this.pageViews.input(auth, req) }
+    closePageView(auth: AuthContext, req: PageViewRequest) { return this.pageViews.close(auth, req) }
+    private pageViewBinding(profileId: ProfileId): string {
+        const driver = this.drivers.get(profileId)
+        return createHash('sha256').update(JSON.stringify([this.pageViewBoot, profileId,
+            driver?.browserInstanceId(), this.options.profileAssignments?.get(profileId) ?? null])).digest('base64url')
+    }
+    private validatePageViewTask(auth: AuthContext, op: Operation, task: StoredTask): void {
+        const c = auth.credential
+        if (c.kind !== 'interactive' || !c.pageViewScope) return
+        this.checkCredential(auth, op, task.profileId, task.taskSpaceId)
+        assertOperation(auth, op, { ...task.owner, profileId: task.profileId, agentSessionId: task.agentSessionId })
+        if (c.pageViewScope.runtimeBindingId !== this.pageViewBinding(task.profileId)
+            || this.options.profileAssignments && task.assignmentId !== this.options.profileAssignments.get(task.profileId))
+            throw new BrowserRuntimeError('SCOPE_DENIED', 'Page view assignment or browser binding changed')
+    }
+    private async journalPageInput(taskId: TaskId, actionId: string, state: 'intent' | 'applied' | 'rejected' | 'unknown' | 'drained'): Promise<void> {
+        await this.options.store.mutate(taskId, current => {
+            if (state === 'intent' && (current.uncertainActions.length || current.cancelRequested))
+                throw new BrowserRuntimeError('CONFLICT', 'Task cannot receive human input')
+            const actions = { ...current.actions }
+            // A human input is a write; the existing write-recovery journal owns its crash safety.
+            if (state !== 'drained') actions[actionId] = { ...actions[actionId], kind: 'click',
+                state: state === 'intent' ? 'intent-committed' : state === 'applied' ? 'confirmed' : state === 'rejected' ? 'skipped' : 'uncertain' }
+            return { patch: { actions, pageViewInputOpen: state === 'drained' ? false : state === 'intent' ? true : current.pageViewInputOpen,
+                ...(state === 'unknown' ? { status: TERMINAL_STATUSES.includes(current.status) ? current.status : 'paused',
+                    pauseReason: TERMINAL_STATUSES.includes(current.status) ? current.pauseReason : 'outcome-unknown',
+                    uncertainActions: [...new Set([...current.uncertainActions, actionId as ActionId])] } : {}) },
+                event: this.event(state === 'unknown' ? 'action-uncertain' : state === 'intent' ? 'action-intent' : 'state-changed',
+                    { humanPageInput: true, actionId, state }, current.stateVersion + 1) }
+        })
     }
     /** Broker-only enrollment: existing owner membership authorizes a separate, narrowly scoped client. */
     async attachLocalClient(owner: AuthContext, client: AgentGrant, expiresAtMs: number): Promise<void> {
@@ -158,13 +244,45 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         if (space.closed || space.reclaimingSinceMs !== undefined || (space.localClientLeases?.[client.agentSessionId] ?? 0) <= this.clock.now())
             throw new BrowserRuntimeError('SCOPE_DENIED', 'Local client connection is closed or expired')
     }
+    private quotaPreference(profileId: ProfileId, principalId: string) {
+        return this.options.store.getSpaceQuota(quotaPreferenceKey(profileId, principalId, this.options.profileAssignments?.get(profileId)))
+    }
+    setSpaceQuota: BrowserRuntimeApi['setSpaceQuota'] = async (auth, req) => {
+        await this.recovery
+        const validate = () => {
+            this.checkCredential(auth, 'setSpaceQuota', req.profileId)
+            if (auth.credential.kind !== 'interactive') throw new BrowserRuntimeError('SCOPE_DENIED', 'Interactive capability required')
+            const owner = this.options.profilePrincipals?.get(req.profileId)
+            if (owner && owner !== auth.credential.principalId) throw new BrowserRuntimeError('SCOPE_DENIED', 'Profile owner changed')
+        }
+        validate()
+        if ((req.ceiling !== null && (!Number.isInteger(req.ceiling) || req.ceiling < 1 || req.ceiling > 16))
+            || !Number.isSafeInteger(req.expectedRevision) || req.expectedRevision < 0) throw new BrowserRuntimeError('INVALID_REQUEST', 'Invalid quota preference')
+        return this.options.store.setSpaceQuota(quotaPreferenceKey(req.profileId, auth.credential.principalId, this.options.profileAssignments?.get(req.profileId)),
+            req.ceiling, req.expectedRevision, validate)
+    }
     listSpaces: BrowserRuntimeApi['listSpaces'] = async (auth, req) => {
         await this.recovery
         this.checkCredential(auth, 'listSpaces', req.profileId)
-        const owner = identity(auth)
-        return { spaces: this.options.store.listSpaces(req.profileId).filter((space) => !space.owner || (space.owner.principalId === owner.principalId && space.owner.workspaceId === owner.workspaceId && space.owner.machineId === owner.machineId)).map((space) => ({
-            taskSpaceId: space.taskSpaceId, profileId: space.profileId, createdAtMs: space.createdAtMs, closed: Boolean(space.closed), tabs: [...space.tabs], memberSessionIds: [...(space.memberSessionIds ?? [])], membershipEvents: [...(space.membershipEvents ?? [])],
-        })) }
+        const owner = identity(auth), all = this.options.store.listSpaces(req.profileId)
+        const visible = all.filter(space => !space.owner || (space.owner.principalId === owner.principalId && space.owner.workspaceId === owner.workspaceId && space.owner.machineId === owner.machineId))
+        const tasks = this.options.store.listTasks()
+        const open = all.filter(s => !s.closed), reclaiming = open.filter(s => s.reclaimingSinceMs !== undefined).length
+        const used = open.length
+        const preference = this.quotaPreference(req.profileId, owner.principalId)
+        const resource = this.options.spaceResourceQuota?.(req.profileId)
+        return { quota: { used, reclaimingReserve: Math.min(reclaiming, RECLAIMING_SPACE_RESERVE), hidden: open.filter(s => !visible.includes(s)).length,
+            limit: Math.min(preference.ceiling ?? 16, resource?.limit ?? this.options.maxSpacesPerProfile ?? POC_LIMITS.maxSpacesPerProfile),
+            mode: resource ? 'automatic' : 'fixed', reason: resource?.reason ?? 'fixed', preference },
+            spaces: visible.map(space => {
+                const members = tasks.filter(t => t.taskSpaceId === space.taskSpaceId)
+                return { taskSpaceId:space.taskSpaceId, profileId:space.profileId, createdAtMs:space.createdAtMs, closed:Boolean(space.closed),
+                    tabs:[...space.tabs], memberSessionIds:[...(space.memberSessionIds ?? [])], membershipEvents:[...(space.membershipEvents ?? [])],
+                    reclaiming:space.reclaimingSinceMs !== undefined,
+                    lastActivityAtMs:Math.max(space.createdAtMs, ...members.map(t => t.updatedAtMs)),
+                    tasks: members.map(t => ({taskId:t.taskId,status:t.status,pauseReason:t.pauseReason,pendingApproval:!!t.pendingApproval,
+                        uncertain:t.uncertainActions.length > 0,inFlight:this.workers.has(t.taskId)})) }
+            }) }
     }
     joinSpace: BrowserRuntimeApi['joinSpace'] = (auth, req) => this.withRequestFlight(auth, req.requestId, { operation: 'joinSpace', ...req }, async () => {
         await this.recovery
@@ -239,7 +357,8 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             ...(auth.credential.kind === 'agent-grant' ? { memberSessionIds: [auth.credential.agentSessionId] } : {}),
             ...(auth.credential.kind === 'agent-grant' ? { membershipEvents: [{ type: 'created' as const, agentSessionId: auth.credential.agentSessionId, atMs: this.clock.now() }] } : {}),
                 ...(this.options.profileAssignments?.has(req.profileId) ? { assignmentId: this.options.profileAssignments.get(req.profileId) } : {}) },
-            this.options.maxSpacesPerProfile)
+            () => Math.min(this.quotaPreference(req.profileId, auth.credential.principalId).ceiling ?? 16,
+                this.options.spaceResourceQuota?.(req.profileId).limit ?? this.options.maxSpacesPerProfile ?? POC_LIMITS.maxSpacesPerProfile))
         return { taskSpaceId }
     }
     private async createTaskImpl(auth: AuthContext, req: {
@@ -258,6 +377,14 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             return this.view(duplicate.result as StoredTask)
         }
         this.assertSpaceOpen(space)
+        if (this.options.ensureBrowser) {
+            await this.options.ensureBrowser(space.profileId)
+            // Startup can await OS verification. Admission must still be current afterward.
+            space = this.requireSpace(req.taskSpaceId)
+            this.checkCredential(auth, 'createTask', space.profileId, req.taskSpaceId)
+            await this.authorizeSpace(auth, space)
+            this.assertSpaceOpen(this.requireSpace(req.taskSpaceId))
+        }
         const now = this.clock.now()
         const taskId = `task-${randomUUID()}` as TaskId
         const credential = auth.credential as AgentGrant
@@ -298,7 +425,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         if (this.clock.now() - task.createdAtMs >= POC_LIMITS.taskTimeLimitMs) {
             await this.commit(task, { status: 'paused', pauseReason: 'task-time-limit' }, 'state-changed',
                 { pauseReason: 'task-time-limit' })
-            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Task time limit reached')
+            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Task time limit reached', false, false, 'time')
         }
         assertSiteAllowed(this.options.sites, req.url)
         // The same navigation policy as a navigate step; a held page is not opened (there is no tab to hand over yet).
@@ -311,8 +438,9 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         const origin = assertAllowedOrigin(req.url, grant)
         const driver = this.driver(task.profileId)
         const totalTabs = this.options.store.listSpaces(task.profileId).reduce((sum, item) => sum + item.tabs.length, 0)
-        if (totalTabs >= POC_LIMITS.maxActiveTabs)
-            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Profile has reached its active tab limit')
+        const admission = this.options.resourceQuota?.(task.profileId)
+        if (totalTabs >= resourceAdmissionLimit(admission, POC_LIMITS.maxActiveTabs))
+            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Profile has reached its active tab limit', true, false, 'tabs')
         const actionId = `action-${randomUUID()}` as ActionId
         const reservation = this.allocateTabId()
         const epoch = this.leases.acquire(reservation, task.profileId, { kind: 'agent', agentSessionId: task.agentSessionId,
@@ -465,6 +593,8 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             tabs: [...space.tabs, handle.tabId],
             tabTargets: { ...space.tabTargets, [handle.tabId]: handle.targetId },
             tabLeaseEpochs: { ...space.tabLeaseEpochs, [handle.tabId]: tabEpoch },
+            tabDispositions: { ...space.tabDispositions, [handle.tabId]: { createdBy: 'agent',
+                ...(waitReason ? { retained: { reason: waitReason, taskId: task.taskId, atMs: this.clock.now() } } : {}) } },
         }))
         const result = { tabId: handle.tabId, actionId, url: redact(req.url), task: this.view(after) }
         await this.saveTaskRequest(after, auth, req.requestId, { operation: 'openPage', ...req }, result)
@@ -504,6 +634,8 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             && !this.options.store.listTasks().some(task => task.agentSessionId === (auth.credential as AgentGrant).agentSessionId
                 && task.taskSpaceId === space.taskSpaceId && task.tabs.includes(req.tabId)))
             throw new BrowserRuntimeError('SCOPE_DENIED', 'Local client may close only its own tabs')
+        if (this.isRetained(space, req.tabId))
+            throw new BrowserRuntimeError('CONFLICT', 'Tab is kept for the user')
         const refs = this.options.store.listTasks().filter((task) => task.tabs.includes(req.tabId) && (!['succeeded', 'failed',
             'cancelled'].includes(task.status) || this.workers.has(task.taskId)))
         if (refs.length)
@@ -523,7 +655,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             return {
                 tabs: current.tabs.filter((tab) => tab !== req.tabId),
                 goneTabs: [...new Set([...(current.goneTabs ?? []), req.tabId])],
-                tabTargets, tabLeaseEpochs,
+                tabTargets, tabLeaseEpochs, tabDispositions: withoutDisposition(current, req.tabId),
                 dedupe: this.spaceDedupe(current, auth, req.requestId, { operation: 'closePage', ...req }, response),
             }
         })
@@ -591,7 +723,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         if (this.clock.now() - task.createdAtMs >= POC_LIMITS.taskTimeLimitMs) {
             await this.commit(task, { status: 'paused', pauseReason: 'task-time-limit' }, 'state-changed',
                 { pauseReason: 'task-time-limit' })
-            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Task time limit reached')
+            throw new BrowserRuntimeError('QUOTA_EXCEEDED', 'Task time limit reached', false, false, 'time')
         }
         if (!req.steps.length || req.steps.length > POC_LIMITS.maxBatchSteps)
             throw new BrowserRuntimeError('INVALID_REQUEST', 'Batch size is invalid')
@@ -674,10 +806,12 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             if (current.status === 'running') {
                 const unresolved = Object.entries(current.actions).filter(([, action]) => action.batchId === batchId && ['navigate',
                     'click', 'fill'].includes(String(action.kind)) && ['intent-committed', 'dispatched'].includes(String(action.state)))
-                const uncertainActions = unresolved.map(([id]) => id as ActionId)
+                // The worker is gone: an intent whose input gate never opened failed before its input.
+                const unsent = unresolved.map(([id]) => id as ActionId).filter((id) => this.inputNeverSent(current, id))
+                const uncertainActions = unresolved.map(([id]) => id as ActionId).filter((id) => !unsent.includes(id))
                 const actions = { ...current.actions }
                 for (const [id, action] of unresolved)
-                    actions[id] = { ...action, state: 'uncertain' }
+                    actions[id] = { ...action, state: unsent.includes(id as ActionId) ? 'failed' : 'uncertain' }
                 current = await this.commit(current, {
                     status: 'paused',
                     pauseReason: uncertainActions.length ? 'outcome-unknown' : 'awaiting-agent',
@@ -729,10 +863,13 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         await this.recovery
         if (auth.credential.kind !== 'interactive') throw new BrowserRuntimeError('SCOPE_DENIED', 'Task listing needs an interactive capability')
         this.checkCredential(auth, 'listTasks', req.profileId)
-        const { principalId, workspaceId, machineId } = auth.credential
+        const { principalId, workspaceId, machineId, pageViewScope } = auth.credential
+        if (pageViewScope && pageViewScope.runtimeBindingId !== this.pageViewBinding(req.profileId))
+            throw new BrowserRuntimeError('SCOPE_DENIED', 'Page view binding changed')
         const tasks = this.options.store.listTasks()
             .filter((task) => task.profileId === req.profileId && task.owner.principalId === principalId
-                && task.owner.workspaceId === workspaceId && task.owner.machineId === machineId && !FINISHED_STATUSES.has(task.status))
+                && task.owner.workspaceId === workspaceId && task.owner.machineId === machineId && !FINISHED_STATUSES.has(task.status)
+                && (!pageViewScope || task.agentSessionId === pageViewScope.agentSessionId))
             .sort((a, b) => b.createdAtMs - a.createdAtMs || (a.taskId < b.taskId ? -1 : 1))
             .slice(0, LIST_TASKS_LIMIT)
         return { tasks: tasks.map((task) => this.view(task)) }
@@ -779,22 +916,36 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         })
         return read()
     }
+    /**
+     * A write intent of this process whose driver call never began the input and no longer can:
+     * the caller's fence is already in force, so validateDispatch refuses from now on. Only for a
+     * driver that gates its input on validateDispatch; anything else may have been sent.
+     */
+    private inputNeverSent(task: StoredTask, actionId: ActionId): boolean {
+        const gate = this.inputGates.get(task.taskId)
+        return Boolean(gate?.trusted && !gate.started && gate.actionId === actionId
+            && task.actions[actionId]?.state === 'intent-committed')
+    }
+    /** In-flight writes split by the fence that asks: unknown outcomes, and intents that never left (now skipped). */
+    private fencedWrites(task: StoredTask, candidates: ActionId[]): { uncertain: ActionId[]; unsent: ActionId[]; actions: StoredTask['actions'] } {
+        const unsent = candidates.filter((id) => this.inputNeverSent(task, id))
+        const actions = { ...task.actions }
+        for (const id of candidates)
+            actions[id] = { ...actions[id], state: unsent.includes(id) ? 'skipped' : 'uncertain' }
+        return { uncertain: candidates.filter((id) => !unsent.includes(id)), unsent, actions }
+    }
     async onDriverDisconnected(profileId: ProfileId): Promise<void> {
+        for (const task of this.options.store.listTasks().filter(t => t.profileId === profileId))
+            void this.pageViews.drainTask(task.taskId).catch(() => {})
         this.reconnecting.add(profileId)
+        this.connectionEpochs.set(profileId, (this.connectionEpochs.get(profileId) ?? 0) + 1)
         await this.recovery
         for (const task of this.options.store.listTasks()) {
             if (task.profileId !== profileId || ['succeeded', 'failed', 'cancelled'].includes(task.status))
                 continue
             if (task.status === 'recovering')
                 continue
-            const writeIds = inFlightWriteActions(task)
-            const inflight = Object.entries(task.actions).filter(([, action]) => ['intent-committed', 'dispatched'].includes(action.state))
-            const actions = { ...task.actions }
-            for (const [id, action] of inflight) {
-                if (['navigate', 'click', 'fill'].includes(String(action.kind)))
-                    actions[id] = { ...action, state: 'uncertain' }
-            }
-            const writes = writeIds
+            const { uncertain: writes, actions } = this.fencedWrites(task, inFlightWriteActions(task))
             const pauseReason = writes.length ? 'outcome-unknown' : undefined
             await this.commit(task, { status: 'recovering', previousDriverStatus: task.status, ...(pauseReason ? { pauseReason,
                 uncertainActions: [...new Set([...task.uncertainActions, ...writes])] } : {}), actions }, 'recovered',
@@ -826,23 +977,15 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             if (replaced) {
                 const approvals = Object.fromEntries(Object.entries(task.approvals).map(([id, approval]) => [id, { ...approval,
                     state: approval.state === 'pending' ? 'expired' : approval.state }]))
-                await this.options.store.mutateSpace(task.taskSpaceId, (space) => ({ tabs: space.tabs.filter((tab) => !task.tabs.includes(tab)) }))
+                await this.options.store.mutateSpace(task.taskSpaceId, (space) => ({ tabs: space.tabs.filter((tab) => !task.tabs.includes(tab)),
+                    tabDispositions: Object.fromEntries(Object.entries(space.tabDispositions ?? {}).filter(([tab]) => !task.tabs.includes(tab as TabId))) }))
                 await this.commit(task, { status: 'paused', pauseReason: 'browser-replaced', tabs: [], pendingApproval: undefined,
                     approvals, browserInstanceId: currentInstance }, 'recovered', { driver: 'reconnected', browserReplaced: true,
                         attention: 'recovered' })
                 continue
             }
             const previousStatus = task.previousDriverStatus as TaskStatus | undefined
-            const writes = inFlightWriteActions(task)
-            const workerExists = this.workers.has(task.taskId)
-            const previous: TaskStatus = task.pauseReason === 'outcome-unknown' || writes.length
-                || previousStatus === 'running' && !workerExists ? 'paused' : previousStatus ?? 'paused'
-            const pauseReason = writes.length || task.pauseReason === 'outcome-unknown'
-                ? 'outcome-unknown' : previousStatus === 'running' && !workerExists ? 'awaiting-agent' : task.pauseReason
-            const patch: Partial<StoredTask> = previous === 'paused'
-                ? { status: previous, pauseReason: pauseReason ?? 'awaiting-agent' as const,
-                    ...(writes.length ? { uncertainActions: [...new Set([...task.uncertainActions, ...writes])] } : {}) }
-                : { status: previous, pauseReason: undefined }
+            const patch = statusAfterDisconnect(task, this.workers.has(task.taskId))
             // A batch the agent was waiting on ended with the disconnect: the agent must re-plan.
             await this.commit(task, { ...patch, previousDriverStatus: undefined }, 'recovered', { driver: 'reconnected',
                 browserReplaced: false, ...(previousStatus === 'running' && patch.status === 'paused' ? { attention: 'recovered' } : {}) })
@@ -866,6 +1009,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             this.controllers.delete(task.taskId)
             this.workers.delete(task.taskId)
             this.inFlightDriverCalls.delete(task.taskId)
+            this.inputGates.delete(task.taskId)
             this.commitTails.delete(task.taskId)
             for (const wake of this.eventWaiters.get(task.taskId) ?? [])
                 wake()
@@ -891,25 +1035,97 @@ export class BrowserRuntime implements BrowserRuntimeApi {
     }
     /**
      * Closes one space tab in the browser and only then drops it from the space. A target
-     * that is already gone (closed just before a crash) counts as closed; a tab a user holds
-     * is not touched.
+     * that is already gone (closed just before a crash) counts as closed; a tab a user holds,
+     * or one kept for the user (unless an operator forces it), is not touched. A kept tab the
+     * driver does not have is never sent anything: only when its browser says the target is gone
+     * is it dropped; if that cannot be told it stays and is retried.
      */
-    private async closeSpaceTab(profileId: ProfileId, taskSpaceId: TaskSpaceId, tabId: TabId): Promise<'closed' | 'held' | 'blocked' | 'failed'> {
+    private async closeSpaceTab(profileId: ProfileId, taskSpaceId: TaskSpaceId, tabId: TabId, force = false): Promise<'closed' | 'held' | 'retained' | 'blocked' | 'failed'> {
+        const driver = this.driver(profileId)
+        if (!force && this.isRetained(this.requireSpace(taskSpaceId), tabId)) {
+            if (driver.hasTab(tabId))
+                return 'retained'
+            const gone = await this.keptTargetGone(this.requireSpace(taskSpaceId), tabId)
+            if (gone === undefined)
+                return 'failed'
+            if (!gone)
+                return 'retained'
+            if (this.leases.owner(tabId, profileId).owner.kind !== 'none')
+                return 'held'
+            await this.dropSpaceTab(taskSpaceId, tabId)
+            return 'closed'
+        }
         if (this.leases.owner(tabId, profileId).owner.kind !== 'none')
             return 'held'
-        const driver = this.driver(profileId)
         const result = await driver.closeTab(tabId, { timeoutMs: 5000 }).catch(() => undefined)
         if (result?.beforeUnloadBlocked)
             return 'blocked'
         if (!result?.closed && !(result && !driver.hasTab(tabId)))
             return 'failed'
+        await this.dropSpaceTab(taskSpaceId, tabId)
+        return 'closed'
+    }
+    private async dropSpaceTab(taskSpaceId: TaskSpaceId, tabId: TabId): Promise<void> {
         await this.options.store.mutateSpace(taskSpaceId, (current) => {
             const { [tabId]: _target, ...tabTargets } = current.tabTargets ?? {}
             const { [tabId]: _epoch, ...tabLeaseEpochs } = current.tabLeaseEpochs ?? {}
             return { tabs: current.tabs.filter((tab) => tab !== tabId), goneTabs: [...new Set([...(current.goneTabs ?? []), tabId])],
-                tabTargets, tabLeaseEpochs }
+                tabTargets, tabLeaseEpochs, tabDispositions: withoutDisposition(current, tabId) }
         })
-        return 'closed'
+    }
+    /**
+     * Whether a kept tab's target is gone, by its persisted targetId, asked of the browser it was
+     * opened in: true or false only from that browser's own answer; undefined when it cannot be told
+     * (not connected, another browser instance, no answer). Session loss, a crash or the driver's
+     * memory of a closed tab are not evidence.
+     */
+    private async keptTargetGone(space: SpaceRecord, tabId: TabId): Promise<boolean | undefined> {
+        const driver = this.driver(space.profileId)
+        const references = this.spaceTasks(space.taskSpaceId).filter((task) => task.tabs.includes(tabId))
+        const targetId = space.tabTargets?.[tabId] ?? references.map((task) => task.tabTargets?.[tabId]).find(Boolean)
+        let instance: BrowserInstanceId | undefined
+        try {
+            instance = driver.browserInstanceId()
+        }
+        catch {
+            return undefined
+        }
+        if (!targetId || !driver.targetExists || !references.length || !references.every((task) => browserInstanceMatches(task, instance)))
+            return undefined
+        const exists = await driver.targetExists(targetId, { timeoutMs: 5000 })
+        return exists === undefined ? undefined : !exists
+    }
+    /**
+     * Whether `tabId` is kept for the user: retained, or of unknown history. A tab without a
+     * disposition comes from a Runtime before dispositions; nothing says it was never handed over.
+     */
+    private isRetained(space: SpaceRecord, tabId: TabId): boolean {
+        const disposition = space.tabDispositions?.[tabId]
+        return !disposition || Boolean(disposition.retained || disposition.retentionUnknown)
+    }
+    /**
+     * The disposition for a tab of a record from before dispositions: a hand-off or user control
+     * its tasks still show is proven; otherwise its history is unknown (a release, resume or finish
+     * clears what tasks show, so their silence proves nothing).
+     */
+    private legacyDisposition(space: SpaceRecord, tabId: TabId): TabDisposition {
+        for (const task of this.spaceTasks(space.taskSpaceId).filter((item) => item.tabs.includes(tabId))) {
+            if (task.waitReason && task.waitReason !== 'approval' && (task.waitCompletion as UserWaitCompletion | undefined)?.tabId === tabId)
+                return { createdBy: 'agent', retained: { reason: task.waitReason, taskId: task.taskId, atMs: this.clock.now() } }
+            if (task.pauseReason === 'user-control' || task.pauseReason === 'user-input-complete' || space.profileUserOwner?.tabId === tabId)
+                return { createdBy: 'agent', retained: { reason: 'user-control', taskId: task.taskId, atMs: this.clock.now() } }
+        }
+        return { createdBy: 'agent', retentionUnknown: true }
+    }
+    /**
+     * Keeps `tabId` for the user from now on (sticky). Written before what hands the tab to the
+     * user is acknowledged, so a failed write fails that step instead of leaving it unrecorded.
+     */
+    private async retainTab(taskSpaceId: TaskSpaceId, tabId: TabId, taskId: TaskId, reason: NonNullable<TabDisposition['retained']>['reason']): Promise<void> {
+        await this.options.store.mutateSpace(taskSpaceId, (current) => !current.tabs.includes(tabId) || current.tabDispositions?.[tabId]?.retained ? null : {
+            tabDispositions: { ...current.tabDispositions, [tabId]: { createdBy: 'agent', ...current.tabDispositions?.[tabId],
+                retained: { reason, taskId, atMs: this.clock.now() } } },
+        })
     }
     /**
      * An unfinished task of the agent session waits for the user: an approval, a login or other hand-off,
@@ -964,7 +1180,8 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             if (this.workers.has(task.taskId) || !FINISHED_STATUSES.has(task.status)) { pending = true; continue }
             for (const tabId of task.tabs) {
                 if (!this.requireSpace(task.taskSpaceId).tabs.includes(tabId)) continue
-                if (await this.closeSpaceTab(task.profileId, task.taskSpaceId, tabId) !== 'closed') pending = true
+                // A tab kept for the user stays with its task; the client's end does not wait for it.
+                if (!['closed', 'retained'].includes(await this.closeSpaceTab(task.profileId, task.taskSpaceId, tabId))) pending = true
             }
         }
         if (pending) {
@@ -976,8 +1193,8 @@ export class BrowserRuntime implements BrowserRuntimeApi {
     /**
      * One reclamation pass: spaces marked for reclamation, and (with spaceIdleReclaimMs)
      * spaces whose tasks are all finished and that saw no activity for that long, are
-     * closed tab by tab. A task with an unknown write outcome keeps its space for the user;
-     * a tab blocking unload stays open and is reported. Passes are serialized.
+     * closed tab by tab. A task with an unknown write outcome keeps its space for the user
+     * while the space still has a tab (its record stays either way); a tab blocking unload stays open and is reported. Passes are serialized.
      */
     reclaimSpaces(): Promise<SpaceReclaimReport[]> {
         const run = this.reclaimTail.then(() => this.reclaimPass(), () => this.reclaimPass())
@@ -1031,6 +1248,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                 createdAtMs: space.createdAtMs, ageMs: now - space.createdAtMs, closed: Boolean(space.closed), counted,
                 ...(space.reclaimReason ? { reclaimReason: space.reclaimReason } : {}),
                 ...(space.reclaimBlockedTabs?.length ? { reclaimBlockedTabs: space.reclaimBlockedTabs } : {}),
+                ...(space.tabs.some((tab) => this.isRetained(space, tab)) ? { retainedTabs: space.tabs.filter((tab) => this.isRetained(space, tab)) } : {}),
                 tabs: [...space.tabs],
                 tasks: tasks.map((task) => ({ taskId: task.taskId, agentSessionId: task.agentSessionId, status: task.status,
                     ...(task.pauseReason ? { pauseReason: task.pauseReason } : {}), uncertainActions: task.uncertainActions.length,
@@ -1040,7 +1258,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
     }
     /**
      * Operator close (admin socket): cancels the space's tasks and closes it. A task with an
-     * unknown write outcome keeps the space unless `force` (its record stays for reconcile).
+     * unknown write outcome keeps a space that still has a tab unless `force` (its record stays for reconcile).
      */
     async closeSpaceAsOperator(taskSpaceId: TaskSpaceId, options: { force?: boolean } = {}): Promise<SpaceReclaimReport> {
         await this.recovery
@@ -1078,26 +1296,31 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             || (!FINISHED_STATUSES.has(task.status) && !task.uncertainActions.length)).map((task) => task.taskId)
         if (waiting.length)
             return { ...report, waiting }
-        if (retained.length && !force)
+        // A space is kept for the user only while it still has a tab to review; without one it would hold a slot forever.
+        if (retained.length && !force && space.tabs.length)
             return { ...report, retained }
         const blockedTabs: TabId[] = []
         const failedTabs: TabId[] = []
+        const retainedTabs: TabId[] = []
         for (const tabId of space.tabs) {
-            const outcome = await this.closeSpaceTab(space.profileId, taskSpaceId, tabId)
+            const outcome = await this.closeSpaceTab(space.profileId, taskSpaceId, tabId, force)
             if (outcome === 'closed')
                 report.closedTabs.push(tabId)
             else if (outcome === 'blocked')
                 blockedTabs.push(tabId)
+            else if (outcome === 'retained')
+                retainedTabs.push(tabId)
             else
                 failedTabs.push(tabId)
         }
-        await this.options.store.mutateSpace(taskSpaceId, (latest) => blockedTabs.length || failedTabs.length
+        // Kept tabs keep the space open (with their targets, leases and dispositions) and are reported on every pass.
+        await this.options.store.mutateSpace(taskSpaceId, (latest) => blockedTabs.length || failedTabs.length || retainedTabs.length
             ? { reclaimBlockedTabs: blockedTabs }
-            : { tabs: [], tabTargets: {}, tabLeaseEpochs: {}, profileUserOwner: null, closed: true, reclaimBlockedTabs: undefined,
+            : { tabs: [], tabTargets: {}, tabLeaseEpochs: {}, tabDispositions: {}, profileUserOwner: null, closed: true, reclaimBlockedTabs: undefined,
                 goneTabs: [...new Set([...(latest.goneTabs ?? []), ...latest.tabs])] })
-        if (blockedTabs.length || failedTabs.length)
+        if (blockedTabs.length || failedTabs.length || retainedTabs.length)
             return { ...report, ...(blockedTabs.length ? { blockedTabs } : {}), ...(failedTabs.length ? { failedTabs } : {}),
-                ...(retained.length ? { retained } : {}) }
+                ...(retainedTabs.length ? { retainedTabs } : {}), ...(retained.length ? { retained } : {}) }
         return { ...report, closed: true, ...(retained.length ? { retained } : {}) }
     }
     async revokeGrant(grantId: GrantId): Promise<void> {
@@ -1130,6 +1353,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
     }
     async sweep(nowMs: number): Promise<void> {
         await this.recovery
+        this.pageViews.sweep()
         for (const task of this.options.store.listTasks()) {
             let fenceReason: string | undefined
             const changed = await this.options.store.mutate(task.taskId, (current) => {
@@ -1147,6 +1371,11 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                 // in between would mark a replaced browser's task as merely waiting for the agent.
                 if (current.status === 'recovering' && !this.workers.has(current.taskId) && driverConnected
                     && !this.reconnecting.has(current.profileId)) {
+                    // Not running when the connection dropped (waiting for the user, under their control, paused): back to
+                    // that state, as on a reconnect. Nothing ran, so nothing is fenced.
+                    if (wasIdleAtDisconnect(current))
+                        return { patch: { ...statusAfterDisconnect(current, false), previousDriverStatus: undefined },
+                            event: this.event('recovered', { recoveredWithoutWorker: true, uncertainActions: [] }, current.stateVersion + 1) }
                     const writes = inFlightWriteActions(current)
                     const actions = { ...current.actions }
                     for (const actionId of writes)
@@ -1181,24 +1410,21 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                         return null
                     // The user finished a login or hand-off and nothing runs until the agent resumes (with a new grant,
                     // which resume accepts from here). Keep that record instead of turning it into a new wait.
-                    if (reason === 'grant-expired' && current.status === 'paused' && current.pauseReason === 'user-input-complete'
-                        && !revokedActionIds.length)
+                    if (reason === 'grant-expired' && userReturned(current) && !revokedActionIds.length)
                         return null
                     fenceReason = reason
-                    const actions = { ...current.actions }
-                    const uncertainWrites = revokedActionIds.filter((id) => ['intent-committed', 'dispatched']
-                        .includes(actions[id]?.state ?? '') && ['navigate', 'click', 'fill'].includes(String(actions[id]?.kind)))
-                    for (const id of uncertainWrites)
-                        actions[id] = { ...actions[id], state: 'uncertain' }
+                    // The grant is no longer live: a write whose input gate is still closed is refused at it.
+                    const { uncertain: uncertainWrites, actions } = this.fencedWrites(current, revokedActionIds.filter((id) =>
+                        ['intent-committed', 'dispatched'].includes(current.actions[id]?.state ?? '') && WRITE_KINDS.includes(String(current.actions[id]?.kind))))
                     // Revocation fences execution, not user consent. Keep the approval's
                     // digest and expiry; any later dispatch revalidates both under a live grant.
                     const approvals = current.approvals
                     return {
-                        patch: { status: 'paused', pauseReason: uncertainWrites.length ? 'outcome-unknown' : reason,
-                            ...(uncertainWrites.length ? { actions, uncertainActions: [...new Set([...current.uncertainActions,
+                        patch: scopeHandoff(current, { status: 'paused', pauseReason: uncertainWrites.length ? 'outcome-unknown' : reason, actions,
+                            ...(uncertainWrites.length ? { uncertainActions: [...new Set([...current.uncertainActions,
                                 ...uncertainWrites])] } : {}),
                             approvals,
-                            ...(reason === 'approval-expired' ? { pendingApproval: undefined } : {}) },
+                            ...(reason === 'approval-expired' ? { pendingApproval: undefined } : {}) }),
                         event: this.event('state-changed', { pauseReason: reason }, current.stateVersion + 1),
                     }
                 }
@@ -1459,16 +1685,15 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         requestId: RequestId
     }): Promise<ControlResult> {
         await this.recovery
-        const task = this.requireTask(req.taskId)
+        let task = this.requireTask(req.taskId)
         await this.authorizeTask(auth, 'takeOver', task)
-        if (['succeeded', 'failed', 'cancelled'].includes(task.status))
-            throw new BrowserRuntimeError('CONFLICT', 'Terminal tasks cannot be taken over')
-        this.assertTaskTab(task, req.tabId)
-        if (task.waitReason === 'approval')
-            throw new BrowserRuntimeError('CONFLICT', 'Approval waits cannot be replaced with user takeover')
-        const lease = this.leases.owner(req.tabId, task.profileId)
-        if (lease.leaseEpoch !== req.expectedEpoch)
-            throw new BrowserRuntimeError('STALE_LEASE', 'Lease epoch changed')
+        this.assertTakeOverAllowed(task, req)
+        await this.retainTab(task.taskSpaceId, req.tabId, task.taskId, 'user-control')
+        // Anything may have changed while the retention was written (cancel, revocation, another
+        // takeover, the tab leaving): check again, and fence with no await in between.
+        task = this.requireTask(req.taskId)
+        this.checkCredential(auth, 'takeOver', task.profileId, task.taskSpaceId)
+        this.assertTakeOverAllowed(task, req)
         const interactive = auth.credential as Extract<AuthContext['credential'], {
             kind: 'interactive'
         }>
@@ -1479,18 +1704,28 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         await this.persistProfileUserOwner(task.profileId, { tabId: req.tabId, owner })
         if (!settling)
             this.leases.completePendingTakeovers(task.taskId)
-        const pending = Object.entries(task.actions).filter(([, action]) => ['click', 'fill',
-            'navigate'].includes(String(action.kind)) && ['intent-committed', 'dispatched'].includes(String(action.state)))
-        const actions = { ...task.actions }
-        for (const [id, action] of pending)
-            actions[id] = { ...action, state: 'uncertain' }
+        // The lease epoch moved: a write whose input gate is still closed is refused at it.
+        const { uncertain: pending, actions } = this.fencedWrites(task, inFlightWriteActions(task))
         const paused = await this.commit(task, { status: 'paused', pauseReason: 'user-control', actions,
             ...(pending.length ? { uncertainActions: [...new Set([...task.uncertainActions,
-                ...pending.map(([id]) => id as ActionId)])] } : {}) }, 'input-owner-changed', { tabId: req.tabId, owner: 'user',
-                    unsettledActions: pending.map(([id]) => id), settling }, epoch)
+                ...pending])] } : {}) }, 'input-owner-changed', { tabId: req.tabId, owner: 'user',
+                    unsettledActions: pending, settling }, epoch)
         this.controllers.get(task.taskId)?.abort(new Error('user takeover'))
         const currentOwner = this.leases.owner(req.tabId, task.profileId).owner
         return { leaseEpoch: epoch, owner: currentOwner, task: this.view(paused), settling }
+    }
+    /** Takeover preconditions on the task as it is now (no I/O). */
+    private assertTakeOverAllowed(task: StoredTask, req: { tabId: TabId; expectedEpoch: number }): void {
+        if (['succeeded', 'failed', 'cancelled'].includes(task.status))
+            throw new BrowserRuntimeError('CONFLICT', 'Terminal tasks cannot be taken over')
+        this.assertTaskTab(task, req.tabId)
+        if (task.waitReason === 'approval')
+            throw new BrowserRuntimeError('CONFLICT', 'Approval waits cannot be replaced with user takeover')
+        const space = this.requireSpace(task.taskSpaceId)
+        if (space.closed || !space.tabs.includes(req.tabId))
+            throw new BrowserRuntimeError('CONFLICT', 'Tab is no longer open in its task space')
+        if (this.leases.owner(req.tabId, task.profileId).leaseEpoch !== req.expectedEpoch)
+            throw new BrowserRuntimeError('STALE_LEASE', 'Lease epoch changed')
     }
     private async releaseControlImpl(auth: AuthContext, req: {
         taskId: TaskId
@@ -1512,6 +1747,16 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         if (current.leaseEpoch !== req.expectedEpoch || current.owner.kind !== 'user'
             || current.owner.principalId !== interactive.principalId || current.owner.viewerSessionId !== interactive.viewerSessionId)
             throw new BrowserRuntimeError('STALE_LEASE', 'User lease changed')
+        await this.pageViews.drainTask(task.taskId)
+        const drainedTask = this.requireTask(task.taskId)
+        // Only human page input holds the release. An agent write left uncertain by a takeover is never
+        // cleared, and refusing on it would keep this lease fencing the profile for good.
+        if (drainedTask.uncertainActions.some(id => id.startsWith('page-input-')) || this.leases.userControl(task.profileId).settling)
+            throw new BrowserRuntimeError('OUTCOME_UNKNOWN', 'Human input has not safely drained', false, true)
+        const stillOwned = this.leases.owner(req.tabId, task.profileId)
+        if (stillOwned.leaseEpoch !== req.expectedEpoch || stillOwned.owner.kind !== 'user'
+            || stillOwned.owner.viewerSessionId !== interactive.viewerSessionId)
+            throw new BrowserRuntimeError('STALE_LEASE', 'User lease changed during input drain')
         const epoch = this.leases.release(req.tabId, task.profileId)
         await this.persistTabLease(task.taskId, task.taskSpaceId, req.tabId, epoch, null)
         await this.persistProfileUserOwner(task.profileId, null)
@@ -1590,6 +1835,11 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             throw new BrowserRuntimeError('CONFLICT', 'Task is not resumable')
         if (auth.credential.kind !== 'agent-grant')
             throw new BrowserRuntimeError('SCOPE_DENIED', 'Agent grant required to resume')
+        // A user wait parked for its expired grant is still the user's: a live grant rebinds it, it never stands in
+        // for the user's return (as for an approval above).
+        if (task.pauseReason === 'grant-expired' && task.waitReason && task.waitReason !== 'approval')
+            return this.view(await this.commit(task, { status: 'awaiting-user', pauseReason: undefined, agentGrant: auth.credential },
+                'state-changed', { status: 'awaiting-user', waitReason: task.waitReason }))
         if (task.pauseReason === 'user-input-complete' && task.waitReason) {
             if (Number(task.waitExpiresAtMs ?? 0) > 0 && this.clock.now() > Number(task.waitExpiresAtMs))
                 return this.view(await this.commit(task, { status: 'paused', pauseReason: 'user-wait-expired' }, 'state-changed',
@@ -1651,8 +1901,10 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             for (const tab of task.tabs)
                 if (!driver.hasTab(tab))
                     throw new BrowserRuntimeError('TARGET_GONE', 'Task tabs were lost with the browser instance')
-            return this.view(await this.commit(task, { status: 'paused', pauseReason: 'awaiting-agent',
-                browserInstanceId: driver.browserInstanceId() }, 'recovered', { browserInstanceId: driver.browserInstanceId() }))
+            // A user wait ended with the browser: not kept, so that a later grant expiry cannot park the task on it again.
+            return this.view(await this.commit(task, { status: 'paused', pauseReason: 'awaiting-agent', waitReason: undefined,
+                waitCompletion: undefined, waitExpiresAtMs: undefined, browserInstanceId: driver.browserInstanceId() }, 'recovered',
+                { browserInstanceId: driver.browserInstanceId() }))
         }
         if (task.pauseReason === 'awaiting-agent')
             return this.view(task)
@@ -1683,6 +1935,8 @@ export class BrowserRuntime implements BrowserRuntimeApi {
      * uncertain writes, cancel requests and browser replacement are never released here.
      */
     private async userResume(task: StoredTask): Promise<TaskView> {
+        if (this.leases.isUserFenced(task.profileId) || task.pageViewInputOpen)
+            throw new BrowserRuntimeError('CONFLICT', 'Human page input is still draining')
         if (task.status === 'paused' && task.pauseReason === 'awaiting-agent')
             return this.view(task)
         if (task.cancelRequested || task.uncertainActions.length || task.status !== 'paused'
@@ -1696,6 +1950,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         const unchanged = (current: StoredTask) => {
             if (current.stateVersion !== task.stateVersion || current.status !== task.status || current.pauseReason !== task.pauseReason
                 || current.cancelRequested || current.uncertainActions.length || current.pendingApproval
+                || this.leases.isUserFenced(current.profileId) || current.pageViewInputOpen
                 || current.tabs.some((tabId) => this.leases.owner(tabId, current.profileId).owner.kind === 'user'))
                 throw new BrowserRuntimeError('CONFLICT', 'Task changed during resume')
             const currentGrant = current.agentGrant as AgentGrant | undefined
@@ -1758,6 +2013,32 @@ export class BrowserRuntime implements BrowserRuntimeApi {
      * (`cancelled-with-unknown-effect`) instead of cancelled.
      */
     private async cancelTask(task: StoredTask): Promise<StoredTask> {
+        let pending = this.cancelling.get(task.taskId)
+        if (!pending) {
+            let settle!: () => void
+            const settled = new Promise<void>((resolve) => { settle = resolve })
+            pending = { count: 0, settled, settle }
+            this.cancelling.set(task.taskId, pending)
+        }
+        pending.count += 1
+        try {
+            return await this.recordCancel(task)
+        }
+        finally {
+            // Overlapping cancels: only the last one to end clears the mark (a failed one must not clear another's).
+            pending.count -= 1
+            if (pending.count === 0) {
+                this.cancelling.delete(task.taskId)
+                pending.settle()
+            }
+        }
+    }
+    /** Resolves once no cancel of the task is still between revoking its leases and recording the cancel. */
+    private async cancelsSettled(taskId: TaskId): Promise<void> {
+        for (let pending = this.cancelling.get(taskId); pending; pending = this.cancelling.get(taskId))
+            await pending.settled
+    }
+    private async recordCancel(task: StoredTask): Promise<StoredTask> {
         const revokedLeases = this.leases.revokeTask(task.taskId)
         for (const lease of revokedLeases)
             await this.persistTabLease(task.taskId, task.taskSpaceId, lease.tabId, lease.leaseEpoch)
@@ -1766,11 +2047,12 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         const next = await this.options.store.mutate(task.taskId, (current) => {
             if (['succeeded', 'failed', 'cancelled'].includes(current.status))
                 return null
-            uncertain = [...new Set([...current.uncertainActions, ...Object.entries(current.actions).filter(([, action]) =>
-                ['navigate', 'click', 'fill'].includes(String(action.kind))
-                    && ['intent-committed', 'dispatched'].includes(action.state)).map(([id]) => id as ActionId)])]
+            // The leases are revoked and the worker aborted: an intent whose input gate is still closed never runs.
+            const fenced = this.fencedWrites(current, inFlightWriteActions(current))
+            uncertain = [...new Set([...current.uncertainActions, ...fenced.uncertain])]
             return {
                 patch: { cancelRequested: true, status: uncertain.length ? 'paused' : 'cancelled',
+                    ...(fenced.unsent.length || fenced.uncertain.length ? { actions: fenced.actions } : {}),
                     ...(uncertain.length ? { pauseReason: 'cancelled-with-unknown-effect', uncertainActions: uncertain } : {}) },
                 event: this.event('cancel-accepted', { cancelRequested: true, uncertainActions: uncertain },
                     current.stateVersion + 1),
@@ -1794,9 +2076,14 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             return duplicate as {
                 closedTabs: TabId[]
             }
-        if (this.options.store.listTasks().some((task) => task.taskSpaceId === req.taskSpaceId && (!['succeeded', 'failed',
-            'cancelled'].includes(task.status) || this.workers.has(task.taskId))))
+        // A cancelled task with an unknown write outcome never finishes on its own; the user closing the space after
+        // the console's warning accepts that outcome (an agent never does). Its record stays for reconcile.
+        const userAccepts = auth.credential.kind === 'interactive'
+        if (this.options.store.listTasks().some((task) => task.taskSpaceId === req.taskSpaceId && (this.workers.has(task.taskId)
+            || !FINISHED_STATUSES.has(task.status) && !(userAccepts && task.cancelRequested && task.uncertainActions.length))))
             throw new BrowserRuntimeError('CONFLICT', 'Task space has non-terminal or in-flight tasks')
+        if (space.tabs.some((tab) => this.isRetained(space, tab)))
+            throw new BrowserRuntimeError('CONFLICT', 'Task space has a tab kept for the user')
         const closedTabs: TabId[] = []
         for (const tab of space.tabs) {
             if (this.leases.owner(tab as TabId, space.profileId).owner.kind !== 'none')
@@ -1813,12 +2100,13 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                     goneTabs: [...new Set([...(current.goneTabs ?? []), tab as TabId])],
                     tabTargets,
                     tabLeaseEpochs,
+                    tabDispositions: withoutDisposition(current, tab as TabId),
                 }
             })
         }
         const response = { closedTabs }
         await this.options.store.updateSpace(req.taskSpaceId, {
-            tabs: [], tabTargets: {}, tabLeaseEpochs: {}, profileUserOwner: null, closed: true,
+            tabs: [], tabTargets: {}, tabLeaseEpochs: {}, tabDispositions: {}, profileUserOwner: null, closed: true,
             dedupe: this.spaceDedupe(space, auth, req.requestId, { operation: 'closeSpace', ...req }, response),
         })
         return response
@@ -2011,9 +2299,13 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                     ...references.map((task) => task.tabLeaseEpochs?.[tabId] ?? 0))
                 const persistedOwner = profileOwner?.tabId === tabId ? profileOwner.owner : { kind: 'none' as const }
                 const epoch = this.leases.restore(tabId, space.profileId, previousEpoch, persistedOwner)
-                await this.options.store.mutateSpace(space.taskSpaceId, (current) => ({
-                    tabLeaseEpochs: { ...current.tabLeaseEpochs, [tabId]: epoch },
-                }))
+                await this.options.store.mutateSpace(space.taskSpaceId, (current) => {
+                    // A record from before dispositions gets one here, once (legacyDisposition).
+                    const disposition: TabDisposition = { ...current.tabDispositions?.[tabId] ?? this.legacyDisposition(current, tabId),
+                        adoptedAtMs: this.clock.now() }
+                    return { tabLeaseEpochs: { ...current.tabLeaseEpochs, [tabId]: epoch },
+                        tabDispositions: { ...current.tabDispositions, [tabId]: disposition } }
+                })
                 for (const task of references) {
                     await this.options.store.mutate(task.taskId, (current) => ({
                         patch: {
@@ -2036,6 +2328,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                 goneTabs: [...new Set([...(current.goneTabs ?? []), tabId])],
                 tabTargets,
                 tabLeaseEpochs,
+                tabDispositions: withoutDisposition(current, tabId),
             }
         })
         for (const task of references) {
@@ -2166,7 +2459,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                 archived.add(space.taskSpaceId)
                 await store.mutateSpace(space.taskSpaceId, (latest) => latest.closed && !latest.tabs.length && !latest.profileUserOwner
                     && !Object.keys(latest.tabLeaseEpochs ?? {}).length && !Object.keys(latest.tabTargets ?? {}).length ? null : {
-                    tabs: [], tabTargets: {}, tabLeaseEpochs: {}, profileUserOwner: null, closed: true,
+                    tabs: [], tabTargets: {}, tabLeaseEpochs: {}, tabDispositions: {}, profileUserOwner: null, closed: true,
                     reclaimReason: latest.closed ? latest.reclaimReason : 'principal-changed',
                     goneTabs: [...new Set([...(latest.goneTabs ?? []), ...latest.tabs])],
                 })
@@ -2211,6 +2504,11 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         }
     }
     private async recoverExistingTasks(): Promise<void> {
+        // A runtime crash cannot prove that a previously held key/button was released.
+        for (const task of this.options.store.listTasks()) if (task.pageViewInputOpen) {
+            this.leases.fenceProfile(task.profileId)
+            await this.journalPageInput(task.taskId, 'page-input-recovery', 'unknown')
+        }
         await this.restorePersistedTabs().catch(() => undefined)
         for (const task of this.options.store.listTasks()) {
             if (['succeeded', 'failed', 'cancelled'].includes(task.status))
@@ -2265,8 +2563,10 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                 patch = unresolved.length ? { status: 'paused', pauseReason: 'cancelled-with-unknown-effect',
                     uncertainActions: unresolved, actions } : { status: 'cancelled' }
             }
-            else if (!taskGrant || taskGrant.expiresAtMs <= this.clock.now()
-                || this.options.store.isRevoked(taskGrant.grantId) || revokedSegmentActions.length) {
+            // A wait the user already gave back stays given back when only the grant ended (as in the sweep): the agent
+            // resumes it with a new grant. The browser, pending-write and revoked-segment checks still apply.
+            else if (((!taskGrant || taskGrant.expiresAtMs <= this.clock.now() || this.options.store.isRevoked(taskGrant.grantId))
+                && !userReturned(task)) || revokedSegmentActions.length) {
                 const approvals = task.approvals
                 const awaitingApproval = task.waitReason === 'approval'
                     && Object.values(approvals).some((approval) => approval.state === 'pending')
@@ -2288,6 +2588,10 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                 patch = { status: 'paused', pauseReason: 'outcome-unknown', uncertainActions: [...new Set([...task.uncertainActions,
                     ...pendingWrites.map(([id]) => id as ActionId)])], actions, ...batchPatch }
             }
+            // Its connection dropped while it was not running: back to that state, as on a reconnect. A user wait or the
+            // user's control does not end because the Runtime restarted.
+            else if (task.status === 'recovering' && wasIdleAtDisconnect(task))
+                patch = { ...statusAfterDisconnect(task, false), previousDriverStatus: undefined, actions }
             else if (task.status === 'running' || task.status === 'recovering') {
                 patch = {
                     status: 'paused',
@@ -2333,20 +2637,32 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         const batchLeases = new Map<TabId, number>()
         const pendingPostconditions: Array<{ actionId: ActionId; stepId: BatchStep['stepId']; tabId: TabId }> = []
         const namedObservations = new Map<string, Observation>()
+        /** Receipts of this batch's write steps (gated drivers only), by action */
+        const receipts = new Map<ActionId, ActionReceipt>()
+        const receiptOf = (actionId: ActionId) => receipts.has(actionId) ? { receipt: receipts.get(actionId)! } : {}
         let preserveLeases = false
-        /** The step is not executed; the task waits for the user (takeover), then the agent re-observes. */
-        const handOff = async (current: StoredTask, step: BatchStep, index: number, leaseEpoch: number, reason: BrowserRuntimeError) => {
+        /**
+         * The task waits for the user (takeover), then the agent re-observes. With `refused`, the step is not executed
+         * (the batch continues at it); without, it was done and the batch continues after it.
+         */
+        const handOff = async (current: StoredTask, step: BatchStep, index: number, leaseEpoch: number, reason: HandoffReason,
+            refused?: BrowserRuntimeError) => {
+            await this.retainTab(current.taskSpaceId, step.tabId, current.taskId, 'handoff')
+            const handoff: HandoffDetail = { reason, tabId: step.tabId, actionId: step.actionId, atMs: this.clock.now() }
             const waiting = await this.commit(current, {
                 status: 'awaiting-user',
                 waitReason: 'handoff',
+                handoff,
                 waitExpiresAtMs: this.clock.now() + POC_LIMITS.userWaitMs,
-                waitCompletion: { batchId, nextStep: index, tabId: step.tabId, handoff: true },
-                actions: { ...current.actions, [step.actionId]: { ...current.actions[step.actionId], state: 'failed' } },
-            }, 'state-changed', { status: 'awaiting-user', waitReason: 'handoff', actionId: step.actionId, error: safeError(reason) }, leaseEpoch)
+                waitCompletion: { batchId, nextStep: refused ? index : index + 1, tabId: step.tabId, handoff: true },
+                ...(refused ? { actions: { ...current.actions, [step.actionId]: { ...current.actions[step.actionId], state: 'failed' } } } : {}),
+            }, 'state-changed', { status: 'awaiting-user', waitReason: 'handoff', handoff: reason, actionId: step.actionId,
+                ...(refused ? { error: safeError(refused) } : {}) }, leaseEpoch)
             preserveLeases = true
-            results.push({ stepId: step.stepId, actionId: step.actionId, outcome: 'awaiting-user', error: safeError(reason) })
+            if (refused)
+                results.push({ stepId: step.stepId, actionId: step.actionId, outcome: 'awaiting-user', error: safeError(refused) })
             return this.saveBatchResult(waiting, batchId, { batchId, taskId: waiting.taskId, outcome: 'awaiting-user', completedSteps,
-                mayHaveSideEffects: false, lastCheckpointSeq: waiting.highWatermarkSeq + 1, steps: results, waitReason: 'handoff' })
+                mayHaveSideEffects: false, lastCheckpointSeq: waiting.highWatermarkSeq + 1, steps: results, waitReason: 'handoff', handoff })
         }
         try {
             for (let index = fromIndex; index < steps.length; index++) {
@@ -2440,6 +2756,11 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                 if (!intent)
                     throw new BrowserRuntimeError('JOURNAL_UNAVAILABLE', 'Action intent was not committed')
                 task = intent
+                const write = WRITE_KINDS.includes(step.kind)
+                const gate: InputGate | undefined = write ? { actionId: step.actionId, started: false, refused: false,
+                    trusted: driver.gatesInputOnValidateDispatch === true, connection: this.connectionEpochs.get(task.profileId) ?? 0 } : undefined
+                if (gate)
+                    this.inputGates.set(task.taskId, gate)
                 let description: ElementDescription | undefined
                 const autoConsent = this.autoApprovalFor(task)
                 let usedAutoConsent = false
@@ -2530,9 +2851,10 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                         throw new BrowserRuntimeError('APPROVAL_EXPIRED', 'Approval binding changed before dispatch')
                 }
                 // Nothing to bind an approval to (a navigation) or nothing that can be bound: the user does it.
+                // 'handoff' is a form the digest cannot bind; a held navigation is the site policy's.
                 if (decision === 'handoff' || (step.kind === 'navigate' && decision === 'requires-approval'))
-                    return handOff(task, step, index, leaseEpoch, new BrowserRuntimeError('APPROVAL_REQUIRED',
-                        'Site policy hands this action to the user', false, false))
+                    return handOff(task, step, index, leaseEpoch, decision === 'handoff' ? 'manual-control' : 'permission',
+                        new BrowserRuntimeError('APPROVAL_REQUIRED', 'Site policy hands this action to the user', false, false))
                 if (['click', 'fill'].includes(step.kind) && decision === 'requires-approval') {
                     const expiresAtMs = this.clock.now() + POC_LIMITS.userWaitMs
                     const approval = createApproval({
@@ -2602,13 +2924,41 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                 const armed = driver as DriverWithAction
                 armed.armAction?.(step.actionId)
                 this.inFlightDriverCalls.add(task.taskId)
+                const observed: ActionObservations | undefined = gate?.trusted ? {} : undefined
+                const inputEpoch = leaseEpoch
+                // The last check before the write's input, run by the driver with nothing awaited before the input;
+                // 'prepare': the same check before a preparation step that changes page state, without opening the gate.
+                const validateDispatch = gate ? (phase?: 'prepare') => {
+                    try {
+                        const current = this.requireTask(task.taskId)
+                        if (this.inputGates.get(current.taskId) !== gate || controller.signal.aborted || current.cancelRequested
+                            || current.status !== 'running' || current.actions[step.actionId]?.state !== 'intent-committed'
+                            || !this.isCredentialLive(auth) || this.reconnecting.has(current.profileId)
+                            || (this.connectionEpochs.get(current.profileId) ?? 0) !== gate.connection
+                            || current.browserInstanceId !== driver.browserInstanceId())
+                            throw new BrowserRuntimeError('STALE_LEASE', 'Task execution fence changed before input', false, false)
+                        this.leases.assert(step.tabId, current.profileId, current.taskId, batchId, inputEpoch)
+                        if (usedAutoConsent && this.autoApprovalFor(current) !== autoConsent)
+                            throw new BrowserRuntimeError('APPROVAL_REQUIRED', 'Auto was disabled or expired before input', false, false)
+                    }
+                    catch (error) {
+                        gate.refused = true
+                        throw error
+                    }
+                    if (phase !== 'prepare')
+                        gate.started = true
+                } : undefined
+                let driverReturned = false
                 try {
-                    const dispatchResult = await this.dispatch(driver, effectiveStep, grant, controller.signal,
-                        step.kind === 'click' && description ? dispatchExpectation(description, usedAutoConsent) : undefined,
-                        usedAutoConsent ? () => {
-                            if (this.autoApprovalFor(this.requireTask(task.taskId)) !== autoConsent)
-                                throw new BrowserRuntimeError('APPROVAL_REQUIRED', 'Auto was disabled or expired before input', false, false)
-                        } : undefined)
+                    const dispatchResult = await this.dispatch(driver, effectiveStep, grant, controller.signal, {
+                        ...(step.kind === 'click' && description ? { expect: dispatchExpectation(description, usedAutoConsent) } : {}),
+                        ...(validateDispatch ? { validateDispatch } : {}),
+                        ...(observed ? { observed } : {}),
+                    }).finally(() => {
+                        if (gate?.trusted)
+                            receipts.set(step.actionId, { input: gate.started ? 'sent' : 'not-sent', ...observed })
+                    })
+                    driverReturned = true
                     const finalOrigin = await driver.currentOrigin(step.tabId)
                     if (!originAllowed(grant.allowedOrigins, finalOrigin))
                         throw new BrowserRuntimeError('ORIGIN_DENIED', 'Action navigated to a disallowed origin', false, false)
@@ -2628,17 +2978,22 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                     task = this.requireTask(task.taskId)
                     if (task.cancelRequested || this.leases.owner(step.tabId,
                         task.profileId).leaseEpoch !== leaseEpoch || task.status !== 'running') {
-                        const uncertain = ['click', 'fill', 'navigate'].includes(step.kind)
+                        const uncertain = write
                         const state = uncertain ? 'uncertain' as const : 'skipped' as const
+                        // Still running: the lease moved without a fence that paused the task (a reconnect restored it), or
+                        // every cancel that revoked it failed to record itself.
+                        const stillRunning = task.status === 'running' && !task.cancelRequested
                         await this.commit(task, { actions: { ...task.actions, [step.actionId]: { ...task.actions[step.actionId],
                             state } }, ...(uncertain ? { uncertainActions: [...new Set([...task.uncertainActions,
-                                step.actionId])] } : {}) }, 'late-result', { actionId: step.actionId, ignored: true }, leaseEpoch)
+                                step.actionId])] } : {}),
+                            ...(stillRunning ? { status: 'paused', pauseReason: uncertain ? 'outcome-unknown' : 'awaiting-agent' } : {}) },
+                            'late-result', { actionId: step.actionId, ignored: true, ...receiptOf(step.actionId) }, leaseEpoch)
                         outcome = uncertain ? 'uncertain' : 'cancelled'
                         mayHaveSideEffects = uncertain
                         break
                     }
                     task = await this.commit(task, { actions: { ...task.actions, [step.actionId]: { ...task.actions[step.actionId],
-                        state: 'dispatched' } } }, 'action-dispatched', { actionId: step.actionId }, leaseEpoch)
+                        state: 'dispatched' } } }, 'action-dispatched', { actionId: step.actionId, ...receiptOf(step.actionId) }, leaseEpoch)
                     if (step.kind === 'waitFor') {
                         const observedPostconditions = pendingPostconditions.filter((pending) => pending.tabId === step.tabId)
                         if (observedPostconditions.length) {
@@ -2652,7 +3007,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                             }, leaseEpoch)
                             for (const pending of observedPostconditions) {
                                 completedSteps.push(pending.stepId)
-                                results.push({ stepId: pending.stepId, actionId: pending.actionId, outcome: 'succeeded' })
+                                results.push({ stepId: pending.stepId, actionId: pending.actionId, outcome: 'succeeded', ...receiptOf(pending.actionId) })
                                 pendingPostconditions.splice(pendingPostconditions.indexOf(pending), 1)
                             }
                         }
@@ -2670,7 +3025,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                             pauseReason: 'outcome-unknown',
                             uncertainActions: [...new Set([...task.uncertainActions, step.actionId])],
                         }, 'action-uncertain', { actionId: step.actionId, reason: 'postcondition-required' }, leaseEpoch)
-                        results.push({ stepId: step.stepId, actionId: step.actionId, outcome: 'uncertain' })
+                        results.push({ stepId: step.stepId, actionId: step.actionId, outcome: 'uncertain', ...receiptOf(step.actionId) })
                         failedStep = step.stepId
                         outcome = 'uncertain'
                         mayHaveSideEffects = true
@@ -2684,12 +3039,17 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                     task = await this.commit(task, { actions, batches: { ...task.batches, [batchId]: {
                         ...task.batches[batchId], steps: persistedBatchSteps(steps),
                         nextStep: index + 1 } } }, 'action-confirmed', { actionId: step.actionId }, leaseEpoch)
-                    results.push({ stepId: step.stepId, actionId: step.actionId, outcome: 'succeeded',
+                    results.push({ stepId: step.stepId, actionId: step.actionId, outcome: 'succeeded', ...receiptOf(step.actionId),
                         ...(step.kind === 'observe' && dispatchResult && 'snapshotId' in dispatchResult
                             ? { observation: sanitizeObservation(dispatchResult, grant.allowedOrigins) } : {}) })
                     completedSteps.push(step.stepId)
+                    // The browser reported a file chooser during this write: the agent cannot answer it, so nothing else runs
+                    // before the user. Seen during the call, not proof the write opened it; stopping is the safe reading.
+                    if (receipts.get(step.actionId)?.fileChoosers?.length)
+                        return handOff(task, step, index, leaseEpoch, 'file-chooser')
                     if (landedWaitReason) {
                         const notPathPrefix = landedWaitReason === 'login' ? '/login' : '/challenge'
+                        await this.retainTab(task.taskSpaceId, step.tabId, task.taskId, landedWaitReason)
                         task = await this.commit(task, {
                             status: 'awaiting-user',
                             waitReason: landedWaitReason,
@@ -2714,60 +3074,81 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                     }
                 }
                 catch (error) {
+                    // A cancel still persisting the leases it revoked decides first, whether it records the cancel or
+                    // fails (nothing here holds a store queue, and a cancel never waits for the worker). Then a fence that
+                    // queued its write before this result is waited for by an empty mutation, which writes nothing, so the
+                    // action and the task are judged on the latest record.
+                    await this.cancelsSettled(task.taskId)
+                    await this.options.store.mutate(task.taskId, () => null).catch(() => undefined)
                     task = this.requireTask(task.taskId)
+                    const runtimeError = error instanceof BrowserRuntimeError ? error : undefined
+                    // Affirmative evidence wins: the driver call returned, its gate opened, or a fence already kept the
+                    // action unknown. Otherwise a gated driver sent nothing before its gate opened (what the fences use).
+                    // Any other driver's write is unknown unless its own error says it had no side effects: the Runtime's
+                    // refusal at the gate proves nothing about what such a driver sent before asking.
+                    const sent = write && (driverReturned || gate?.started === true || task.uncertainActions.includes(step.actionId)
+                        || (!gate?.trusted && (gate?.refused === true || runtimeError?.mayHaveSideEffects !== false)))
                     const pending = pendingPostconditions.filter((candidate) => candidate.tabId === step.tabId)
                     if (pending.length && task.status === 'running' && !task.cancelRequested) {
                         const actions = { ...task.actions }
                         for (const candidate of pending)
                             actions[candidate.actionId] = { ...actions[candidate.actionId], state: 'uncertain' }
-                        actions[step.actionId] = { ...actions[step.actionId], state: 'failed' }
+                        actions[step.actionId] = { ...actions[step.actionId], state: sent ? 'uncertain' : 'failed' }
                         const uncertainIds = [...new Set([...task.uncertainActions,
-                            ...pending.map((candidate) => candidate.actionId)])]
+                            ...pending.map((candidate) => candidate.actionId), ...(sent ? [step.actionId] : [])])]
                         task = await this.commit(task, { actions, status: 'paused', pauseReason: 'outcome-unknown',
                             uncertainActions: uncertainIds }, 'action-uncertain', {
                             actionIds: pending.map((candidate) => candidate.actionId),
                             postconditionActionId: step.actionId,
                             error: safeError(error),
+                            ...receiptOf(step.actionId),
                         }, leaseEpoch)
                         for (const candidate of pending) {
-                            results.push({ stepId: candidate.stepId, actionId: candidate.actionId, outcome: 'uncertain' })
+                            results.push({ stepId: candidate.stepId, actionId: candidate.actionId, outcome: 'uncertain', ...receiptOf(candidate.actionId) })
                             pendingPostconditions.splice(pendingPostconditions.indexOf(candidate), 1)
                         }
-                        results.push({ stepId: step.stepId, actionId: step.actionId, outcome: 'failed',
-                            error: safeError(error) })
+                        results.push({ stepId: step.stepId, actionId: step.actionId, outcome: sent ? 'uncertain' : 'failed',
+                            error: safeError(error), ...receiptOf(step.actionId) })
                         failedStep = pending[0].stepId
                         outcome = 'uncertain'
                         mayHaveSideEffects = true
                         break
                     }
                     if (task.pauseReason === 'user-control' || this.leases.owner(step.tabId, task.profileId).leaseEpoch !== leaseEpoch) {
-                        const uncertain = ['click', 'fill', 'navigate'].includes(step.kind)
+                        const uncertain = sent
                         const state = uncertain ? 'uncertain' as const : 'skipped' as const
+                        // Still running: the lease moved without a fence that paused the task (a reconnect restored it), or
+                        // every cancel that revoked it failed to record itself.
+                        const stillRunning = task.status === 'running' && !task.cancelRequested
                         await this.commit(task, { actions: { ...task.actions, [step.actionId]: { ...task.actions[step.actionId],
                             state } }, ...(uncertain ? { uncertainActions: [...new Set([...task.uncertainActions,
-                                step.actionId])] } : {}) }, 'late-result', { actionId: step.actionId, ignored: true }, leaseEpoch)
-                        outcome = uncertain ? 'uncertain' : 'cancelled'
+                                step.actionId])] } : {}),
+                            ...(stillRunning ? { status: 'paused', pauseReason: uncertain ? 'outcome-unknown' : 'awaiting-agent' } : {}) },
+                            'late-result', { actionId: step.actionId, ignored: true, ...receiptOf(step.actionId) }, leaseEpoch)
+                        results.push({ stepId: step.stepId, actionId: step.actionId, outcome: state, error: safeError(error), ...receiptOf(step.actionId) })
+                        failedStep = step.stepId
+                        outcome = uncertain ? 'uncertain' : stillRunning ? 'failed' : 'cancelled'
                         mayHaveSideEffects = uncertain
                         break
                     }
                     if (task.cancelRequested) {
-                        const uncertain = ['click', 'fill', 'navigate'].includes(step.kind)
+                        const uncertain = sent
                         const state = uncertain ? 'uncertain' as const : 'skipped' as const
                         const actions = { ...task.actions, [step.actionId]: { ...task.actions[step.actionId], state } }
                         await this.commit(task, { actions, ...(uncertain ? { status: 'paused',
                             pauseReason: 'cancelled-with-unknown-effect', uncertainActions: [...new Set([...task.uncertainActions,
                                 step.actionId])] } : { status: 'cancelled' }) }, 'late-result', { actionId: step.actionId,
-                                    cancelled: true }, leaseEpoch)
+                                    cancelled: true, ...receiptOf(step.actionId) }, leaseEpoch)
                         outcome = 'cancelled'
                         break
                     }
                     // The driver could not verify the action (e.g. a transformed frame) and sent nothing: the user does it.
-                    if (error instanceof BrowserRuntimeError && error.code === 'APPROVAL_REQUIRED' && !error.mayHaveSideEffects)
-                        return handOff(task, step, index, leaseEpoch, error)
-                    const write = ['click', 'fill', 'navigate'].includes(step.kind)
-                    const runtimeError = error instanceof BrowserRuntimeError ? error : undefined
+                    // Only without evidence that the input left; otherwise it is an unknown outcome like any other.
+                    if (!sent && error instanceof BrowserRuntimeError && error.code === 'APPROVAL_REQUIRED' && !error.mayHaveSideEffects)
+                        return handOff(task, step, index, leaseEpoch, error.handoff ?? 'unknown', error)
+                    // A destination refused after the input began does not undo what was sent: unknown, not a safe failure.
                     const deniedOrigin = runtimeError?.code === 'ORIGIN_DENIED'
-                    const uncertain = write && runtimeError?.mayHaveSideEffects !== false && !deniedOrigin
+                    const uncertain = sent
                     const actionState = uncertain ? 'uncertain' as const : 'failed' as const
                     const actions = { ...task.actions, [step.actionId]: { ...task.actions[step.actionId], state: actionState } }
                     const safeFailure = !uncertain && !deniedOrigin
@@ -2775,13 +3156,13 @@ export class BrowserRuntime implements BrowserRuntimeApi {
                         actions,
                         status: uncertain || safeFailure ? 'paused' : 'failed',
                         ...(uncertain
-                            ? { pauseReason: 'outcome-unknown', uncertainActions: [...task.uncertainActions, step.actionId] }
+                            ? { pauseReason: 'outcome-unknown', uncertainActions: [...new Set([...task.uncertainActions, step.actionId])] }
                             : safeFailure ? { pauseReason: 'awaiting-agent' } : {}),
                         ...(safeFailure ? { currentBatchId: undefined } : {}),
                     }, uncertain ? 'action-uncertain' : 'action-failed', { actionId: step.actionId,
-                                error: safeError(error) }, leaseEpoch)
+                                error: safeError(error), ...receiptOf(step.actionId) }, leaseEpoch)
                     results.push({ stepId: step.stepId, actionId: step.actionId, outcome: uncertain ? 'uncertain' : 'failed',
-                        error: safeError(error) })
+                        error: safeError(error), ...receiptOf(step.actionId) })
                     failedStep = step.stepId
                     outcome = uncertain ? 'uncertain' : 'failed'
                     mayHaveSideEffects = uncertain
@@ -2827,8 +3208,8 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         }
     }
     private async dispatch(driver: BrowserDriver, step: BatchStep, grant: AgentGrant,
-        signal: AbortSignal, expect?: DispatchExpectation, validateDispatch?: () => void): ReturnType<typeof dispatchStep> {
-        return dispatchStep(driver, step, grant, signal, expect, validateDispatch)
+        signal: AbortSignal, options: Parameters<typeof dispatchStep>[4] = {}): ReturnType<typeof dispatchStep> {
+        return dispatchStep(driver, step, grant, signal, options)
     }
     /**
      * `guard` runs against the current task inside the serialized write; if it throws,
@@ -2909,6 +3290,7 @@ export class BrowserRuntime implements BrowserRuntimeApi {
     private event(type: TaskEvent['type'], data: Record<string, unknown>, stateVersion: number,
         leaseEpoch = 0): StoreEventInput { return { type, atMs: this.clock.now(), stateVersion, leaseEpoch, data }; }
     private async authorizeTask(auth: AuthContext, operation: Operation, task: StoredTask): Promise<void> {
+        this.validatePageViewTask(auth, operation, task)
         this.checkCredential(auth, operation, task.profileId, task.taskSpaceId)
         if (this.options.profileAssignments && !HISTORY_READ_OPERATIONS.has(operation)
             && task.assignmentId !== this.options.profileAssignments.get(task.profileId))
@@ -3004,10 +3386,10 @@ export class BrowserRuntime implements BrowserRuntimeApi {
     }
     private allocateTabId(): TabId { return `lease-reservation-${randomUUID()}` as TabId; }
     private view(task: StoredTask): TaskView { const { owner: _owner, agentGrant: _grant, actions: _actions, approvals: _approvals,
-        batches: _batches, dedupe: _dedupe, tabTargets: _tabTargets, tabLeaseEpochs: _tabLeaseEpochs,
-        __events: _events, lastSeq: _lastSeq, ...view } = task;
+        pageViewInputOpen: _pageViewInputOpen, batches: _batches, dedupe: _dedupe, tabTargets: _tabTargets, tabLeaseEpochs: _tabLeaseEpochs,
+        __events: _events, lastSeq: _lastSeq, handoff, ...view } = task;
         const auto = this.autoApprovalFor(task)
-        return structuredClone({ ...view,
+        return structuredClone({ ...view, ...(handoff && handoffLasts(task) ? { handoff } : {}),
         approvalMode: { mode: auto ? 'auto' as const : 'manual' as const, origins: auto?.origins ?? [],
             availableOrigins: this.availableAutoOrigins(task), runtimeId: this.approvalRuntimeId,
             ...(auto ? { expiresAtMs: auto.expiresAtMs } : {}) },
@@ -3076,6 +3458,47 @@ function identity(auth: AuthContext): {
     workspaceId: string
     machineId: string
 } { return { principalId: auth.credential.principalId, workspaceId: auth.credential.workspaceId, machineId: auth.credential.machineId }; }
+/**
+ * What a task whose driver connection dropped (`recovering`) goes back to once the browser is the same one: the
+ * state it held then, except that a write still in flight is an unknown outcome and a batch whose worker is gone
+ * ends (the agent re-plans).
+ */
+function statusAfterDisconnect(task: StoredTask, workerExists: boolean): Partial<StoredTask> {
+    const previousStatus = task.previousDriverStatus as TaskStatus | undefined
+    const writes = inFlightWriteActions(task)
+    const previous: TaskStatus = task.pauseReason === 'outcome-unknown' || writes.length
+        || previousStatus === 'running' && !workerExists ? 'paused' : previousStatus ?? 'paused'
+    const pauseReason = writes.length || task.pauseReason === 'outcome-unknown'
+        ? 'outcome-unknown' : previousStatus === 'running' && !workerExists ? 'awaiting-agent' : task.pauseReason
+    return previous === 'paused'
+        ? { status: previous, pauseReason: pauseReason ?? 'awaiting-agent' as const,
+            ...(writes.length ? { uncertainActions: [...new Set([...task.uncertainActions, ...writes])] } : {}) }
+        : { status: previous, pauseReason: undefined }
+}
+/**
+ * Whether the task's hand-off (HandoffDetail) still lasts: waiting for the user, under their control or released until
+ * resumed, parked for a grant, or across a reconnect. Describes the wait only; it never decides what may run.
+ */
+function handoffLasts(task: Pick<StoredTask, 'status' | 'pauseReason' | 'waitReason'>): boolean {
+    return task.waitReason === 'handoff' && (task.status === 'awaiting-user' || task.status === 'recovering'
+        || task.status === 'paused' && ['user-control', 'user-input-complete', 'grant-expired'].includes(task.pauseReason ?? ''))
+}
+/**
+ * The patch, dropping the hand-off detail when the task it leads to no longer is that hand-off, for a pause that keeps
+ * `waitReason` (an expiry): a later takeover must not show the old hand-off again. The view hides it in all other cases.
+ */
+function scopeHandoff(current: StoredTask, patch: Partial<StoredTask>): Partial<StoredTask> {
+    return (patch.handoff ?? current.handoff) && !handoffLasts({ ...current, ...patch }) ? { ...patch, handoff: undefined } : patch
+}
+/** The user gave the page back (released, not resumed yet), also when the connection dropped afterwards. */
+function userReturned(task: StoredTask): boolean {
+    const state = task.status === 'recovering' && wasIdleAtDisconnect(task) ? statusAfterDisconnect(task, false) : task
+    return state.status === 'paused' && state.pauseReason === 'user-input-complete'
+}
+/** A `recovering` task that was not running when its connection dropped (a record without that state: unknown, not idle). */
+function wasIdleAtDisconnect(task: StoredTask): boolean {
+    return task.previousDriverStatus !== undefined && task.previousDriverStatus !== 'running'
+}
 function rebaseTaskPatch(base: StoredTask, current: StoredTask, patch: Partial<StoredTask>): Partial<StoredTask> {
     const result = { ...patch }
     for (const field of ['actions', 'approvals', 'batches', 'dedupe'] as const) {

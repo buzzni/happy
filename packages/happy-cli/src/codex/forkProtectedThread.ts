@@ -14,7 +14,7 @@ export async function forkProtectedThread(options: Options): Promise<string> {
         sessionId: options.sourceSessionId, state: { kind: 'resume' }, nativeForkSource: options.sourceNativeId,
         beforeModelRequest: () => { blockedRequests++; throw new Error('pii-native-copy-only'); },
         gateway: { upstream: 'https://api.openai.com/v1' } });
-    const client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', undefined, undefined, false, undefined, execution);
+    const client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', undefined, undefined, false, undefined, undefined, false, false, execution);
     try {
         await client.connect();
         const source = (await client.readThread({ threadId: options.sourceNativeId, includeTurns: false })).thread;

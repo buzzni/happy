@@ -1,3 +1,4 @@
+import * as scopeReports from './sessionWriteScopeReports'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { DaemonLocallyPersistedState } from '@/persistence'
@@ -24,7 +25,7 @@ vi.mock('@/ui/logger', () => ({
   logger: { debug: mocks.mockLoggerDebug },
 }))
 
-import { checkIfDaemonRunningAndCleanupStaleState, requestSetupTokenRebind, stopDaemon } from './controlClient'
+import { notifyDaemonSessionRuntime, checkIfDaemonRunningAndCleanupStaleState, requestSetupTokenCapacity, requestSetupTokenRebind, requestSetupTokenStart, stopDaemon } from './controlClient'
 
 const DEAD_PID = 3058947
 const HTTP_PORT = 33417
@@ -267,3 +268,93 @@ describe('requestSetupTokenRebind', () => {
     } finally { fetchSpy.mockRestore() }
   })
 })
+
+it('preserves start exhaustion through local control and sends a distinct rebind reason',async()=>{
+ const state=stateWithPid(process.pid);mocks.mockReadDaemonStateSnapshot.mockResolvedValue({state,raw:JSON.stringify(state)})
+ const fetchSpy=vi.spyOn(globalThis,'fetch').mockResolvedValueOnce(Response.json({ok:false,reason:'START_ACCOUNT_EXHAUSTED'})).mockResolvedValueOnce(Response.json({ok:true,environment:{TOKEN:'synthetic'}}))
+ try{
+  await expect(requestSetupTokenStart('s','binding','request',new AbortController().signal)).rejects.toThrow('SETUP_TOKEN_START_ACCOUNT_EXHAUSTED')
+  expect(await requestSetupTokenRebind('s','binding',undefined,undefined,{startExhausted:true})).toEqual({ok:true,environment:{TOKEN:'synthetic'}})
+  expect(JSON.parse(String(fetchSpy.mock.calls[1][1]?.body))).toEqual({sessionId:'s',binding:'binding',startExhausted:true})
+ }finally{fetchSpy.mockRestore()}
+})
+
+it('asks the daemon for the account the member chose', async () => {
+  const state = stateWithPid(process.pid); mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ ok: true, environment: { TOKEN: 'synthetic' } }))
+  try {
+    expect(await requestSetupTokenRebind('s', 'binding', undefined, undefined, { managedAccountId: 'chosen', excludeManagedAccountIds: ['other'] })).toEqual({ ok: true, environment: { TOKEN: 'synthetic' } })
+    expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))).toEqual({ sessionId: 's', binding: 'binding', managedAccountId: 'chosen', excludeManagedAccountIds: ['other'] })
+  } finally { fetchSpy.mockRestore() }
+})
+
+it('names a capacity failure that never reached the daemon apart from one the daemon reported', async () => {
+  const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 's', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+  const capacity = () => requestSetupTokenCapacity('s', 'binding', 'reserve', actor, 'runtime')
+  mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state: null, raw: null })
+  await expect(capacity()).rejects.toThrow('CAPACITY_DAEMON_UNREACHABLE')
+  const state = stateWithPid(process.pid)
+  mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    .mockRejectedValueOnce(new TypeError('fetch failed'))
+    .mockResolvedValueOnce(Response.json({ code: 'INVALID_BODY' }, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'CAPACITY_STUDIO_TIMEOUT' }))
+    .mockResolvedValueOnce(Response.json({ ok: true, admission: {} }))
+  try {
+    await expect(capacity()).rejects.toThrow('CAPACITY_DAEMON_UNREACHABLE')
+    await expect(capacity()).rejects.toThrow('CAPACITY_DAEMON_HTTP_400')
+    await expect(capacity()).rejects.toThrow('CAPACITY_STUDIO_TIMEOUT')
+    await expect(capacity()).rejects.toThrow('CAPACITY_UNAVAILABLE')
+  } finally { fetchSpy.mockRestore() }
+})
+
+it('waits for the daemon to report a Studio that never answered instead of calling the daemon unreachable', async () => {
+  const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 's', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+  const state = stateWithPid(process.pid)
+  mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+  // Both sides run on one clock, 100x faster: the daemon starts its 15 s Studio timer only once the session's request reached it.
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms / 100))
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => new Promise((resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+    AbortSignal.timeout(15000).addEventListener('abort', () => resolve(Response.json({ ok: false, reason: 'CAPACITY_STUDIO_TIMEOUT' })))
+  }))
+  try {
+    await expect(requestSetupTokenCapacity('s', 'binding', 'reserve', actor, 'runtime')).rejects.toThrow('CAPACITY_STUDIO_TIMEOUT')
+  } finally { fetchSpy.mockRestore(); timeoutSpy.mockRestore() }
+})
+
+
+describe('protected runtime report freshness', () => {
+  it.each(['SCOPE_REPORT_AUTH_REQUIRED', 'MANAGED_LAUNCH_SCOPE_REQUIRED'] as const)('only re-signs a definitive scope report refusal: %s', async code => {
+    const state = stateWithPid(process.pid);
+    mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) });
+    vi.stubEnv('HAPPY_WRITE_SCOPE_SESSION', '1');
+    let sequence = 0;
+    const signer = vi.spyOn(scopeReports, 'initializeScopeReportSigner').mockResolvedValue(() => `signed-${++sequence}`);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code }), { status: 403 }))
+      .mockResolvedValue(new Response(JSON.stringify({ status: 'ok' }), { status: 200 }));
+    try {
+      const result = await notifyDaemonSessionRuntime('session', { reportSeq: 4, thinking: false });
+      expect(fetchSpy).toHaveBeenCalledTimes(code === 'SCOPE_REPORT_AUTH_REQUIRED' ? 2 : 1);
+      if (code === 'SCOPE_REPORT_AUTH_REQUIRED') {
+        expect(result).toEqual({ status: 'ok' });
+        expect(fetchSpy.mock.calls[0][1]?.body).toBe(fetchSpy.mock.calls[1][1]?.body);
+        expect(fetchSpy.mock.calls[0][1]?.headers).not.toEqual(fetchSpy.mock.calls[1][1]?.headers);
+      }
+    } finally { signer.mockRestore(); fetchSpy.mockRestore(); vi.unstubAllEnvs(); }
+  });
+  it('bounds rejection retries and never retries an unknown transport outcome', async () => {
+    const state = stateWithPid(process.pid);
+    mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) });
+    vi.stubEnv('HAPPY_WRITE_SCOPE_SESSION', '1');
+    const signer = vi.spyOn(scopeReports, 'initializeScopeReportSigner').mockResolvedValue(() => 'signed');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ code: 'SCOPE_REPORT_AUTH_REQUIRED' }), { status: 403 }));
+    try {
+      await notifyDaemonSessionRuntime('session', { thinking: false }); expect(fetchSpy).toHaveBeenCalledTimes(2);
+      fetchSpy.mockClear().mockRejectedValue(new Error('timeout'));
+      await notifyDaemonSessionRuntime('session', { thinking: false }); expect(fetchSpy).toHaveBeenCalledOnce();
+    } finally { signer.mockRestore(); fetchSpy.mockRestore(); vi.unstubAllEnvs(); }
+  });
+});

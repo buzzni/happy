@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { WebSocket } from 'ws'
+import { createServer, type AddressInfo } from 'node:net'
 import { BrowserBridge, deriveBrowserViewerBridgeToken } from './browserBridge'
-import { startBrowserBridgeServer } from './browserBridgeServer'
+import { retryBrowserBridgeServer, startBrowserBridgeServer } from './browserBridgeServer'
 import { startDaemonControlServer } from './controlServer'
 import type { PortRegistry } from './portRegistry'
 
@@ -46,6 +47,29 @@ describe('browserBridgeServer', () => {
             expect(JSON.parse(await new Promise<string>(resolve => store.on('message', raw => resolve(raw.toString()))))).toMatchObject({ ok: true })
             store.close()
         } finally { await server.stop() }
+    })
+    it.each([false, true])('takes the port over once the process holding it exits (owner recording fails: %s)', async (failOwnerRecording) => {
+        const holder = createServer()
+        await new Promise<void>(resolve => holder.listen(0, '127.0.0.1', resolve))
+        const heldPort = (holder.address() as AddressInfo).port
+        const retryBridge = new BrowserBridge({ authToken: TOKEN })
+        const retry = retryBrowserBridgeServer({ bridge: retryBridge, port: heldPort, retryMs: 20,
+            onListening: failOwnerRecording ? async () => { throw new Error('owner record is read-only') } : undefined,
+        })
+        try {
+            await new Promise(resolve => setTimeout(resolve, 60))
+            await expect(retryBridge.request('tabs_list', {})).rejects.toMatchObject({ code: 'BRIDGE_PORT_IN_USE' })
+            await new Promise<void>(resolve => holder.close(() => resolve()))
+            await expect.poll(() => retryBridge.request('tabs_list', {}).catch((e: { code: string }) => e.code), { timeout: 2000 })
+                .toBe('NO_EXTENSION_CONNECTED')
+            const { ws, closedWith } = await connectExtension(heldPort, `token=${TOKEN}&profile=work`)
+            expect(closedWith).toBeUndefined()
+            await expect.poll(() => retryBridge.connections()).toEqual([{ profile: 'work' }])
+            ws.close()
+        } finally {
+            await retry.stop()
+            holder.close()
+        }
     })
     let bridge: BrowserBridge
     let port: number
@@ -180,7 +204,7 @@ describe('controlServer /browser routes', () => {
         await expect.poll(() => bridge.connections().length).toBe(1)
         const after = await fetch(`${baseUrl}/browser/status`)
         expect(await after.json()).toEqual({
-            connections: [{ profile: 'work', pairingId: 'viewer-9222' }],
+            connections: [{ profile: 'work', pairingId: 'viewer-9222', connectionId: expect.any(String) }],
             hasRecentAuthFailure: false,
         })
         ws.close()
@@ -201,11 +225,39 @@ describe('controlServer /browser routes', () => {
 
         const response = await fetch(`${baseUrl}/browser/status?viewerKey=${aliceKey}`)
         expect(await response.json()).toEqual({
-            connections: [{ profile: 'alice', viewerKey: aliceKey }],
+            connections: [{ profile: 'alice', viewerKey: aliceKey, connectionId: expect.any(String) }],
             hasRecentAuthFailure: false,
         })
         alice.ws.close()
         bob.ws.close()
+    })
+
+    it('pins HTTP requests to the exact connection returned by status', async () => {
+        const original = await connectExtension(bridgePort, `token=${TOKEN}&profile=work`)
+        await expect.poll(() => bridge.connections().length).toBe(1)
+        const status = async () => (await (await fetch(`${baseUrl}/browser/status`)).json()) as { connections: Array<{ connectionId: string }> }
+        const approvedId = (await status()).connections[0].connectionId
+        const replacement = await connectExtension(bridgePort, `token=${TOKEN}&profile=work`)
+        await expect.poll(async () => (await status()).connections[0].connectionId).not.toBe(approvedId)
+        let sent = 0
+        replacement.ws.on('message', raw => {
+            const message = JSON.parse(raw.toString())
+            sent++
+            replacement.ws.send(JSON.stringify({ id: message.id, result: 'current' }))
+        })
+        const call = (expectedConnectionId: string) => fetch(`${baseUrl}/browser/request`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ method: 'ping', profile: 'work', expectedConnectionId }),
+        })
+        const stale = await call(approvedId)
+        expect(stale.status).toBe(502)
+        expect(await stale.json()).toMatchObject({ code: 'BROWSER_CONNECTION_CHANGED' })
+        expect(sent).toBe(0)
+        const current = await call((await status()).connections[0].connectionId)
+        expect(await current.json()).toEqual({ result: 'current' })
+        expect(sent).toBe(1)
+        original.ws.close()
+        replacement.ws.close()
     })
 
     it('POST /browser/request relays to the extension and returns its result', async () => {
@@ -235,6 +287,30 @@ describe('controlServer /browser routes', () => {
         expect(res.status).toBe(503)
         const body = await res.json() as { code: string }
         expect(body.code).toBe('NO_EXTENSION_CONNECTED')
+    })
+
+    it('POST /browser/request returns 503 while another process holds the bridge port', async () => {
+        bridge.setListenerUnavailable(41777)
+        const res = await fetch(`${baseUrl}/browser/request`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ method: 'ping' }),
+        })
+        expect(res.status).toBe(503)
+        expect((await res.json() as { code: string }).code).toBe('BRIDGE_PORT_IN_USE')
+    })
+
+    it('POST /browser/request returns 503 when Chrome is paired only with the machine token', async () => {
+        const { ws } = await connectExtension(bridgePort, `token=${TOKEN}&profile=justin`)
+        await expect.poll(() => bridge.connections()).toEqual([{ profile: 'justin' }])
+        const res = await fetch(`${baseUrl}/browser/request`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ method: 'ping', viewerKey: 'bv1_abcdefghijklmnopqrstuvwxyz012345' }),
+        })
+        expect(res.status).toBe(503)
+        expect((await res.json() as { code: string }).code).toBe('VIEWER_NOT_CONNECTED')
+        ws.close()
     })
 
     it('POST /browser/request returns 504 on extension timeout', async () => {

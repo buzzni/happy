@@ -1,8 +1,11 @@
+import { configuration } from '@/configuration';
+import { agentPlanThreadsDir, isAgentPlanThread } from '@/launcher/agentPlanThreads';
 import { dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises';
 import { validatePath } from '@/modules/common/pathSecurity';
+import { isOrgEndpointConversation } from './orgEndpointConversation';
 import { getProjectPath } from './path';
 
 export const CLAUDE_SESSION_TRANSFER_CHUNK_MAX_BYTES = 3 * 1024 * 1024;
@@ -22,15 +25,31 @@ export function resolveClaudeSessionTransferPath(input: {
     directory: string;
     claudeSessionId: string;
     allowedRoot: string;
+    /** Folders the machine owner approved outside the allowed root (modules/common/approvedFolders). */
+    approvedRoots?: readonly string[];
 }): string {
     if (!UUID_RE.test(input.claudeSessionId)) {
         throw new Error('claudeSessionId must be a valid UUID');
     }
-    const validation = validatePath(input.directory, input.allowedRoot);
+    const validation = validatePath(input.directory, input.allowedRoot, input.approvedRoots);
     if (!validation.valid || !validation.resolvedPath) {
         throw new Error(validation.error ?? 'directory is outside the working directory');
     }
     return join(getProjectPath(validation.resolvedPath), `${input.claudeSessionId}.jsonl`);
+}
+
+/**
+ * The source of a transfer out of this machine. An endpoint conversation stays: its mark does not travel, so on the
+ * other machine nothing would stop it from going on under another source (aplus specs/org-llm-endpoints r3).
+ */
+function resolveTransferSourcePath(input: { directory: string; claudeSessionId: string; allowedRoot: string; approvedRoots?: readonly string[] }): string {
+    const path = resolveClaudeSessionTransferPath(input);
+    if (isAgentPlanThread(agentPlanThreadsDir(configuration.happyHomeDir), input.claudeSessionId)) throw new Error('agent_plan_resume_requires_grant: plan transcripts must be continued in the app on their original work PC');
+    if (isOrgEndpointConversation(dirname(path), input.claudeSessionId)) {
+        throw new Error('ORG_LLM_ENDPOINT_PARENT_BOUND: this conversation ran on an organization LLM endpoint and cannot be moved to another machine; '
+            + 'resume the same session, or start a new conversation.');
+    }
+    return path;
 }
 
 export function assertValidClaudeSessionChunk(input: {
@@ -82,8 +101,9 @@ export async function inspectClaudeSessionTransferSource(input: {
     directory: string;
     claudeSessionId: string;
     allowedRoot: string;
+    approvedRoots?: readonly string[];
 }): Promise<ClaudeSessionTransferSourceSnapshot> {
-    const path = resolveClaudeSessionTransferPath(input);
+    const path = resolveTransferSourcePath(input);
     const before = await stat(path);
     if (!before.isFile()) throw new Error('Claude session source must be a file');
     assertValidTransferSize(before.size);
@@ -100,6 +120,7 @@ export async function readClaudeSessionTransferSourceChunk(input: {
     directory: string;
     claudeSessionId: string;
     allowedRoot: string;
+    approvedRoots?: readonly string[];
     expectedSize: number;
     expectedModified: number;
     offset: number;
@@ -114,7 +135,7 @@ export async function readClaudeSessionTransferSourceChunk(input: {
         throw new Error('Expected modified time must be a non-negative number');
     }
 
-    const path = resolveClaudeSessionTransferPath(input);
+    const path = resolveTransferSourcePath(input);
     assertUnchangedSource(await stat(path), input);
     const file = await open(path, 'r');
     try {
@@ -208,7 +229,7 @@ async function removeOrphanedTransferFiles(projectsPath: string): Promise<void> 
     }));
 }
 
-export function createClaudeSessionTransferRuntime(input: { allowedRoot: string }) {
+export function createClaudeSessionTransferRuntime(input: { allowedRoot: string; approvedRoots?: () => readonly string[] }) {
     const pending = new Map<string, PendingClaudeSessionImport>();
     const pendingFinalPaths = new Set<string>();
     const reservations = new Map<string, ClaudeSessionImportReservation>();
@@ -238,7 +259,7 @@ export function createClaudeSessionTransferRuntime(input: { allowedRoot: string 
             if (request.requestId !== undefined && !UUID_RE.test(request.requestId)) {
                 throw new Error('Claude session import requestId must be a valid UUID');
             }
-            const finalPath = resolveClaudeSessionTransferPath({ ...request, allowedRoot: input.allowedRoot });
+            const finalPath = resolveClaudeSessionTransferPath({ ...request, allowedRoot: input.allowedRoot, approvedRoots: input.approvedRoots?.() });
             // Request IDs were added with cancellable reservations. An older
             // web client cannot release a begin whose acknowledgement is lost,
             // so locking its request here would make retry impossible for the
@@ -452,7 +473,7 @@ export type ClaudeSessionTransferResponse =
     | { action: 'commit-import'; status: 'imported' | 'already-present' }
     | { action: 'abort-import'; aborted: boolean };
 
-export function createClaudeSessionTransferHandler(input: { allowedRoot: string }) {
+export function createClaudeSessionTransferHandler(input: { allowedRoot: string; approvedRoots?: () => readonly string[] }) {
     const runtime = createClaudeSessionTransferRuntime(input);
 
     return async (value: unknown): Promise<ClaudeSessionTransferResponse> => {
@@ -464,12 +485,12 @@ export function createClaudeSessionTransferHandler(input: { allowedRoot: string 
             case 'inspect-source':
                 return {
                     action: request.action,
-                    ...await inspectClaudeSessionTransferSource({ ...request, allowedRoot: input.allowedRoot }),
+                    ...await inspectClaudeSessionTransferSource({ ...request, allowedRoot: input.allowedRoot, approvedRoots: input.approvedRoots?.() }),
                 };
             case 'read-source-chunk':
                 return {
                     action: request.action,
-                    ...await readClaudeSessionTransferSourceChunk({ ...request, allowedRoot: input.allowedRoot }),
+                    ...await readClaudeSessionTransferSourceChunk({ ...request, allowedRoot: input.allowedRoot, approvedRoots: input.approvedRoots?.() }),
                 };
             case 'begin-import':
                 return { action: request.action, ...await runtime.beginImport(request) };

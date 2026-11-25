@@ -1,3 +1,4 @@
+import { logger } from '@/ui/logger'
 import { describe, expect, it, vi } from 'vitest'
 import { createSetupTokenAccountSwitch, type SetupTokenAccountSwitchDeps } from './setupTokenAccountSwitch'
 import { formatSetupTokenBinding, SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_SHARED_ACCOUNT_ENV, sharedMachineSetupTokenAuthority, type AiAuthSelection, type SetupTokenBinding, type UserSetupTokenBinding } from './sessionEnv'
@@ -38,6 +39,60 @@ function setup(extra: Partial<SetupTokenAccountSwitchDeps> = {}) {
 }
 
 describe('setup-token account switch (specs/claude-setup-token-account-selection)', () => {
+  it('moves only to the capacity reservation, retaining its execution identity across rebind', async () => {
+    const { switcher, deps, requests } = setup()
+    vi.mocked(deps.fetch).mockImplementationOnce(async (url, init) => {
+      requests.push({ url: String(url), body: JSON.parse(String(init?.body)), authorization: new Headers(init?.headers).get('authorization') })
+      return Response.json({ state: 'reserved', managedAccountId: B, credentialGeneration: 1, epoch: 1, validForMs: 15000, executionRequestId: 'execution-r' })
+    })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime', { companyId: 'forged', runtimeId: 'forged' })).toMatchObject({ ok: true, admission: { requiresMove: true } })
+    expect(requests[0]).toMatchObject({ url: 'https://studio.test/api/claude-setup-token/capacity/reserve', body: { companyId: 'org-a', runtimeId: 'runtime', actorProof: actor.proof, requestId: 'input-r', excludeManagedAccountIds: [] } })
+    expect(await switcher.rebind('session-a', RUNNING_A, undefined, undefined, { startBudget: true })).toHaveProperty('ok', true)
+    expect(requests[1].body).toMatchObject({ startBudget: true, capacityRequestId: 'execution-r' })
+  })
+  it('refuses a disabled or stale local credential before a capacity claim', async () => {
+    const { switcher, deps } = setup({ disabledSetupTokenAccounts: async () => [A] })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    expect(await switcher.capacity('session-a', RUNNING_A, 'claim', actor, 'runtime', { managedAccountId: A, credentialGeneration: 1, epoch: 1 })).toEqual({ ok: false, reason: 'CAPACITY_BINDING_FORBIDDEN' })
+    expect(deps.fetch).not.toHaveBeenCalled()
+    expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', { ...actor, machineId: 'other' }, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_ACTOR_FORBIDDEN' })
+    expect(deps.fetch).not.toHaveBeenCalled()
+  })
+  it('passes the capacity handler code through but names any other Studio refusal by its HTTP status', async () => {
+    const { switcher, deps } = setup()
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({ error: 'CAPACITY_SESSION_UNMAPPED' }, { status: 403 }))
+    expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_SESSION_UNMAPPED' })
+    // Studio's global auth gate answers before the handler (aplus #5930): its 'Unauthorized' must not read as a capacity code.
+    vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({ error: 'Unauthorized' }, { status: 401 }))
+    expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_HTTP_401' })
+    vi.mocked(deps.fetch).mockResolvedValueOnce(new Response('<html>Bad Gateway</html>', { status: 502 }))
+    expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_HTTP_502' })
+  })
+  it('names a Studio timeout or network failure apart from a local failure and logs the cause', async () => {
+    const debug = vi.spyOn(logger, 'debug')
+    try {
+      const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+      const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+      const unreachable = setup({ fetch: vi.fn(async () => { throw new TypeError('fetch failed', { cause: reset }) }) as unknown as typeof fetch })
+      expect(await unreachable.switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_STUDIO_UNREACHABLE' })
+      expect(debug.mock.calls.flat().join(' ')).toMatch(/capacity reserve .*session-a.*fetch failed.*ECONNRESET/)
+      const slow = setup({ fetch: vi.fn(async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError') }) as unknown as typeof fetch })
+      expect(await slow.switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_STUDIO_TIMEOUT' })
+      // A failure before any request reached Studio is not a network failure, whatever its error type.
+      debug.mockClear()
+      const local = setup({ disabledSetupTokenAccounts: async () => { throw new TypeError('cswap list unreadable') } })
+      expect(await local.switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_UNAVAILABLE' })
+      expect(local.deps.fetch).not.toHaveBeenCalled()
+      expect(debug.mock.calls.flat().join(' ')).toContain('cswap list unreadable')
+      // The caller giving up is not Studio being slow.
+      const cancelled = new AbortController()
+      cancelled.abort()
+      const aborted = setup({ fetch: vi.fn(async (_url: string | URL | Request, init?: RequestInit) => { throw init?.signal?.reason }) as unknown as typeof fetch })
+      expect(await aborted.switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime', undefined, cancelled.signal)).toEqual({ ok: false, reason: 'CAPACITY_UNAVAILABLE' })
+    } finally { debug.mockRestore() }
+  })
   it('keeps token-value verification negotiated across an account switch and refuses a downgraded response', async () => {
     const { switcher, session, deps } = setup()
     const running = formatSetupTokenBinding({ ...binding(A), tokenProof: 'a'.repeat(64) })
@@ -63,10 +118,24 @@ describe('setup-token account switch (specs/claude-setup-token-account-selection
     const { switcher, requests, deps, session } = setup()
     const result = await switcher.rebind('session-a', RUNNING_A)
     expect(requests[0]).toEqual({ url: 'https://studio.test/api/claude-setup-token/daemon/rebind', authorization: 'Bearer machine-token',
-      body: { machineId: 'pc-a', sessionId: 'session-a', companyId: 'org-a', bindingNonce: NONCE_A } })
+      body: { machineId: 'pc-a', sessionId: 'session-a', companyId: 'org-a', bindingNonce: NONCE_A, selectionRequestId: expect.any(String) } })
     expect(deps.sessionEnvironment).toHaveBeenCalledWith('claude', { kind: 'claude-setup-token', managedAccountId: B, groupScope: 'org-a', credentialGeneration: 1, bindingGrant: 'claims.signature' })
     expect(result).toEqual({ ok: true, environment: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-next', HAPPY_AI_AUTH_SOURCE: 'org-bundle', [SETUP_TOKEN_BINDING_ENV]: formatSetupTokenBinding(binding(B)) } })
-    expect(deps.recordAgentEnvironment).toHaveBeenCalledWith(session, formatSetupTokenBinding(binding(B)))
+    expect(deps.recordAgentEnvironment).toHaveBeenCalledWith(session, formatSetupTokenBinding(binding(B)), undefined)
+  })
+
+  it('asks Studio for an account with start budget left, as a new selection each time', async () => {
+    const { switcher, requests } = setup()
+    expect(await switcher.rebind('session-a', RUNNING_A, undefined, undefined, { startBudget: true })).toHaveProperty('ok', true)
+    expect(requests[0].body).toMatchObject({ bindingNonce: NONCE_A, startBudget: true, selectionRequestId: expect.any(String) })
+    const again = setup()
+    await again.switcher.rebind('session-a', RUNNING_A, undefined, undefined, { startBudget: true })
+    await again.switcher.rebind('session-a', RUNNING_A, undefined, undefined, { startBudget: true })
+    // Which accounts have start budget changes between asks: a retained selection would replay a stale choice.
+    expect(again.requests[0].body.selectionRequestId).not.toBe(again.requests[1].body.selectionRequestId)
+    const plain = setup()
+    await plain.switcher.rebind('session-a', RUNNING_A)
+    expect(plain.requests[0].body).not.toHaveProperty('startBudget')
   })
 
   it('treats a missing durable ACK as indeterminate and never returns a token', async () => {
@@ -190,10 +259,10 @@ describe('setup-token account switch (specs/claude-setup-token-account-selection
       expect(await switcher.rebind('session-a', RUNNING_A)).toHaveProperty('ok', true)
       const proof = { machineId: 'pc-a', sessionId: 'session-a', companyId: 'org-a', bindingNonce: NONCE_A }
       expect(requests.map(request => [request.url.split('/daemon/')[1], request.body])).toEqual([
-        ['rebind', { ...proof, measureVersion: 1, measured: [] }],
+        ['rebind', { ...proof, selectionRequestId: expect.any(String), measureVersion: 1, measured: [] }],
         ['measure/reserve', { ...proof, managedAccountId: C, credentialGeneration: 1 }],
         ['measure/publish', { ...proof, managedAccountId: C, credentialGeneration: 1, permitId: 'permit-c', observation: measuredObservation }],
-        ['rebind', { ...proof, measureVersion: 1, measured: [C] }],
+        ['rebind', { ...proof, selectionRequestId: expect.any(String), measureVersion: 1, measured: [C] }],
       ])
       expect(measure).toHaveBeenCalledWith({ companyId: 'org-a', machineId: 'pc-a', managedAccountId: C, credentialGeneration: 1, permit })
     })
@@ -353,6 +422,13 @@ describe('machine-rotation bindings', () => {
     expect(machineRuntime.mock.calls).toEqual([['org-m'], ['org-m']])
   })
 
+  it('moves a shared-PC binding for start budget through the runtime of its company', async () => {
+    const runtime = { reportUsage: vi.fn(), rebind: vi.fn(async () => ({ NEXT: '1' })) }
+    const { switcher } = setup({ machineRuntime: async () => runtime as never })
+    await expect(switcher.rebind('session-a', running, undefined, undefined, { startBudget: true })).resolves.toEqual({ ok: true, environment: { NEXT: '1' } })
+    expect(runtime.rebind).toHaveBeenCalledWith('session-a', running, undefined, undefined, { startBudget: true })
+  })
+
   it('reports Studio unavailable when that company has no runtime', async () => {
     const { switcher } = setup({ machineRuntime: async () => null })
     await expect(switcher.reportUsage('session-a', running, observation)).resolves.toMatchObject({ ok: false, reason: 'STUDIO_UNAVAILABLE' })
@@ -444,6 +520,111 @@ describe('shared PC setup-token account switch (Saycode specs/shared-pc-session-
   })
 })
 
+describe('shared PC start budget (Saycode specs/shared-pc-start-budget)', () => {
+  const sharedRunning = sharedMachineSetupTokenAuthority({ HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED: '1', [SETUP_TOKEN_SHARED_ACCOUNT_ENV]: A })!
+  const REQUEST = '00000000-0000-4000-8000-0000000000ee'
+  function startSetup(answer: () => Response | Promise<Response>, extra: Partial<SetupTokenAccountSwitchDeps> = {}) {
+    const sharedMachine = { reportUsage: vi.fn(async () => undefined), rebind: vi.fn(async (): Promise<Record<string, string> | null> => null),
+      environment: vi.fn(async (): Promise<Record<string, string> | null> => null), moved: vi.fn(),
+      startProof: vi.fn(async (): Promise<{ companyId: string; credentialGeneration: number } | null> => ({ companyId: 'org-a', credentialGeneration: 1 })),
+      startBudgetMove: vi.fn(async (): Promise<Record<string, string> | null> => null) }
+    const context = setup({ sharedMachine, ...extra })
+    context.session.agentEnvironment = {}
+    context.session.sharedSetupTokenAccount = A
+    vi.mocked(context.deps.fetch).mockImplementation(async (url, init) => {
+      context.requests.push({ url: String(url), body: JSON.parse(String(init?.body)), authorization: new Headers(init?.headers).get('authorization') })
+      return answer()
+    })
+    return { ...context, sharedMachine }
+  }
+
+  it('asks Studio with the machine\'s own token for the account the daemon handed the session', async () => {
+    const wait = { version: 1, state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [B] }
+    const { switcher, requests } = startSetup(() => Response.json(wait))
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: true, admission: wait })
+    expect(requests).toEqual([{ url: 'https://studio.test/api/claude-setup-token/daemon/shared/start', authorization: 'Bearer machine-token',
+      body: { machineId: 'pc-a', companyId: 'org-a', sessionId: 'session-a', managedAccountId: A, credentialGeneration: 1, requestId: REQUEST } }])
+  })
+
+  it.each([
+    ['an older Studio without the route', () => new Response('{}', { status: 404 })],
+    ['a Studio failure', () => new Response('{}', { status: 503 })],
+    ['a refusal', () => Response.json({ error: 'SETUP_TOKEN_DAEMON_GENERATION_CHANGED' }, { status: 409 })],
+    ['no answer', () => { throw new TypeError('fetch failed') }],
+    ['an unreadable answer', () => new Response('not json')],
+  ])('requires a positive server decision on %s', async (_name, answer) => {
+    const { switcher } = startSetup(answer)
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+  })
+
+  it('moves a waiting shared-PC session onto an account Studio says has start budget left', async () => {
+    const wait = { version: 1, state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [B, C] }
+    const { switcher, sharedMachine, session } = startSetup(() => Response.json(wait))
+    const next = { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-next', HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED: '1', [SETUP_TOKEN_SHARED_ACCOUNT_ENV]: B }
+    sharedMachine.startBudgetMove.mockResolvedValueOnce(next)
+    await switcher.requestStart('session-a', sharedRunning, REQUEST)
+    expect(await switcher.rebind('session-a', sharedRunning, undefined, undefined, { startBudget: true })).toEqual({ ok: true, environment: next })
+    expect(sharedMachine.startBudgetMove).toHaveBeenCalledWith(A, [B, C])
+    // A start-budget move is not a used-up account: the session's account is not reported to the PC as refused.
+    expect(sharedMachine.rebind).not.toHaveBeenCalled()
+    expect(session.sharedSetupTokenAccount).toBe(B)
+    expect(session.sharedSetupTokenAccountsLeft).toEqual([A])
+    expect(sharedMachine.moved).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a shared-PC session waiting when Studio named no account with start budget or the PC holds none of them', async () => {
+    const { switcher, sharedMachine, session } = startSetup(() => Response.json({ version: 1, state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [B] }))
+    // No wait answered yet: nothing names an account with budget.
+    expect(await switcher.rebind('session-a', sharedRunning, undefined, undefined, { startBudget: true })).toEqual({ ok: false, reason: 'NO_ACCOUNT' })
+    expect(sharedMachine.startBudgetMove).not.toHaveBeenCalled()
+    await switcher.requestStart('session-a', sharedRunning, REQUEST)
+    expect(await switcher.rebind('session-a', sharedRunning, undefined, undefined, { startBudget: true })).toEqual({ ok: false, reason: 'NO_ACCOUNT' })
+    expect(sharedMachine.startBudgetMove).toHaveBeenCalledWith(A, [B])
+    expect(session.sharedSetupTokenAccount).toBe(A)
+  })
+
+  it('forgets the accounts with start budget once the session starts or runs without a decision', async () => {
+    let answer: () => Response = () => Response.json({ version: 1, state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [B] })
+    const { switcher, sharedMachine } = startSetup(() => answer())
+    const startBudget = () => switcher.rebind('session-a', sharedRunning, undefined, undefined, { startBudget: true })
+    for (const next of [() => Response.json({ version: 1, state: 'allowed', validForMs: 15_000 }), () => new Response('{}', { status: 503 }),
+      () => Response.json({ version: 1, state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [] })]) {
+      answer = () => Response.json({ version: 1, state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [B] })
+      await switcher.requestStart('session-a', sharedRunning, REQUEST)
+      answer = next
+      await switcher.requestStart('session-a', sharedRunning, REQUEST)
+      expect(await startBudget()).toEqual({ ok: false, reason: 'NO_ACCOUNT' })
+    }
+    expect(sharedMachine.startBudgetMove).not.toHaveBeenCalled()
+  })
+
+  it('moves a shared-PC session off an account a later sync took off this PC', async () => {
+    const { switcher, requests, sharedMachine, session } = startSetup(() => Response.json({}))
+    const next = { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-next', HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED: '1', [SETUP_TOKEN_SHARED_ACCOUNT_ENV]: B }
+    sharedMachine.startProof.mockResolvedValueOnce(null)
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'START_ACCOUNT_EXHAUSTED' })
+    expect(sharedMachine.environment).toHaveBeenCalledWith(A)
+    sharedMachine.rebind.mockResolvedValueOnce(next)
+    expect(await switcher.rebind('session-a', sharedRunning, undefined, undefined, { startExhausted: true })).toEqual({ ok: true, environment: next })
+    expect(sharedMachine.rebind).toHaveBeenCalledWith(A, undefined)
+    expect(session.sharedSetupTokenAccount).toBe(B)
+    expect(requests).toEqual([])
+  })
+
+  it('refuses a turn when account or Studio authority is missing', async () => {
+    const { switcher, requests, sharedMachine, session } = startSetup(() => Response.json({}))
+    // Still held, but without a company to prove it for: moving would not help.
+    sharedMachine.startProof.mockResolvedValueOnce(null)
+    sharedMachine.environment.mockResolvedValueOnce({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-a', [SETUP_TOKEN_SHARED_ACCOUNT_ENV]: A })
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+    delete session.sharedSetupTokenAccount
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+    const offline = startSetup(() => Response.json({}), { studioOrigin: null })
+    expect(await offline.switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+    expect([...requests, ...offline.requests]).toEqual([])
+  })
+})
+
 it('forwards authenticated failure context and rejects unsupported reason data', async () => {
  const f=setup(),failure={kind:'authentication' as const,observedAt:1000}
  vi.mocked(f.deps.fetch).mockResolvedValueOnce(Response.json({version:1,allLimited:false,availableAccountIds:[],fallbackReason:'organization-authentication'}))
@@ -478,11 +659,12 @@ describe('shared PC choice through Studio', () => {
     expect(await switcher.sharedChoose({ companyId: 'org-s', candidates: held, exclude: [A], measure: true })).toBe(B)
     const proof = { machineId: 'pc-a', companyId: 'org-s' }
     expect(requests).toEqual([
-      { path: 'shared/select', body: { ...proof, candidates: held, exclude: [A], measure: true, measured: [] } },
+      { path: 'shared/select', body: { ...proof, selectionRequestId: expect.any(String), candidates: held, exclude: [A], measure: true, measured: [] } },
       { path: 'shared/measure/reserve', body: { ...proof, managedAccountId: B, credentialGeneration: 1 } },
       { path: 'shared/measure/publish', body: { ...proof, managedAccountId: B, credentialGeneration: 1, permitId: 'permit-b', observation: { reason: 'ok' } } },
-      { path: 'shared/select', body: { ...proof, candidates: held, exclude: [A], measure: true, measured: [B] } },
+      { path: 'shared/select', body: { ...proof, selectionRequestId: expect.any(String), candidates: held, exclude: [A], measure: true, measured: [B] } },
     ])
+    expect(requests[0].body.selectionRequestId).toBe(requests[3].body.selectionRequestId)
     expect(measure).toHaveBeenCalledWith({ companyId: 'org-s', machineId: 'pc-a', managedAccountId: B, credentialGeneration: 1, permit })
   })
 
@@ -495,5 +677,228 @@ describe('shared PC choice through Studio', () => {
     expect(await refused.switcher.sharedChoose({ companyId: 'org-s', candidates: held, exclude: [], measure: false })).toBeUndefined()
     const noOrigin = setup({ studioOrigin: null })
     expect(await noOrigin.switcher.sharedChoose({ companyId: 'org-s', candidates: held, exclude: [], measure: false })).toBeUndefined()
+  })
+
+  it('asks a Studio that refuses selectionRequestId again without it, once', async () => {
+    const requests: Array<{ path: string; body: Record<string, unknown> }> = []
+    const refusal = { status: 400, body: { error: 'INVALID_INPUT' } }
+    const { switcher } = setup({ fetch: studio([refusal, { status: 200, body: { version: 1, managedAccountId: B, credentialGeneration: 1 } }], requests) })
+    expect(await switcher.sharedChoose({ companyId: 'org-s', candidates: held, exclude: [A], measure: true })).toBe(B)
+    expect(requests.map(r => 'selectionRequestId' in r.body)).toEqual([true, false])
+    expect(requests[1].body).toEqual({ machineId: 'pc-a', companyId: 'org-s', candidates: held, exclude: [A], measure: true, measured: [] })
+    const stillRefused = setup({ fetch: studio([refusal, refusal], []) })
+    expect(await stillRefused.switcher.sharedChoose({ companyId: 'org-s', candidates: held, exclude: [], measure: false })).toBeUndefined()
+    expect(vi.mocked(stillRefused.deps.fetch)).toHaveBeenCalledTimes(2)
+  })
+})
+
+it('carries authentication failure to rebind with the running binding proof before accepting another token', async () => {
+ const { switcher, requests } = setup()
+ expect(await switcher.rebind('session-a', RUNNING_A, { observedAt: 100, reason: 'authentication-failed', windows: [], retryAt: null })).toHaveProperty('ok', true)
+ expect(requests[0].body).toMatchObject({ bindingNonce: NONCE_A, organizationFailure: { kind: 'authentication', observedAt: 100 } })
+})
+
+it('stores an authorized manual choice only at commit and does not forward local commit flags to Studio', async () => {
+ const f=setup({fetch:vi.fn(async()=>Response.json({version:1,allLimited:false,availableAccountIds:[A],consentApproved:true})) as typeof fetch})
+ const consent={purpose:'manual' as const,proof:'fixture-proof',accountRef:'a'.repeat(64),nonce:'b'.repeat(48)}
+ expect(await f.switcher.availability('session-a',RUNNING_A,consent)).toMatchObject({ok:true,consentApproved:true})
+ expect(f.deps.recordAgentEnvironment).not.toHaveBeenCalled()
+ expect(await f.switcher.availability('session-a',RUNNING_A,{...consent,commit:true})).toMatchObject({ok:true,consentApproved:true})
+ expect(f.deps.recordAgentEnvironment).toHaveBeenCalledWith(f.session,RUNNING_A,consent.accountRef)
+ const sent=JSON.parse(String(vi.mocked(f.deps.fetch).mock.calls[1][1]?.body))
+ expect(sent.personalConsent).toEqual(consent)
+})
+
+it.each(['committed', 'failed'] as const)('keeps a manual choice atomic with ordinary rebind (%s)', async status => {
+ const f=setup(), key='HAPPY_AI_AUTH_MANUAL_PERSONAL', ref='a'.repeat(64)
+ f.session.agentEnvironment![key]=ref
+ vi.mocked(f.deps.recordAgentEnvironment).mockImplementation((_session,next,manualRef)=>{
+  if(status==='committed') { f.session.agentEnvironment![SETUP_TOKEN_BINDING_ENV]=next; if(manualRef===null) delete f.session.agentEnvironment![key] }
+  return {status}
+ })
+ await f.switcher.rebind('session-a',RUNNING_A)
+ expect(f.deps.recordAgentEnvironment).toHaveBeenCalledWith(f.session,expect.any(String),undefined)
+ expect(f.deps.recordAgentEnvironment).toHaveBeenCalledTimes(1)
+ expect(f.session.agentEnvironment![key]).toBe(ref)
+})
+
+it('clears a manual choice only in the durable explicit organization return', async () => {
+ const f=setup(); f.session.agentEnvironment!['HAPPY_AI_AUTH_MANUAL_PERSONAL']='a'.repeat(64)
+ vi.mocked(f.deps.fetch).mockResolvedValueOnce(Response.json({version:1,bindingGrant:'claims.signature',managedAccountId:B,credentialGeneration:1,tier:'available'}))
+ await f.switcher.returnFromPersonal('session-a',RUNNING_A)
+ expect(f.deps.recordAgentEnvironment).toHaveBeenCalledWith(f.session,expect.any(String),null)
+})
+
+it('reselects a confirmed organization account after an ordinary rebind save failed', async () => {
+ const f=setup(), key='HAPPY_AI_AUTH_MANUAL_PERSONAL', ref='a'.repeat(64)
+ f.session.agentEnvironment![key]=ref
+ let writes=0
+ vi.mocked(f.deps.recordAgentEnvironment).mockImplementation((session,next,manualRef)=>{
+  if(++writes===1) return {status:'failed'}
+  session.agentEnvironment![SETUP_TOKEN_BINDING_ENV]=next
+  if(manualRef===null) delete session.agentEnvironment![key]
+  return {status:'committed'}
+ })
+ vi.mocked(f.deps.fetch).mockResolvedValueOnce(Response.json({version:1,bindingGrant:'ordinary.signature',managedAccountId:B,credentialGeneration:1,tier:'unknown'}))
+  .mockResolvedValueOnce(Response.json({version:1,bindingGrant:'return.signature',managedAccountId:C,credentialGeneration:1,tier:'available'}))
+ vi.mocked(f.deps.sessionEnvironment).mockImplementation(async (_agent,selection)=>{
+  if(selection.kind!=='claude-setup-token') throw new Error('Unexpected selection')
+  return {CLAUDE_CODE_OAUTH_TOKEN:'synthetic-next',[SETUP_TOKEN_BINDING_ENV]:formatSetupTokenBinding(binding(selection.managedAccountId))}
+ })
+ expect(await f.switcher.rebind('session-a',RUNNING_A)).toEqual({ok:false,reason:'PERSISTENCE_FAILED'})
+ expect(f.session.agentEnvironment![key]).toBe(ref)
+ expect(await f.switcher.returnFromPersonal('session-a',RUNNING_A)).toMatchObject({ok:true,environment:{[SETUP_TOKEN_BINDING_ENV]:formatSetupTokenBinding(binding(C))}})
+ const calls=vi.mocked(f.deps.fetch).mock.calls
+ expect(calls.map(call=>String(call[0]).split('/').pop())).toEqual(['rebind','return'])
+ expect(JSON.parse(String(calls[1][1]?.body))).toMatchObject({bindingNonce:NONCE_A})
+ expect(f.deps.recordAgentEnvironment).toHaveBeenLastCalledWith(f.session,formatSetupTokenBinding(binding(C)),null)
+ expect(f.session.agentEnvironment![key]).toBeUndefined()
+})
+
+it.each(['indeterminate','throw'] as const)('keeps an uncertain ordinary publication blocked during explicit return (%s)', async outcome => {
+ const record=vi.fn(()=>{ if(outcome==='throw') throw new Error('Uncertain publication'); return {status:'indeterminate' as const} })
+ const f=setup({recordAgentEnvironment:record})
+ expect(await f.switcher.rebind('session-a',RUNNING_A)).toEqual({ok:false,reason:'PERSISTENCE_INDETERMINATE'})
+ expect(await f.switcher.returnFromPersonal('session-a',RUNNING_A)).toEqual({ok:false,reason:'PERSISTENCE_INDETERMINATE'})
+ expect(f.deps.fetch).toHaveBeenCalledTimes(1); expect(record).toHaveBeenCalledTimes(1)
+})
+
+it('refuses an ordinary rebind over a pending explicit organization return', async () => {
+ const f=setup({recordAgentEnvironment:vi.fn(()=>({status:'failed' as const}))})
+ vi.mocked(f.deps.fetch).mockResolvedValueOnce(Response.json({version:1,bindingGrant:'return.signature',managedAccountId:B,credentialGeneration:1,tier:'available'}))
+ expect(await f.switcher.returnFromPersonal('session-a',RUNNING_A)).toEqual({ok:false,reason:'PERSISTENCE_FAILED'})
+ expect(await f.switcher.rebind('session-a',RUNNING_A)).toEqual({ok:false,reason:'STALE'})
+ expect(f.deps.fetch).toHaveBeenCalledTimes(1); expect(f.deps.recordAgentEnvironment).toHaveBeenCalledTimes(1)
+})
+
+it('requests start admission using only the current authenticated binding', async () => {
+ const {switcher,deps,requests}=setup()
+ vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({version:1,state:'allowed',validForMs:15000}))
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:true,admission:{version:1,state:'allowed',validForMs:15000}})
+ expect(requests).toHaveLength(0) // overridden fetch below is inspected directly
+ expect(vi.mocked(deps.fetch).mock.calls[0][0]).toBe('https://studio.test/api/claude-setup-token/daemon/start')
+ expect(JSON.parse(String(vi.mocked(deps.fetch).mock.calls[0][1]?.body))).toEqual({machineId:'pc-a',sessionId:'session-a',companyId:'org-a',bindingNonce:NONCE_A,requestId:'start-1'})
+ expect((await switcher.requestStart('other-session',RUNNING_A,'start-2')).ok).toBe(false)
+ expect(deps.fetch).toHaveBeenCalledTimes(1)
+})
+
+
+it('excludes PC-disabled accounts from both start admission and rebind without enabling them', async () => {
+ const f=setup({disabledSetupTokenAccounts:vi.fn(async()=>[B])})
+ vi.mocked(f.deps.fetch).mockImplementation(async(url,init)=>{
+  const body=JSON.parse(String(init?.body))
+  if(String(url).endsWith('/start'))return Response.json({version:1,state:'wait',retryAfterMs:30000,preferredAccountIds:[C]})
+  const id=body.excludeManagedAccountIds?.includes(B)?C:B
+  return Response.json({version:1,bindingGrant:'fixture.signature',managedAccountId:id,credentialGeneration:1})
+ })
+ vi.mocked(f.deps.sessionEnvironment).mockImplementation(async(_agent,selection)=>({CLAUDE_CODE_OAUTH_TOKEN:'sk-ant-oat01-fixture',[SETUP_TOKEN_BINDING_ENV]:formatSetupTokenBinding(binding((selection as {managedAccountId:string}).managedAccountId))}))
+ expect(await f.switcher.requestStart('session-a',RUNNING_A,'start-1')).toMatchObject({ok:true,admission:{state:'wait'}})
+ expect(JSON.parse(String(vi.mocked(f.deps.fetch).mock.calls[0][1]?.body))).toMatchObject({excludeManagedAccountIds:[B]})
+ expect(await f.switcher.rebind('session-a',RUNNING_A,undefined,undefined,{startBudget:true})).toMatchObject({ok:true})
+ expect(JSON.parse(String(vi.mocked(f.deps.fetch).mock.calls[1][1]?.body))).toMatchObject({excludeManagedAccountIds:[B]})
+ expect(f.deps.sessionEnvironment).toHaveBeenCalledWith('claude',expect.objectContaining({managedAccountId:C}))
+ expect(f.deps.recordAgentEnvironment).toHaveBeenCalledTimes(1)
+})
+
+it('returns no account once when all replacement candidates are disabled without consuming a grant', async () => {
+ const f=setup({disabledSetupTokenAccounts:async()=>[B,C]})
+ vi.mocked(f.deps.fetch).mockImplementation(async(_url,init)=>{
+  const body=JSON.parse(String(init?.body))
+  return body.excludeManagedAccountIds?.length===2?Response.json({error:'SETUP_TOKEN_DAEMON_NO_ACCOUNT'},{status:409}):Response.json({version:1,bindingGrant:'fixture.signature',managedAccountId:B,credentialGeneration:1})
+ })
+ expect(await f.switcher.rebind('session-a',RUNNING_A)).toEqual({ok:false,reason:'NO_ACCOUNT'})
+ expect(f.deps.fetch).toHaveBeenCalledTimes(1)
+ expect(f.deps.sessionEnvironment).not.toHaveBeenCalled()
+ expect(f.deps.recordAgentEnvironment).not.toHaveBeenCalled()
+ expect(f.session.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV]).toBe(RUNNING_A)
+})
+
+it('does not drop disabled-account exclusions when an older Studio rejects them', async () => {
+ const f=setup({disabledSetupTokenAccounts:async()=>[B]})
+ vi.mocked(f.deps.fetch).mockResolvedValue(Response.json({error:'INVALID_INPUT'},{status:400}))
+ expect(await f.switcher.rebind('session-a',RUNNING_A)).toEqual({ok:false,reason:'REQUEST_FAILED'})
+ expect(f.deps.fetch).toHaveBeenCalledTimes(2)
+ for(const [,init] of vi.mocked(f.deps.fetch).mock.calls)expect(JSON.parse(String(init?.body))).toMatchObject({excludeManagedAccountIds:[B]})
+ expect(f.deps.sessionEnvironment).not.toHaveBeenCalled()
+ expect(f.deps.recordAgentEnvironment).not.toHaveBeenCalled()
+})
+
+it.each([[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','START_ACCOUNT_EXHAUSTED'],[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_UNAVAILABLE','REQUEST_FAILED'],[403,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','FORBIDDEN']])('preserves only authenticated confirmed start exhaustion (%s, %s)',async(status,error,reason)=>{
+ const {switcher}=setup({fetch:vi.fn(async()=>Response.json({error},{status})) as typeof fetch})
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason})
+})
+it('passes start exhaustion as a distinct rebind reason',async()=>{
+ const {switcher,requests}=setup()
+ expect((await switcher.rebind('session-a',RUNNING_A,undefined,undefined,{startExhausted:true})).ok).toBe(true)
+ expect(requests[0].body).toMatchObject({startExhausted:true})
+ expect(requests[0].body).not.toHaveProperty('startBudget')
+})
+
+it('logs start refusal status and code without logging arbitrary response data',async()=>{
+ const debug=vi.spyOn(logger,'debug')
+ try{
+  const {switcher}=setup({fetch:vi.fn(async()=>Response.json({error:'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED',token:'do-not-log'},{status:409})) as typeof fetch})
+  await switcher.requestStart('session-a',RUNNING_A,'request')
+  expect(debug).toHaveBeenCalledWith('[setup-token-switch] START_ACCOUNT_EXHAUSTED: start refused: HTTP 409 SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED')
+  expect(debug.mock.calls.flat().join(' ')).not.toContain('do-not-log')
+ }finally{debug.mockRestore()}
+})
+
+describe('moving to the account the member chose (Saycode specs/usage-org-account-current-chat)', () => {
+  const held = { setupTokenAccountIds: async () => [A, B, C] }
+
+  it('asks Studio with every other account this PC holds excluded, and binds the chosen one', async () => {
+    const { switcher, requests, deps } = setup({ ...held, disabledSetupTokenAccounts: async () => [] })
+    const result = await switcher.rebind('session-a', RUNNING_A, undefined, undefined, { managedAccountId: B })
+    expect(result).toHaveProperty('ok', true)
+    expect(requests[0].url).toBe('https://studio.test/api/claude-setup-token/daemon/rebind')
+    expect(new Set(requests[0].body.excludeManagedAccountIds as string[])).toEqual(new Set([A, C]))
+    expect(deps.sessionEnvironment).toHaveBeenCalledWith('claude', expect.objectContaining({ managedAccountId: B }))
+  })
+
+  it('answers APPLY_REQUIRED for an account this PC does not hold, and NO_ACCOUNT for a disabled one, without asking Studio', async () => {
+    const missing = setup({ setupTokenAccountIds: async () => [A, C] })
+    expect(await missing.switcher.rebind('session-a', RUNNING_A, undefined, undefined, { managedAccountId: B })).toEqual({ ok: false, reason: 'APPLY_REQUIRED' })
+    const disabled = setup({ ...held, disabledSetupTokenAccounts: async () => [B] })
+    expect(await disabled.switcher.rebind('session-a', RUNNING_A, undefined, undefined, { managedAccountId: B })).toEqual({ ok: false, reason: 'NO_ACCOUNT' })
+    expect(missing.deps.fetch).not.toHaveBeenCalled()
+    expect(disabled.deps.fetch).not.toHaveBeenCalled()
+  })
+
+  it('does not bind another account than the chosen one', async () => {
+    const { switcher, deps } = setup(held)
+    vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({ version: 1, bindingGrant: 'claims.signature', managedAccountId: C, credentialGeneration: 1, tier: 'available' }))
+    expect(await switcher.rebind('session-a', RUNNING_A, undefined, undefined, { managedAccountId: B })).toEqual({ ok: false, reason: 'NO_ACCOUNT' })
+    expect(deps.sessionEnvironment).not.toHaveBeenCalled()
+    expect(deps.recordAgentEnvironment).not.toHaveBeenCalled()
+  })
+
+  it('also excludes the other assigned accounts the member\'s app knows, so Studio cannot pick one not on this PC yet', async () => {
+    const D = '00000000-0000-4000-8000-00000000000d'
+    const { switcher, requests } = setup(held)
+    expect(await switcher.rebind('session-a', RUNNING_A, undefined, undefined, { managedAccountId: B, excludeManagedAccountIds: [B, D] })).toHaveProperty('ok', true)
+    expect(new Set(requests[0].body.excludeManagedAccountIds as string[])).toEqual(new Set([A, C, D]))
+  })
+
+  it('saves the chosen account again when it is chosen again after its save failed, and refuses another choice meanwhile', async () => {
+    const record = vi.fn().mockReturnValueOnce({ status: 'failed' }).mockReturnValue({ status: 'committed' })
+    const { switcher, deps } = setup({ ...held, recordAgentEnvironment: record })
+    expect(await switcher.rebind('session-a', RUNNING_A, undefined, undefined, { managedAccountId: B })).toEqual({ ok: false, reason: 'PERSISTENCE_FAILED' })
+    expect(await switcher.rebind('session-a', RUNNING_A, undefined, undefined, { managedAccountId: C })).toEqual({ ok: false, reason: 'STALE' })
+    expect(await switcher.rebind('session-a', RUNNING_A, undefined, undefined, { managedAccountId: B })).toHaveProperty('ok', true)
+    // The grant Studio issued once is saved again, not asked for twice.
+    expect(deps.fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('cannot choose for a shared-PC session or without the held account list', async () => {
+    const sharedRunning = sharedMachineSetupTokenAuthority({ HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED: '1', [SETUP_TOKEN_SHARED_ACCOUNT_ENV]: A })!
+    const shared = setup({ ...held, sharedMachine: { reportUsage: vi.fn(), rebind: vi.fn(), environment: vi.fn(), moved: vi.fn() } })
+    shared.session.agentEnvironment = {}
+    shared.session.sharedSetupTokenAccount = A
+    expect(await shared.switcher.rebind('session-a', sharedRunning, undefined, undefined, { managedAccountId: B })).toEqual({ ok: false, reason: 'UNSUPPORTED' })
+    expect(shared.deps.sharedMachine!.rebind).not.toHaveBeenCalled()
+    const unknown = setup()
+    expect(await unknown.switcher.rebind('session-a', RUNNING_A, undefined, undefined, { managedAccountId: B })).toEqual({ ok: false, reason: 'UNSUPPORTED' })
+    expect(unknown.deps.fetch).not.toHaveBeenCalled()
   })
 })

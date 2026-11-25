@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path';
 import { ApiClient } from '@/api/api';
 import { logger } from '@/ui/logger';
 import { installBroadKillShims } from '@/utils/broadKillShims';
+import { installHappyCommandShim } from '@/utils/happyCommandShim';
 import { Credentials, readSettings } from '@/persistence';
 import { createSessionMetadata } from '@/utils/createSessionMetadata';
 import { takeSessionSourceFromEnv } from '@/utils/sessionSource';
@@ -24,6 +25,7 @@ import packageJson from '../../package.json';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { projectPath } from '@/projectPath';
 import { startHappyServer } from '@/claude/utils/startHappyServer';
+import { linkedPullRequestToolsAllowed } from '@/claude/utils/linkedPullRequestTools';
 import { fetchAplusMcpServers } from '@/aplus/fetchAplusMcpServers';
 import { bridgeAplusMcpServers, mergeMcpServers } from '@/aplus/mergeAplusMcpServers';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
@@ -63,6 +65,7 @@ import {
 import { ConversationHistory } from '@/gemini/utils/conversationHistory';
 import { createDeferredContinuationContextConsumer } from '@/utils/deferredContinuationContext';
 import { consumeDelegatedAttendance, initialPromptAttendance, inputAttendanceFromMeta, TurnAttendanceState } from '@/api/turnAttendance';
+import { createLiteRuntimeTurnGate, createSessionOrgRequirementsGate } from '@/orgRequirements/sessionGate';
 
 
 /**
@@ -76,6 +79,8 @@ export async function runGemini(opts: {
   // Shield killall/pkill against broad kills before anything is spawned —
   // Gemini has no PreToolUse hook system, so the PATH shim is its only guard.
   installBroadKillShims();
+  // The prompt's `happy agent` must reach this CLI however the daemon was launched.
+  installHappyCommandShim();
 
   //
   // Define session
@@ -148,6 +153,8 @@ export async function runGemini(opts: {
   const createdByDisplayName = process.env.HAPPY_CREATED_BY_DISPLAY_NAME;
   // Who asked for this session (aplus-dev-studio specs/session-source-metadata); read once and removed.
   const source = takeSessionSourceFromEnv();
+  // Registration and advertisement follow the same decision (specs/linked-pull-requests R2-3).
+  const linkedPullRequestTools = linkedPullRequestToolsAllowed(process.env);
 
   const { state, metadata } = createSessionMetadata({
     flavor: 'gemini',
@@ -157,6 +164,7 @@ export async function runGemini(opts: {
     ...(createdByAccountId ? { createdBy: { accountId: createdByAccountId, displayName: createdByDisplayName } } : {}),
     source,
     approvalLifecycle: true,
+    linkedPullRequestTools,
   });
   const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
 
@@ -218,6 +226,13 @@ export async function runGemini(opts: {
     }
   });
   session = initialSession;
+  // Organization requirements (codexcli-org-requirements R10.7): Gemini enforces no ceiling or tool rule.
+  const orgTurn = createLiteRuntimeTurnGate(createSessionOrgRequirementsGate({
+    agent: 'gemini',
+    credentials: opts.credentials,
+    machineId,
+    session: { get sessionId() { return session.sessionId; }, updateAgentState: (update) => session.updateAgentState(update) },
+  }));
 
   const messageQueue = new MessageQueue2<GeminiMode>(hashGeminiMode);
   session.configureInputQueue(messageQueue, 'remote', false);
@@ -451,6 +466,8 @@ export async function runGemini(opts: {
 
   const handleKillSession = async (killOpts?: { stampArchive?: boolean }) => {
     logger.debug('[Gemini] Kill session requested - terminating process');
+    // A kill ends the turn the swap was waiting for; record it on the reconnected session, not the stub.
+    applyPendingSessionSwap();
     await handleAbort();
     logger.debug('[Gemini] Abort completed, proceeding with termination');
 
@@ -590,7 +607,7 @@ export async function runGemini(opts: {
   // Start Happy MCP server and create Gemini backend
   //
 
-  const happyServer = await startHappyServer(session);
+  const happyServer = await startHappyServer(session, { linkedPullRequestTools });
   const bridgeCommand = join(projectPath(), 'bin', 'happy-mcp.mjs');
   const aplusMcpServers = bridgeAplusMcpServers(
     await fetchAplusMcpServers(opts.credentials.token, machineId),
@@ -1013,6 +1030,21 @@ export async function runGemini(opts: {
       }
       // The batch that becomes the running turn decides its attendance by its own inputs (R10a).
       turnAttendance.startTurn({ allUnattended: message.allUnattended, channel: false });
+      // Refused as a failed turn with its reason, the way Gemini reports its own errors.
+      const org = await orgTurn({ model: message.mode.model });
+      if (org.kind === 'refuse') {
+        session.sendAgentMessage('gemini', { type: 'task_started', id: randomUUID() });
+        session.sendAgentMessage('gemini', { type: 'message', message: org.message });
+        session.sendAgentMessage('gemini', { type: 'turn_aborted', id: randomUUID() });
+        messageBuffer.addMessage(org.message, 'status');
+        sendReady();
+        continue;
+      }
+      if (org.substituteModel) {
+        message.mode = { ...message.mode, model: org.substituteModel };
+        // A different substitute than the running backend's must restart it, as a model change does.
+        message.hash = hashGeminiMode(message.mode);
+      }
 
       let previousConversationContext: string | undefined;
       let startedNewBackendSession = false;

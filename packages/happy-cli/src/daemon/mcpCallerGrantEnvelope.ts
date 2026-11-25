@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import tweetnacl from 'tweetnacl';
+import { z } from 'zod';
+import { readTrustedStudioOrigin } from './setupTokenBindingProof';
 
 const EPHEMERAL_PUBLIC_KEY_BYTES = tweetnacl.box.publicKeyLength;
 const NONCE_BYTES = tweetnacl.box.nonceLength;
@@ -13,6 +15,7 @@ type ConsumeFailureReason =
     | 'invalid-envelope'
     | 'invalid-grant'
     | 'wrong-machine'
+    | 'wrong-work-machine'
     | 'wrong-project'
     | 'expired'
     | 'replayed'
@@ -22,11 +25,25 @@ export type McpCallerGrantEnvelopeResult =
     | { ok: true; grant: string }
     | { ok: false; reason: ConsumeFailureReason };
 
+/**
+ * The execution scope Studio signs into a v2 (work machine) caller grant — the same shape as the
+ * Studio's `workMachineExecutionScopeSchema`. The daemon's own execution binding provides the
+ * value it must equal.
+ */
+const workMachineScopeSchema = z.object({
+    accountId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+    machineId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+    deviceId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+    generation: z.number().int().min(1).max(2_147_483_647),
+}).strict();
+export type McpCallerGrantWorkMachineScope = z.infer<typeof workMachineScopeSchema>;
+
 type ParsedGrant = {
     machineId: string;
     projectId: string | null;
     iat: number;
     exp: number;
+    workMachine: McpCallerGrantWorkMachineScope | null;
 };
 
 /**
@@ -40,6 +57,7 @@ export function injectMcpCallerGrant(
     projectId: string | null = null,
     expectedConnectors: string[] = [],
     lifecycle?: 'spawn' | 'resume',
+    trustedStudioOrigin?: string | null,
 ): Record<string, string> {
     const sanitized = Object.fromEntries(
         Object.entries(environmentVariables)
@@ -73,6 +91,9 @@ export function injectMcpCallerGrant(
                 && !key.startsWith('CLAUDE_MEMORY_')
             )),
     );
+    // Restore only the daemon's trust source, never the caller's stripped value or the MCP URL.
+    const studioOrigin = readTrustedStudioOrigin({ HAPPY_APLUS_STUDIO_ORIGIN: trustedStudioOrigin ?? undefined });
+    if (studioOrigin) sanitized.HAPPY_APLUS_STUDIO_ORIGIN = studioOrigin;
     if (trustedConfigUrl) {
         try {
             const configUrl = new URL(trustedConfigUrl);
@@ -90,6 +111,20 @@ export function injectMcpCallerGrant(
     }
     if (lifecycle) sanitized.HAPPY_APLUS_MCP_INITIAL_LIFECYCLE = lifecycle;
     return sanitized;
+}
+
+/**
+ * Opens a daemon-addressed sealed box: base64 of `ephemeralPublicKey(32) | nonce(24) | nacl.box`, the
+ * layout the Studio and browsers produce with the daemon's grant public key. `null` for anything that is
+ * not such an envelope or does not open with `secretKey`.
+ */
+export function openSealedGrantEnvelope(envelope: string, secretKey: Uint8Array): Uint8Array | null {
+    const bundle = decodeEnvelope(envelope);
+    if (!bundle) return null;
+    const ephemeralPublicKey = bundle.slice(0, EPHEMERAL_PUBLIC_KEY_BYTES);
+    const nonce = bundle.slice(EPHEMERAL_PUBLIC_KEY_BYTES, EPHEMERAL_PUBLIC_KEY_BYTES + NONCE_BYTES);
+    const ciphertext = bundle.slice(EPHEMERAL_PUBLIC_KEY_BYTES + NONCE_BYTES);
+    return tweetnacl.box.open(ciphertext, nonce, ephemeralPublicKey, secretKey);
 }
 
 function decodeEnvelope(value: string): Uint8Array | null {
@@ -112,7 +147,12 @@ function parseGrant(value: string): ParsedGrant | null {
     if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
     try {
         const payload = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as Record<string, unknown>;
-        if (payload.version !== 1) return null;
+        let workMachine: McpCallerGrantWorkMachineScope | null = null;
+        if (payload.version === 2) {
+            const scope = workMachineScopeSchema.safeParse(payload.workMachine);
+            if (!scope.success || scope.data.machineId !== payload.machineId) return null;
+            workMachine = scope.data;
+        } else if (payload.version !== 1) return null;
         if (typeof payload.userId !== 'string' || !payload.userId) return null;
         if (typeof payload.machineId !== 'string' || !payload.machineId) return null;
         if (payload.projectId !== null && (typeof payload.projectId !== 'string' || !payload.projectId)) return null;
@@ -124,10 +164,22 @@ function parseGrant(value: string): ParsedGrant | null {
             projectId: payload.projectId,
             iat: payload.iat,
             exp: payload.exp,
+            workMachine,
         };
     } catch {
         return null;
     }
+}
+
+function sameWorkMachineScope(
+    granted: McpCallerGrantWorkMachineScope,
+    current: McpCallerGrantWorkMachineScope | null,
+): boolean {
+    return current !== null
+        && granted.accountId === current.accountId
+        && granted.machineId === current.machineId
+        && granted.deviceId === current.deviceId
+        && granted.generation === current.generation;
 }
 
 /**
@@ -144,6 +196,12 @@ export class McpCallerGrantEnvelopeConsumer {
     constructor(private readonly options: {
         machineId: string;
         secretKey: Uint8Array;
+        /**
+         * The daemon's work machine execution binding, or null when it does not run as one. A v2
+         * grant is accepted only when its signed scope names exactly this account, device and
+         * generation.
+         */
+        workMachine?: McpCallerGrantWorkMachineScope | null;
         now?: () => number;
         maxEntries?: number;
     }) {
@@ -158,18 +216,7 @@ export class McpCallerGrantEnvelopeConsumer {
         envelope: string,
         context: { projectId: string | null },
     ): McpCallerGrantEnvelopeResult {
-        const bundle = decodeEnvelope(envelope);
-        if (!bundle) return { ok: false, reason: 'invalid-envelope' };
-
-        const ephemeralPublicKey = bundle.slice(0, EPHEMERAL_PUBLIC_KEY_BYTES);
-        const nonce = bundle.slice(EPHEMERAL_PUBLIC_KEY_BYTES, EPHEMERAL_PUBLIC_KEY_BYTES + NONCE_BYTES);
-        const ciphertext = bundle.slice(EPHEMERAL_PUBLIC_KEY_BYTES + NONCE_BYTES);
-        const plaintext = tweetnacl.box.open(
-            ciphertext,
-            nonce,
-            ephemeralPublicKey,
-            this.options.secretKey,
-        );
+        const plaintext = openSealedGrantEnvelope(envelope, this.options.secretKey);
         if (!plaintext) return { ok: false, reason: 'invalid-envelope' };
 
         let grant: string;
@@ -181,6 +228,9 @@ export class McpCallerGrantEnvelopeConsumer {
         const parsed = parseGrant(grant);
         if (!parsed) return { ok: false, reason: 'invalid-grant' };
         if (parsed.machineId !== this.options.machineId) return { ok: false, reason: 'wrong-machine' };
+        if (parsed.workMachine && !sameWorkMachineScope(parsed.workMachine, this.options.workMachine ?? null)) {
+            return { ok: false, reason: 'wrong-work-machine' };
+        }
         if (parsed.projectId !== context.projectId) {
             return { ok: false, reason: 'wrong-project' };
         }
@@ -207,20 +257,43 @@ export class McpCallerGrantEnvelopeConsumer {
     }
 }
 
+/**
+ * Where a resumed child's caller grant comes from: a grant the daemon exchanged for a scheduled
+ * run (trusted), a client's sealed envelope, or neither. Both at once is refused.
+ */
+export function resolveResumeMcpGrantSource(input: {
+    trustedMcpContext?: { mcpCallerGrant?: string; mcpConfigProjectId: string };
+    mcpCallerGrantEnvelope?: string;
+    mcpConfigProjectId?: string;
+}): { ok: false }
+    | { ok: true; trustedMcpCallerGrant?: string; mcpConfigProjectId?: string; hasAuthoritativeProject: boolean } {
+    if (input.trustedMcpContext && input.mcpCallerGrantEnvelope) return { ok: false };
+    return {
+        ok: true,
+        trustedMcpCallerGrant: input.trustedMcpContext?.mcpCallerGrant,
+        mcpConfigProjectId: input.trustedMcpContext?.mcpConfigProjectId ?? input.mcpConfigProjectId,
+        hasAuthoritativeProject: Boolean(input.trustedMcpContext || input.mcpCallerGrantEnvelope),
+    };
+}
+
 export function prepareMcpChildEnvironment(
     input: {
         environmentVariables: Record<string, string>;
         mcpCallerGrantEnvelope?: string;
+        /** A grant the daemon exchanged itself (scheduled run); used only when no envelope is given. */
+        trustedMcpCallerGrant?: string;
         mcpConfigProjectId?: string;
         expectedConnectors?: string[];
         lifecycle?: 'spawn' | 'resume';
         trustedConfigUrl?: string;
+        /** The daemon's own Studio origin; request environment values are always stripped. */
+        trustedStudioOrigin?: string | null;
     },
     consumer: Pick<McpCallerGrantEnvelopeConsumer, 'consume'>,
 ): { ok: true; environmentVariables: Record<string, string> }
     | { ok: false; reason: ConsumeFailureReason } {
     const projectId = input.mcpConfigProjectId?.trim() || null;
-    let grant: string | undefined;
+    let grant: string | undefined = input.trustedMcpCallerGrant;
     if (input.mcpCallerGrantEnvelope) {
         const consumed = consumer.consume(input.mcpCallerGrantEnvelope, { projectId });
         if (!consumed.ok) return consumed;
@@ -235,6 +308,7 @@ export function prepareMcpChildEnvironment(
             projectId,
             input.expectedConnectors,
             input.lifecycle,
+            input.trustedStudioOrigin,
         ),
     };
 }

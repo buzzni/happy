@@ -1,6 +1,9 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createLessonTurnObservations } from '@/memory/lessonTurnObservations';
 import { createLessonProposalTurn } from '@/utils/lessonProposalTurn';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { claudeRemote } from './claudeRemote';
 import * as sandbox from '@/sandbox/claudeProcessSandbox';
 import { McpConfigSynchronizer } from './mcpConfigSynchronizer';
@@ -8,6 +11,10 @@ import { McpRuntimeRecovery } from './mcpRuntimeRecovery';
 import { query } from '@/claude/sdk';
 import type { EnhancedMode } from './loop';
 import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
+import { mergeUsageLimits, type UsageLimitsPatch } from './utils/usageLimits';
+import type { UsageLimits } from '@/api/types';
+import { getProjectPath } from './utils/path';
+import { wrapClientTurnPrompt } from '@slopus/happy-wire';
 
 vi.mock('@/claude/sdk', () => ({
     query: vi.fn(),
@@ -18,9 +25,53 @@ const mode: EnhancedMode = {
     permissionMode: 'default',
 };
 
+/** Gives this machine a Claude transcript for `sessionId` in `path`'s project; returns its config dir. */
+function keepTranscript(path: string, sessionId: string, { stub = true } = {}) {
+    const configDirectory = mkdtempSync(join(tmpdir(), 'claude-remote-transcript-'));
+    if (stub) vi.stubEnv('CLAUDE_CONFIG_DIR', configDirectory);
+    const projectDir = getProjectPath(path, configDirectory);
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(projectDir, `${sessionId}.jsonl`), `${JSON.stringify({ uuid: 'synthetic-message' })}\n`);
+    return configDirectory;
+}
+
 describe('claudeRemote', () => {
     beforeEach(() => {
         vi.mocked(query).mockReset();
+    });
+
+    afterEach(() => {
+        vi.unstubAllEnvs();
+    });
+
+    it.each([['automation-run:r1', false], ['ordinary', false], ['ordinary', true]] as const)('never claims a clean native exit from a result without an observed process (%s, observation=%s)', async (happySessionId, workspaceExitObservation) => {
+        const exit = vi.fn();
+        vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+        let count = 0;
+        await claudeRemote({ sessionId: happySessionId === 'ordinary' ? 'manual-native-keep' : null, workspaceExitObservation, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+            lessons: { sessionId: happySessionId, sessionKind: 'automation', turn: null, review: null, observations: createLessonTurnObservations() },
+            nextMessage: async () => count++ === 0 ? { message: 'current occurrence', mode } : null,
+            onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+            onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), exitAfterFirstTurn: true, onAutomationContextExit: exit });
+        if (happySessionId === 'ordinary' && !workspaceExitObservation) expect(exit).not.toHaveBeenCalled();
+        else expect(exit).toHaveBeenCalledWith({ providerExitedCleanly: false, foregroundDrained: false, backgroundDrained: false });
+    });
+
+    it('derives native memory isolation from the Happy run identity while keeping ordinary sessions unchanged', async () => {
+        for (const [happySessionId, workspaceExitObservation] of [['automation-run:r1', false], ['ordinary', false], ['ordinary', true]] as const) {
+            vi.mocked(query).mockReset();
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+            let count = 0;
+            await claudeRemote({ sessionId: happySessionId === 'ordinary' ? 'manual-native-keep' : null, workspaceExitObservation, sandboxPolicyMode: 'mandatory', scopeProcessSandbox: { spawn: vi.fn(), close: vi.fn() }, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+                lessons: { sessionId: happySessionId, sessionKind: 'automation', turn: null, review: null,
+                    observations: createLessonTurnObservations() },
+                nextMessage: async () => count++ === 0 ? { message: 'current occurrence', mode } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), exitAfterFirstTurn: true });
+            expect(vi.mocked(query).mock.calls[0][0].options?.isolatedAutomationContext)
+                .toBe(happySessionId === 'ordinary' ? undefined : true);
+            expect(vi.mocked(query).mock.calls[0][0].options?.resume).toBe(happySessionId === 'ordinary' ? 'manual-native-keep' : undefined);
+        }
     });
 
     it('refuses a mandatory session without config before starting the SDK', async () => {
@@ -76,6 +127,157 @@ describe('claudeRemote', () => {
             expect(spawn).toHaveBeenCalledWith(launch);
             expect(close).not.toHaveBeenCalled(); // The parent, after all generations, owns this boundary.
         } finally { prepare.mockRestore(); }
+    });
+
+    describe('a Claude session named by --resume in the arguments', () => {
+        const sessionPath = resolve('fixture session');
+        const resumeId = '22222222-3333-4444-8555-666666666666';
+        const start = async (overrides: Record<string, unknown> = {}) => {
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+            let count = 0;
+            await claudeRemote({ sessionId: null, path: sessionPath, allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+                claudeArgs: ['--resume', resumeId],
+                nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), ...overrides } as any);
+            return vi.mocked(query).mock.calls[0][0].options!;
+        };
+
+        it('starts a new Claude session when this machine no longer has its transcript', async () => {
+            vi.stubEnv('CLAUDE_CONFIG_DIR', mkdtempSync(join(tmpdir(), 'claude-remote-transcript-')));
+            expect((await start()).resume).toBeUndefined();
+        });
+
+        it('resumes it while this machine has its transcript', async () => {
+            keepTranscript(sessionPath, resumeId);
+            expect((await start()).resume).toBe(resumeId);
+        });
+
+        it.each([
+            ['the arguments', { claudeArgs: ['--resume', resumeId] }],
+            ['the runner', { sessionId: resumeId, claudeArgs: [] }],
+        ])('resumes it from the config dir --claude-env gives Claude when the session comes from %s', async (_by, overrides) => {
+            vi.stubEnv('CLAUDE_CONFIG_DIR', mkdtempSync(join(tmpdir(), 'claude-remote-transcript-')));
+            const configDirectory = keepTranscript(sessionPath, resumeId, { stub: false });
+            const options = await start({ ...overrides, claudeEnvVars: { CLAUDE_CONFIG_DIR: configDirectory } });
+            expect(options.resume).toBe(resumeId);
+        });
+    });
+
+    // aplus-dev-studio specs/agent-app-api T5 — applied over everything the session assembled, so a message's mode cannot loosen it.
+    describe('an app profile', () => {
+        const appProfile = { version: 1 as const, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' };
+        const run = async (overrides: Record<string, unknown>) => {
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+            let count = 0;
+            const looseMode: EnhancedMode = {
+                permissionMode: 'bypassPermissions',
+                customSystemPrompt: 'saycode prompt',
+                appendSystemPrompt: 'extra instructions',
+                allowedTools: ['Bash'],
+            };
+            await claudeRemote({ sessionId: null, path: resolve('fixture session'), allowedTools: ['mcp__happy__change_title'], hookSettingsPath: '/tmp/synthetic-settings.json',
+                mcpServers: { happy: { type: 'stdio', command: 'happy' }, shopping: { type: 'http', url: 'https://shop/mcp' } },
+                nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode: looseMode } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), exitAfterFirstTurn: true, ...overrides } as any);
+            return vi.mocked(query).mock.calls[0][0].options!;
+        };
+
+        it('runs with only the profile servers and prompt, whatever the message mode asks', async () => {
+            const options = await run({ appProfile });
+
+            expect(options.tools).toEqual([]);
+            expect(Object.keys(options.mcpServers ?? {})).toEqual(['shopping']);
+            expect(options.allowedTools).toEqual(['mcp__shopping__*']);
+            expect(options.permissionMode).toBe('default');
+            expect(options.customSystemPrompt).toBe('너는 쇼핑 도우미다.');
+            expect(options.appendSystemPrompt).toBeUndefined();
+            expect(options.settingSources).toEqual([]);
+        });
+
+        it('starts no side query for a title', async () => {
+            const provide = vi.fn();
+            await run({ appProfile, offTurnTitle: { provide, clear: vi.fn() } });
+
+            expect(provide).not.toHaveBeenCalled();
+        });
+
+        it('puts no recalled lessons or lesson instructions into the end user message', async () => {
+            const recall = vi.fn(async () => ({ outcome: 'selected', block: 'PROJECT LESSON', ticket: { id: 't' } }));
+            const lessons = { sessionId: 'app-session', sessionKind: 'interactive', turn: { recall }, review: null, observations: createLessonTurnObservations() };
+            await run({ appProfile, lessons });
+            expect(recall).not.toHaveBeenCalled();
+
+            vi.mocked(query).mockReset();
+            await run({ lessons });
+            expect(recall).toHaveBeenCalled();
+        });
+
+        it('leaves a session without a profile as it was', async () => {
+            const options = await run({});
+
+            expect(options.tools).toBeUndefined();
+            expect(Object.keys(options.mcpServers ?? {}).sort()).toEqual(['happy', 'shopping']);
+        });
+    });
+
+    describe('plugin directories from the command line (specs/cli-plugin-dir-and-env-scrub R5-a)', () => {
+        const sessionPath = resolve('fixture session');
+        const resumeId = '11111111-2222-4333-8444-555555555555';
+        const run = async (overrides: Record<string, unknown>) => {
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+            let count = 0;
+            await claudeRemote({ sessionId: null, path: sessionPath, allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+                nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), ...overrides } as any);
+            return vi.mocked(query).mock.calls[0][0].options!;
+        };
+        const expected = [
+            { type: 'local', path: resolve(sessionPath, 'my plugin') },
+            { type: 'local', path: resolve(sessionPath, 'second') },
+        ];
+
+        it('loads them on a fresh start, relative to the session path', async () => {
+            const options = await run({ claudeArgs: ['--plugin-dir', './my plugin', '--plugin-dir=second'] });
+            expect(options.resume).toBeUndefined();
+            expect(options.plugins).toEqual(expected);
+        });
+
+        it('loads them when the arguments resume a Claude session', async () => {
+            keepTranscript(sessionPath, resumeId);
+            const options = await run({ claudeArgs: ['--resume', resumeId, '--plugin-dir', './my plugin', '--plugin-dir=second'] });
+            expect(options.resume).toBe(resumeId);
+            expect(options.plugins).toEqual(expected);
+        });
+
+        it('loads them when the runner resumes its own session, inside a process sandbox too', async () => {
+            const options = await run({
+                sessionId: 'retained-session', sandboxPolicyMode: 'mandatory', scopeProcessSandbox: { spawn: vi.fn(), close: vi.fn() },
+                claudeArgs: ['--plugin-dir', './my plugin', '--plugin-dir=second'],
+            });
+            expect(options.resume).toBe('retained-session');
+            expect(options.plugins).toEqual(expected);
+        });
+
+        it('leaves the SDK default without one', async () => {
+            expect((await run({ claudeArgs: ['--model', 'opus', '--', '--plugin-dir', 'x'] })).plugins).toBeUndefined();
+        });
+
+        it('fails the turn before preparing it or starting Claude when one has no path', async () => {
+            const beforeTurn = vi.fn();
+            await expect(run({ claudeArgs: ['--plugin-dir'], beforeTurn })).rejects.toThrow('--plugin-dir requires');
+            expect(beforeTurn).not.toHaveBeenCalled();
+            expect(query).not.toHaveBeenCalled();
+        });
+
+        it('waits for a message before reading them, so a malformed one cannot relaunch without input', async () => {
+            vi.mocked(query).mockReset();
+            await expect(claudeRemote({ sessionId: null, path: sessionPath, allowedTools: [], claudeArgs: ['--plugin-dir'],
+                nextMessage: async () => null, onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any,
+                isAborted: () => false, onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn() } as any)).resolves.toBe('not-started');
+        });
     });
 
     describe('off-turn title bridge', () => {
@@ -744,6 +946,108 @@ describe('claudeRemote', () => {
         expect(await sendActiveInput('too late')).toBe(false);
     });
 
+    it('accepts active-turn input in a turn the provider opens itself, until that turn\'s result', async () => {
+        // A background task's report makes Claude open a turn with no prompt from us. Steering was refused there
+        // ("No active Claude turn") while the turn visibly ran.
+        const init = { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [] };
+        let openOwnTurn!: () => void;
+        const ownTurnOpens = new Promise<void>((resolve) => { openOwnTurn = resolve; });
+        let endOwnTurn!: () => void;
+        const ownTurnEnds = new Promise<void>((resolve) => { endOwnTurn = resolve; });
+        let endInput!: () => void;
+        const inputEnds = new Promise<null>((resolve) => { endInput = () => resolve(null); });
+        let prompt!: AsyncIterator<unknown>;
+        vi.mocked(query).mockImplementation((request) => {
+            prompt = (request.prompt as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+            return {
+                setPermissionMode: vi.fn(),
+                mcpServerStatus: vi.fn(async () => []),
+                async *[Symbol.asyncIterator]() {
+                    yield init;
+                    yield { type: 'result', subtype: 'success' };
+                    await ownTurnOpens;
+                    yield init;
+                    await ownTurnEnds;
+                    yield { type: 'result', subtype: 'success' };
+                },
+            } as any;
+        });
+        let activeInputSender: ((text: string) => Promise<boolean>) | null = null;
+        let messageCount = 0;
+        const running = claudeRemote({
+            sessionId: null,
+            path: process.cwd(),
+            allowedTools: [],
+            hookSettingsPath: '/tmp/happy-test-settings.json',
+            nextMessage: async () => (messageCount++ === 0 ? { message: 'initial request', mode } : inputEnds),
+            onReady: vi.fn(),
+            canCallTool: async () => ({ behavior: 'allow' }) as any,
+            isAborted: () => false,
+            onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(),
+            onMessage: vi.fn(),
+            onActiveInputReady: (sender) => { activeInputSender = sender; },
+        });
+
+        await vi.waitFor(() => expect(prompt).toBeDefined());
+        expect(await prompt.next()).toMatchObject({ value: { message: { content: 'initial request' } } });
+        await vi.waitFor(() => expect(messageCount).toBe(2));
+        expect(activeInputSender).toBeNull();
+        openOwnTurn();
+        await vi.waitFor(() => expect(activeInputSender).not.toBeNull());
+        const sendActiveInput = activeInputSender!;
+        expect(await sendActiveInput('look at this')).toBe(true);
+        expect(await prompt.next()).toMatchObject({ value: { message: { content: 'look at this' } } });
+
+        endOwnTurn();
+        await vi.waitFor(() => expect(activeInputSender).toBeNull());
+        expect(await sendActiveInput('too late')).toBe(false);
+        endInput();
+        await running;
+    });
+
+    it('ends its input once, though the provider opens turns of its own after the end', async () => {
+        // A provider kept alive by background work still opens a turn when that work reports. Its result must not end
+        // the input again: the exit budget runs from the input's end, and asking the launcher for input there could take
+        // a message held back for the next provider.
+        const init = { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [] };
+        vi.mocked(query).mockImplementation((request) => {
+            const input = (request.prompt as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+            return {
+                setPermissionMode: vi.fn(),
+                mcpServerStatus: vi.fn(async () => []),
+                async *[Symbol.asyncIterator]() {
+                    await input.next();
+                    yield init;
+                    yield { type: 'result', subtype: 'success' };
+                    // Done once the input ends; the work then reports.
+                    await input.next();
+                    yield init;
+                    yield { type: 'result', subtype: 'success' };
+                },
+            } as any;
+        });
+        const onInputExhausted = vi.fn();
+        const nextMessage = vi.fn(async () => (nextMessage.mock.calls.length === 1 ? { message: 'initial request', mode } : null));
+        await claudeRemote({
+            sessionId: null,
+            path: process.cwd(),
+            allowedTools: [],
+            hookSettingsPath: '/tmp/happy-test-settings.json',
+            nextMessage,
+            onReady: vi.fn(),
+            canCallTool: async () => ({ behavior: 'allow' }) as any,
+            isAborted: () => false,
+            onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(),
+            onMessage: vi.fn(),
+            workspaceExitObservation: true,
+            onInputExhausted,
+        });
+        expect(nextMessage).toHaveBeenCalledTimes(2);
+        expect(onInputExhausted).toHaveBeenCalledTimes(1);
+    });
+
     it('marks /clear as a completed reset turn', async () => {
         const callbackOrder: string[] = [];
         const onCompletionEvent = vi.fn((message: string) => {
@@ -1198,6 +1502,57 @@ describe('claudeRemote', () => {
                 argos: { type: 'http', url: 'https://argos.test/mcp' },
             });
             expect(onApplied).toHaveBeenCalledOnce();
+        });
+    });
+
+    describe('plan usage limits (specs/cli-usage-limits-snapshot R8)', () => {
+        const limit = (utilization?: number) => ({ type: 'rate_limit_event', uuid: 'rl', session_id: 's',
+            rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour', utilization, resetsAt: 1_767_225_600 } });
+        /** One provider turn per prompt; `turns[i]` are the events before that turn's result. */
+        const run = async (turns: unknown[][], onUsageLimits?: (patch: UsageLimitsPatch) => void) => {
+            const readUsage = vi.fn(async () => ({ rate_limits_available: true, rate_limits: { seven_day: { utilization: 70, resets_at: '2026-01-07T00:00:00Z' } } }));
+            vi.mocked(query).mockImplementation(({ prompt }: any) => Object.assign((async function* () {
+                let turn = 0;
+                for await (const _input of prompt) {
+                    yield* turns[turn++] as object[];
+                    yield { type: 'result', subtype: 'success' };
+                }
+            })(), { mcpServerStatus: async () => [], setPermissionMode: async () => {}, usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: readUsage }) as any);
+            const onMessage = vi.fn();
+            let count = 0;
+            await claudeRemote({ sessionId: null, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/happy-test-settings.json',
+                nextMessage: async () => count++ < turns.length ? { message: `turn-${count}`, mode } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage, onUsageLimits });
+            return { readUsage, onMessage };
+        };
+
+        it('publishes at most once a turn, seeded at the first result, skipping a turn with nothing new', async () => {
+            const published: UsageLimitsPatch[] = [];
+            const { readUsage } = await run([[limit(0.5), limit(0.6)], [limit(0.6)], [limit(0.7)]], (patch) => published.push(patch));
+            await vi.waitFor(() => expect(published).toHaveLength(2));
+            expect(readUsage).toHaveBeenCalledOnce();
+            expect(readUsage).toHaveBeenCalledWith({ skipBehaviors: true });
+            expect(published.map(({ windows, replace }) => ({ windows: windows.map(w => [w.id, w.utilization]), replace }))).toEqual([
+                { windows: [['five_hour', 60], ['seven_day', 70]], replace: true },
+                { windows: [['five_hour', 70]], replace: undefined },
+            ]);
+            // On top of what an earlier runtime left: the seed replaces it, later turns merge by window.
+            const earlier: UsageLimits = { capturedAt: 1, windows: [{ id: 'seven_day_opus', status: 'allowed', utilization: 5, resetsAt: null }] };
+            expect(published.reduce(mergeUsageLimits, earlier).windows).toEqual([
+                { id: 'five_hour', status: 'allowed', utilization: 70, resetsAt: '2026-01-01T00:00:00.000Z' },
+                { id: 'seven_day', status: 'allowed', utilization: 70, resetsAt: '2026-01-07T00:00:00.000Z' },
+            ]);
+        });
+
+        it('still hands every rate limit event to the account switcher (R8-c)', async () => {
+            const { onMessage } = await run([[limit(0.5)], [limit(0.6)]], vi.fn());
+            expect(onMessage.mock.calls.filter(([message]) => message.type === 'rate_limit_event')).toHaveLength(2);
+        });
+
+        it('does not ask for usage when nobody publishes it', async () => {
+            const { readUsage } = await run([[limit(0.5)]]);
+            expect(readUsage).not.toHaveBeenCalled();
         });
     });
 });
@@ -1802,6 +2157,109 @@ describe('lessons at the provider boundary', () => {
         expect(turns.map(value => value.sent)).toEqual(prompts);
     });
 
+    it('keeps steering closed when the provider opens a turn of its own while the next primary prompt is prepared', async () => {
+        let sender: ((text: string) => Promise<boolean>) | null = null;
+        let releaseRecall!: () => void;
+        const gate = new Promise<void>(resolve => { releaseRecall = resolve; });
+        let markRecallStarted!: () => void;
+        const recallStarted = new Promise<void>(resolve => { markRecallStarted = resolve; });
+        const turn = {
+            recall: vi.fn(async ({ query }: { query: string }) => {
+                if (query === 'next primary') { markRecallStarted(); await gate; }
+                return { outcome: 'disabled' as const };
+            }),
+            acknowledge: vi.fn(async () => true),
+        };
+        const init = { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [] };
+        const sent: unknown[] = [];
+        vi.mocked(query).mockImplementation((args: any) => ({
+            setPermissionMode: vi.fn(), mcpServerStatus: vi.fn(async () => []),
+            async *[Symbol.asyncIterator]() {
+                const input = args.prompt[Symbol.asyncIterator]();
+                sent.push((await input.next()).value.message.content);
+                yield init;
+                yield { type: 'result', subtype: 'success' };
+                await recallStarted;
+                // A background report opens a turn while the next prompt is still being prepared.
+                yield init;
+                sent.push((await input.next()).value.message.content);
+                yield { type: 'result', subtype: 'success' };
+            },
+        }) as any);
+        const onThinkingChange = vi.fn();
+        let index = 0;
+        const prompts = ['initial request', 'next primary'];
+        const running = claudeRemote(baseOptions({
+            nextMessage: async () => index < prompts.length ? { message: prompts[index++], mode } : null,
+            lessons: { sessionId: 's', sessionKind: 'foreground', turn },
+            onThinkingChange,
+            onActiveInputReady: (value: typeof sender) => { sender = value; },
+        }));
+        await recallStarted;
+        // The provider's own turn has started (thinking again after the first result).
+        await vi.waitFor(() => expect(onThinkingChange.mock.calls.map(([value]) => value).slice(-2)).toEqual([false, true]));
+        const senderDuringOwnTurn = sender;
+        releaseRecall();
+        await running;
+        expect(senderDuringOwnTurn).toBeNull();
+        expect(sent).toEqual(prompts);
+    });
+
+    it('closes the steering a turn of its own opened while a primary prompt is prepared during it', async () => {
+        // A request made at the last result can deliver a prompt while the provider runs a turn it opened itself.
+        // That turn opened steering; a steer must still not overtake the prompt being prepared.
+        let sender: ((text: string) => Promise<boolean>) | null = null;
+        let releaseRecall!: () => void;
+        const gate = new Promise<void>(resolve => { releaseRecall = resolve; });
+        let markRecallStarted!: () => void;
+        const recallStarted = new Promise<void>(resolve => { markRecallStarted = resolve; });
+        const turn = {
+            recall: vi.fn(async ({ query }: { query: string }) => {
+                if (query === 'next primary') { markRecallStarted(); await gate; }
+                return { outcome: 'disabled' as const };
+            }),
+            acknowledge: vi.fn(async () => true),
+        };
+        const init = { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [] };
+        let openOwnTurn!: () => void;
+        const ownTurnOpens = new Promise<void>(resolve => { openOwnTurn = resolve; });
+        let deliverPrimary!: (value: { message: string; mode: typeof mode }) => void;
+        const primary = new Promise<{ message: string; mode: typeof mode }>(resolve => { deliverPrimary = resolve; });
+        const sent: unknown[] = [];
+        vi.mocked(query).mockImplementation((args: any) => ({
+            setPermissionMode: vi.fn(), mcpServerStatus: vi.fn(async () => []),
+            async *[Symbol.asyncIterator]() {
+                const input = args.prompt[Symbol.asyncIterator]();
+                sent.push((await input.next()).value.message.content);
+                yield init;
+                yield { type: 'result', subtype: 'success' };
+                await ownTurnOpens;
+                yield init;
+                sent.push((await input.next()).value.message.content);
+                yield { type: 'result', subtype: 'success' };
+            },
+        }) as any);
+        let calls = 0;
+        const running = claudeRemote(baseOptions({
+            nextMessage: async () => {
+                calls++;
+                return calls === 1 ? { message: 'initial request', mode } : calls === 2 ? primary : null;
+            },
+            lessons: { sessionId: 's', sessionKind: 'foreground', turn },
+            onActiveInputReady: (value: typeof sender) => { sender = value; },
+        }));
+        await vi.waitFor(() => expect(calls).toBe(2));
+        openOwnTurn();
+        await vi.waitFor(() => expect(sender).not.toBeNull());
+        deliverPrimary({ message: 'next primary', mode });
+        await recallStarted;
+        const senderDuringPreparation = sender;
+        releaseRecall();
+        await running;
+        expect(senderDuringPreparation).toBeNull();
+        expect(sent).toEqual(['initial request', 'next primary']);
+    });
+
     it.each([['recall', 'result'], ['proposal', 'result'], ['recall', 'session-cancel'], ['proposal', 'session-cancel']])('rejects a steer whose %s preparation finishes after %s', async (phase, boundary) => {
         const lifecycle = { controller: new AbortController(), completedAssistantTurns: 0 };
         let activeInputSender: ((text: string) => Promise<boolean>) | null = null;
@@ -1941,6 +2399,104 @@ describe('lessons at the provider boundary', () => {
     });
 });
 
+
+describe('client-turn prompt blocks on a running provider', () => {
+    /*
+     * The system prompt is fixed when the provider starts. A block that only a later
+     * turn carries has to reach the model with that turn, or the launcher would have to
+     * restart the provider for it — seconds before the first token of that turn.
+     */
+    const preview = wrapClientTurnPrompt('DESKTOP PREVIEW PROMPT')!;
+    const guide = wrapClientTurnPrompt('DESKTOP GUIDE PROMPT')!;
+    const started: EnhancedMode = { permissionMode: 'default', appendSystemPrompt: `USER CONTEXT\n\n${preview}` };
+    const withGuide: EnhancedMode = { ...started, appendSystemPrompt: `USER CONTEXT\n\n${preview}\n\n${guide}` };
+
+    async function sentFor(inputs: Array<{ message: unknown; mode: EnhancedMode }>) {
+        const sent: unknown[] = [];
+        let options: any;
+        vi.mocked(query).mockImplementation((args: any) => {
+            options = args.options;
+            return {
+                setPermissionMode: vi.fn(),
+                mcpServerStatus: vi.fn(async () => []),
+                async *[Symbol.asyncIterator]() {
+                    for await (const message of args.prompt) {
+                        sent.push((message as any).message.content);
+                        yield { type: 'result', subtype: 'success' } as any;
+                    }
+                },
+            } as any;
+        });
+        let index = 0;
+        await claudeRemote({
+            sessionId: null,
+            path: process.cwd(),
+            allowedTools: [],
+            hookSettingsPath: '/tmp/happy-test-settings.json',
+            nextMessage: async () => (inputs[index++] as any) ?? null,
+            onReady: vi.fn(),
+            canCallTool: async () => ({ behavior: 'allow' }) as any,
+            isAborted: () => false,
+            onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(),
+            onMessage: vi.fn(),
+        });
+        return { sent, options };
+    }
+
+    beforeEach(() => {
+        vi.mocked(query).mockReset();
+    });
+
+    it('sends a block the provider did not start with along with the turn that carries it', async () => {
+        const { sent, options } = await sentFor([
+            { message: 'first', mode: started },
+            { message: 'how do I open settings?', mode: withGuide },
+            { message: 'thanks', mode: started },
+        ]);
+
+        expect(options.appendSystemPrompt).toContain(preview);
+        expect(options.appendSystemPrompt).not.toContain(guide);
+        expect(sent).toEqual(['first', `${guide}\n\nhow do I open settings?`, 'thanks']);
+    });
+
+    it('never puts a block marked for one turn into the system prompt, even on the turn that starts the provider', async () => {
+        const token = guide.split('\n')[0].replace('<!-- saycode:client-turn-prompt:', '').replace(':start -->', '');
+        const marked: EnhancedMode = { ...withGuide, turnOnlyPromptTokens: [token] };
+        const { sent, options } = await sentFor([
+            { message: 'how do I open settings?', mode: marked },
+            { message: 'thanks', mode: started },
+            { message: 'and the theme?', mode: marked },
+        ]);
+
+        expect(options.appendSystemPrompt).toContain(preview);
+        expect(options.appendSystemPrompt).not.toContain(guide);
+        expect(sent).toEqual([`${guide}\n\nhow do I open settings?`, 'thanks', `${guide}\n\nand the theme?`]);
+    });
+
+    it('does not send a block the provider already holds in its system prompt', async () => {
+        const token = guide.split('\n')[0].replace('<!-- saycode:client-turn-prompt:', '').replace(':start -->', '');
+        const { sent, options } = await sentFor([
+            { message: 'first', mode: withGuide },
+            { message: 'again', mode: { ...withGuide, turnOnlyPromptTokens: [token] } },
+        ]);
+
+        expect(options.appendSystemPrompt).toContain(guide);
+        expect(sent).toEqual(['first', 'again']);
+    });
+
+    it('keeps an attachment turn structured and a slash command first', async () => {
+        const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAA' } };
+        const { sent } = await sentFor([
+            { message: 'first', mode: started },
+            { message: [{ type: 'text', text: 'what is this?' }, image], mode: withGuide },
+            { message: '/compact', mode: withGuide },
+        ]);
+
+        expect(sent[1]).toEqual([{ type: 'text', text: guide }, { type: 'text', text: 'what is this?' }, image]);
+        expect(sent[2]).toBe('/compact');
+    });
+});
 
 describe('claudeRemote channel-origin slash handling', () => {
     beforeEach(() => {
