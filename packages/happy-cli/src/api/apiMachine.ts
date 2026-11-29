@@ -57,6 +57,7 @@ import { agentPlanCapabilityForPlatform, parseAgentPlanSpawnParam } from '@/daem
 import { parseResumeAuthRequirement, type ResumeAuthRequirement } from '@/daemon/resumeSetupTokenRebind';
 import { parseOutputFormat, STRUCTURED_OUTPUT_CAPABILITY } from '@/claude/structuredOutput';
 import { APP_PROFILE_CAPABILITY, parseAppProfile } from '@/claude/appProfile';
+import { parseAppWarm } from '@/claude/appWarm';
 import { WRITE_FILE_ATTEMPT_CAPABILITY } from '@/modules/common/writeFileAttempts';
 import { backoff } from '@/utils/time';
 import { applyManagedRpcRestrictions, registerManagedRpcHandlers, type ManagedRpcHandlers } from '@/daemon/managedRpcHandlers';
@@ -1546,6 +1547,7 @@ export class ApiMachineClient {
                 agentPlan,
                 outputFormat,
                 appProfile,
+                appWarm,
                 launchMcpServers,
                 returnSessionKey,
             } = params || {};
@@ -1587,6 +1589,15 @@ export class ApiMachineClient {
             if (validAppProfile && exitAfterFirstTurn !== true) {
                 throw new Error('An app profile is only for a run-once session');
             }
+            // aplus-dev-studio specs/agent-app-session-prewarm: refused, never dropped — the platform would wait for a
+            // session that never takes its turn.
+            const validAppWarm = parseAppWarm(appWarm);
+            if (validAppWarm && !validAppProfile) {
+                throw new Error('A warm session needs an app profile');
+            }
+            if (validAppWarm && initialPrompt !== undefined) {
+                throw new Error('A warm app session starts without an initial prompt');
+            }
             if (validOutputFormat && (agent ?? 'claude') !== 'claude') {
                 throw new Error('Structured output is only supported for Claude');
             }
@@ -1622,7 +1633,7 @@ export class ApiMachineClient {
             if (effort !== undefined && (typeof effort !== 'string' || !effort.trim())) {
                 throw new Error('Effort must be a non-empty string');
             }
-            if (exitAfterFirstTurn && initialPrompt === undefined) {
+            if (exitAfterFirstTurn && initialPrompt === undefined && !validAppWarm) {
                 throw new Error('Run-once session requires a non-empty initial prompt');
             }
             const runOnceAgent = agent ?? 'claude';
@@ -1685,6 +1696,7 @@ export class ApiMachineClient {
                 ...(validAgentPlan ? { agentPlan: validAgentPlan } : {}),
                 ...(validOutputFormat ? { outputFormat: validOutputFormat } : {}),
                 ...(validAppProfile ? { appProfile: validAppProfile } : {}),
+                ...(validAppWarm ? { appWarm: validAppWarm } : {}),
                 ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
             });
 

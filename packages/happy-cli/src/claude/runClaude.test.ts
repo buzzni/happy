@@ -2272,6 +2272,19 @@ describe('runClaude remote JSONL scanner', () => {
         await harness.finish();
     });
 
+    // aplus-dev-studio specs/agent-app-session-prewarm P1-2 — started ahead of its turn: no prompt, still one turn.
+    it('starts a warm app session without a prompt and ends it after its first turn', async () => {
+        process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
+        process.env.HAPPY_INITIAL_APP_PROFILE = JSON.stringify({ version: 1, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' });
+        process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1 });
+        const harness = await startRemoteRunClaudeHarness();
+
+        expect(harness.loopOptions.exitAfterFirstTurn).toBe(true);
+        expect(harness.loopOptions.messageQueue.queue).toEqual([]);
+        expect(process.env.HAPPY_INITIAL_APP_WARM).toBeUndefined();
+        await harness.finish();
+    });
+
     it('exposes the latest Saycode prompt policy to local mode transitions', async () => {
         const harness = await startRemoteRunClaudeHarness();
         await vi.waitFor(() => {

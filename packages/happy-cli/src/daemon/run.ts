@@ -211,6 +211,7 @@ import { readStaleRuntimeRestartConfig, sweepStaleRuntimeSessions } from './stal
 import { stageInitialPromptEnvironment } from '@/utils/initialPrompt';
 import { outputFormatSeed, STRUCTURED_OUTPUT_CAPABILITY } from '@/claude/structuredOutput';
 import { APP_PROFILE_CAPABILITY, appProfileSeed } from '@/claude/appProfile';
+import { appWarmSeed } from '@/claude/appWarm';
 import {
   removeDeferredContinuationContextFile,
   stageDeferredContinuationContext,
@@ -2660,6 +2661,10 @@ export async function startDaemon(): Promise<void> {
         // App profile (aplus agent-app-api T5): validated at the RPC boundary; the child fails rather than run without it.
         if (options.appProfile) {
           Object.assign(extraEnv, appProfileSeed(options.appProfile));
+        }
+        // A warm app session (aplus agent-app-session-prewarm): only with its profile, which the child checks again.
+        if (options.appWarm && options.appProfile) {
+          Object.assign(extraEnv, appWarmSeed());
         }
         if (options.exitAfterFirstTurn) {
           extraEnv.HAPPY_AUTOMATION_RUN_ONCE = '1';

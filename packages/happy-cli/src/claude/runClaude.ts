@@ -109,7 +109,8 @@ import { takeSessionSourceFromEnv } from '@/utils/sessionSource';
 import { consumeAutomationRunOnce } from '@/utils/automationRunOnce';
 import { createManagedFollowUpHandler } from '@/managed/managedFollowUp';
 import { consumeOutputFormatSeed } from './structuredOutput';
-import { consumeAppProfileSeed } from './appProfile';
+import { APP_PROFILE_ENV, consumeAppProfileSeed } from './appProfile';
+import { consumeAppWarmSeed } from './appWarm';
 import { claudeLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside, readClaudeMcpServerNames } from '@/aplus/launchMcpServers';
 import { consumePendingInitialAppendSystemPrompt, consumePendingInitialEffort, consumePendingInitialModel, consumePendingInitialSaycodePromptBlocks, consumePendingInitialSaycodeSystemPromptEnabled, defaultClaudeModelForRuntime, normalizeClaudeModelForRuntime, resolveClaudeModelForRuntime, resolveInitialPromptPermissionMode } from '@/utils/initialPrompt';
 import {
@@ -444,12 +445,16 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const allowAutomationReconnectPrompt = process.env.HAPPY_AUTOMATION_RESUME_PROMPT === '1';
     delete process.env.HAPPY_AUTOMATION_RESUME_PROMPT;
     const freshLaunch = consumeReconnectFreshLaunch(process.env);
+    // aplus-dev-studio specs/agent-app-session-prewarm — before the prompt, which a warm session has none of.
+    // The profile seed itself is parsed (and a malformed one refused) further down.
+    const appWarm = consumeAppWarmSeed(process.env, process.env[APP_PROFILE_ENV]);
     const preparedInitialPrompt = prepareClaudeInitialPrompt({
         env: process.env,
         reconnectSessionId,
         automationRunOnceRequested,
         allowAutomationReconnectPrompt,
         freshLaunch,
+        appWarm: appWarm !== null,
     });
     const exitAfterFirstTurn = preparedInitialPrompt.exitAfterFirstTurn;
 
