@@ -163,6 +163,24 @@ describe('current-Chat scheduled task tools', () => {
       expect(f.request.mock.calls.filter(([r]) => r.operation === 'create')).toHaveLength(0);
     } finally { vi.useRealTimers(); }
   });
+  it('does not activate a pending once registration retried after its time but returns an active one unchanged', async () => {
+    vi.useFakeTimers({ now: new Date(2026, 10, 29, 23, 0), toFake: ['Date'] });
+    try {
+      const f = fixture(), original = f.request.getMockImplementation()!, once = { ...create, schedule: { kind: 'once', date: '2026-11-29', hour: 23, minute: 30 } };
+      f.request.mockImplementation(async input => {
+        if (input.operation === 'complete_registration') { f.rows[0].revision = 2; f.rows[0].paused = false; return { automation: f.rows[0] }; }
+        const result = await original(input);
+        if (input.operation === 'create') { f.rows[0].revision = 1; f.rows[0].paused = true; throw new Error('SCHEDULED_TASK_BINDING_PENDING'); }
+        return result;
+      });
+      await expect(f.tools.execute(once)).rejects.toThrow('SCHEDULED_TASK_PREPARATION_PENDING');
+      vi.setSystemTime(new Date(2026, 10, 29, 23, 45));
+      await expect(f.tools.execute(once)).rejects.toThrow('SCHEDULED_TASK_TIME_PASSED');
+      expect(f.request.mock.calls.filter(([r]) => r.operation === 'complete_registration')).toHaveLength(0);
+      f.rows[0].revision = 2; f.rows[0].paused = false;
+      expect(await f.tools.execute(once)).toMatchObject({ paused: false, revision: 2 });
+    } finally { vi.useRealTimers(); }
+  });
   it('does not overwrite a mismatched viewer key or report failed activation as a registered schedule', async () => {
     const f = fixture();
     f.request.mockImplementation(async input => input.operation === 'get_registration' ? { automation: null } : { machineAccountId: 'owner', machineId: 'pc',

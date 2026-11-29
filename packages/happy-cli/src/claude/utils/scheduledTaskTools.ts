@@ -123,11 +123,18 @@ export function createScheduledTaskTools(options: {
       if (row.payloadVersion !== 4 || !isDeepStrictEqual(await payload(row), intended)) throw new Error('REGISTRATION_CONFLICT');
       return row;
     };
+    // This tool runs on the execution PC, so its clock is the one the daemon will use for the once slot.
+    const assertOnceAhead = () => {
+      if (schedule.kind !== 'once') return;
+      const [year, month, day] = schedule.date.split('-').map(Number);
+      if (new Date(year, month - 1, day, schedule.hour, schedule.minute).getTime() <= Date.now()) throw new Error('SCHEDULED_TASK_TIME_PASSED');
+    };
     const existing = await registration(input.registrationKey);
     if (existing) {
       await matching(existing);
       // An explicitly paused/edited reservation is never reactivated by retrying create.
       if (existing.revision !== 1 || !existing.paused) return summary(existing);
+      assertOnceAhead();
       let completed: AutomationPublic | null;
       try { completed = rowResponse.parse(await options.request({ operation: 'complete_registration', registrationKey: input.registrationKey, payloadCiphertext: existing.payloadCiphertext })).automation; }
       catch { completed = await registration(input.registrationKey); }
@@ -136,11 +143,7 @@ export function createScheduledTaskTools(options: {
       if (completed.revision === 1 && completed.paused) throw new Error('SCHEDULED_TASK_PREPARATION_PENDING');
       return summary(completed);
     }
-    // This tool runs on the execution PC, so its clock is the one the daemon will use for the once slot.
-    if (schedule.kind === 'once') {
-      const [year, month, day] = schedule.date.split('-').map(Number);
-      if (new Date(year, month - 1, day, schedule.hour, schedule.minute).getTime() <= Date.now()) throw new Error('SCHEDULED_TASK_TIME_PASSED');
-    }
+    assertOnceAhead();
     let encrypted: z.infer<typeof import('@slopus/happy-wire').scheduledTaskEncryptedCreateSchema>;
     {
       let rawTarget: unknown;
