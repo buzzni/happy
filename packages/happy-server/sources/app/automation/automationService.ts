@@ -298,22 +298,24 @@ export async function listAutomationRuns(
 ): Promise<AutomationServiceResult<AutomationRun[]>> {
     const access = await projectAccess(tx, actorId, projectId);
     if (!access) return { ok: false, error: 'not-found' };
-    const automations = await tx.automation.findMany({
-        where: { projectId, ...(input.automationId ? { id: input.automationId } : {}) },
-        select: { id: true },
-    });
-    // One bounded index read per automation: a project-wide join sorts every run the project ever had.
-    const rows: AutomationRun[] = [];
-    for (const automation of automations) {
-        rows.push(...await tx.automationRun.findMany({
-            where: { automationId: automation.id },
-            orderBy: [{ claimedAt: 'desc' }, { scheduledFor: 'desc' }],
-            take: input.limit,
-        }));
-    }
-    rows.sort((a, b) => b.claimedAt.getTime() - a.claimedAt.getTime()
-        || b.scheduledFor.getTime() - a.scheduledFor.getTime());
-    return { ok: true, value: rows.slice(0, input.limit) };
+    // One bounded index read per automation, in one statement: a project-wide join sorts every run
+    // the project ever had, and a round trip per automation grows with soft-deleted ones.
+    const page = await tx.$queryRaw<{ id: string }[]>`
+        SELECT r."id" FROM "Automation" a
+        CROSS JOIN LATERAL (
+            SELECT "id", "claimedAt", "scheduledFor" FROM "AutomationRun"
+            WHERE "automationId" = a."id"
+            ORDER BY "claimedAt" DESC, "scheduledFor" DESC
+            LIMIT ${input.limit}
+        ) r
+        WHERE a."projectId" = ${projectId}
+            AND (${input.automationId ?? null}::text IS NULL OR a."id" = ${input.automationId ?? null})
+        ORDER BY r."claimedAt" DESC, r."scheduledFor" DESC
+        LIMIT ${input.limit}`;
+    if (page.length === 0) return { ok: true, value: [] };
+    const rows = new Map((await tx.automationRun.findMany({ where: { id: { in: page.map(run => run.id) } } }))
+        .map(run => [run.id, run]));
+    return { ok: true, value: page.flatMap(run => rows.get(run.id) ?? []) };
 }
 
 export async function requestAutomationRun(
