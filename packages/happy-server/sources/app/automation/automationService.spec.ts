@@ -242,11 +242,61 @@ describe('automationService', () => {
         await expect(listAutomationRuns(tx as never, 'editor-1', 'project-1', {
             automationId: 'automation-1', limit: 20,
         })).resolves.toEqual({ ok: true, value: [{ id: 'run-1', automationId: 'automation-1' }] });
+        expect(tx.automation.findMany).toHaveBeenCalledWith({
+            where: { projectId: 'project-1', id: 'automation-1' },
+            select: { id: true },
+        });
         expect(tx.automationRun.findMany).toHaveBeenCalledWith({
-            where: { automation: { projectId: 'project-1' }, automationId: 'automation-1' },
+            where: { automationId: 'automation-1' },
             orderBy: [{ claimedAt: 'desc' }, { scheduledFor: 'desc' }],
             take: 20,
         });
+    });
+
+    it('merges each automation newest runs into one bounded project page', async () => {
+        const { tx } = makeTx();
+        const run = (id: string, claimedAt: string, scheduledFor = claimedAt) => ({
+            id, claimedAt: new Date(claimedAt), scheduledFor: new Date(scheduledFor),
+        });
+        const runsByAutomation: Record<string, ReturnType<typeof run>[]> = {
+            'automation-1': [
+                run('a-tie-earlier', '2026-11-29T10:00:00Z', '2026-11-29T08:00:00Z'),
+                run('a-old', '2026-11-29T07:00:00Z'),
+            ],
+            'automation-2': [
+                run('b-tie-later', '2026-11-29T10:00:00Z', '2026-11-29T09:00:00Z'),
+                run('b-mid', '2026-11-29T09:00:00Z'),
+            ],
+        };
+        tx.automation.findMany = vi.fn(async () => [{ id: 'automation-1' }, { id: 'automation-2' }]) as never;
+        tx.automationRun.findMany = vi.fn(async ({ where }: { where: { automationId: string } }) => (
+            runsByAutomation[where.automationId]
+        )) as never;
+
+        const result = await listAutomationRuns(tx as never, 'editor-1', 'project-1', { limit: 3 });
+
+        expect(result).toEqual({ ok: true, value: [
+            runsByAutomation['automation-2'][0],
+            runsByAutomation['automation-1'][0],
+            runsByAutomation['automation-2'][1],
+        ] });
+        expect(tx.automation.findMany).toHaveBeenCalledWith({ where: { projectId: 'project-1' }, select: { id: true } });
+        expect(tx.automationRun.findMany).toHaveBeenCalledTimes(2);
+        expect(tx.automationRun.findMany).toHaveBeenCalledWith({
+            where: { automationId: 'automation-2' },
+            orderBy: [{ claimedAt: 'desc' }, { scheduledFor: 'desc' }],
+            take: 3,
+        });
+    });
+
+    it('reads no run history for an automation outside the project', async () => {
+        const { tx } = makeTx();
+        tx.automation.findMany = vi.fn(async () => []) as never;
+
+        await expect(listAutomationRuns(tx as never, 'editor-1', 'project-1', {
+            automationId: 'foreign-automation', limit: 20,
+        })).resolves.toEqual({ ok: true, value: [] });
+        expect(tx.automationRun.findMany).not.toHaveBeenCalled();
     });
 
     it('records one revision-safe immediate run request without resetting the generation', async () => {

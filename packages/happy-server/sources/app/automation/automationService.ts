@@ -298,15 +298,22 @@ export async function listAutomationRuns(
 ): Promise<AutomationServiceResult<AutomationRun[]>> {
     const access = await projectAccess(tx, actorId, projectId);
     if (!access) return { ok: false, error: 'not-found' };
-    const rows = await tx.automationRun.findMany({
-        where: {
-            automation: { projectId },
-            ...(input.automationId ? { automationId: input.automationId } : {}),
-        },
-        orderBy: [{ claimedAt: 'desc' }, { scheduledFor: 'desc' }],
-        take: input.limit,
+    const automations = await tx.automation.findMany({
+        where: { projectId, ...(input.automationId ? { id: input.automationId } : {}) },
+        select: { id: true },
     });
-    return { ok: true, value: rows };
+    // One bounded index read per automation: a project-wide join sorts every run the project ever had.
+    const rows: AutomationRun[] = [];
+    for (const automation of automations) {
+        rows.push(...await tx.automationRun.findMany({
+            where: { automationId: automation.id },
+            orderBy: [{ claimedAt: 'desc' }, { scheduledFor: 'desc' }],
+            take: input.limit,
+        }));
+    }
+    rows.sort((a, b) => b.claimedAt.getTime() - a.claimedAt.getTime()
+        || b.scheduledFor.getTime() - a.scheduledFor.getTime());
+    return { ok: true, value: rows.slice(0, input.limit) };
 }
 
 export async function requestAutomationRun(

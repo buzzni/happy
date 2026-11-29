@@ -119,12 +119,16 @@ describe('automation reads without interactive transaction expiry', () => {
     });
 
     it('keeps run filtering, ordering and the validated limit', async () => {
+        db.automation.findMany.mockResolvedValue([{ id: 'automation-1' }]);
         const response = await app.inject({
             method: 'GET', url: '/v1/projects/project-1/automation-runs?automationId=automation-1&limit=100',
         });
         expect(response.statusCode).toBe(200);
+        expect(db.automation.findMany).toHaveBeenCalledWith({
+            where: { projectId: 'project-1', id: 'automation-1' }, select: { id: true },
+        });
         expect(db.automationRun.findMany).toHaveBeenCalledWith({
-            where: { automation: { projectId: 'project-1' }, automationId: 'automation-1' },
+            where: { automationId: 'automation-1' },
             orderBy: [{ claimedAt: 'desc' }, { scheduledFor: 'desc' }], take: 100,
         });
     });
