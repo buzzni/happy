@@ -1,0 +1,97 @@
+/**
+ * aplus-dev-studio specs/agent-app-session-prewarm P1-3 — the launcher keeps a warm app session's pre-started
+ * provider for its first message. Tearing it down (a new mode baseline, an isolated batch) would cost the whole
+ * point of starting it early: the P0 spike measured +2.8s for that restart.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { query, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { claudeRemoteLauncher } from './claudeRemoteLauncher';
+import type { Session } from './session';
+import type { EnhancedMode } from './loop';
+import { MessageQueue2 } from '@/utils/MessageQueue2';
+import { hashObject } from '@/utils/deterministicJson';
+
+vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => ({
+    ...await original<typeof import('@anthropic-ai/claude-agent-sdk')>(),
+    query: vi.fn(),
+}));
+
+const INIT = { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [] };
+const RESULT = { type: 'result', subtype: 'success', result: '', is_error: false, uuid: 'result-1' };
+const modeHash = (mode: EnhancedMode) => hashObject({
+    isPlan: mode.permissionMode === 'plan', model: mode.model, customSystemPrompt: mode.customSystemPrompt,
+    appendSystemPrompt: mode.appendSystemPrompt, allowedTools: mode.allowedTools, effort: mode.effort,
+});
+const appProfile = { version: 1 as const, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' };
+const warmMode: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5' };
+
+function warmSession(queue: MessageQueue2<EnhancedMode>): Session {
+    const client = new Proxy({
+        sessionId: 'warm-app-session',
+        rpcHandlerManager: { registerHandler: vi.fn() },
+        getMetadata: () => ({}),
+    } as Record<string, any>, {
+        get: (target, key: string) => key in target ? target[key] : (key === 'inputEvidence' || key === 'then' ? undefined : (target[key] = vi.fn())),
+    });
+    return {
+        lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 },
+        cancelLessonReview: vi.fn(),
+        sessionId: null, path: process.cwd(), queue, client,
+        mcpServers: { happy: { type: 'stdio', command: 'happy' }, shopping: { type: 'http', url: 'https://shop/mcp' } },
+        api: { push: () => ({ sendSessionNotification: vi.fn() }) },
+        consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(),
+        appProfile, exitAfterFirstTurn: true, appWarm: { mode: warmMode },
+    } as unknown as Session;
+}
+
+/** Starts the session, waits for its provider to be up with no input, then sends the turn. */
+async function run(send: (queue: MessageQueue2<EnhancedMode>) => void) {
+    const queue = new MessageQueue2<EnhancedMode>(modeHash);
+    const launches: Options[] = [];
+    const received: Array<{ text: string; generation: number }> = [];
+    vi.mocked(query).mockImplementation(({ prompt, options }) => {
+        launches.push(options!);
+        const generation = launches.length;
+        return Object.assign((async function* () {
+            for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
+                received.push({ text: String(message.message.content), generation });
+                yield INIT;
+                yield RESULT;
+            }
+        })(), { mcpServerStatus: async () => [], setPermissionMode: async () => {}, setMcpServers: async () => ({ added: [], removed: [], errors: {} }) }) as unknown as ReturnType<typeof query>;
+    });
+    const launcher = claudeRemoteLauncher(warmSession(queue));
+    await vi.waitFor(() => expect(launches).toHaveLength(1));
+    expect(received).toEqual([]);
+    send(queue);
+    await launcher;
+    return { launches, received };
+}
+
+describe('a warm app session in the launcher', () => {
+    it('answers a first message of the spawn mode on the provider it started before that message', async () => {
+        const { launches, received } = await run((queue) => queue.push('운동화 추천해줘', warmMode));
+
+        expect(launches).toHaveLength(1);
+        expect(received).toEqual([{ text: '운동화 추천해줘', generation: 1 }]);
+    }, 15_000);
+
+    it('does not tear the provider down for an isolated first message', async () => {
+        const { launches, received } = await run((queue) => queue.pushIsolated('운동화 추천해줘', warmMode));
+
+        expect(launches).toHaveLength(1);
+        expect(received).toEqual([{ text: '운동화 추천해줘', generation: 1 }]);
+    }, 15_000);
+
+    // The provider's mode is its baseline: a first message that needs another launch setting gets a provider
+    // started on that message's mode, which is still warm-started and still under the profile.
+    it('starts the next provider on a first message that needs another launch setting', async () => {
+        const otherModel: EnhancedMode = { ...warmMode, model: 'claude-opus-5' };
+        const { launches, received } = await run((queue) => queue.push('운동화 추천해줘', otherModel));
+
+        expect(launches.map(options => options.model)).toEqual(['claude-sonnet-5', 'claude-opus-5']);
+        expect(received).toEqual([{ text: '운동화 추천해줘', generation: 2 }]);
+        expect(launches[1].tools).toEqual([]);
+        expect(Object.keys(launches[1].mcpServers ?? {})).toEqual(['shopping']);
+    }, 15_000);
+});

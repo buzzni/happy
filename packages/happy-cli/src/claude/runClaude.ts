@@ -2398,6 +2398,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         exitAfterFirstTurn,
         outputFormat,
         appProfile,
+        // The mode its provider starts on is the one the session has now, at spawn (specs/agent-app-session-prewarm).
+        ...(appWarm ? { appWarm: { mode: currentEnhancedMode() } } : {}),
         ...(claudeOrgRequirements ? { orgRequirements: claudeOrgRequirements } : {}),
         getSaycodeSystemPromptEnabled: () => currentSaycodeSystemPromptEnabled,
         getSaycodePromptBlocks: () => currentSaycodePromptBlocks,

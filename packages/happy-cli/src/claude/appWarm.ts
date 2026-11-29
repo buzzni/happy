@@ -6,6 +6,7 @@
  * message the platform sends. Everything the profile fixes is still fixed at spawn; the turn brings only its
  * content and, through the daemon, the end user's MCP caller grant (spec D7).
  */
+import type { EnhancedMode } from './loop';
 
 /** Advertised in machine metadata beside `appProfile`; an older daemon would refuse a run-once spawn without a prompt. */
 export const APP_WARM_CAPABILITY = { version: 1 as const };
@@ -13,6 +14,9 @@ export const APP_WARM_CAPABILITY = { version: 1 as const };
 export const APP_WARM_ENV = 'HAPPY_INITIAL_APP_WARM';
 
 export type AppWarmSpawnParam = { version: 1 };
+
+/** What a warm session's runner hands its provider loop: the mode fixed at spawn, which its provider starts on. */
+export type ClaudeAppWarmStart = { mode: EnhancedMode };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);

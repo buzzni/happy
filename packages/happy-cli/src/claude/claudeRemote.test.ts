@@ -251,6 +251,100 @@ describe('claudeRemote', () => {
         });
     });
 
+    // aplus-dev-studio specs/agent-app-session-prewarm P1-3 (L2) — Claude Code and its MCP connections are up before
+    // the turn exists, so the turn pays only for handing its message over.
+    describe('a warm app session', () => {
+        const appProfile = { version: 1 as const, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' };
+        const warmMode: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5' };
+        type First = { message: string; mode: EnhancedMode; commitInput?: () => boolean } | null;
+        const start = (overrides: Record<string, unknown> = {}) => {
+            const inputs: unknown[] = [];
+            const setMcpServers = vi.fn(async () => ({ added: [], removed: [], errors: {} }));
+            const setPermissionMode = vi.fn(async () => undefined);
+            vi.mocked(query).mockImplementation(({ prompt }: any) => Object.assign((async function* () {
+                for await (const input of prompt) {
+                    inputs.push(input.message.content);
+                    yield { type: 'result', subtype: 'success' };
+                }
+            })(), { setPermissionMode, setMcpServers, mcpServerStatus: vi.fn(async () => []) }) as any);
+            let releaseFirst!: (first: First) => void;
+            const first = new Promise<First>((resolve) => { releaseFirst = resolve; });
+            let count = 0;
+            const onThinkingChange = vi.fn();
+            const onActiveInputReady = vi.fn();
+            const run = claudeRemote({ sessionId: null, path: resolve('fixture session'), allowedTools: ['mcp__happy__change_title'], hookSettingsPath: '/tmp/synthetic-settings.json',
+                mcpServers: { happy: { type: 'stdio', command: 'happy' }, shopping: { type: 'http', url: 'https://shop/mcp' } },
+                appProfile, appWarm: { mode: warmMode }, exitAfterFirstTurn: true,
+                nextMessage: () => count++ === 0 ? first : Promise.resolve(null),
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange, onMessage: vi.fn(), onActiveInputReady, ...overrides } as any);
+            return { run, releaseFirst, inputs, onThinkingChange, onActiveInputReady, setMcpServers, setPermissionMode };
+        };
+
+        it('starts the provider before its first message, on the spawn-fixed mode under the profile', async () => {
+            const warm = start();
+
+            await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+            const options = vi.mocked(query).mock.calls[0][0].options!;
+            expect(options.model).toBe('claude-sonnet-5');
+            expect(options.tools).toEqual([]);
+            expect(Object.keys(options.mcpServers ?? {})).toEqual(['shopping']);
+            expect(options.customSystemPrompt).toBe('너는 쇼핑 도우미다.');
+            expect(warm.inputs).toEqual([]);
+
+            warm.releaseFirst({ message: '운동화 추천해줘', mode: warmMode });
+
+            await expect(warm.run).resolves.toBe('turn-complete');
+            expect(warm.inputs).toEqual(['운동화 추천해줘']);
+            expect(query).toHaveBeenCalledOnce();
+        });
+
+        it('shows no thinking and takes no steering until its first message is in', async () => {
+            const warm = start();
+            await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+            await new Promise((resolve) => setTimeout(resolve, 10));
+
+            expect(warm.onThinkingChange).not.toHaveBeenCalledWith(true);
+            const sender = warm.onActiveInputReady.mock.calls.find(([value]) => value)?.[0];
+            if (sender) expect(await sender('먼저 끼어들기')).toBe(false);
+
+            warm.releaseFirst({ message: '운동화 추천해줘', mode: warmMode });
+            await warm.run;
+            expect(warm.onThinkingChange).toHaveBeenCalledWith(true);
+            expect(warm.inputs).toEqual(['운동화 추천해줘']);
+        });
+
+        it('switches model and effort in place for a first message that brings others', async () => {
+            const setModel = vi.fn(async () => undefined);
+            const applyFlagSettings = vi.fn(async () => undefined);
+            const warm = start();
+            await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+            Object.assign(vi.mocked(query).mock.results[0].value, { setModel, applyFlagSettings });
+
+            warm.releaseFirst({ message: '운동화 추천해줘', mode: { ...warmMode, model: 'claude-opus-5', effort: 'high' } });
+            await warm.run;
+
+            expect(setModel).toHaveBeenCalledWith('claude-opus-5');
+            expect(applyFlagSettings).toHaveBeenCalledWith({ effortLevel: 'high' });
+            expect(query).toHaveBeenCalledOnce();
+        });
+
+        it('ends the provider input when no message comes, and a refused commit sends nothing', async () => {
+            const idle = start();
+            await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+            idle.releaseFirst(null);
+            await expect(idle.run).resolves.toBeUndefined();
+            expect(idle.inputs).toEqual([]);
+
+            vi.mocked(query).mockReset();
+            const refused = start();
+            await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+            refused.releaseFirst({ message: '운동화 추천해줘', mode: warmMode, commitInput: () => false });
+            await refused.run;
+            expect(refused.inputs).toEqual([]);
+        });
+    });
+
     describe('plugin directories from the command line (specs/cli-plugin-dir-and-env-scrub R5-a)', () => {
         const sessionPath = resolve('fixture session');
         const resumeId = '11111111-2222-4333-8444-555555555555';

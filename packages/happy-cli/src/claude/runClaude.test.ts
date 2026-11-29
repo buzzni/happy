@@ -2281,6 +2281,8 @@ describe('runClaude remote JSONL scanner', () => {
 
         expect(harness.loopOptions.exitAfterFirstTurn).toBe(true);
         expect(harness.loopOptions.messageQueue.queue).toEqual([]);
+        // The mode its provider starts on, before any message: the session's own at spawn.
+        expect(harness.loopOptions.appWarm.mode).toEqual(expect.objectContaining({ model: 'opus', effort: 'medium' }));
         expect(process.env.HAPPY_INITIAL_APP_WARM).toBeUndefined();
         await harness.finish();
     });

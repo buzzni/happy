@@ -1027,7 +1027,12 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             lastResultInterrupted: () => lastResultInterrupted,
         });
         // A dispatched turn has no result yet: an earlier turn's interrupt must not answer for it.
-        const dispatchTurn = () => { lastResultInterrupted = false; dispatchedTurnAnswered = false; transientRetry.turnStarted(); drain?.dispatched(); };
+        /**
+         * A warm app session's spawn-fixed start (specs/agent-app-session-prewarm P1-3), until its one turn is handed
+         * to a provider. A generation that ends before then (a held-back message) starts warm again.
+         */
+        let warmStart = session.appWarm ?? null;
+        const dispatchTurn = () => { lastResultInterrupted = false; dispatchedTurnAnswered = false; transientRetry.turnStarted(); drain?.dispatched(); warmStart = null; };
 
         // Track session ID to detect when it actually changes
         // This prevents context loss when mode changes (permission mode, model, etc.)
@@ -1149,6 +1154,15 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             // The mode this provider started with: what its system prompt was built from.
             let launched: EnhancedMode | null = null;
             let mode: EnhancedMode | null = null;
+            // A warm provider starts before its first message: that message is compared with the mode it started
+            // on, so one that matches runs on it instead of tearing it down for a new one. A message an earlier
+            // generation held back for its different mode is this one's first, so this one starts on its mode.
+            // Cast: `pending` is set in callbacks, which the narrowing from its `null` start does not see.
+            const warm = warmStart && { ...warmStart, mode: (pending as CollectedBatch<EnhancedMode> | null)?.mode ?? warmStart.mode };
+            if (warm) {
+                launched = warm.mode;
+                modeHash = session.queue.modeHasher(warm.mode);
+            }
             providerRunning = false;
             // Capture authority before the first thinking callback, which can precede system/init.
             providerBinding = runningAuthority();
@@ -1586,7 +1600,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 && !(promptChange.added && isCommandText(msg.message))
                                 && session.queue.modeHasher({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens })
                                     === session.queue.modeHasher(launched);
-                            if ((hashChanged && !turnBlocksOnly) || engineModeChanged || msg.isolate) {
+                            // A warm provider's first message is alone by construction: nothing went in before it.
+                            if ((hashChanged && !turnBlocksOnly) || engineModeChanged || (msg.isolate && !warm)) {
                                 /*
                                  * A restart ends this provider's input and waits for it to
                                  * exit, but live background work keeps Claude Code running:
@@ -1846,6 +1861,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     exitAfterFirstTurn: session.exitAfterFirstTurn,
                     outputFormat: session.outputFormat,
                     appProfile: session.appProfile,
+                    ...(warm ? { appWarm: warm } : {}),
                 });
 
                 if (remoteResult === 'turn-complete') {
