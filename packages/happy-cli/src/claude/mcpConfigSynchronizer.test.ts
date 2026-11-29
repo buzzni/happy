@@ -289,6 +289,42 @@ describe('McpConfigSynchronizer', () => {
         expect(JSON.stringify(onStatus.mock.calls)).not.toContain('new-secret');
     });
 
+    // aplus-dev-studio specs/agent-app-session-prewarm P1-1 — a re-sync merged the happy MCP and every org server
+    // into an app session (P0 spike: its tools went from 2 to 27). The profile holds for every apply, not only the first.
+    describe('for an app-profile session', () => {
+        const orgServers = {
+            shopping: { type: 'http' as const, url: 'https://shop.test/mcp', headers: { 'X-Saycode-End-User': 'user-1' } },
+            argos: { type: 'http' as const, url: 'https://argos.test/mcp' },
+        };
+        const sync = async (profileServers: string[] | undefined) => {
+            const setMcpServers = vi.fn(async () => ({ added: [], removed: [], errors: {} }));
+            const onApplied = vi.fn();
+            const synchronizer = new McpConfigSynchronizer({ setMcpServers } as any, {
+                baseServers,
+                initialAplusServers: { shopping: { type: 'http' as const, url: 'https://shop.test/mcp' }, argos: orgServers.argos },
+                floorServerNames: ['argos'],
+                fetchAplusServers: vi.fn(async () => ({ ok: true as const, servers: orgServers })),
+                onApplied,
+                ...(profileServers ? { profileServers } : {}),
+            });
+            await synchronizer.sync();
+            return { setMcpServers, onApplied };
+        };
+
+        it('applies only the profile servers, never the base or other org servers', async () => {
+            const { setMcpServers, onApplied } = await sync(['shopping']);
+
+            expect(setMcpServers).toHaveBeenCalledWith({ shopping: orgServers.shopping });
+            expect(onApplied).toHaveBeenCalledWith({ shopping: orgServers.shopping }, { shopping: orgServers.shopping });
+        });
+
+        it('leaves a session without a profile as it was', async () => {
+            const { setMcpServers } = await sync(undefined);
+
+            expect(Object.keys((setMcpServers.mock.calls[0] as unknown[])[0] as object).sort()).toEqual(['argos', 'happy', 'shopping']);
+        });
+    });
+
     it('logs only added and removed server names when applying config', async () => {
         loggerDebug.mockClear();
         const setMcpServers = vi.fn(async () => ({

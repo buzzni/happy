@@ -847,7 +847,11 @@ function readTurnText(content: unknown): string {
     const mcpRecovery = new McpRuntimeRecovery(response, { onStatus: opts.onMcpStatus });
     opts.onMcpStatusReaderReady?.(mcpRecovery);
     const mcpConfigSynchronizer = opts.mcpConfig
-        ? new McpConfigSynchronizer(response, { ...opts.mcpConfig, onStatus: opts.onMcpStatus })
+        ? new McpConfigSynchronizer(response, {
+            ...opts.mcpConfig,
+            onStatus: opts.onMcpStatus,
+            ...(opts.appProfile ? { profileServers: opts.appProfile.mcpServers } : {}),
+        })
         : null;
 
     // Expose query control methods to permission handler

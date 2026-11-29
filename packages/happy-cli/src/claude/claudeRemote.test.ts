@@ -214,6 +214,35 @@ describe('claudeRemote', () => {
             expect(recall).toHaveBeenCalled();
         });
 
+        // specs/agent-app-session-prewarm P1-1: the profile also holds for a re-sync between turns.
+        it('re-syncs MCP config with only the profile servers', async () => {
+            const setMcpServers = vi.fn(async () => ({ added: [], removed: [], errors: {} }));
+            vi.mocked(query).mockReturnValue({
+                setPermissionMode: vi.fn(), setMcpServers, mcpServerStatus: vi.fn(async () => []),
+                async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; },
+            } as any);
+            let count = 0;
+            await claudeRemote({ sessionId: null, path: resolve('fixture session'), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+                mcpServers: { happy: { type: 'stdio', command: 'happy' }, shopping: { type: 'http', url: 'https://shop/mcp' } },
+                mcpConfig: {
+                    baseServers: { happy: { type: 'stdio', command: 'happy' } },
+                    initialAplusServers: { shopping: { type: 'http', url: 'https://shop/mcp' } },
+                    fetchAplusServers: vi.fn(async () => ({ ok: true as const, servers: {
+                        shopping: { type: 'http' as const, url: 'https://shop/mcp', headers: { 'X-Saycode-End-User': 'user-1' } },
+                        argos: { type: 'http' as const, url: 'https://argos.test/mcp' },
+                    } })),
+                },
+                appProfile,
+                nextMessage: async () => count++ < 2 ? { message: `turn-${count}`, mode } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn() });
+
+            await vi.waitFor(() => expect(setMcpServers).toHaveBeenCalled());
+            for (const [servers] of setMcpServers.mock.calls as unknown as [Record<string, unknown>][]) {
+                expect(Object.keys(servers)).toEqual(['shopping']);
+            }
+        });
+
         it('leaves a session without a profile as it was', async () => {
             const options = await run({});
 

@@ -23,6 +23,12 @@ export type McpConfigSource = {
     floorServerNames?: string[];
     fetchAplusServers: (measure?: McpConfigMeasure) => Promise<AplusMcpServersFetchResult>;
     onApplied?: (servers: Record<string, any>, aplusServers: AplusMcpServersMap) => void;
+    /**
+     * An app-profile session's servers (claude/appProfile.ts): every apply keeps only these, as the
+     * session's first options do. Without it a re-sync would hand the app session the happy MCP and
+     * every organization server (aplus specs/agent-app-session-prewarm P1-1).
+     */
+    profileServers?: readonly string[];
 };
 
 type McpConfigSynchronizerOptions = McpConfigSource & {
@@ -39,13 +45,18 @@ export class McpConfigSynchronizer {
         private readonly query: McpConfigControl,
         private readonly options: McpConfigSynchronizerOptions,
     ) {
-        this.currentAplusServers = options.initialAplusServers;
+        this.currentAplusServers = this.onlyProfile(options.initialAplusServers);
         this.floorServers = Object.fromEntries(
             (options.floorServerNames ?? [])
                 .filter((name) => options.initialAplusServers[name])
                 .map((name) => [name, options.initialAplusServers[name]]),
         );
         this.now = options.now ?? Date.now;
+    }
+
+    private onlyProfile<T>(servers: Record<string, T>): Record<string, T> {
+        const profile = this.options.profileServers;
+        return profile ? Object.fromEntries(Object.entries(servers).filter(([name]) => profile.includes(name))) : servers;
     }
 
     /**
@@ -100,13 +111,13 @@ export class McpConfigSynchronizer {
             this.emitConfigFailure(result.error);
             return;
         }
-        const aplusServers = this.withFloor(result.servers);
+        const aplusServers = this.onlyProfile(this.withFloor(result.servers));
         const equal = measure ? await measure('mcp-compare', () => deepEqual(this.currentAplusServers, aplusServers)) : deepEqual(this.currentAplusServers, aplusServers);
         if (equal) {
             return;
         }
 
-        const servers = { ...this.options.baseServers, ...aplusServers };
+        const servers = this.onlyProfile({ ...this.options.baseServers, ...aplusServers });
         try {
             const applied = await (measure ? measure('mcp-apply', () => this.query.setMcpServers(servers)) : this.query.setMcpServers(servers));
             this.currentAplusServers = aplusServers;
