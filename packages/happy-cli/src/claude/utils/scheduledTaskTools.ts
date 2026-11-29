@@ -29,7 +29,7 @@ export function createScheduledTaskTools(options: {
   /** The viewer key the account secret derives, kept in access.key (aplus-dev-studio specs/script-automation-viewer-key R1). */
   storedViewerPublicKey?: Uint8Array;
   request(input: ScheduledManagementRequest): Promise<unknown>;
-  ensureExecutionSupported(payloadVersion?: 4 | 6, row?: AutomationPublic): Promise<void>;
+  ensureExecutionSupported(payloadVersion?: 4 | 6, row?: AutomationPublic, scheduleKind?: string): Promise<void>;
 }) {
   const viewerPublicKey = options.viewerKeyPair?.publicKey ?? options.viewerPublicKey;
   if (!viewerPublicKey || (!options.viewerKeyPair && !options.machineKey)) throw new Error('SCHEDULED_TASK_CREDENTIALS_REQUIRED');
@@ -115,8 +115,9 @@ export function createScheduledTaskTools(options: {
       if (!pauseMatches(before, row, input.paused)) throw new Error('SCHEDULED_TASK_RESPONSE_INVALID');
       return summary(row);
     }
-    await options.ensureExecutionSupported();
-    const intended = { name: input.name, prompt: input.prompt, schedule: input.schedule, directory: options.directory,
+    await options.ensureExecutionSupported(4, undefined, input.schedule.kind);
+    const schedule = input.schedule.kind === 'weekly' ? { ...input.schedule, days: [...input.schedule.days].sort((a, b) => a - b) } : input.schedule;
+    const intended = { name: input.name, prompt: input.prompt, schedule, directory: options.directory,
       conversation: { sessionId: options.sessionId }, agent: null, scriptCommand: null, suppressSilent: false };
     const matching = async (row: AutomationPublic) => {
       if (row.payloadVersion !== 4 || !isDeepStrictEqual(await payload(row), intended)) throw new Error('REGISTRATION_CONFLICT');
@@ -134,6 +135,11 @@ export function createScheduledTaskTools(options: {
       await matching(completed);
       if (completed.revision === 1 && completed.paused) throw new Error('SCHEDULED_TASK_PREPARATION_PENDING');
       return summary(completed);
+    }
+    // This tool runs on the execution PC, so its clock is the one the daemon will use for the once slot.
+    if (schedule.kind === 'once') {
+      const [year, month, day] = schedule.date.split('-').map(Number);
+      if (new Date(year, month - 1, day, schedule.hour, schedule.minute).getTime() <= Date.now()) throw new Error('SCHEDULED_TASK_TIME_PASSED');
     }
     let encrypted: z.infer<typeof import('@slopus/happy-wire').scheduledTaskEncryptedCreateSchema>;
     {
@@ -209,7 +215,7 @@ export async function runScheduledTaskTool(raw: unknown, session: { sessionId: s
   };
   const tools = createScheduledTaskTools({ projectId: scope, sessionId: session.sessionId, directory: session.directory, machineId,
     ...(credentials ? { viewerKeyPair: credentials.contentKeyPair } : { viewerPublicKey: encryption!.publicKey, storedViewerPublicKey: encryption!.viewerPublicKey, machineKey: machineKey! }),
-    ensureExecutionSupported: async (payloadVersion = 4, row) => {
+    ensureExecutionSupported: async (payloadVersion = 4, row, scheduleKind) => {
       if (payloadVersion === 4 && configuration.machineControl === 'strict') throw new Error('SCHEDULED_TASK_SEALING_UNSUPPORTED');
       const response = await fetch(`${configuration.serverUrl}/v1/machines/${encodeURIComponent(machineId)}`, {
         headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(10000) });
@@ -220,6 +226,9 @@ export async function runScheduledTaskTool(raw: unknown, session: { sessionId: s
       if (metadata?.automationSupport?.conversation !== true || metadata?.automationSupport?.serverBacked !== true) throw new Error('SCHEDULED_TASK_RUNNER_UNSUPPORTED');
       if (payloadVersion === 6 && metadata.automationSupport.contextIsolationVersion !== 1) throw new Error('SCHEDULED_TASK_RUNNER_UNSUPPORTED');
       if (payloadVersion === 4 && metadata.automationSupport.authenticatedEnvelopes?.required) throw new Error('SCHEDULED_TASK_SEALING_UNSUPPORTED');
+      // Older daemons skip kinds they cannot parse, so weekly/once need the runner to advertise them.
+      if (scheduleKind && scheduleKind !== 'interval' && scheduleKind !== 'daily'
+        && !(Array.isArray(metadata.automationSupport.scheduleKinds) && metadata.automationSupport.scheduleKinds.includes(scheduleKind))) throw new Error('SCHEDULED_TASK_SCHEDULE_UNSUPPORTED');
       const executionKey = machineKey ?? (payloadVersion === 6 ? readMachineAutomationKey(configuration.automationKeyFile) : undefined);
       if (payloadVersion === 6 && (!executionKey || executionKey.registeredKeyVersion < 1)) throw new Error('SCHEDULED_TASK_SEALING_UNSUPPORTED');
       if (executionKey) {

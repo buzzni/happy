@@ -1,11 +1,13 @@
 import * as z from 'zod';
-import { automationCreateRequestSchema, automationEncryptedFieldsSchema, automationPublicSchema } from './automation';
+import { automationCreateRequestSchema, automationEncryptedFieldsSchema, automationPublicSchema, calendarDateSchema, weekdaysSchema } from './automation';
 
 const identifier = z.string().trim().min(1).max(200);
 export const scheduledRegistrationKeySchema = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/);
 export const scheduledTaskScheduleSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('interval'), minutes: z.number().int().min(15).max(525600) }),
   z.strictObject({ kind: z.literal('daily'), hour: z.number().int().min(0).max(23), minute: z.number().int().min(0).max(59) }),
+  z.strictObject({ kind: z.literal('weekly'), days: weekdaysSchema, hour: z.number().int().min(0).max(23), minute: z.number().int().min(0).max(59) }),
+  z.strictObject({ kind: z.literal('once'), date: calendarDateSchema, hour: z.number().int().min(0).max(23), minute: z.number().int().min(0).max(59) }),
 ]);
 export const scheduledTaskToolRequestSchema = z.discriminatedUnion('operation', [
   z.strictObject({ operation: z.literal('list') }),
