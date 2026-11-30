@@ -1804,7 +1804,7 @@ describe('lessons at the provider boundary', () => {
         let clock = 100;
         const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
         const diagnostic = vi.fn();
-        const sync = vi.spyOn(McpConfigSynchronizer.prototype, 'sync').mockImplementation(async () => { clock += 20; return true; });
+        const sync = vi.spyOn(McpConfigSynchronizer.prototype, 'sync').mockImplementation(async () => { clock += 20; });
         const recovery = vi.spyOn(McpRuntimeRecovery.prototype, 'recoverFailedServers').mockImplementation(async () => { clock += 30; });
         let sent = 0;
         const turns = providerCapturing(async push => {
@@ -1892,7 +1892,6 @@ describe('lessons at the provider boundary', () => {
         let syncCalls = 0;
         const sync = vi.spyOn(McpConfigSynchronizer.prototype, 'sync').mockImplementation(async () => {
             if (++syncCalls === 1) await firstSync;
-            return true;
         });
         const diagnostic = vi.fn();
         let sent = 0;

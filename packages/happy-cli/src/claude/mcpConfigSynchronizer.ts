@@ -72,18 +72,17 @@ export class McpConfigSynchronizer {
         return out;
     }
 
-    /** True when the session now runs the fetched config (applied, or already the same); false otherwise. */
-    async sync(measure?: McpConfigMeasure): Promise<boolean> {
+    async sync(measure?: McpConfigMeasure): Promise<void> {
         let result: AplusMcpServersFetchResult;
         try {
             result = await this.options.fetchAplusServers(measure);
         } catch (error) {
             this.emitConfigFailure(sanitizeMcpError(error));
-            return false;
+            return;
         }
         if (!result.ok) {
             if (result.reason === 'not-configured' || result.reason === 'missing-machine-id') {
-                return false;
+                return;
             }
             if (result.reason === 'connector-config-missing') {
                 for (const provider of result.missing) {
@@ -94,7 +93,7 @@ export class McpConfigSynchronizer {
                         checkedAt: this.now(),
                     });
                 }
-                return false;
+                return;
             }
             if (result.reason === 'mcp-config-missing') {
                 for (const { name, reason } of result.missing) {
@@ -107,15 +106,15 @@ export class McpConfigSynchronizer {
                         checkedAt: this.now(),
                     });
                 }
-                return false;
+                return;
             }
             this.emitConfigFailure(result.error);
-            return false;
+            return;
         }
         const aplusServers = this.onlyProfile(this.withFloor(result.servers));
         const equal = measure ? await measure('mcp-compare', () => deepEqual(this.currentAplusServers, aplusServers)) : deepEqual(this.currentAplusServers, aplusServers);
         if (equal) {
-            return true;
+            return;
         }
 
         const servers = this.onlyProfile({ ...this.options.baseServers, ...aplusServers });
@@ -134,10 +133,8 @@ export class McpConfigSynchronizer {
                     checkedAt: this.now(),
                 });
             }
-            return true;
         } catch (error) {
             this.emitConfigFailure(sanitizeMcpError(error));
-            return false;
         }
     }
 
