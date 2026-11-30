@@ -26,6 +26,8 @@ export const RESTORE_SESSION_TIMEOUT_MS = 3_000;
  */
 export const CLUSTER_BUS_READ_COUNT = 200;
 
+export const CLUSTER_BUS_MAX_LEN = 200000;
+
 export function createIsolatedRedisAdapter(
     writer: Redis,
     reader: Redis,
