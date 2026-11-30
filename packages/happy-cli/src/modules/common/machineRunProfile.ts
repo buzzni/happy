@@ -1,7 +1,7 @@
 import { tmpdir } from 'node:os';
 import { constants } from 'node:fs';
-import { access, lstat, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
+import { access, lstat, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hashObject } from '../../utils/deterministicJson';
 import {
     createTypedMachineRunHandler,
@@ -14,6 +14,7 @@ import {
 } from './typedMachineRun';
 import { validatePath } from './pathSecurity';
 import { MOAI_MACHINE_RUN_PROFILES } from './moaiMachineRunProfiles';
+import { isSeimaProfile, SEIMA_AUTO_REVIEW_PROFILE, SEIMA_CAMPAIGN_REVIEW_PROFILE, SEIMA_REVIEW_PROFILE, SEIMA_WEB_CAMPAIGN_REVIEW_PROFILE } from './seimaMachineRunProfile';
 import {
     managedMachineToolPlatform,
     managedMachineToolStatus,
@@ -273,7 +274,10 @@ export function createTrustedMachineRunProfileResolver(profiles: readonly Machin
 
 /** Host-owned profiles shipped by this daemon build. */
 export const TRUSTED_MACHINE_RUN_PROFILE_REGISTRY: TrustedMachineRunProfileRegistry =
-    createTrustedMachineRunProfileResolver(MOAI_MACHINE_RUN_PROFILES);
+    createTrustedMachineRunProfileResolver([
+        ...MOAI_MACHINE_RUN_PROFILES, SEIMA_REVIEW_PROFILE, SEIMA_AUTO_REVIEW_PROFILE,
+        SEIMA_CAMPAIGN_REVIEW_PROFILE, SEIMA_WEB_CAMPAIGN_REVIEW_PROFILE,
+    ]);
 
 /**
  * A profile is enforceable when its descendants are confined to a restricted
@@ -282,6 +286,7 @@ export const TRUSTED_MACHINE_RUN_PROFILE_REGISTRY: TrustedMachineRunProfileRegis
  */
 function profileEnforceable(profile: TrustedMachineRunProfile, platform: NodeJS.Platform, writeEnabled: boolean, managedTools?: MachineRunManagedTools): boolean {
     if (platform === 'win32') return false;
+    if (isSeimaProfile(profile.id) && platform !== 'darwin') return false;
     const tool = managedToolFor(profile, managedTools);
     if (tool) {
         const toolPlatform = managedToolPlatform(platform, managedTools);
@@ -458,23 +463,47 @@ function shellQuote(value: string): string {
     return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+function isWorkspaceExecutable(target: string, workspaceRoot: string): boolean {
+    const fromWorkspace = relative(workspaceRoot, target);
+    return !isAbsolute(fromWorkspace) && !fromWorkspace.startsWith('..' + sep);
+}
+
+async function seimaReviewInterpreter(target: string, workspaceRoot: string): Promise<string> {
+    if (isWorkspaceExecutable(target, workspaceRoot)
+        || basename(target) !== 'shorts-director.mjs' || basename(dirname(target)) !== 'bin') {
+        throw new Error('MACHINE_RUN_EXECUTABLE_NOT_FOUND: installed shorts-director required');
+    }
+    const installed = await readFile(join(dirname(dirname(target)), 'package.json'), 'utf8')
+        .then(text => JSON.parse(text)).catch(() => null);
+    if (installed?.name !== '@buzzni/shorts-director' || installed.bin?.['shorts-director'] !== 'bin/shorts-director.mjs') {
+        throw new Error('MACHINE_RUN_EXECUTABLE_NOT_FOUND: installed shorts-director required');
+    }
+    return shellQuote(await realpath(process.execPath)) + ' ' + shellQuote(target);
+}
+
 /**
  * Build a PATH that names only the profile executable and its allowlisted
  * descendants. Each entry is a host-written wrapper that execs the absolute
  * binary, so tools that locate helpers from their own path keep working.
  * This confines name lookup; it is not a sandbox against absolute exec.
  */
-async function createRestrictedPath(profile: TrustedMachineRunProfile, searchPath: string, tempRoot: string, executableTarget?: string): Promise<string> {
+async function createRestrictedPath(profile: TrustedMachineRunProfile, searchPath: string, tempRoot: string, workspaceRoot: string, executableTarget?: string): Promise<string> {
     const directory = await mkdtemp(join(tempRoot, 'saycode-machine-run-path-'));
     try {
         const names = [profile.executable, ...(profile.descendantAllowlist ?? [])];
         for (const [index, name] of names.entries()) {
             const target = index === 0 && executableTarget ? executableTarget : await findExecutable(name, searchPath);
             if (!target) {
-                if (index === 0) throw new Error(`MACHINE_RUN_EXECUTABLE_NOT_FOUND: ${name}`);
+                if (index === 0 || isSeimaProfile(profile.id)) throw new Error(`MACHINE_RUN_EXECUTABLE_NOT_FOUND: ${name}`);
                 continue;
             }
-            await writeFile(join(directory, name), `#!/bin/sh\nexec ${shellQuote(target)} "$@"\n`, { mode: 0o700 });
+            if (profile.id === SEIMA_WEB_CAMPAIGN_REVIEW_PROFILE.id && name === 'codex' && isWorkspaceExecutable(target, workspaceRoot)) {
+                throw new Error('MACHINE_RUN_EXECUTABLE_NOT_FOUND: installed Codex outside the project required');
+            }
+            const command = index === 0 && isSeimaProfile(profile.id)
+                ? await seimaReviewInterpreter(target, workspaceRoot)
+                : shellQuote(target);
+            await writeFile(join(directory, name), `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700 });
         }
         return directory;
     } catch (error) {
@@ -493,9 +522,19 @@ export function createProfileAwareMachineRunHandler(
     source: MachineRunProfileResolver | readonly MachineRunProfile[],
     options: MachineRunProfileHandlerOptions = {},
 ): (input: unknown) => Promise<MachineRunCapabilityResponse> {
-    const resolver = resolverFor(source);
     const platform = options.platform ?? process.platform;
     const environment = options.environment ?? process.env;
+    const installedProfiles = resolverFor(source);
+    // A machine operator opts in before remote requests can use this OS user's Codex login.
+    const allowProfile = (profile: TrustedMachineRunProfile) => profile.id !== SEIMA_WEB_CAMPAIGN_REVIEW_PROFILE.id
+        || environment.SAYCODE_SEIMA_WEB_CAMPAIGN_ENABLED === '1';
+    const resolver: MachineRunProfileResolver = {
+        list: () => installedProfiles.list().filter(allowProfile),
+        resolve(id) {
+            const profile = installedProfiles.resolve(id);
+            return profile && allowProfile(profile) ? profile : undefined;
+        },
+    };
     const baseEnvironment: Record<string, string> = { PATH: environment.PATH ?? '' };
     const legacyHandler = options.typedHandler ?? createTypedMachineRunHandler(workingDirectory, {
         platform,
@@ -504,19 +543,9 @@ export function createProfileAwareMachineRunHandler(
         allowStructuredArguments: true,
         admitSubprocess: options.admitSubprocess,
     });
+    const campaignStarts = new Map<string, { brief: MachineRunJsonValue; operation: Promise<MachineRunCapabilityResponse>; expiresAt: number }>();
 
-    return async (input: unknown) => {
-        assertCapabilityRequest(input);
-        if (input.action === 'capabilities') return capabilityResponse(resolver, platform, Boolean(options.writeScopePolicy), options.managedTools);
-        if (platform === 'win32') throw new Error('MACHINE_RUN_UNSUPPORTED_PLATFORM: Windows Job backend is required');
-        if (input.action === 'status' || input.action === 'cancel') {
-            return withoutVersion(await legacyHandler({ version: 1, action: input.action, operationId: input.operationId }));
-        }
-
-        const profile = resolver.resolve(input.profileId);
-        if (!profile) throw new Error(`MACHINE_RUN_PROFILE_NOT_FOUND: ${input.profileId}`);
-        if (profile.profileDigest !== input.profileDigest) throw new Error(`MACHINE_RUN_PROFILE_DIGEST_MISMATCH: ${input.profileId}`);
-        const requestedWorkspaceRoot = await resolveWorkspaceRoot(input.workspaceRoot, workingDirectory);
+    async function start(profile: TrustedMachineRunProfile, requestedWorkspaceRoot: string, args: string[]): Promise<MachineRunCapabilityResponse> {
         let releaseWrite: (() => void) | undefined;
         let pathDirectory: string | undefined;
         let cleaned = false;
@@ -528,7 +557,7 @@ export function createProfileAwareMachineRunHandler(
         };
         try {
             if ((profile.writeScope ?? 'none') !== 'none') {
-                if (!options.writeScopePolicy) throw new Error(`MACHINE_RUN_WRITE_SCOPE_UNSUPPORTED: ${input.profileId}`);
+                if (!options.writeScopePolicy) throw new Error(`MACHINE_RUN_WRITE_SCOPE_UNSUPPORTED: ${profile.id}`);
                 releaseWrite = await options.writeScopePolicy.acquire({ profile, workspaceRoot: requestedWorkspaceRoot });
             }
             const cwd = profile.cwd === 'workspaceRoot'
@@ -542,12 +571,11 @@ export function createProfileAwareMachineRunHandler(
                 const value = environment[name];
                 if (value !== undefined) env[name] = value;
             }
-            const args = buildArguments(profile, input.parameters).map((arg) => arg === '__WORKSPACE_ROOT__' ? requestedWorkspaceRoot : arg);
             const tool = managedToolFor(profile, options.managedTools);
             const executableTarget = tool && options.managedTools
                 ? await resolveManagedMachineToolExecutable(tool, options.managedTools.root, managedToolPlatform(platform, options.managedTools))
                 : undefined;
-            pathDirectory = await createRestrictedPath(profile, environment.PATH ?? '', options.tempDirectory ?? tmpdir(), executableTarget);
+            pathDirectory = await createRestrictedPath(profile, environment.PATH ?? '', options.tempDirectory ?? tmpdir(), requestedWorkspaceRoot, executableTarget);
             const trustedEnv: Record<string, string> = {
                 PATH: pathDirectory,
                 ...(profile.descendantAllowlist?.includes('git') ? GIT_DESCENDANT_ENVIRONMENT : {}),
@@ -567,6 +595,43 @@ export function createProfileAwareMachineRunHandler(
             cleanup();
             throw error;
         }
+    }
+
+    return async (input: unknown) => {
+        assertCapabilityRequest(input);
+        if (input.action === 'capabilities') return capabilityResponse(resolver, platform, Boolean(options.writeScopePolicy), options.managedTools);
+        if (platform === 'win32') throw new Error('MACHINE_RUN_UNSUPPORTED_PLATFORM: Windows Job backend is required');
+        if (input.action === 'status' || input.action === 'cancel') {
+            return withoutVersion(await legacyHandler({ version: 1, action: input.action, operationId: input.operationId }));
+        }
+
+        const profile = resolver.resolve(input.profileId);
+        if (!profile) throw new Error(`MACHINE_RUN_PROFILE_NOT_FOUND: ${input.profileId}`);
+        if (profile.profileDigest !== input.profileDigest) throw new Error(`MACHINE_RUN_PROFILE_DIGEST_MISMATCH: ${input.profileId}`);
+        if (isSeimaProfile(profile.id) && platform !== 'darwin') {
+            throw new Error('MACHINE_RUN_UNSUPPORTED_PLATFORM: shorts-director requires macOS');
+        }
+        const workspaceRoot = await resolveWorkspaceRoot(input.workspaceRoot, workingDirectory);
+        const args = buildArguments(profile, input.parameters).map(arg => arg === '__WORKSPACE_ROOT__' ? workspaceRoot : arg);
+        if (profile.id !== SEIMA_WEB_CAMPAIGN_REVIEW_PROFILE.id) return start(profile, workspaceRoot, args);
+
+        // The panel can close after the start reaches Happy and before it receives the operation ID.
+        const { runId, brief } = input.parameters;
+        const key = JSON.stringify([workspaceRoot, runId]);
+        const previous = campaignStarts.get(key);
+        const now = Date.now();
+        if (previous && previous.expiresAt > now) {
+            if (brief !== previous.brief) throw new Error('MACHINE_RUN_INVALID: campaign ID already bound');
+            return previous.operation;
+        }
+        campaignStarts.delete(key);
+        const operation = start(profile, workspaceRoot, args).catch(error => {
+            if (campaignStarts.get(key)?.operation === operation) campaignStarts.delete(key);
+            throw error;
+        });
+        campaignStarts.set(key, { brief, operation, expiresAt: now + 10 * 60_000 });
+        if (campaignStarts.size > 128) campaignStarts.delete(campaignStarts.keys().next().value!);
+        return operation;
     };
 }
 
