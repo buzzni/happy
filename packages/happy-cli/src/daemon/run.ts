@@ -134,6 +134,7 @@ import { existsSync, statSync } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { projectPath } from '@/projectPath';
 import { getTmuxUtilities, isTmuxAvailable, parseTmuxSessionIdentifier, formatTmuxSessionIdentifier } from '@/utils/tmux';
+import { selectTmuxSpawn } from './tmuxSpawnSelection';
 import { expandEnvironmentVariables } from '@/utils/expandEnvVars';
 import {
   AI_AUTH_SELECTION_CAPABILITY,
@@ -2737,25 +2738,17 @@ export async function startDaemon(): Promise<void> {
           filterCredentials: filterInheritedCredentials,
         });
 
-        // Check if tmux is available and should be used
-        const tmuxAvailable = !standaloneWindows && await isTmuxAvailable();
-        let useTmux = tmuxAvailable;
-
         // Get tmux session name from environment variables (now set by profile system)
         // Empty string means "use current/most recent session" (tmux default behavior)
         let tmuxSessionName: string | undefined = extraEnv.TMUX_SESSION_NAME;
-        // tmux launches carry no owner-contact pipe, so an owned child holding its own key starts directly.
-        const ownerPipeRequired = ownedPipeOnlyLaunch?.(options) === true;
-
-        // If tmux is not available or session name is explicitly undefined, fall back to regular spawning
-        // Note: Empty string is valid (means use current/most recent tmux session)
-        if (!tmuxAvailable || tmuxSessionName === undefined || ownerPipeRequired || contextOwnedChildren.has(options)) {
-          useTmux = false;
-          if (tmuxSessionName !== undefined) {
-            logger.debug(ownerPipeRequired ? `[DAEMON RUN] owned child needs the owner-contact pipe, using regular spawning instead of tmux`
-              : `[DAEMON RUN] tmux session name specified but tmux not available, falling back to regular spawning`);
-          }
-        }
+        const tmuxSelection = selectTmuxSpawn({
+          tmuxAvailable: !standaloneWindows && await isTmuxAvailable(),
+          tmuxSessionName,
+          ownerPipeRequired: ownedPipeOnlyLaunch?.(options) === true,
+          contextOwned: contextOwnedChildren.has(options),
+        });
+        let useTmux = tmuxSelection.useTmux;
+        if (tmuxSelection.fallbackLog) logger.debug(tmuxSelection.fallbackLog);
 
         if (useTmux && tmuxSessionName !== undefined) {
           // Try to spawn in tmux session
