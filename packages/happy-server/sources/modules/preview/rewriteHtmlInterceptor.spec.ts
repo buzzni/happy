@@ -136,8 +136,8 @@ function buildSandbox() {
     return { sandbox, FakeScriptElement, FakeLinkElement, FakeImageElement, FakeSourceElement };
 }
 
-function runInterceptor(sandbox: Record<string, unknown>) {
-    const html = rewriteHtml('<html><head></head></html>', PREFIX);
+function runInterceptor(sandbox: Record<string, unknown>, prefix = PREFIX) {
+    const html = rewriteHtml('<html><head></head></html>', prefix);
     const m = html.match(/<script>([\s\S]+?)<\/script>/);
     if (!m) throw new Error('no interceptor <script> found');
     const ctx = vm.createContext(sandbox);
@@ -378,7 +378,7 @@ describe('rewriteHtml interceptor — runtime behavior in stubbed DOM', () => {
         });
     });
 
-    describe('WebSocket shim — HMR suppression', () => {
+    describe('WebSocket shim — HMR routing', () => {
         it('suppresses a vite-hmr socket so file saves do not reload the preview', () => {
             const w = new bag.sandbox.window.WebSocket(
                 'wss://studio.example/?token=hmr',
@@ -401,10 +401,33 @@ describe('rewriteHtml interceptor — runtime behavior in stubbed DOM', () => {
             expect(w.readyState).toBe(1);
         });
 
-        it('continues suppressing a URL containing /_next/webpack', () => {
-            const w = new bag.sandbox.window.WebSocket('ws://host/_next/webpack-hmr', '');
-            expect(w.readyState).toBe(1);
-            expect(typeof w.send).toBe('function');
+        it('keeps Next.js HMR suppressed on shared-origin path previews', () => {
+            const w = new bag.sandbox.window.WebSocket('wss://studio.example/_next/webpack-hmr');
+            expect(w).not.toBeInstanceOf(bag.sandbox.WebSocket);
+        });
+
+        it.each(['', '/docs'])('opens a native Next.js HMR socket on the isolated preview origin with base path "%s"', (basePath) => {
+            const isolated = buildSandbox();
+            isolated.sandbox.window.location.origin = 'https://machine-3000.preview.example';
+            runInterceptor(isolated.sandbox, '');
+
+            const url = `wss://machine-3000.preview.example${basePath}/_next/webpack-hmr?client=next`;
+            const w = new isolated.sandbox.window.WebSocket(url);
+            expect(w).toBeInstanceOf(isolated.sandbox.WebSocket);
+            expect(w.url).toBe(url);
+        });
+
+        it('continues suppressing foreign Next.js and Vite HMR on isolated previews', () => {
+            const isolated = buildSandbox();
+            isolated.sandbox.window.location.origin = 'https://machine-3000.preview.example';
+            runInterceptor(isolated.sandbox, '');
+
+            const foreignNext = new isolated.sandbox.window.WebSocket('wss://other.preview.example/_next/webpack-hmr');
+            const similarHost = new isolated.sandbox.window.WebSocket('wss://machine-3000.preview.example.other/docs/_next/webpack-hmr');
+            const vite = new isolated.sandbox.window.WebSocket('wss://machine-3000.preview.example/', 'vite-hmr');
+            expect(foreignNext).not.toBeInstanceOf(isolated.sandbox.WebSocket);
+            expect(similarHost).not.toBeInstanceOf(isolated.sandbox.WebSocket);
+            expect(vite).not.toBeInstanceOf(isolated.sandbox.WebSocket);
         });
 
         it('arbitrary WebSocket URL falls through to native (here: our stub)', () => {
