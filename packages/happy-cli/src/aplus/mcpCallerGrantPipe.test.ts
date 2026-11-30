@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { fstatSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,15 +9,22 @@ import {
     MCP_CALLER_GRANT_FD_ENV,
     captureMcpCallerGrantFromPipe,
     prepareMcpCallerGrantPipe,
+    readMcpCallerGrant,
+    writeMcpCallerGrant,
 } from './mcpCallerGrantPipe'
 
 const GRANT = 'eyJ2ZXJzaW9uIjoxfQ.signature-of-a-caller-grant'
 
-/** The session process: takes the grant from its pipe, then reports while staying alive to be inspected. */
+/**
+ * The session process: takes the grant from its pipe, starts children the way the runner's checkpoint git
+ * (`...process.env`) and a bare spawn do, then reports while staying alive to be inspected.
+ */
 const CHILD = `
-const { captureMcpCallerGrantFromPipe } = await import(${JSON.stringify(resolve('src/aplus/mcpCallerGrantPipe.ts'))});
+const { spawnSync } = await import('node:child_process');
+const { captureMcpCallerGrantFromPipe, readMcpCallerGrant } = await import(${JSON.stringify(resolve('src/aplus/mcpCallerGrantPipe.ts'))});
 captureMcpCallerGrantFromPipe(process.env);
-process.stdout.write(JSON.stringify({ grant: process.env.${MCP_CALLER_GRANT_ENV} ?? null, fd: process.env.${MCP_CALLER_GRANT_FD_ENV} ?? null }) + '\\n');
+const childEnvirons = [{ env: { ...process.env } }, {}].map(options => spawnSync('cat', ['/proc/self/environ'], { ...options, encoding: 'utf8' }).stdout);
+process.stdout.write(JSON.stringify({ grant: readMcpCallerGrant() ?? null, fd: process.env.${MCP_CALLER_GRANT_FD_ENV} ?? null, childEnvirons }) + '\\n');
 process.stdin.once('data', () => process.exit(0));
 `
 
@@ -35,7 +42,14 @@ describe('MCP caller grant launch pipe', () => {
                 child.once('error', fail)
                 child.stdout!.once('data', (chunk: Buffer) => done(chunk.toString()))
             })
-            expect(JSON.parse(reported)).toEqual({ grant: GRANT, fd: null })
+            const { childEnvirons, ...session } = JSON.parse(reported) as { childEnvirons: string[] }
+            expect(session).toEqual({ grant: GRANT, fd: null })
+            // The runner's own children (checkpoint git, difftastic) start without it too.
+            expect(childEnvirons).toHaveLength(2)
+            for (const environ of childEnvirons) {
+                expect(environ).toContain('PATH=')
+                expect(environ).not.toContain(GRANT)
+            }
             // What `/proc/<pid>/environ` shows anyone with the session's uid, after the session started.
             const environ = readFileSync(`/proc/${child.pid}/environ`, 'utf8')
             expect(environ).toContain(`${MCP_CALLER_GRANT_FD_ENV}=`)
@@ -75,8 +89,19 @@ describe('MCP caller grant launch pipe', () => {
         const fd = openSync(path, 'r')
         const env: NodeJS.ProcessEnv = { [MCP_CALLER_GRANT_FD_ENV]: String(fd) }
         captureMcpCallerGrantFromPipe(env)
-        expect(env).toEqual({ [MCP_CALLER_GRANT_ENV]: GRANT })
+        expect(env).toEqual({})
+        expect(readMcpCallerGrant(env)).toBe(GRANT)
         expect(() => fstatSync(fd)).toThrow()
+    })
+
+    it('keeps a renewed piped grant out of process.env', () => {
+        const path = join(mkdtempSync(join(tmpdir(), 'grant-pipe-')), 'pipe')
+        writeFileSync(path, GRANT)
+        captureMcpCallerGrantFromPipe({ [MCP_CALLER_GRANT_FD_ENV]: String(openSync(path, 'r')) })
+        const before = process.env[MCP_CALLER_GRANT_ENV]
+        writeMcpCallerGrant('renewed')
+        expect(readMcpCallerGrant()).toBe('renewed')
+        expect(process.env[MCP_CALLER_GRANT_ENV]).toBe(before)
     })
 
     it.each([
@@ -87,6 +112,7 @@ describe('MCP caller grant launch pipe', () => {
         const env: NodeJS.ProcessEnv = { [MCP_CALLER_GRANT_FD_ENV]: raw, [MCP_CALLER_GRANT_ENV]: 'inherited' }
         captureMcpCallerGrantFromPipe(env)
         expect(env).toEqual({})
+        expect(readMcpCallerGrant(env)).toBeUndefined()
     })
 
     it('refuses an oversized grant', () => {
@@ -119,6 +145,14 @@ describe('MCP caller grant launch pipe wiring', () => {
         expect(launch).toContain('env: { ...(grantLaunch?.env ?? env),')
         expect(launch).toContain('...grantEnvironment,')
         expect(launch).toContain('grantLaunch?.attach(child);')
+    })
+
+    it('has the runner read the grant through readMcpCallerGrant, never process.env', () => {
+        const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+        const readers = (readdirSync(root, { recursive: true }) as string[])
+            .filter(file => file.endsWith('.ts') && !file.endsWith('.test.ts'))
+            .filter(file => /process\.env(\.|\[')HAPPY_APLUS_MCP_CALLER_GRANT\b/.test(readFileSync(join(root, file), 'utf8')))
+        expect(readers).toEqual([])
     })
 
     it('takes the grant off its pipe before the CLI dispatches anything', () => {

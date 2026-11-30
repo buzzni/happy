@@ -10,8 +10,10 @@
  * So the grant travels on one more inherited pipe, like the owner-contact
  * capability and the managed report credential: the environment carries only
  * the descriptor number. The CLI bootstrap reads it once, closes it and keeps
- * the grant in `process.env`, which is the process's own memory and not the
- * start block `/proc` shows. No child inherits it from there (childEnv.ts).
+ * the grant in this module, not in `process.env`: every child the runner starts
+ * with `...process.env` or no `env` at all (checkpoint git, difftastic) copies
+ * `process.env` into its own start environment. The runner's readers take it
+ * from `readMcpCallerGrant`.
  *
  * Launches that cannot carry a pipe (tmux), and Windows, where a synchronous
  * read of an inherited libuv pipe is unverified, still pass the grant in the
@@ -27,6 +29,20 @@ export const MCP_CALLER_GRANT_FD_ENV = 'HAPPY_APLUS_MCP_CALLER_GRANT_FD'
 
 /** A grant is at most 8 KiB (mcpCallerGrantEnvelope.ts); anything longer is not one. */
 const MAX_GRANT_BYTES = 16 * 1024
+
+/** The grant the launch pipe carried. */
+let pipedGrant: string | undefined
+
+/** The session's caller grant: the one its launch pipe carried, else the environment's (Windows, tmux). */
+export function readMcpCallerGrant(env: NodeJS.ProcessEnv = process.env): string | undefined {
+    return pipedGrant ?? env[MCP_CALLER_GRANT_ENV]
+}
+
+/** Keeps a renewed grant where the current one is, so a piped grant never lands in `process.env`. */
+export function writeMcpCallerGrant(next: string): void {
+    if (pipedGrant === undefined) process.env[MCP_CALLER_GRANT_ENV] = next
+    else pipedGrant = next
+}
 
 /**
  * Daemon side: the launch environment without the grant, and the extra pipe that carries it.
@@ -65,6 +81,7 @@ export function captureMcpCallerGrantFromPipe(env: NodeJS.ProcessEnv): void {
     if (raw === undefined) return
     delete env[MCP_CALLER_GRANT_FD_ENV]
     delete env[MCP_CALLER_GRANT_ENV]
+    pipedGrant = undefined
     if (!/^\d{1,4}$/.test(raw) || Number(raw) < 3) return warn('invalid descriptor')
     const fd = Number(raw)
     const chunks: Buffer[] = []
@@ -83,7 +100,7 @@ export function captureMcpCallerGrantFromPipe(env: NodeJS.ProcessEnv): void {
         try { closeSync(fd) } catch { /* already closed */ }
     }
     const grant = Buffer.concat(chunks).toString('utf8')
-    if (grant) env[MCP_CALLER_GRANT_ENV] = grant
+    if (grant) pipedGrant = grant
 }
 
 function warn(reason: string): void {

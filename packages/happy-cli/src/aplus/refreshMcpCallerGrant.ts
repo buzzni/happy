@@ -13,6 +13,7 @@
 import { logger } from '@/ui/logger'
 import { createSerialLock, credentialFingerprint, recoverCredential, RefreshFailure } from '@/utils/refreshRecovery'
 import { workMachineMcpHeaders, type WorkMachineMcpProof } from './workMachineMcpProof'
+import { readMcpCallerGrant, writeMcpCallerGrant } from './mcpCallerGrantPipe'
 
 /** 턴 시작을 오래 붙잡지 않도록 갱신 상한(45초, C-R2)보다 짧게 둔다. */
 const TIMEOUT_MS = 3000
@@ -106,7 +107,7 @@ export async function refreshMcpCallerGrantIfExpiring(
     machineId: string,
     context: { projectId?: string; sessionId?: string; now?: number; workMachineExecution?: WorkMachineMcpProof } = {},
 ): Promise<boolean> {
-    const grant = process.env.HAPPY_APLUS_MCP_CALLER_GRANT
+    const grant = readMcpCallerGrant()
     const configUrl = process.env.HAPPY_APLUS_MCP_CONFIG_URL
     if (!grant || !configUrl || !machineId) return false
     if (!grantExpiresWithin(grant, REFRESH_THRESHOLD_MS, context.now ?? Date.now())) return false
@@ -127,7 +128,7 @@ export async function refreshMcpCallerGrantIfExpiring(
     let grantNotRenewable = false
 
     const outcome = await recoverCredential<string>({
-        read: async () => process.env.HAPPY_APLUS_MCP_CALLER_GRANT || null,
+        read: async () => readMcpCallerGrant() || null,
         fingerprint,
         refresh: async (current, signal) => {
             const proof = context.workMachineExecution
@@ -158,7 +159,7 @@ export async function refreshMcpCallerGrantIfExpiring(
             return body.grant
         },
         write: async (next) => {
-            process.env.HAPPY_APLUS_MCP_CALLER_GRANT = next
+            writeMcpCallerGrant(next)
         },
     }, fingerprint(grant), { lock: exchangeLock, refreshTimeoutMs: TIMEOUT_MS })
 
