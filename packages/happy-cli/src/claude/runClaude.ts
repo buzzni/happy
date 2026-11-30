@@ -111,7 +111,7 @@ import { consumeAutomationRunOnce } from '@/utils/automationRunOnce';
 import { createManagedFollowUpHandler } from '@/managed/managedFollowUp';
 import { consumeOutputFormatSeed } from './structuredOutput';
 import { APP_PROFILE_ENV, consumeAppProfileSeed } from './appProfile';
-import { consumeAppWarmSeed, installAppWarmTurnGrant } from './appWarm';
+import { consumeAppWarmSeed, installAppWarmTurnGrant, takeAppWarmLaunchCapability } from './appWarm';
 import { claudeLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside, readClaudeMcpServerNames } from '@/aplus/launchMcpServers';
 import { consumePendingInitialAppendSystemPrompt, consumePendingInitialEffort, consumePendingInitialModel, consumePendingInitialSaycodePromptBlocks, consumePendingInitialSaycodeSystemPromptEnabled, defaultClaudeModelForRuntime, normalizeClaudeModelForRuntime, resolveClaudeModelForRuntime, resolveInitialPromptPermissionMode } from '@/utils/initialPrompt';
 import {
@@ -449,6 +449,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // aplus-dev-studio specs/agent-app-session-prewarm — before the prompt, which a warm session has none of.
     // The profile seed itself is parsed (and a malformed one refused) further down.
     const appWarm = consumeAppWarmSeed(process.env, process.env[APP_PROFILE_ENV]);
+    const appWarmLaunchToken = await takeAppWarmLaunchCapability(process.env, appWarm !== null);
     const preparedInitialPrompt = prepareClaudeInitialPrompt({
         env: process.env,
         reconnectSessionId,
@@ -2403,7 +2404,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         ...(appWarm ? { appWarm: {
             mode: currentEnhancedMode(),
             takeTurnGrant: async () => (await installAppWarmTurnGrant({
-                take: () => takeDaemonAppWarmTurnGrant(session.sessionId, appWarm.launchToken),
+                take: () => takeDaemonAppWarmTurnGrant(session.sessionId, appWarmLaunchToken),
                 // After any exchange of the spawn grant still in flight, which would otherwise land on top of it.
                 install: replaceMcpCallerGrant,
             })).ok,

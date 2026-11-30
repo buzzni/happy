@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { APP_WARM_ENV, appWarmSeed, consumeAppWarmSeed, installAppWarmTurnGrant, parseAppWarm } from './appWarm';
+import { fstatSync, mkdtempSync, openSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { APP_WARM_ENV, appWarmSeed, consumeAppWarmSeed, installAppWarmTurnGrant, parseAppWarm, takeAppWarmLaunchCapability, takeAppWarmLaunchToken } from './appWarm';
+import { APP_WARM_LAUNCH_FD_ENV } from '@/daemon/appWarmTurnGrants';
 
 const appProfile = { version: 1 as const, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' };
 
@@ -15,21 +19,46 @@ describe('parseAppWarm', () => {
 
 describe('consumeAppWarmSeed', () => {
     it('reads the seed once and deletes it', () => {
-        const env: NodeJS.ProcessEnv = { ...appWarmSeed('launch-token') };
+        const env: NodeJS.ProcessEnv = { ...appWarmSeed() };
 
-        expect(consumeAppWarmSeed(env, appProfile)).toEqual({ version: 1, launchToken: 'launch-token' });
+        expect(consumeAppWarmSeed(env, appProfile)).toEqual({ version: 1 });
         expect(APP_WARM_ENV in env).toBe(false);
         expect(consumeAppWarmSeed(env, appProfile)).toBeNull();
     });
 
     it('refuses a warm session without an app profile', () => {
-        expect(() => consumeAppWarmSeed({ ...appWarmSeed('launch-token') }, undefined)).toThrow(/app profile/);
+        expect(() => consumeAppWarmSeed({ ...appWarmSeed() }, undefined)).toThrow(/app profile/);
     });
 
     it('refuses a malformed seed rather than starting an ordinary session', () => {
         expect(() => consumeAppWarmSeed({ [APP_WARM_ENV]: 'not json' }, appProfile)).toThrow(/JSON/);
-        expect(() => consumeAppWarmSeed({ [APP_WARM_ENV]: '{"version":2,"launchToken":"t"}' }, appProfile)).toThrow(/version/);
-        expect(() => consumeAppWarmSeed({ [APP_WARM_ENV]: '{"version":1}' }, appProfile)).toThrow(/launch/);
+        expect(() => consumeAppWarmSeed({ [APP_WARM_ENV]: '{"version":2}' }, appProfile)).toThrow(/version/);
+        // The capability never travels in the environment (review 2026-11-30 #1).
+        expect(() => consumeAppWarmSeed({ [APP_WARM_ENV]: '{"version":1,"launchToken":"t"}' }, appProfile)).toThrow(/unknown field/);
+    });
+});
+
+describe('takeAppWarmLaunchToken', () => {
+    it('reads the capability off its inherited descriptor once and closes it', async () => {
+        const file = join(mkdtempSync(join(tmpdir(), 'app-warm-launch-')), 'pipe');
+        writeFileSync(file, 'A'.repeat(43));
+        const fd = openSync(file, 'r');
+        const env: NodeJS.ProcessEnv = { [APP_WARM_LAUNCH_FD_ENV]: String(fd) };
+
+        await expect(takeAppWarmLaunchToken(env)).resolves.toBe('A'.repeat(43));
+        expect(APP_WARM_LAUNCH_FD_ENV in env).toBe(false);
+        expect(() => fstatSync(fd)).toThrow();
+    });
+
+    it('refuses a warm session that got no capability, and leaves other sessions alone', async () => {
+        await expect(takeAppWarmLaunchCapability({}, true)).rejects.toThrow(/launch capability/);
+        await expect(takeAppWarmLaunchCapability({}, false)).resolves.toBe('');
+    });
+
+    it('has nothing without a descriptor or with a malformed one', async () => {
+        await expect(takeAppWarmLaunchToken({})).resolves.toBeNull();
+        await expect(takeAppWarmLaunchToken({ [APP_WARM_LAUNCH_FD_ENV]: 'x' })).resolves.toBeNull();
+        await expect(takeAppWarmLaunchToken({ [APP_WARM_LAUNCH_FD_ENV]: '1' })).resolves.toBeNull();
     });
 });
 

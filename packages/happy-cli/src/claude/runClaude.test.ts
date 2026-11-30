@@ -1,5 +1,6 @@
 /** Claude startup, reconnect, run-once context and lifecycle regression contracts. */
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { openSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -2276,7 +2277,11 @@ describe('runClaude remote JSONL scanner', () => {
     it('starts a warm app session without a prompt and ends it after its first turn', async () => {
         process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
         process.env.HAPPY_INITIAL_APP_PROFILE = JSON.stringify({ version: 1, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' });
-        process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1, launchToken: 'launch-token' });
+        process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1 });
+        // The daemon's private pipe, as a descriptor this process inherited (review 2026-11-30 #1).
+        const pipeFile = join(await mkdtemp(join(tmpdir(), 'app-warm-launch-')), 'pipe');
+        await writeFile(pipeFile, 'L'.repeat(43));
+        process.env.HAPPY_APP_WARM_LAUNCH_FD = String(openSync(pipeFile, 'r'));
         const harness = await startRemoteRunClaudeHarness();
 
         expect(harness.loopOptions.exitAfterFirstTurn).toBe(true);
@@ -2284,6 +2289,7 @@ describe('runClaude remote JSONL scanner', () => {
         // The mode its provider starts on, before any message: the session's own at spawn.
         expect(harness.loopOptions.appWarm.mode).toEqual(expect.objectContaining({ model: 'opus', effort: 'medium' }));
         expect(process.env.HAPPY_INITIAL_APP_WARM).toBeUndefined();
+        expect(process.env.HAPPY_APP_WARM_LAUNCH_FD).toBeUndefined();
         await harness.finish();
     });
 

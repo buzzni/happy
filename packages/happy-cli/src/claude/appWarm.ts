@@ -7,7 +7,8 @@
  * content and, through the daemon, the end user's MCP caller grant (spec D7).
  */
 import type { EnhancedMode } from './loop';
-import type { AppWarmTurnTake } from '@/daemon/appWarmTurnGrants';
+import { close, read } from 'node:fs';
+import { APP_WARM_LAUNCH_FD_ENV, type AppWarmTurnTake } from '@/daemon/appWarmTurnGrants';
 import { logger } from '@/ui/logger';
 
 /** Advertised in machine metadata beside `appProfile`; an older daemon would refuse a run-once spawn without a prompt. */
@@ -17,12 +18,12 @@ export const APP_WARM_ENV = 'HAPPY_INITIAL_APP_WARM';
 
 export type AppWarmSpawnParam = { version: 1 };
 
-/** The spawn seed: the request, and the capability this launch takes its turn grant with (daemon/appWarmTurnGrants.ts). */
-export type AppWarmSeed = { version: 1; launchToken: string };
 
 /** How long the first message waits for its turn grant before the turn ends unrun (spec D7 step 6). */
 export const APP_WARM_TURN_GRANT_TIMEOUT_MS = 5_000;
 const APP_WARM_TURN_GRANT_POLL_MS = 50;
+const LAUNCH_TOKEN_MAX = 200;
+const LAUNCH_TOKEN = /^[A-Za-z0-9_-]{16,200}$/;
 
 /**
  * What a warm session's runner hands its provider loop: the mode fixed at spawn, which its provider starts on, and
@@ -55,15 +56,15 @@ export function parseAppWarm(value: unknown): AppWarmSpawnParam | undefined {
     return { version: 1 };
 }
 
-export function appWarmSeed(launchToken: string): Record<string, string> {
-    return { [APP_WARM_ENV]: JSON.stringify({ version: 1, launchToken }) };
+export function appWarmSeed(): Record<string, string> {
+    return { [APP_WARM_ENV]: JSON.stringify({ version: 1 }) };
 }
 
 /**
  * Read once and delete, like every `HAPPY_INITIAL_` seed. A malformed seed, or one without an app profile,
  * throws: the daemon validated both, and a warm session without its profile would run unrestricted.
  */
-export function consumeAppWarmSeed(env: NodeJS.ProcessEnv, appProfile: unknown): AppWarmSeed | null {
+export function consumeAppWarmSeed(env: NodeJS.ProcessEnv, appProfile: unknown): AppWarmSpawnParam | null {
     const raw = env[APP_WARM_ENV];
     delete env[APP_WARM_ENV];
     if (raw === undefined) return null;
@@ -73,14 +74,46 @@ export function consumeAppWarmSeed(env: NodeJS.ProcessEnv, appProfile: unknown):
     } catch {
         throw new Error('App warm seed is not JSON');
     }
-    if (!isPlainObject(value)) throw new Error('App warm seed must be an object');
-    const { launchToken, ...request } = value;
-    parseAppWarm(request);
-    if (typeof launchToken !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(launchToken)) {
-        throw new Error('App warm seed has no launch capability');
+    const warm = parseAppWarm(value) ?? null;
+    if (warm && !appProfile) throw new Error('A warm session needs an app profile');
+    return warm;
+}
+
+/**
+ * The launch capability, off the pipe the daemon gave this process alone (daemon/appWarmTurnGrants.ts
+ * `appWarmLaunchPipe`): read once and closed before any provider starts, so no tool or child of this session gets the
+ * descriptor. The environment variable is only its number. `null` when there is none or it does not read.
+ */
+export async function takeAppWarmLaunchToken(env: NodeJS.ProcessEnv): Promise<string | null> {
+    const raw = env[APP_WARM_LAUNCH_FD_ENV];
+    delete env[APP_WARM_LAUNCH_FD_ENV];
+    if (raw === undefined || !/^\d{1,4}$/.test(raw) || Number(raw) < 3) return null;
+    const fd = Number(raw);
+    try {
+        const buffer = Buffer.alloc(LAUNCH_TOKEN_MAX + 1);
+        let size = 0;
+        while (size <= LAUNCH_TOKEN_MAX) {
+            const count = await new Promise<number>((resolve, reject) => read(fd, buffer, size, buffer.length - size, null, (error, n) => error ? reject(error) : resolve(n)));
+            if (!count) break;
+            size += count;
+        }
+        const token = buffer.subarray(0, size).toString();
+        return LAUNCH_TOKEN.test(token) ? token : null;
+    } catch {
+        return null;
+    } finally {
+        await new Promise<void>((resolve) => close(fd, () => resolve()));
     }
-    if (!appProfile) throw new Error('A warm session needs an app profile');
-    return { version: 1, launchToken };
+}
+
+/**
+ * Always consumed and closed, so no descriptor outlives startup; a warm session cannot take its turn without it, so
+ * one that has none is refused before it starts. Empty for a session that is not warm.
+ */
+export async function takeAppWarmLaunchCapability(env: NodeJS.ProcessEnv, warm: boolean): Promise<string> {
+    const token = await takeAppWarmLaunchToken(env);
+    if (warm && !token) throw new Error('A warm app session started without its launch capability');
+    return warm ? token! : '';
 }
 
 /**

@@ -9,14 +9,22 @@
  * The take is authorised by a capability this daemon minted for that one launch and handed to it at spawn, the way
  * a managed child proves which launch reports (launch/managedReportCredential.ts). The daemon-wide control bearer
  * does not suffice: every session's tools on this host can read it, and with it any of them could take another
- * session's end-user grant.
+ * session's end-user grant. The capability goes down a pipe only that child inherits (`appWarmLaunchPipe`), never in
+ * its environment: `/proc/<pid>/environ` keeps the start environment for any same-UID reader after the child
+ * deletes the variable.
  *
  * Message `meta` never carries the grant: organization members can open a session's messages with the company key.
  */
+import type { ChildProcess, StdioOptions } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { Writable } from 'node:stream';
+import { logger } from '@/ui/logger';
 import type { McpCallerGrantEnvelopeResult } from './mcpCallerGrantEnvelope';
 
 export const APP_WARM_TURN_METHOD = 'app-warm-turn';
+
+/** Names the inherited pipe that carries the launch capability; the value is only a descriptor number. */
+export const APP_WARM_LAUNCH_FD_ENV = 'HAPPY_APP_WARM_LAUNCH_FD';
 
 export type AppWarmTurnDelivery =
     | { ok: true }
@@ -42,6 +50,30 @@ const digest = (value: string) => createHash('sha256').update(value).digest();
 
 export function newAppWarmLaunchToken(): string {
     return randomBytes(32).toString('base64url');
+}
+
+/**
+ * One more private pipe on the spawn's stdio, the way the owner contact capability travels
+ * (agentCallerLaunches.ts): `stdio` adds it and names its descriptor, `attach` writes the capability once and ends it.
+ * A child that did not get the pipe is refused: it would start a warm session that can never take its turn.
+ */
+export function appWarmLaunchPipe(launchToken: string) {
+    let index = -1;
+    return {
+        stdio(base: StdioOptions): { stdio: StdioOptions; environment: Record<string, string> } {
+            const list = Array.isArray(base) ? [...base] : [base, base, base];
+            while (list.length < 3) list.push('ignore');
+            index = list.length;
+            list.push('pipe');
+            return { stdio: list, environment: { [APP_WARM_LAUNCH_FD_ENV]: String(index) } };
+        },
+        attach(child: Pick<ChildProcess, 'stdio'>): void {
+            const pipe = child.stdio[index] as Writable | null | undefined;
+            if (index < 3 || !pipe) throw new Error('App warm launch pipe is missing');
+            pipe.on('error', (error) => logger.warn(`[app-warm] Launch pipe failed: ${error.name}`));
+            pipe.end(launchToken);
+        },
+    };
 }
 
 export function createAppWarmTurnGrants(deps: {

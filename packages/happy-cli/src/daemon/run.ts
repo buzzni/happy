@@ -212,7 +212,7 @@ import { stageInitialPromptEnvironment } from '@/utils/initialPrompt';
 import { outputFormatSeed, STRUCTURED_OUTPUT_CAPABILITY } from '@/claude/structuredOutput';
 import { APP_PROFILE_CAPABILITY, appProfileSeed } from '@/claude/appProfile';
 import { appWarmSeed } from '@/claude/appWarm';
-import { createAppWarmTurnGrants, newAppWarmLaunchToken } from './appWarmTurnGrants';
+import { appWarmLaunchPipe, createAppWarmTurnGrants, newAppWarmLaunchToken } from './appWarmTurnGrants';
 import {
   removeDeferredContinuationContextFile,
   stageDeferredContinuationContext,
@@ -2672,8 +2672,9 @@ export async function startDaemon(): Promise<void> {
         }
         // A warm app session (aplus agent-app-session-prewarm): only with its profile, which the child checks again.
         if (options.appWarm && options.appProfile) {
+          // The capability itself goes down a private pipe at spawn, never into the environment.
           appWarmLaunch = { launchToken: newAppWarmLaunchToken(), projectId: mcpConfigProjectId };
-          Object.assign(extraEnv, appWarmSeed(appWarmLaunch.launchToken));
+          Object.assign(extraEnv, appWarmSeed());
         }
         if (options.exitAfterFirstTurn) {
           extraEnv.HAPPY_AUTOMATION_RUN_ONCE = '1';
@@ -2947,6 +2948,7 @@ export async function startDaemon(): Promise<void> {
             env: spawnEnvironment,
             managedAiCredentialEnvironment,
             launchAuthorityEnvironment,
+            ...(appWarmLaunch ? { appWarmLaunchToken: appWarmLaunch.launchToken } : {}),
             directoryCreated,
             message: directoryCreated ? `The path '${directory}' did not exist. We created a new folder and spawned a new session there.` : undefined,
             userHomeDir: stagedUserHomeDir,
@@ -2989,6 +2991,7 @@ export async function startDaemon(): Promise<void> {
       resumeTargetSessionId,
       managedAiCredentialEnvironment = {},
       launchAuthorityEnvironment = managedAiCredentialEnvironment,
+      appWarmLaunchToken,
     }: {
       /** Internal dispatch evidence; never transported in provider env or RPC options. */
       onOwnedChild?: (child: import('node:child_process').ChildProcess) => void;
@@ -3011,10 +3014,14 @@ export async function startDaemon(): Promise<void> {
       resumeTargetSessionId?: string;
       managedAiCredentialEnvironment?: Record<string, string>;
       launchAuthorityEnvironment?: Record<string, string>;
+      /** A warm app session's launch capability (appWarmTurnGrants.ts), for its private pipe. */
+      appWarmLaunchToken?: string;
     }): Promise<SpawnSessionResult> => {
       if (standaloneWindows && (!standaloneWindows.owner.acceptingLaunches || !acceptsStandaloneWindowsLaunch(args))) {
         return { type: 'error', errorMessage: 'Windows trial launch is closed or this provider is unsupported' };
       }
+      // Its launcher takes no extra pipe, so the launch capability could not reach the child (not advertised there).
+      if (appWarmLaunchToken && standaloneWindows) return { type: 'error', errorMessage: 'A warm app session cannot start on this launcher' };
       const workspaceReservation = contextWorkspace && !onOwnedChild
         ? await contextWorkspace.beginManualLaunch([cwd, ...readAdditionalDirectoriesEnvironment(env)]) : null;
       if (workspaceReservation && !workspaceReservation.acquired) return manualLaunchRefusal(workspaceReservation);
@@ -3039,8 +3046,12 @@ export async function startDaemon(): Promise<void> {
       const owned = prepared || !ownedSessionId || !ownedLaunchLineage ? null
         : await ownedLaunchLineage(ownedSessionId).catch(() => 'unknown' as const);
       const ownerLaunch = prepared ? null : callerLaunches?.prepareLaunch({ cwd, agentEnvironment: captureSaycodeAgentEnvironment(env), owned }) ?? null;
-      const withOwnerPipe = (base: import('child_process').SpawnOptions['stdio']) =>
-        ownerLaunch?.stdio(base ?? 'ignore') ?? { stdio: base, environment: {} };
+      const appWarmPipe = appWarmLaunchToken ? appWarmLaunchPipe(appWarmLaunchToken) : null;
+      const withOwnerPipe = (base: import('child_process').SpawnOptions['stdio']) => {
+        const owner = ownerLaunch?.stdio(base ?? 'ignore') ?? { stdio: base, environment: {} };
+        const warm = appWarmPipe?.stdio(owner.stdio ?? 'ignore');
+        return warm ? { stdio: warm.stdio, environment: { ...owner.environment, ...warm.environment } } : owner;
+      };
       const startupLogFileName = 'daemon-session-startup.log';
       const happyProcess = prepared?.childProcess ?? await launchManagedAiCredentialSession(launchAuthorityEnvironment,
         () => {
@@ -3084,6 +3095,10 @@ export async function startDaemon(): Promise<void> {
         });
       scopeReports?.attach(happyProcess);
       ownerLaunch?.attach(happyProcess);
+      if (appWarmPipe) {
+        try { appWarmPipe.attach(happyProcess); }
+        catch (error) { happyProcess.kill('SIGTERM'); throw error; }
+      }
       const rootPid = prepared?.pid ?? happyProcess.pid;
       if (!rootPid) return { type: 'error', errorMessage: 'Failed to spawn Happy process - no PID returned' };
       if (managedAiCredentialEnvironment[PERSONAL_ENDPOINT_BINDING_ENV]) {

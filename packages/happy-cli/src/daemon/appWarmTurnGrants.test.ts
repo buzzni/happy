@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createAppWarmTurnGrants, newAppWarmLaunchToken } from './appWarmTurnGrants';
+import { spawn } from 'node:child_process';
+import { APP_WARM_LAUNCH_FD_ENV, appWarmLaunchPipe, createAppWarmTurnGrants, newAppWarmLaunchToken } from './appWarmTurnGrants';
 
 const envelope = 'sealed-turn-grant';
 
@@ -78,5 +79,38 @@ describe('app warm turn grants (specs/agent-app-session-prewarm D7)', () => {
         const { registry } = grants();
 
         expect(registry.deliver(params)).toEqual({ ok: false, reason: 'invalid-request' });
+    });
+});
+
+// Review 2026-11-30 #1 — /proc/<pid>/environ of a same-UID process outlives `delete process.env.X`. The launch
+// capability goes down a pipe only that child inherits, read once and closed; its environment names a descriptor.
+describe('app warm launch pipe', () => {
+    it('hands the spawned child its capability on a private pipe and never in its environment', async () => {
+        const launchToken = newAppWarmLaunchToken();
+        const pipe = appWarmLaunchPipe(launchToken);
+        const { stdio, environment } = pipe.stdio(['ignore', 'pipe', 'inherit']);
+        const script = `const fs = require('fs');
+            const fd = Number(process.env.${APP_WARM_LAUNCH_FD_ENV});
+            const chunks = []; const buffer = Buffer.alloc(256); let n;
+            while ((n = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) chunks.push(Buffer.from(buffer.subarray(0, n)));
+            fs.closeSync(fd);
+            process.stdout.write(JSON.stringify({ token: Buffer.concat(chunks).toString(), environ: JSON.stringify(process.env) }));`;
+        const child = spawn(process.execPath, ['-e', script], { stdio, env: { ...process.env, ...environment } });
+        pipe.attach(child);
+        let out = '';
+        child.stdout!.on('data', (chunk) => { out += chunk; });
+        await new Promise((resolve) => child.once('exit', resolve));
+
+        const seen = JSON.parse(out) as { token: string; environ: string };
+        expect(seen.token).toBe(launchToken);
+        expect(seen.environ).not.toContain(launchToken);
+        expect(Object.values(environment)).toEqual([String((stdio as unknown[]).length - 1)]);
+    });
+
+    it('refuses a launch whose pipe could not be set up rather than start a session nobody can give its turn', () => {
+        const pipe = appWarmLaunchPipe(newAppWarmLaunchToken());
+        pipe.stdio('ignore');
+
+        expect(() => pipe.attach({ stdio: [null, null, null] } as never)).toThrow(/launch pipe/);
     });
 });
