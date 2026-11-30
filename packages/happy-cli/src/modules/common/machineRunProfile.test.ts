@@ -99,6 +99,51 @@ describe('profile-aware machine.run adapter', () => {
         }
     });
 
+    it.skipIf(process.platform === 'win32')('runs the npm-installed Codex launcher without exposing node on the restricted PATH', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'happy-seima-npm-codex-'));
+        const workspaceRoot = join(root, 'project');
+        const bin = join(root, 'shorts-director', 'bin');
+        const codexPackage = join(root, 'node_modules', '@openai', 'codex');
+        const codexLauncher = join(codexPackage, 'bin', 'codex.js');
+        try {
+            await mkdir(workspaceRoot);
+            await mkdir(bin, { recursive: true });
+            await mkdir(join(codexPackage, 'bin'), { recursive: true });
+            await writeFile(join(bin, '..', 'package.json'), JSON.stringify({
+                name: '@buzzni/shorts-director', bin: { 'shorts-director': 'bin/shorts-director.mjs' },
+            }));
+            await writeFile(join(bin, 'shorts-director.mjs'), `
+                import { spawnSync } from 'node:child_process';
+                process.exitCode = spawnSync('codex', ['--version'], { stdio: 'inherit' }).status ?? 1;
+            `, { mode: 0o700 });
+            await symlink(join(bin, 'shorts-director.mjs'), join(bin, 'shorts-director'));
+            await writeFile(join(codexPackage, 'package.json'), JSON.stringify({
+                name: '@openai/codex', type: 'module', bin: { codex: 'bin/codex.js' },
+            }));
+            await writeFile(codexLauncher, `#!/usr/bin/env node\n
+                import { existsSync } from 'node:fs';
+                import { join } from 'node:path';
+                if (existsSync(join(process.env.PATH, 'node'))) process.exit(1);
+                console.log(process.argv[2]);
+            `, { mode: 0o700 });
+            await symlink(codexLauncher, join(bin, 'codex'));
+
+            const registry = TRUSTED_MACHINE_RUN_PROFILE_REGISTRY;
+            const profileId = 'buzzni.seima.web-campaign-review';
+            const handler = createProfileAwareMachineRunHandler(root, registry, {
+                platform: 'darwin', environment: { PATH: bin, SAYCODE_SEIMA_WEB_CAMPAIGN_ENABLED: '1' },
+            });
+            const started = await handler({ action: 'start', workspaceRoot, profileId, profileDigest: registry.resolve(profileId)!.profileDigest,
+                parameters: { runId: 'a'.repeat(32), brief: 'eyJiIjoxfQ' } });
+            if (started.action !== 'start') throw new Error('not started');
+            await expect(waitForStatus(handler, started.operationId)).resolves.toMatchObject({
+                state: 'passed', exitCode: 0, stdout: '--version\n',
+            });
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
     it('includes the requested workspace when a trusted profile executes from a temporary cwd', async () => {
         const root = await mkdtemp(join(tmpdir(), 'happy-profile-admission-'));
         try {

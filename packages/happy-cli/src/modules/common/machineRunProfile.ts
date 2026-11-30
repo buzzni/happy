@@ -468,17 +468,11 @@ function isWorkspaceExecutable(target: string, workspaceRoot: string): boolean {
     return !isAbsolute(fromWorkspace) && !fromWorkspace.startsWith('..' + sep);
 }
 
-async function seimaReviewInterpreter(target: string, workspaceRoot: string): Promise<string> {
-    if (isWorkspaceExecutable(target, workspaceRoot)
-        || basename(target) !== 'shorts-director.mjs' || basename(dirname(target)) !== 'bin') {
-        throw new Error('MACHINE_RUN_EXECUTABLE_NOT_FOUND: installed shorts-director required');
-    }
+async function isInstalledNodeEntrypoint(target: string, packageName: string, binName: string, filename: string): Promise<boolean> {
+    if (basename(target) !== filename || basename(dirname(target)) !== 'bin') return false;
     const installed = await readFile(join(dirname(dirname(target)), 'package.json'), 'utf8')
         .then(text => JSON.parse(text)).catch(() => null);
-    if (installed?.name !== '@buzzni/shorts-director' || installed.bin?.['shorts-director'] !== 'bin/shorts-director.mjs') {
-        throw new Error('MACHINE_RUN_EXECUTABLE_NOT_FOUND: installed shorts-director required');
-    }
-    return shellQuote(await realpath(process.execPath)) + ' ' + shellQuote(target);
+    return installed?.name === packageName && installed.bin?.[binName] === `bin/${filename}`;
 }
 
 /**
@@ -497,13 +491,20 @@ async function createRestrictedPath(profile: TrustedMachineRunProfile, searchPat
                 if (index === 0 || isSeimaProfile(profile.id)) throw new Error(`MACHINE_RUN_EXECUTABLE_NOT_FOUND: ${name}`);
                 continue;
             }
-            if (profile.id === SEIMA_WEB_CAMPAIGN_REVIEW_PROFILE.id && name === 'codex' && isWorkspaceExecutable(target, workspaceRoot)) {
+            const runsShortsDirector = index === 0 && isSeimaProfile(profile.id);
+            const runsCodex = profile.id === SEIMA_WEB_CAMPAIGN_REVIEW_PROFILE.id && name === 'codex';
+            if (runsShortsDirector && (isWorkspaceExecutable(target, workspaceRoot)
+                || !await isInstalledNodeEntrypoint(target, '@buzzni/shorts-director', 'shorts-director', 'shorts-director.mjs'))) {
+                throw new Error('MACHINE_RUN_EXECUTABLE_NOT_FOUND: installed shorts-director required');
+            }
+            if (runsCodex && isWorkspaceExecutable(target, workspaceRoot)) {
                 throw new Error('MACHINE_RUN_EXECUTABLE_NOT_FOUND: installed Codex outside the project required');
             }
-            const command = index === 0 && isSeimaProfile(profile.id)
-                ? await seimaReviewInterpreter(target, workspaceRoot)
-                : shellQuote(target);
-            await writeFile(join(directory, name), `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700 });
+            // The npm Codex launcher uses env node, which is absent from this PATH.
+            const needsNode = runsShortsDirector || (runsCodex
+                && await isInstalledNodeEntrypoint(target, '@openai/codex', 'codex', 'codex.js'));
+            const interpreter = needsNode ? `${shellQuote(await realpath(process.execPath))} ` : '';
+            await writeFile(join(directory, name), `#!/bin/sh\nexec ${interpreter}${shellQuote(target)} "$@"\n`, { mode: 0o700 });
         }
         return directory;
     } catch (error) {
