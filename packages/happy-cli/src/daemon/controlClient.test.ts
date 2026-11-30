@@ -376,3 +376,15 @@ it('takes a warm session turn grant with its launch capability and reads each an
     expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))).toEqual({ sessionId: 'warm-session', launchToken: 'launch-token' })
   } finally { fetchSpy.mockRestore() }
 })
+
+it('gives a warm turn grant request only the time left on the turn bound', async () => {
+  const state = stateWithPid(process.pid); mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'TimeoutError')))
+  }))
+  try {
+    const startedAt = Date.now()
+    expect(await takeDaemonAppWarmTurnGrant('warm-session', 'launch-token', { timeoutMs: 50 })).toEqual({ status: 'unavailable', error: expect.any(String) })
+    expect(Date.now() - startedAt).toBeLessThan(2_000)
+  } finally { fetchSpy.mockRestore() }
+})

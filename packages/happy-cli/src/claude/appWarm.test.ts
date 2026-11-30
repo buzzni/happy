@@ -90,6 +90,28 @@ describe('installAppWarmTurnGrant', () => {
         expect(take.mock.calls.length).toBeGreaterThan(10);
     });
 
+    // Review 2026-11-30 #4: the bound holds against a request that never answers, and a grant after it is not used.
+    it('gives up at the bound on a request that never answers, and aborts it', async () => {
+        const install = vi.fn();
+        let seen: AbortSignal | undefined;
+        const stalled = vi.fn(({ signal }: { signal: AbortSignal }) => { seen = signal; return new Promise<never>(() => {}); });
+        const startedAt = Date.now();
+
+        await expect(installAppWarmTurnGrant({ take: stalled, install, timeoutMs: 100 })).resolves.toEqual({ ok: false, reason: 'timeout' });
+        expect(Date.now() - startedAt).toBeLessThan(1_000);
+        expect(seen?.aborted).toBe(true);
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it('does not install a grant that arrived after the bound', async () => {
+        const time = clock();
+        const install = vi.fn();
+        const late = vi.fn(async () => { await time.sleep(6_000); return { status: 'granted' as const, grant: 'end-user-grant' }; });
+
+        await expect(installAppWarmTurnGrant({ take: late, install, ...time })).resolves.toEqual({ ok: false, reason: 'timeout' });
+        expect(install).not.toHaveBeenCalled();
+    });
+
     it('stops at a refusal and keeps asking through an unreachable daemon until the bound', async () => {
         const env: NodeJS.ProcessEnv = {};
         await expect(installAppWarmTurnGrant({ take: vi.fn().mockResolvedValue({ status: 'refused' }), install: installInto(env), ...clock() }))

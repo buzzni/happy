@@ -2404,7 +2404,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         ...(appWarm ? { appWarm: {
             mode: currentEnhancedMode(),
             takeTurnGrant: async () => (await installAppWarmTurnGrant({
-                take: () => takeDaemonAppWarmTurnGrant(session.sessionId, appWarmLaunchToken),
+                take: (budget) => takeDaemonAppWarmTurnGrant(session.sessionId, appWarmLaunchToken, budget),
                 // After any exchange of the spawn grant still in flight, which would otherwise land on top of it.
                 install: replaceMcpCallerGrant,
             })).ok,

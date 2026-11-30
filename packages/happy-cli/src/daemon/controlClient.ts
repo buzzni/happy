@@ -322,8 +322,10 @@ export async function notifyDaemonAutomationTurnResult(
 export async function takeDaemonAppWarmTurnGrant(
   sessionId: string,
   launchToken: string,
+  /** What is left of the turn's bound: the default HTTP timeout would outlast it. */
+  budget?: { timeoutMs: number; signal?: AbortSignal },
 ): Promise<AppWarmTurnTake | { status: 'unavailable'; error: string }> {
-  const result = await daemonPost('/app-warm-turn/grant', { sessionId, launchToken });
+  const result = await daemonPost('/app-warm-turn/grant', { sessionId, launchToken }, undefined, budget?.timeoutMs, budget?.signal);
   if (result?.code === 'APP_WARM_TURN_REFUSED') return { status: 'refused' };
   if (typeof result?.error === 'string') return { status: 'unavailable', error: result.error };
   if (result?.status === 'granted' && typeof result.grant === 'string') return { status: 'granted', grant: result.grant };

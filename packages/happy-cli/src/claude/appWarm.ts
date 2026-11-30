@@ -122,7 +122,8 @@ export async function takeAppWarmLaunchCapability(env: NodeJS.ProcessEnv, warm: 
  * or is briefly unreachable, up to the bound; a refusal ends the wait at once. Every failure is logged, never silent.
  */
 export async function installAppWarmTurnGrant(input: {
-    take: () => Promise<AppWarmTurnTake | { status: 'unavailable'; error: string }>;
+    /** One ask, given what is left of the bound; it is aborted, and its answer ignored, once the bound passes. */
+    take: (budget: { timeoutMs: number; signal: AbortSignal }) => Promise<AppWarmTurnTake | { status: 'unavailable'; error: string }>;
     install: (grant: string) => Promise<void>;
     timeoutMs?: number;
     now?: () => number;
@@ -130,10 +131,33 @@ export async function installAppWarmTurnGrant(input: {
 }): Promise<{ ok: true } | { ok: false; reason: 'refused' | 'timeout' }> {
     const now = input.now ?? Date.now;
     const sleep = input.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-    const deadline = now() + (input.timeoutMs ?? APP_WARM_TURN_GRANT_TIMEOUT_MS);
+    const timeoutMs = input.timeoutMs ?? APP_WARM_TURN_GRANT_TIMEOUT_MS;
+    const deadline = now() + timeoutMs;
     let lastUnavailable: string | null = null;
+    const timedOut = () => {
+        logger.warn(`[app-warm] No turn grant within ${timeoutMs}ms`
+            + `${lastUnavailable ? ` (daemon: ${lastUnavailable})` : ''}; the turn does not run without the end user's identity`);
+        return { ok: false as const, reason: 'timeout' as const };
+    };
     while (true) {
-        const taken = await input.take();
+        const remaining = deadline - now();
+        if (remaining <= 0) return timedOut();
+        const ask = new AbortController();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const expired = new Promise<null>((resolve) => {
+            timer = setTimeout(() => { ask.abort(); resolve(null); }, remaining);
+        });
+        let taken: Awaited<ReturnType<typeof input.take>> | null;
+        try {
+            // Raced as well as aborted: an ask that ignores its signal still cannot hold the turn past the bound.
+            taken = await Promise.race([input.take({ timeoutMs: remaining, signal: ask.signal }), expired]);
+        } finally {
+            clearTimeout(timer);
+        }
+        if (taken === null || now() > deadline) {
+            if (taken?.status === 'granted') logger.warn('[app-warm] The turn grant arrived after the bound; not used');
+            return timedOut();
+        }
         if (taken.status === 'granted') {
             await input.install(taken.grant);
             return { ok: true };
@@ -143,11 +167,7 @@ export async function installAppWarmTurnGrant(input: {
             return { ok: false, reason: 'refused' };
         }
         if (taken.status === 'unavailable') lastUnavailable = taken.error;
-        if (now() >= deadline) {
-            logger.warn(`[app-warm] No turn grant within ${input.timeoutMs ?? APP_WARM_TURN_GRANT_TIMEOUT_MS}ms`
-                + `${lastUnavailable ? ` (daemon: ${lastUnavailable})` : ''}; the turn does not run without the end user's identity`);
-            return { ok: false, reason: 'timeout' };
-        }
+        if (now() >= deadline) return timedOut();
         await sleep(APP_WARM_TURN_GRANT_POLL_MS);
     }
 }
