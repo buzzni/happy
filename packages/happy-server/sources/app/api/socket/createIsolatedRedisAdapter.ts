@@ -26,7 +26,16 @@ export const RESTORE_SESSION_TIMEOUT_MS = 3_000;
  */
 export const CLUSTER_BUS_READ_COUNT = 200;
 
-export const CLUSTER_BUS_MAX_LEN = 200000;
+/*
+ * Entries the stream keeps. The cap counts entries, not bytes, and the stream
+ * lives in a Redis shared with other services and has no TTL, so it is never
+ * evicted. On 2026-11-30 200000 entries held ~25 min of traffic at ~130
+ * writes/s, averaged ~7KB (RPC payloads up to 5.6MB), and used ~1.4GB; a burst
+ * of large entries added ~3.6GB and coincided with 1.5s XADDs and search
+ * timeouts on that Redis. The stream only has to outlast reader lag and the
+ * 2-minute connection recovery window: 30000 is ~4 min at that rate.
+ */
+export const CLUSTER_BUS_MAX_LEN = 30000;
 
 export function createIsolatedRedisAdapter(
     writer: Redis,
