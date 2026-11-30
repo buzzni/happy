@@ -39,6 +39,7 @@ describe('installAppWarmTurnGrant', () => {
         let now = 0;
         return { now: () => now, sleep: async (ms: number) => { now += ms; } };
     };
+    const installInto = (env: NodeJS.ProcessEnv) => async (grant: string) => { env.HAPPY_APLUS_MCP_CALLER_GRANT = grant; };
 
     it('waits while the daemon has no grant yet, then installs it as the session caller grant', async () => {
         const env: NodeJS.ProcessEnv = { HAPPY_APLUS_MCP_CALLER_GRANT: 'spawn-grant-without-end-user' };
@@ -46,7 +47,7 @@ describe('installAppWarmTurnGrant', () => {
             .mockResolvedValueOnce({ status: 'pending' })
             .mockResolvedValueOnce({ status: 'granted', grant: 'end-user-grant' });
 
-        await expect(installAppWarmTurnGrant({ take, env, ...clock() })).resolves.toEqual({ ok: true });
+        await expect(installAppWarmTurnGrant({ take, install: installInto(env), ...clock() })).resolves.toEqual({ ok: true });
         expect(env.HAPPY_APLUS_MCP_CALLER_GRANT).toBe('end-user-grant');
         expect(take).toHaveBeenCalledTimes(2);
     });
@@ -55,20 +56,20 @@ describe('installAppWarmTurnGrant', () => {
         const env: NodeJS.ProcessEnv = { HAPPY_APLUS_MCP_CALLER_GRANT: 'spawn-grant-without-end-user' };
         const take = vi.fn().mockResolvedValue({ status: 'pending' });
 
-        await expect(installAppWarmTurnGrant({ take, env, ...clock() })).resolves.toEqual({ ok: false, reason: 'timeout' });
+        await expect(installAppWarmTurnGrant({ take, install: installInto(env), ...clock() })).resolves.toEqual({ ok: false, reason: 'timeout' });
         expect(env.HAPPY_APLUS_MCP_CALLER_GRANT).toBe('spawn-grant-without-end-user');
         expect(take.mock.calls.length).toBeGreaterThan(10);
     });
 
     it('stops at a refusal and keeps asking through an unreachable daemon until the bound', async () => {
         const env: NodeJS.ProcessEnv = {};
-        await expect(installAppWarmTurnGrant({ take: vi.fn().mockResolvedValue({ status: 'refused' }), env, ...clock() }))
+        await expect(installAppWarmTurnGrant({ take: vi.fn().mockResolvedValue({ status: 'refused' }), install: installInto(env), ...clock() }))
             .resolves.toEqual({ ok: false, reason: 'refused' });
 
         const unreachable = vi.fn()
             .mockResolvedValueOnce({ status: 'unavailable', error: 'Request failed: ECONNRESET' })
             .mockResolvedValueOnce({ status: 'granted', grant: 'end-user-grant' });
-        await expect(installAppWarmTurnGrant({ take: unreachable, env, ...clock() })).resolves.toEqual({ ok: true });
+        await expect(installAppWarmTurnGrant({ take: unreachable, install: installInto(env), ...clock() })).resolves.toEqual({ ok: true });
         expect(env.HAPPY_APLUS_MCP_CALLER_GRANT).toBe('end-user-grant');
     });
 });

@@ -82,6 +82,7 @@ import {
     CALLER_GRANT_EXPIRED_NOTICE,
     onMcpCallerGrantExpired,
     refreshMcpCallerGrantIfExpiring,
+    replaceMcpCallerGrant,
     startMcpCallerGrantRefreshTimer,
 } from '@/aplus/refreshMcpCallerGrant';
 import { mergeAplusMcpServers } from '@/aplus/mergeAplusMcpServers';
@@ -2403,7 +2404,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             mode: currentEnhancedMode(),
             takeTurnGrant: async () => (await installAppWarmTurnGrant({
                 take: () => takeDaemonAppWarmTurnGrant(session.sessionId, appWarm.launchToken),
-                env: process.env,
+                // After any exchange of the spawn grant still in flight, which would otherwise land on top of it.
+                install: replaceMcpCallerGrant,
             })).ok,
         } } : {}),
         ...(claudeOrgRequirements ? { orgRequirements: claudeOrgRequirements } : {}),

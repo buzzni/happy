@@ -84,13 +84,13 @@ export function consumeAppWarmSeed(env: NodeJS.ProcessEnv, appProfile: unknown):
 }
 
 /**
- * Takes the turn's caller grant from the daemon and makes it the session's: every MCP config fetch after this one
- * carries the end user. Waits while the daemon has none yet (the platform sends it just before the message) or is
- * briefly unreachable, up to the bound; a refusal ends the wait at once. Every failure is logged, never silent.
+ * Takes the turn's caller grant from the daemon and makes it the session's (`install`): every MCP config fetch after
+ * this one carries the end user. Waits while the daemon has none yet (the platform sends it just before the message)
+ * or is briefly unreachable, up to the bound; a refusal ends the wait at once. Every failure is logged, never silent.
  */
 export async function installAppWarmTurnGrant(input: {
     take: () => Promise<AppWarmTurnTake | { status: 'unavailable'; error: string }>;
-    env: NodeJS.ProcessEnv;
+    install: (grant: string) => Promise<void>;
     timeoutMs?: number;
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
@@ -102,7 +102,7 @@ export async function installAppWarmTurnGrant(input: {
     while (true) {
         const taken = await input.take();
         if (taken.status === 'granted') {
-            input.env.HAPPY_APLUS_MCP_CALLER_GRANT = taken.grant;
+            await input.install(taken.grant);
             return { ok: true };
         }
         if (taken.status === 'refused') {
