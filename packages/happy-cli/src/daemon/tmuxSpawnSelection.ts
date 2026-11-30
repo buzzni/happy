@@ -12,8 +12,10 @@ export function selectTmuxSpawn(input: {
     ownerPipeRequired: boolean;
     /** A context-owned child needs its IPC channel. */
     contextOwned: boolean;
+    /** A warm app session's launch capability goes down a private pipe (appWarmTurnGrants.ts `appWarmLaunchPipe`). */
+    appWarmLaunch: boolean;
 }): { useTmux: boolean; fallbackLog: string | null } {
-    if (input.tmuxAvailable && input.tmuxSessionName !== undefined && !input.ownerPipeRequired && !input.contextOwned) {
+    if (input.tmuxAvailable && input.tmuxSessionName !== undefined && !input.ownerPipeRequired && !input.contextOwned && !input.appWarmLaunch) {
         return { useTmux: true, fallbackLog: null };
     }
     if (input.tmuxSessionName === undefined) return { useTmux: false, fallbackLog: null };
@@ -21,6 +23,8 @@ export function selectTmuxSpawn(input: {
         useTmux: false,
         fallbackLog: input.ownerPipeRequired
             ? '[DAEMON RUN] owned child needs the owner-contact pipe, using regular spawning instead of tmux'
+            : input.appWarmLaunch
+            ? '[DAEMON RUN] warm app session needs its launch capability pipe, using regular spawning instead of tmux'
             : '[DAEMON RUN] tmux session name specified but tmux not available, falling back to regular spawning',
     };
 }

@@ -432,6 +432,8 @@ describe('host custody launches skip tmux (H3-R1-02)', () => {
         const source = await readFile(new URL('./run.ts', import.meta.url), 'utf8');
         // The decision itself is selectTmuxSpawn (tmuxSpawnSelection.test.ts); the daemon must feed it this launch's need.
         expect(source).toContain('ownerPipeRequired: ownedPipeOnlyLaunch?.(options) === true,');
+        // A warm app session's capability pipe, likewise (re-review 2026-11-30 #2).
+        expect(source).toContain('appWarmLaunch: appWarmLaunch !== undefined,');
         expect(source).toContain('ownedPipeOnlyLaunch = options => ownedSpawn.pipeOnlyLaunch(options);');
     });
 });

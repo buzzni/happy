@@ -2746,6 +2746,7 @@ export async function startDaemon(): Promise<void> {
           tmuxSessionName,
           ownerPipeRequired: ownedPipeOnlyLaunch?.(options) === true,
           contextOwned: contextOwnedChildren.has(options),
+          appWarmLaunch: appWarmLaunch !== undefined,
         });
         let useTmux = tmuxSelection.useTmux;
         if (tmuxSelection.fallbackLog) logger.debug(tmuxSelection.fallbackLog);
