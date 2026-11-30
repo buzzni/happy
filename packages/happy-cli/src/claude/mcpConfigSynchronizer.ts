@@ -158,8 +158,9 @@ export class McpConfigSynchronizer {
             this.emitConfigFailure(result.error);
             return false;
         }
-        const aplusServers = this.onlyProfile(result.servers);
-        const servers = this.onlyProfile({ ...this.options.baseServers, ...aplusServers });
+        // The fresh config alone: a base entry (a launch-supplied server, say) of a profile server's name was not
+        // fetched with the turn's grant and names no end user, so it neither counts as present nor is applied.
+        const servers = this.onlyProfile(result.servers);
         const missing = profile.filter(name => !servers[name]);
         if (missing.length > 0) {
             logger.warn(`[MCP CONFIG] Turn config lacks app profile servers: ${missing.join(',')}`);
@@ -176,8 +177,8 @@ export class McpConfigSynchronizer {
                 logger.warn(`[MCP CONFIG] App profile servers did not take the turn config: ${failed.sort().join(',')}`);
                 return false;
             }
-            this.currentAplusServers = aplusServers;
-            this.options.onApplied?.(servers, aplusServers);
+            this.currentAplusServers = servers;
+            this.options.onApplied?.(servers, servers);
             return true;
         } catch (error) {
             this.emitConfigFailure(sanitizeMcpError(error));

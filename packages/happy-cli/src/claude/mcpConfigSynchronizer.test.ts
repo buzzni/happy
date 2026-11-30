@@ -383,6 +383,36 @@ describe('McpConfigSynchronizer', () => {
             expect(setMcpServers).toHaveBeenCalledTimes(2);
         });
 
+        // Re-review 2026-11-30 #1: a base (e.g. launch-supplied) entry of a profile server's name names no end user.
+        it('refuses when only a base entry stands for a profile server the turn config omits', async () => {
+            const setMcpServers = vi.fn(async () => ({ added: [], removed: [], errors: {} }));
+            const onApplied = vi.fn();
+            const synchronizer = new McpConfigSynchronizer({ setMcpServers } as any, {
+                baseServers: { ...baseServers, shopping: spawnServers.shopping },
+                initialAplusServers: spawnServers,
+                fetchAplusServers: vi.fn(async () => ({ ok: true as const, servers: { search: turnServers.search } })),
+                onApplied,
+                profileServers: ['shopping', 'search'],
+            });
+
+            await expect(synchronizer.applyTurnIdentity()).resolves.toBe(false);
+            expect(setMcpServers).not.toHaveBeenCalled();
+            expect(onApplied).not.toHaveBeenCalled();
+        });
+
+        it('applies the fresh entry, not the base one, for a profile server both name', async () => {
+            const setMcpServers = vi.fn(async () => ({ added: [], removed: [], errors: {} }));
+            const synchronizer = new McpConfigSynchronizer({ setMcpServers } as any, {
+                baseServers: { ...baseServers, shopping: spawnServers.shopping },
+                initialAplusServers: spawnServers,
+                fetchAplusServers: vi.fn(async () => ({ ok: true as const, servers: turnServers })),
+                profileServers: ['shopping', 'search'],
+            });
+
+            await expect(synchronizer.applyTurnIdentity()).resolves.toBe(true);
+            expect(setMcpServers).toHaveBeenCalledWith(turnServers);
+        });
+
         it('refuses a session without a profile', async () => {
             const setMcpServers = vi.fn();
             const synchronizer = new McpConfigSynchronizer({ setMcpServers } as any, {
