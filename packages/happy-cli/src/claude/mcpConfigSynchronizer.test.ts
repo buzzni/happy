@@ -325,6 +325,20 @@ describe('McpConfigSynchronizer', () => {
         });
     });
 
+    // A warm app session's turn runs only on the config its end-user grant fetched (specs/agent-app-session-prewarm D7).
+    it('says whether the session now runs the fetched config', async () => {
+        const make = (fetchAplusServers: () => Promise<any>, setMcpServers = vi.fn(async () => ({ added: [], removed: [], errors: {} }))) =>
+            new McpConfigSynchronizer({ setMcpServers } as any, { baseServers, initialAplusServers, fetchAplusServers });
+        const changed = { argos: { ...initialAplusServers.argos, headers: { Authorization: 'Bearer new-secret' } } };
+
+        await expect(make(async () => ({ ok: true, servers: changed })).sync()).resolves.toBe(true);
+        await expect(make(async () => ({ ok: true, servers: initialAplusServers })).sync()).resolves.toBe(true);
+        await expect(make(async () => ({ ok: false, reason: 'not-configured' })).sync()).resolves.toBe(false);
+        await expect(make(async () => ({ ok: false, reason: 'http-error', error: 'HTTP 403' })).sync()).resolves.toBe(false);
+        await expect(make(async () => { throw new Error('offline'); }).sync()).resolves.toBe(false);
+        await expect(make(async () => ({ ok: true, servers: changed }), vi.fn(async () => { throw new Error('closed'); })).sync()).resolves.toBe(false);
+    });
+
     it('logs only added and removed server names when applying config', async () => {
         loggerDebug.mockClear();
         const setMcpServers = vi.fn(async () => ({
