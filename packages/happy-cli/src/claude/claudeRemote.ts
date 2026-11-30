@@ -979,7 +979,7 @@ function readTurnText(content: unknown): string {
             return;
         }
         const refusal = !await warm.takeTurnGrant() ? 'no turn grant'
-            : !await mcpConfigSynchronizer?.sync() ? 'MCP config not applied' : null;
+            : !await mcpConfigSynchronizer?.applyTurnIdentity() ? 'MCP config not applied' : null;
         if (refusal) {
             messages.end();
             throw new AppWarmTurnError(refusal);

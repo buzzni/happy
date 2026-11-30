@@ -141,6 +141,53 @@ export class McpConfigSynchronizer {
         }
     }
 
+    /**
+     * A warm app session's switch to its turn's end user (aplus-dev-studio specs/agent-app-session-prewarm D7): the
+     * gate its turn's tools run behind, so stricter than `sync`. No floor and no "already the same" skip — both could
+     * leave a spawn entry, which names no end user, running. Every profile server must be in the config fetched with
+     * the turn's grant and must have taken it; only then is it recorded as running. False otherwise.
+     */
+    async applyTurnIdentity(): Promise<boolean> {
+        const profile = this.options.profileServers;
+        if (!profile) return false;
+        let result: AplusMcpServersFetchResult;
+        try {
+            result = await this.options.fetchAplusServers();
+        } catch (error) {
+            this.emitConfigFailure(sanitizeMcpError(error));
+            return false;
+        }
+        if (!result.ok) {
+            this.emitConfigFailure(result.error);
+            return false;
+        }
+        const aplusServers = this.onlyProfile(result.servers);
+        const servers = this.onlyProfile({ ...this.options.baseServers, ...aplusServers });
+        const missing = profile.filter(name => !servers[name]);
+        if (missing.length > 0) {
+            logger.warn(`[MCP CONFIG] Turn config lacks app profile servers: ${missing.join(',')}`);
+            for (const name of missing) this.options.onStatus?.({ name, status: 'mcp-config-missing', error: 'not in the turn config', checkedAt: this.now() });
+            return false;
+        }
+        try {
+            const applied = await this.query.setMcpServers(servers);
+            for (const [name, error] of Object.entries(applied.errors)) {
+                this.options.onStatus?.({ name, status: 'failed', error: sanitizeMcpError(error), checkedAt: this.now() });
+            }
+            const failed = Object.keys(applied.errors).filter(name => profile.includes(name));
+            if (failed.length > 0) {
+                logger.warn(`[MCP CONFIG] App profile servers did not take the turn config: ${failed.sort().join(',')}`);
+                return false;
+            }
+            this.currentAplusServers = aplusServers;
+            this.options.onApplied?.(servers, aplusServers);
+            return true;
+        } catch (error) {
+            this.emitConfigFailure(sanitizeMcpError(error));
+            return false;
+        }
+    }
+
     private emitConfigFailure(error: string): void {
         this.options.onStatus?.({
             name: 'aplus-config',

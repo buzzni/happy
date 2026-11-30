@@ -21,7 +21,7 @@ it('measures fetch substeps and changed apply without changing identical-config 
 const { loggerDebug } = vi.hoisted(() => ({ loggerDebug: vi.fn() }));
 
 vi.mock('@/ui/logger', () => ({
-    logger: { debug: loggerDebug },
+    logger: { debug: loggerDebug, warn: vi.fn() },
 }));
 
 const baseServers = {
@@ -337,6 +337,75 @@ describe('McpConfigSynchronizer', () => {
         await expect(make(async () => ({ ok: false, reason: 'http-error', error: 'HTTP 403' })).sync()).resolves.toBe(false);
         await expect(make(async () => { throw new Error('offline'); }).sync()).resolves.toBe(false);
         await expect(make(async () => ({ ok: true, servers: changed }), vi.fn(async () => { throw new Error('closed'); })).sync()).resolves.toBe(false);
+    });
+
+    // aplus-dev-studio specs/agent-app-session-prewarm D7, review 2026-11-30 #2·#3 — the warm session's switch to its
+    // turn's end user is the gate the turn's tools run behind: only the fresh config, all of it, actually applied.
+    describe('applyTurnIdentity', () => {
+        const spawnServers = {
+            shopping: { type: 'http' as const, url: 'https://shop.test/mcp' },
+            search: { type: 'http' as const, url: 'https://search.test/mcp' },
+        };
+        const turnServers = {
+            shopping: { type: 'http' as const, url: 'https://shop.test/mcp', headers: { 'X-Saycode-End-User': 'end-user-1' } },
+            search: { type: 'http' as const, url: 'https://search.test/mcp', headers: { 'X-Saycode-End-User': 'end-user-1' } },
+        };
+        const make = (fresh: Record<string, unknown>, errors: Record<string, string> = {}) => {
+            const setMcpServers = vi.fn(async () => ({ added: [], removed: [], errors }));
+            const onApplied = vi.fn();
+            const synchronizer = new McpConfigSynchronizer({ setMcpServers } as any, {
+                baseServers,
+                initialAplusServers: spawnServers,
+                // The spawn's servers would be kept by `sync` if a later config omitted them.
+                floorServerNames: ['shopping', 'search'],
+                fetchAplusServers: vi.fn(async () => ({ ok: true as const, servers: fresh as any })),
+                onApplied,
+                profileServers: ['shopping', 'search'],
+            });
+            return { synchronizer, setMcpServers, onApplied };
+        };
+
+        it('applies the fresh config of every profile server and nothing else', async () => {
+            const { synchronizer, setMcpServers, onApplied } = make({ ...turnServers, argos: { type: 'http', url: 'https://argos.test/mcp' } });
+
+            await expect(synchronizer.applyTurnIdentity()).resolves.toBe(true);
+            expect(setMcpServers).toHaveBeenCalledWith(turnServers);
+            expect(onApplied).toHaveBeenCalledWith(turnServers, turnServers);
+        });
+
+        it('refuses when the fresh config omits a profile server, instead of keeping its spawn entry', async () => {
+            const { synchronizer, setMcpServers } = make({ shopping: turnServers.shopping });
+
+            await expect(synchronizer.applyTurnIdentity()).resolves.toBe(false);
+            expect(setMcpServers).not.toHaveBeenCalled();
+        });
+
+        it('applies a fresh config even when it equals the spawn one, rather than trust what is running', async () => {
+            const { synchronizer, setMcpServers } = make(spawnServers);
+
+            await expect(synchronizer.applyTurnIdentity()).resolves.toBe(true);
+            expect(setMcpServers).toHaveBeenCalledWith(spawnServers);
+        });
+
+        it('refuses when a profile server did not take its fresh config, and keeps nothing as applied', async () => {
+            const { synchronizer, setMcpServers, onApplied } = make(turnServers, { search: 'connect ECONNREFUSED' });
+
+            await expect(synchronizer.applyTurnIdentity()).resolves.toBe(false);
+            expect(onApplied).not.toHaveBeenCalled();
+            // The next sync still sees a difference: nothing was recorded as running.
+            await synchronizer.sync();
+            expect(setMcpServers).toHaveBeenCalledTimes(2);
+        });
+
+        it('refuses a session without a profile', async () => {
+            const setMcpServers = vi.fn();
+            const synchronizer = new McpConfigSynchronizer({ setMcpServers } as any, {
+                baseServers, initialAplusServers: {}, fetchAplusServers: vi.fn(async () => ({ ok: true as const, servers: turnServers })),
+            });
+
+            await expect(synchronizer.applyTurnIdentity()).resolves.toBe(false);
+            expect(setMcpServers).not.toHaveBeenCalled();
+        });
     });
 
     it('logs only added and removed server names when applying config', async () => {

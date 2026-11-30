@@ -308,17 +308,21 @@ describe('claudeRemote', () => {
         it.each([
             ['no turn grant came', { takeTurnGrant: false }],
             ['the MCP config could not be fetched with it', { fetch: { ok: false, reason: 'http-error', error: 'mcp-config responded with 403' } }],
-        ])('ends the turn unrun when %s', async (_label, fault: { takeTurnGrant?: boolean; fetch?: unknown }) => {
+            // Review 2026-11-30 #2·#3: the spawn entry must not stand in for a profile server, nor a failed apply pass.
+            ['the turn config lacks a profile server', { fetch: { ok: true, servers: { argos: { type: 'http', url: 'https://argos.test/mcp' } } } }],
+            ['a profile server did not take the turn config', { applyErrors: { shopping: 'connect ECONNREFUSED' } }],
+        ])('ends the turn unrun when %s', async (_label, fault: { takeTurnGrant?: boolean; fetch?: unknown; applyErrors?: Record<string, string> }) => {
             const warm = start();
             await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
             if (fault.takeTurnGrant === false) warm.takeTurnGrant.mockResolvedValue(false);
             if (fault.fetch) warm.fetchAplusServers.mockResolvedValue(fault.fetch as never);
+            if (fault.applyErrors) warm.setMcpServers.mockResolvedValue({ added: [], removed: [], errors: fault.applyErrors } as never);
 
             warm.releaseFirst({ message: '운동화 추천해줘', mode: warmMode });
 
             await expect(warm.run).rejects.toBeInstanceOf(AppWarmTurnError);
             expect(warm.inputs).toEqual([]);
-            expect(warm.setMcpServers).not.toHaveBeenCalled();
+            if (!fault.applyErrors) expect(warm.setMcpServers).not.toHaveBeenCalled();
         });
 
         it('starts the provider before its first message, on the spawn-fixed mode under the profile', async () => {
