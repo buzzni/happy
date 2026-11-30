@@ -14,6 +14,7 @@ import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import { mergeUsageLimits, type UsageLimitsPatch } from './utils/usageLimits';
 import type { UsageLimits } from '@/api/types';
 import { getProjectPath } from './utils/path';
+import { AppWarmTurnError } from './appWarm';
 import { wrapClientTurnPrompt } from '@slopus/happy-wire';
 
 vi.mock('@/claude/sdk', () => ({
@@ -257,12 +258,20 @@ describe('claudeRemote', () => {
         const appProfile = { version: 1 as const, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' };
         const warmMode: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5' };
         type First = { message: string; mode: EnhancedMode; commitInput?: () => boolean } | null;
+        const endUserServers = {
+            shopping: { type: 'http' as const, url: 'https://shop/mcp', headers: { 'X-Saycode-End-User': 'end-user-1' } },
+            argos: { type: 'http' as const, url: 'https://argos.test/mcp' },
+        };
         const start = (overrides: Record<string, unknown> = {}) => {
             const inputs: unknown[] = [];
-            const setMcpServers = vi.fn(async () => ({ added: [], removed: [], errors: {} }));
+            const order: string[] = [];
+            const setMcpServers = vi.fn(async () => { order.push('set-mcp-servers'); return { added: [], removed: [], errors: {} }; });
+            const takeTurnGrant = vi.fn(async () => { order.push('take-turn-grant'); return true; });
+            const fetchAplusServers = vi.fn(async () => { order.push('fetch-mcp-config'); return { ok: true as const, servers: endUserServers }; });
             const setPermissionMode = vi.fn(async () => undefined);
             vi.mocked(query).mockImplementation(({ prompt }: any) => Object.assign((async function* () {
                 for await (const input of prompt) {
+                    order.push('input');
                     inputs.push(input.message.content);
                     yield { type: 'result', subtype: 'success' };
                 }
@@ -274,12 +283,43 @@ describe('claudeRemote', () => {
             const onActiveInputReady = vi.fn();
             const run = claudeRemote({ sessionId: null, path: resolve('fixture session'), allowedTools: ['mcp__happy__change_title'], hookSettingsPath: '/tmp/synthetic-settings.json',
                 mcpServers: { happy: { type: 'stdio', command: 'happy' }, shopping: { type: 'http', url: 'https://shop/mcp' } },
-                appProfile, appWarm: { mode: warmMode }, exitAfterFirstTurn: true,
+                mcpConfig: { baseServers: { happy: { type: 'stdio', command: 'happy' } }, initialAplusServers: { shopping: { type: 'http', url: 'https://shop/mcp' } }, fetchAplusServers },
+                appProfile, appWarm: { mode: warmMode, takeTurnGrant }, exitAfterFirstTurn: true,
                 nextMessage: () => count++ === 0 ? first : Promise.resolve(null),
                 onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
                 onSessionFound: vi.fn(), onThinkingChange, onMessage: vi.fn(), onActiveInputReady, ...overrides } as any);
-            return { run, releaseFirst, inputs, onThinkingChange, onActiveInputReady, setMcpServers, setPermissionMode };
+            return { run, releaseFirst, inputs, order, onThinkingChange, onActiveInputReady, setMcpServers, setPermissionMode, takeTurnGrant, fetchAplusServers };
         };
+
+        // spec D7 steps 4-5: the turn's end-user grant first, then the MCP config it fetches, then the message.
+        it('installs the turn grant and re-syncs MCP config with only the profile servers before the message goes in', async () => {
+            const warm = start();
+            await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+            expect(warm.takeTurnGrant).not.toHaveBeenCalled();
+
+            warm.releaseFirst({ message: '운동화 추천해줘', mode: warmMode });
+            await warm.run;
+
+            expect(warm.order).toEqual(['take-turn-grant', 'fetch-mcp-config', 'set-mcp-servers', 'input']);
+            expect(warm.setMcpServers).toHaveBeenCalledWith({ shopping: endUserServers.shopping });
+        });
+
+        // spec D7 step 6: never the turn's tools without the end user's identity.
+        it.each([
+            ['no turn grant came', { takeTurnGrant: false }],
+            ['the MCP config could not be fetched with it', { fetch: { ok: false, reason: 'http-error', error: 'mcp-config responded with 403' } }],
+        ])('ends the turn unrun when %s', async (_label, fault: { takeTurnGrant?: boolean; fetch?: unknown }) => {
+            const warm = start();
+            await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+            if (fault.takeTurnGrant === false) warm.takeTurnGrant.mockResolvedValue(false);
+            if (fault.fetch) warm.fetchAplusServers.mockResolvedValue(fault.fetch as never);
+
+            warm.releaseFirst({ message: '운동화 추천해줘', mode: warmMode });
+
+            await expect(warm.run).rejects.toBeInstanceOf(AppWarmTurnError);
+            expect(warm.inputs).toEqual([]);
+            expect(warm.setMcpServers).not.toHaveBeenCalled();
+        });
 
         it('starts the provider before its first message, on the spawn-fixed mode under the profile', async () => {
             const warm = start();

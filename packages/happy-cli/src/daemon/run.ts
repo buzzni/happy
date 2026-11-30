@@ -212,6 +212,7 @@ import { stageInitialPromptEnvironment } from '@/utils/initialPrompt';
 import { outputFormatSeed, STRUCTURED_OUTPUT_CAPABILITY } from '@/claude/structuredOutput';
 import { APP_PROFILE_CAPABILITY, appProfileSeed } from '@/claude/appProfile';
 import { appWarmSeed } from '@/claude/appWarm';
+import { createAppWarmTurnGrants, newAppWarmLaunchToken } from './appWarmTurnGrants';
 import {
   removeDeferredContinuationContextFile,
   stageDeferredContinuationContext,
@@ -1289,6 +1290,10 @@ export async function startDaemon(): Promise<void> {
         generation: executionBinding.generation,
       },
     });
+    // aplus-dev-studio specs/agent-app-session-prewarm D7: a warm app session's turn grant is opened by the same consumer.
+    const appWarmTurnGrants = createAppWarmTurnGrants({
+      consume: (envelope, context) => mcpCallerGrantConsumer.consume(envelope, context),
+    });
     // aplus specs/org-agent-plan §6.3-2: the Studio seals plan grants to the same published key.
     const agentPlanGrantConsumer = new AgentPlanGrantEnvelopeConsumer({
       machineId,
@@ -2276,6 +2281,8 @@ export async function startDaemon(): Promise<void> {
         let appliedPersonalEndpoint: ReturnType<typeof personalEndpointMarker>;
         // Set once the managed environment is resolved; stays undefined for every selection but `org-endpoint`.
         let appliedOrgLlmEndpoint: { bindingId: string; targetId: string } | undefined;
+        // A warm app session's launch capability and project, registered once its session id exists.
+        let appWarmLaunch: { launchToken: string; projectId: string | null } | undefined;
         const finishSpawn = async (
           spawn: Promise<SpawnSessionResult>,
           appliedAiAuthSource?: AiAuthSource,
@@ -2296,6 +2303,7 @@ export async function startDaemon(): Promise<void> {
               return result;
             }
             personalLeaseEnvironment = undefined; // The confirmed child now owns release.
+            if (appWarmLaunch) appWarmTurnGrants.register(result.sessionId, appWarmLaunch);
             const launchMcpDropped = await launchMcp?.report();
             const withAuthSource: SpawnSessionResult = appliedAiAuthSource === undefined
               ? result
@@ -2664,7 +2672,8 @@ export async function startDaemon(): Promise<void> {
         }
         // A warm app session (aplus agent-app-session-prewarm): only with its profile, which the child checks again.
         if (options.appWarm && options.appProfile) {
-          Object.assign(extraEnv, appWarmSeed());
+          appWarmLaunch = { launchToken: newAppWarmLaunchToken(), projectId: mcpConfigProjectId };
+          Object.assign(extraEnv, appWarmSeed(appWarmLaunch.launchToken));
         }
         if (options.exitAfterFirstTurn) {
           extraEnv.HAPPY_AUTOMATION_RUN_ONCE = '1';
@@ -4423,6 +4432,7 @@ export async function startDaemon(): Promise<void> {
         logger.debug(`[DAEMON RUN] Child exit of PID ${pid} not yet on a receipt; deferred`);
       }
       if (tracked?.happySessionId) autonomousQualityGateRegistry.noteSessionStopped(tracked.happySessionId);
+      if (tracked?.happySessionId) appWarmTurnGrants.forget(tracked.happySessionId);
       // Process exit revokes execution grants only; the broker's orphan TTL preserves tasks for resume.
       if (tracked?.happySessionId) void browserTaskBroker?.revoke({ agentSessionId: tracked.happySessionId }).catch(reportBrowserTaskRevokeFailure);
       const preservedForResume = tracked ? preserveSessionForResume(tracked, `process-exit:${pid}`) : false;
@@ -4733,6 +4743,7 @@ export async function startDaemon(): Promise<void> {
     const { port: controlPort, stop: stopControlServer, controlSecret, adoptTerminals } = await startDaemonControlServer({
       ...(managedRuntimeActive ? {} : { sessionRetention }),
       terminalWorkers,
+      takeAppWarmTurnGrant: (sessionId, launchToken) => appWarmTurnGrants.take(sessionId, launchToken),
       restartDrain: restartDrainControlPort,
       canRefreshCodexRunner: () => {
         if (!launchReadiness.isReady() || !restartDrainRuntime) return null;
@@ -6244,6 +6255,7 @@ export async function startDaemon(): Promise<void> {
       } }),
       ownedSpawn,
       orgSubagent,
+      appWarmTurn: async (params: unknown) => appWarmTurnGrants.deliver(params),
       readSessionEncryption: sessionId => {
         const persisted = readPersistedSessions()[sessionId];
         return persisted ? { encryptionKey: persisted.encryptionKey, encryptionVariant: persisted.encryptionVariant } : null;

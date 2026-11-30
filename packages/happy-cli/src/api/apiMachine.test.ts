@@ -1257,6 +1257,24 @@ describe('ApiMachineClient socket reconnection', () => {
         );
     });
 
+    // aplus-dev-studio specs/agent-app-session-prewarm D7 — the platform hands a warm app session its turn grant here.
+    it('registers the warm app turn grant RPC only when the daemon serves it', () => {
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        const appWarmTurn = vi.fn();
+        client.setRPCHandlers({
+            spawnSession: vi.fn(), stopSession: vi.fn(() => ({ stopped: true as const })), requestShutdown: vi.fn(),
+            portRegistry: {} as any, aiCredentialRuntime: {} as any, appWarmTurn,
+        });
+        expect((client as any).rpcHandlerManager.registerHandler).toHaveBeenCalledWith('app-warm-turn', appWarmTurn);
+
+        const plain = new ApiMachineClient('fake-token', makeMachine());
+        plain.setRPCHandlers({
+            spawnSession: vi.fn(), stopSession: vi.fn(() => ({ stopped: true as const })), requestShutdown: vi.fn(),
+            portRegistry: {} as any, aiCredentialRuntime: {} as any,
+        });
+        expect((plain as any).rpcHandlerManager.registerHandler.mock.calls.some(([name]: [string]) => name === 'app-warm-turn')).toBe(false);
+    });
+
     it('answers whether a browser task of a session waits for the user, only on a machine with the browser runtime', async () => {
         const client = new ApiMachineClient('fake-token', makeMachine());
         const manager = (client as any).rpcHandlerManager;
@@ -2135,6 +2153,30 @@ describe('ApiMachineClient socket reconnection', () => {
 
         socketHandlers.connect![0]!();
         await vi.waitFor(() => expect(machine.metadata?.appProfile).toEqual({ version: 1 }));
+
+        client.shutdown();
+    });
+
+    // aplus-dev-studio specs/agent-app-session-prewarm — only a daemon that serves the turn grant RPC starts warm sessions.
+    it.each([[true, { version: 1 }], [false, undefined]])('advertises a warm app session when the turn grant RPC is served (%s)', async (served, advertised) => {
+        vi.useFakeTimers();
+        const published: any[] = [];
+        mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+            if (event === 'machine-update-metadata') { published.push(data.metadata); return { result: 'success', version: 1, metadata: data.metadata }; }
+            if (event === 'machine-update-state') return { result: 'success', version: 1, daemonState: data.daemonState };
+            return { result: 'success' };
+        });
+        const machine = makeMachine();
+        const client = new ApiMachineClient('fake-token', machine);
+        client.setRPCHandlers({
+            spawnSession: vi.fn(), stopSession: vi.fn(() => ({ stopped: true as const })), requestShutdown: vi.fn(),
+            portRegistry: {} as any, aiCredentialRuntime: {} as any, ...(served ? { appWarmTurn: vi.fn() } : {}),
+        });
+        client.connect();
+
+        socketHandlers.connect![0]!();
+        await vi.waitFor(() => expect(published.length).toBeGreaterThan(0));
+        expect(machine.metadata?.appWarm).toEqual(advertised);
 
         client.shutdown();
     });

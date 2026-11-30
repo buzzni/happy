@@ -2276,7 +2276,7 @@ describe('runClaude remote JSONL scanner', () => {
     it('starts a warm app session without a prompt and ends it after its first turn', async () => {
         process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
         process.env.HAPPY_INITIAL_APP_PROFILE = JSON.stringify({ version: 1, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' });
-        process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1 });
+        process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1, launchToken: 'launch-token' });
         const harness = await startRemoteRunClaudeHarness();
 
         expect(harness.loopOptions.exitAfterFirstTurn).toBe(true);

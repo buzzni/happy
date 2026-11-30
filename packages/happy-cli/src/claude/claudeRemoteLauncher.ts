@@ -88,6 +88,7 @@ import {
 import { SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_RESUME_REBOUND_ENV, sharedMachineSetupTokenAuthority } from '@/daemon/sessionEnv';
 import { orgEndpointLocalModeRefusal } from './utils/orgEndpointLocalMode';
 import { clientTurnPromptChange, describeClientPromptChange, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { AppWarmTurnError } from './appWarm';
 
 /** Sent when the member retries a turn the organization account refused to authenticate (Saycode specs/org-auth-failure-account-switch). */
 const AUTHENTICATION_RETRY_PROMPT = 'The previous request stopped because the organization Claude account could not authenticate. Try the request again from where you stopped.';
@@ -1894,7 +1895,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                 if (!exitReason) {
                     // Reported after `finally` has flushed what the run already produced, so the
                     // failure is the last thing in the turn and closes it exactly once.
-                    if (e instanceof PersonalClaudeRecheckRequired) { launchFailure = PERSONAL_RECHECK_NOTICE; }
+                    // A warm app session's one turn, refused for want of the end user's grant: nothing else will come.
+                    if (e instanceof AppWarmTurnError) { launchFailure = e.message; exitReason = 'exit'; }
+                    else if (e instanceof PersonalClaudeRecheckRequired) { launchFailure = PERSONAL_RECHECK_NOTICE; }
                     else if (isHeldOrganizationRefusal(e) && lastCommittedBatch && !steeredSinceCommit && !lastTurnChannel && !controller.signal.aborted && (mode ?? lastTurnMode)) {
                         if (!heldRequestRetried) {
                             // Claude never received the request: a fresh provider sends it once more.

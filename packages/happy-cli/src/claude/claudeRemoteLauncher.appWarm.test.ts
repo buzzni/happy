@@ -25,7 +25,7 @@ const modeHash = (mode: EnhancedMode) => hashObject({
 const appProfile = { version: 1 as const, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' };
 const warmMode: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5' };
 
-function warmSession(queue: MessageQueue2<EnhancedMode>): Session {
+function warmSession(queue: MessageQueue2<EnhancedMode>, takeTurnGrant: () => Promise<boolean>): Session {
     const client = new Proxy({
         sessionId: 'warm-app-session',
         rpcHandlerManager: { registerHandler: vi.fn() },
@@ -40,12 +40,18 @@ function warmSession(queue: MessageQueue2<EnhancedMode>): Session {
         mcpServers: { happy: { type: 'stdio', command: 'happy' }, shopping: { type: 'http', url: 'https://shop/mcp' } },
         api: { push: () => ({ sendSessionNotification: vi.fn() }) },
         consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(),
-        appProfile, exitAfterFirstTurn: true, appWarm: { mode: warmMode },
+        mcpConfig: {
+            baseServers: { happy: { type: 'stdio', command: 'happy' } },
+            initialAplusServers: { shopping: { type: 'http', url: 'https://shop/mcp' } },
+            fetchAplusServers: async () => ({ ok: true, servers: { shopping: { type: 'http', url: 'https://shop/mcp', headers: { 'X-Saycode-End-User': 'end-user-1' } } } }),
+        },
+        updateMcpConfiguration: vi.fn(),
+        appProfile, exitAfterFirstTurn: true, appWarm: { mode: warmMode, takeTurnGrant },
     } as unknown as Session;
 }
 
 /** Starts the session, waits for its provider to be up with no input, then sends the turn. */
-async function run(send: (queue: MessageQueue2<EnhancedMode>) => void) {
+async function run(send: (queue: MessageQueue2<EnhancedMode>) => void, takeTurnGrant = async () => true) {
     const queue = new MessageQueue2<EnhancedMode>(modeHash);
     const launches: Options[] = [];
     const received: Array<{ text: string; generation: number }> = [];
@@ -60,12 +66,13 @@ async function run(send: (queue: MessageQueue2<EnhancedMode>) => void) {
             }
         })(), { mcpServerStatus: async () => [], setPermissionMode: async () => {}, setMcpServers: async () => ({ added: [], removed: [], errors: {} }) }) as unknown as ReturnType<typeof query>;
     });
-    const launcher = claudeRemoteLauncher(warmSession(queue));
+    const session = warmSession(queue, takeTurnGrant);
+    const launcher = claudeRemoteLauncher(session);
     await vi.waitFor(() => expect(launches).toHaveLength(1));
     expect(received).toEqual([]);
     send(queue);
     await launcher;
-    return { launches, received };
+    return { launches, received, session };
 }
 
 describe('a warm app session in the launcher', () => {
@@ -93,5 +100,16 @@ describe('a warm app session in the launcher', () => {
         expect(received).toEqual([{ text: '운동화 추천해줘', generation: 2 }]);
         expect(launches[1].tools).toEqual([]);
         expect(Object.keys(launches[1].mcpServers ?? {})).toEqual(['shopping']);
+    }, 15_000);
+
+    // spec D7 step 6 — the platform sees the failure and starts a fresh session; this one waits for nothing more.
+    it('ends the session with an error, the turn unrun, when no turn grant came', async () => {
+        const { launches, received, session } = await run((queue) => queue.push('운동화 추천해줘', warmMode), async () => false);
+
+        expect(launches).toHaveLength(1);
+        expect(received).toEqual([]);
+        expect(session.client.sendSessionEvent).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'message', isError: true, message: expect.stringContaining('end-user grant'),
+        }));
     }, 15_000);
 });

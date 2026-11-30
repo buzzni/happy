@@ -74,7 +74,7 @@ import type { LessonDeliveryTicket, LessonTurnHost } from '@/memory/lessonTurnHo
 import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import { applyAppProfile, type ClaudeAppProfile } from './appProfile';
-import type { ClaudeAppWarmStart } from './appWarm';
+import { AppWarmTurnError, type ClaudeAppWarmStart } from './appWarm';
 
 export type ClaudeActiveInputSender = (text: string) => Promise<boolean>;
 
@@ -967,10 +967,24 @@ function readTurnText(content: unknown): string {
     /*
      * The warm session's one turn, into the provider already running. Its content as the end user sent it: no
      * client-turn block or lesson is put in front of it.
+     *
+     * Before it goes in, the session's caller grant becomes the turn's (the end user's, through the daemon) and the
+     * MCP config fetched with it replaces the spawn's, profile servers only (spec D7). Without either the turn does
+     * not run: its tools would answer the end user without knowing who they are.
      */
-    const takeWarmTurn = async () => {
+    const takeWarmTurn = async (warm: ClaudeAppWarmStart) => {
         const first = await opts.nextMessage();
-        if (!first || queryClosed || opts.signal?.aborted || first.commitInput?.() === false) {
+        if (!first || queryClosed || opts.signal?.aborted) {
+            messages.end();
+            return;
+        }
+        const refusal = !await warm.takeTurnGrant() ? 'no turn grant'
+            : !await mcpConfigSynchronizer?.sync() ? 'MCP config not applied' : null;
+        if (refusal) {
+            messages.end();
+            throw new AppWarmTurnError(refusal);
+        }
+        if (queryClosed || opts.signal?.aborted || first.commitInput?.() === false) {
             messages.end();
             return;
         }
@@ -991,7 +1005,7 @@ function readTurnText(content: unknown): string {
         acceptsActiveInput = true;
     };
     try {
-        if (opts.appWarm) await takeWarmTurn();
+        if (opts.appWarm) await takeWarmTurn(opts.appWarm);
         logger.debug(`[claudeRemote] Starting to iterate over response`);
 
         for await (const message of releasableMessages(response, () => backgroundWaitExpiry)) {

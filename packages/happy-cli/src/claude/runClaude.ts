@@ -34,7 +34,7 @@ import { hashObject } from '@/utils/deterministicJson';
 import { specialCommandResponse } from '@/claude/specialCommandResponse';
 import { getEnvironmentInfo } from '@/ui/doctor';
 import { configuration } from '@/configuration';
-import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
+import { notifyDaemonSessionStarted, takeDaemonAppWarmTurnGrant } from '@/daemon/controlClient';
 import { initialMachineMetadata } from '@/daemon/run';
 import { createChangeTitleHandler, startHappyServer } from '@/claude/utils/startHappyServer';
 import { linkedPullRequestToolsAllowed } from '@/claude/utils/linkedPullRequestTools';
@@ -110,7 +110,7 @@ import { consumeAutomationRunOnce } from '@/utils/automationRunOnce';
 import { createManagedFollowUpHandler } from '@/managed/managedFollowUp';
 import { consumeOutputFormatSeed } from './structuredOutput';
 import { APP_PROFILE_ENV, consumeAppProfileSeed } from './appProfile';
-import { consumeAppWarmSeed } from './appWarm';
+import { consumeAppWarmSeed, installAppWarmTurnGrant } from './appWarm';
 import { claudeLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside, readClaudeMcpServerNames } from '@/aplus/launchMcpServers';
 import { consumePendingInitialAppendSystemPrompt, consumePendingInitialEffort, consumePendingInitialModel, consumePendingInitialSaycodePromptBlocks, consumePendingInitialSaycodeSystemPromptEnabled, defaultClaudeModelForRuntime, normalizeClaudeModelForRuntime, resolveClaudeModelForRuntime, resolveInitialPromptPermissionMode } from '@/utils/initialPrompt';
 import {
@@ -2399,7 +2399,13 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         outputFormat,
         appProfile,
         // The mode its provider starts on is the one the session has now, at spawn (specs/agent-app-session-prewarm).
-        ...(appWarm ? { appWarm: { mode: currentEnhancedMode() } } : {}),
+        ...(appWarm ? { appWarm: {
+            mode: currentEnhancedMode(),
+            takeTurnGrant: async () => (await installAppWarmTurnGrant({
+                take: () => takeDaemonAppWarmTurnGrant(session.sessionId, appWarm.launchToken),
+                env: process.env,
+            })).ok,
+        } } : {}),
         ...(claudeOrgRequirements ? { orgRequirements: claudeOrgRequirements } : {}),
         getSaycodeSystemPromptEnabled: () => currentSaycodeSystemPromptEnabled,
         getSaycodePromptBlocks: () => currentSaycodePromptBlocks,

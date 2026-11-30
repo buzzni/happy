@@ -25,7 +25,7 @@ vi.mock('@/ui/logger', () => ({
   logger: { debug: mocks.mockLoggerDebug },
 }))
 
-import { notifyDaemonSessionRuntime, checkIfDaemonRunningAndCleanupStaleState, requestSetupTokenCapacity, requestSetupTokenRebind, requestSetupTokenStart, stopDaemon } from './controlClient'
+import { notifyDaemonSessionRuntime, checkIfDaemonRunningAndCleanupStaleState, requestSetupTokenCapacity, requestSetupTokenRebind, requestSetupTokenStart, stopDaemon, takeDaemonAppWarmTurnGrant } from './controlClient'
 
 const DEAD_PID = 3058947
 const HTTP_PORT = 33417
@@ -358,3 +358,21 @@ describe('protected runtime report freshness', () => {
     } finally { signer.mockRestore(); fetchSpy.mockRestore(); vi.unstubAllEnvs(); }
   });
 });
+
+// aplus-dev-studio specs/agent-app-session-prewarm D7 — a warm app session's turn grant, by its launch capability.
+it('takes a warm session turn grant with its launch capability and reads each answer apart', async () => {
+  const state = stateWithPid(process.pid); mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ status: 'pending' }))
+    .mockResolvedValueOnce(Response.json({ status: 'granted', grant: 'end-user-grant' }))
+    .mockResolvedValueOnce(Response.json({ error: 'app warm turn grant refused', code: 'APP_WARM_TURN_REFUSED' }, { status: 403 }))
+    .mockRejectedValueOnce(new TypeError('fetch failed'))
+  try {
+    expect(await takeDaemonAppWarmTurnGrant('warm-session', 'launch-token')).toEqual({ status: 'pending' })
+    expect(await takeDaemonAppWarmTurnGrant('warm-session', 'launch-token')).toEqual({ status: 'granted', grant: 'end-user-grant' })
+    expect(await takeDaemonAppWarmTurnGrant('warm-session', 'launch-token')).toEqual({ status: 'refused' })
+    expect(await takeDaemonAppWarmTurnGrant('warm-session', 'launch-token')).toEqual({ status: 'unavailable', error: expect.stringContaining('/app-warm-turn/grant') })
+    expect(String(fetchSpy.mock.calls[0][0])).toMatch(/\/app-warm-turn\/grant$/)
+    expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))).toEqual({ sessionId: 'warm-session', launchToken: 'launch-token' })
+  } finally { fetchSpy.mockRestore() }
+})

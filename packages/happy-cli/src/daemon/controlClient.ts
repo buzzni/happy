@@ -4,6 +4,7 @@
  */
 
 import type { AutomationTurnResult } from '@/api/automationTurnTracker';
+import type { AppWarmTurnTake } from './appWarmTurnGrants';
 import { logger } from '@/ui/logger';
 import { clearDaemonState, readDaemonLockHolderPid, readDaemonState, readDaemonStateSnapshot, writeDaemonStateIfUnchanged } from '@/persistence';
 import { Metadata } from '@/api/types';
@@ -312,6 +313,22 @@ export async function notifyDaemonAutomationTurnResult(
   result: AutomationTurnResult,
 ): Promise<{ error?: string } | any> {
   return daemonPost('/session-automation-turn', { sessionId, ...result });
+}
+
+/**
+ * A warm app session's turn grant (aplus-dev-studio specs/agent-app-session-prewarm D7), asked for with the
+ * capability this launch was handed at spawn. `unavailable` is a daemon that could not be asked or answered oddly.
+ */
+export async function takeDaemonAppWarmTurnGrant(
+  sessionId: string,
+  launchToken: string,
+): Promise<AppWarmTurnTake | { status: 'unavailable'; error: string }> {
+  const result = await daemonPost('/app-warm-turn/grant', { sessionId, launchToken });
+  if (result?.code === 'APP_WARM_TURN_REFUSED') return { status: 'refused' };
+  if (typeof result?.error === 'string') return { status: 'unavailable', error: result.error };
+  if (result?.status === 'granted' && typeof result.grant === 'string') return { status: 'granted', grant: result.grant };
+  if (result?.status === 'pending') return { status: 'pending' };
+  return { status: 'unavailable', error: 'unexpected answer' };
 }
 
 export async function listDaemonSessions(): Promise<any[]> {
