@@ -173,6 +173,7 @@ import { detectCLIAvailability } from '@/utils/detectCLI';
 import { buildResumeLaunch, resumeLaunchAgent } from '@/resume/handleResumeCommand';
 import { agentMcpServerNames, prepareLaunchMcpServers, type LaunchMcpRequest, type PreparedLaunchMcpServers } from '@/aplus/launchMcpServers';
 import { stageLaunchMcpServersSeedFile } from '@/aplus/launchMcpSeed';
+import { prepareMcpCallerGrantPipe } from '@/aplus/mcpCallerGrantPipe';
 import { fetchAplusMcpServerNames } from '@/aplus/fetchAplusMcpServers';
 import { detectResumeSupport } from '@/resume/localHappyAgentAuth';
 import { decodeBase64, decrypt, encodeBase64, encrypt } from '@/api/encryption';
@@ -3027,17 +3028,22 @@ export async function startDaemon(): Promise<void> {
       const ownerLaunch = prepared ? null : callerLaunches?.prepareLaunch({ cwd, agentEnvironment: captureSaycodeAgentEnvironment(env), owned }) ?? null;
       const withOwnerPipe = (base: import('child_process').SpawnOptions['stdio']) =>
         ownerLaunch?.stdio(base ?? 'ignore') ?? { stdio: base, environment: {} };
+      // The caller grant goes on its own pipe: any same-user process can read a start environment.
+      const grantLaunch = prepared ? null : prepareMcpCallerGrantPipe(env);
       const startupLogFileName = 'daemon-session-startup.log';
       const happyProcess = prepared?.childProcess ?? await launchManagedAiCredentialSession(launchAuthorityEnvironment,
         () => {
-          const { stdio, environment: ownerEnvironment } = withOwnerPipe(scopeReports ? ['ignore', 'ignore', 'ignore', 'pipe']
+          const { stdio: ownerStdio, environment: ownerEnvironment } = withOwnerPipe(scopeReports ? ['ignore', 'ignore', 'ignore', 'pipe']
             : captureSpawnOutputStdio(startupLogFileName, `session ${resumeTargetSessionId ?? 'new'} from ${cwd}`));
+          const { stdio, environment: grantEnvironment } = grantLaunch?.stdio(ownerStdio ?? 'ignore') ?? { stdio: ownerStdio, environment: {} };
           try {
             workspaceLaunch.submitted = true; onProcessSubmission?.();
             const childStdio: import('node:child_process').SpawnOptions['stdio'] = onOwnedChild || workspaceControlId
               ? [...(Array.isArray(stdio) ? stdio : [stdio ?? 'ignore', stdio ?? 'ignore', stdio ?? 'ignore']), 'ipc'] : stdio;
-            const child = spawnHappyCLI(args, { cwd, detached: true, stdio: childStdio, env: { ...env, ...scopeReports?.environment, ...ownerEnvironment,
-              ...(workspaceControlId ? { [WORKSPACE_CONTEXT_CONTROL_ENV]: workspaceControlId } : {}) } });
+            const child = spawnHappyCLI(args, { cwd, detached: true, stdio: childStdio, env: { ...(grantLaunch?.env ?? env), ...scopeReports?.environment, ...ownerEnvironment,
+              ...grantEnvironment, ...(workspaceControlId ? { [WORKSPACE_CONTEXT_CONTROL_ENV]: workspaceControlId } : {}) } });
+            // Written at once: the session blocks on this pipe at startup.
+            grantLaunch?.attach(child);
             if (workspaceControlId && workspaceReservation?.acquired && child.pid) {
               const reservation = workspaceReservation, pid = child.pid;
               const owned = observeWorkspaceContextChild({ child, launchId: workspaceControlId, persist: async () => {
