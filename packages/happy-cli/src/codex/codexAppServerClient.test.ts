@@ -2923,6 +2923,30 @@ describe('CodexAppServerClient sandbox integration', () => {
         expect(mockSpawn).not.toHaveBeenCalled();
     });
 
+    it('uses the private masking execution for process launch and every app-server request', async () => {
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const execution = {
+            mode: 'host-masking' as const, args: ['-c', 'model_provider="saycode_pii"'],
+            environment: { OPENAI_API_KEY: 'masking-fixture' }, assertOpen: vi.fn(), track: vi.fn(),
+            request: vi.fn((_method: string, params: unknown) => params), close: vi.fn(async () => true),
+        };
+        const client = new CodexAppServerClient(undefined, undefined, undefined, 'owner-choice', null, undefined, false, undefined, undefined, false, false, execution);
+        await client.connect();
+        expect(mockPrepareCodexMultiAuthProxy).not.toHaveBeenCalled();
+        expect(mockSpawn.mock.calls[0][1]).toContain('model_provider="saycode_pii"');
+        expect(mockSpawn.mock.calls[0][2].env.OPENAI_API_KEY).toBe('masking-fixture');
+        expect(execution.track).toHaveBeenCalledWith(mockSpawn.mock.results[0].value);
+        expect(client.sideCommandAllowed).toBe(false);
+        expect(await client.prepareSideCommand(['exec', '-'])).toBeNull();
+        expect(client.authRecoverySource).toBe('managed');
+        expect(execution.request).toHaveBeenCalledWith('initialize', expect.anything());
+        execution.request.mockImplementation(() => { throw new Error('pii-provider-route'); });
+        await expect(client.startThread({})).rejects.toThrow('pii-provider-route');
+        await client.disconnect();
+        // The runner owns the session lifetime; reconnecting must retain its mapping.
+        expect(execution.close).not.toHaveBeenCalled();
+    });
+
     it('routes managed Codex sessions through multi-auth and closes the proxy on disconnect', async () => {
         mockPrepareCodexMultiAuthProxy.mockResolvedValue({
             args: ['-c', 'model_provider="codex-multi-auth-runtime-proxy"'],

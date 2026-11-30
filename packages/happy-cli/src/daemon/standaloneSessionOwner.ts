@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import type { StandaloneLaunchJournal } from './standaloneLaunchJournal';
-import type { StandaloneLaunchControl } from './standaloneLaunchControl';
+import type { PiiOneShotLaunchBinding, StandaloneLaunchControl } from './standaloneLaunchControl';
 import { STANDALONE_LAUNCH_ENV } from './standaloneLaunchProtocol';
+import { PII_CHILD_FD, type PiiChildLaunch } from './piiChildBootstrap';
 
 type Budget = { remainingMs(): number };
 export type NativeReceipt = { launchId: string; instanceId: string; launched: boolean; resumed: boolean;
   rootExit: number | null; jobEmpty: boolean; forced: boolean; nativeError: number; ownerTerminated: boolean };
 type Prepared = { pid: number; childProcess: ChildProcess; resume(): void | Promise<void>; cancelBeforeResume?(): void; terminate?(): Promise<void>; exit: Promise<NativeReceipt> };
-type LaunchInput = { args: string[]; cwd: string; env: NodeJS.ProcessEnv };
+type LaunchInput = { args: string[]; cwd: string; env: NodeJS.ProcessEnv; piiLaunch?: PiiChildLaunch; piiOneShot?: PiiOneShotLaunchBinding };
 type Proof = { stored: boolean; releaseAcknowledged: boolean };
 type Evidence = { stored: boolean; runtimeExited: boolean; jobEmpty: boolean };
 const blocked: Evidence = { stored: false, runtimeExited: false, jobEmpty: false };
@@ -80,10 +81,12 @@ export class StandaloneSessionOwner {
       let reserved = false; let launchCalled = false;
       try {
         await this.dependencies.journal.reserve(this.instanceId, id); reserved = true;
-        const bootstrap = this.dependencies.control.reserve(id);
+        const { piiLaunch, piiOneShot, ...nativeInput } = input;
+        const bootstrap = piiOneShot ? this.dependencies.control.reserve(id, undefined, piiOneShot)
+          : piiLaunch ? this.dependencies.control.reserve(id, piiLaunch) : this.dependencies.control.reserve(id);
         launchCalled = true;
-        const prepared = await this.dependencies.launch({ ...input, instanceId: this.instanceId, launchId: id,
-          env: { ...input.env, [STANDALONE_LAUNCH_ENV]: JSON.stringify(bootstrap) } });
+        const prepared = await this.dependencies.launch({ ...nativeInput, instanceId: this.instanceId, launchId: id,
+          env: { ...input.env, [STANDALONE_LAUNCH_ENV]: JSON.stringify(bootstrap), ...(piiLaunch ? { [PII_CHILD_FD]: 'control' } : {}) } });
         entry.pid = prepared.pid; entry.preparedValue = prepared;
         return prepared;
       } catch (error) {

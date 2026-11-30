@@ -303,6 +303,8 @@ export const ca: TranslationStructure = {
     },
 
     session: {
+        piiReadOnly: "Els projectes protegits només es poden modificar a Saycode Desktop. Aquí només pots llegir la conversa.",
+        piiLoadOlder: "Carrega missatges anteriors",
         inputPlaceholder: 'Escriu un missatge...',
         inactiveArchived: 'Aquesta sessió està inactiva.',
         resumeFromTerminal: 'Per reprendre-la des del terminal:',

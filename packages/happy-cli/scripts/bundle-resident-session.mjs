@@ -22,7 +22,8 @@ await build({
   // The daemon serves this snapshot on Windows, macOS and Linux. Bundling SRT's JS keeps Lodash's
   // module graph in memory. Windows SRT rejects sandbox initialization before accessing platform
   // binaries and macOS generates its Seatbelt profile; Linux needs the seccomp assets copied below.
-  external: ['node-pty', 'onnxruntime-node', '@anthropic-ai/claude-agent-sdk', 'b4a', 'bare-os'],
+  // Native addons (node-pty, @napi-rs/keyring for PII key custody) load from the installed package, never the bundle.
+  external: ['node-pty', 'onnxruntime-node', '@anthropic-ai/claude-agent-sdk', 'b4a', 'bare-os', '@napi-rs/keyring'],
   banner: { js: 'import { createRequire as createResidentRequire } from "node:module"; const require = createResidentRequire(import.meta.url);' },
 })
 

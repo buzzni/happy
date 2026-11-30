@@ -1,9 +1,34 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 
 describe('Ripgrep Launcher Runtime Compatibility', () => {
     beforeEach(() => {
         vi.clearAllMocks();
     });
+
+    it.each([['win32', 'rg.exe'], ['linux', 'rg'], ['darwin', 'rg']])(
+        'runs the packaged %s search binary when native loading and system lookup fail', (platform, executable) => {
+            const tools = platform === 'win32' ? 'C:/qa/tools/unpacked' : '/qa/tools/unpacked';
+            const binary = join(tools, executable);
+            const args = ['--fixed-strings', 'needle', 'fixture.txt'];
+            const spawnSync = vi.fn(() => ({ status: 0, stdout: '1:needle\n', stderr: '' }));
+            const process = { platform, versions: { node: '22.23.1' }, argv: ['node', 'launcher.cjs', JSON.stringify(args)], cwd: () => '/qa', exit: vi.fn() };
+            runInNewContext(readFileSync(join(__dirname, '../ripgrep_launcher.cjs'), 'utf8'), {
+                __dirname: platform === 'win32' ? 'C:/qa/scripts' : '/qa/scripts', process,
+                console: { warn: () => {}, info: () => {}, error: () => {}, log: () => {} },
+                require: (name: string) => {
+                    if (name === 'path') return require('node:path');
+                    if (name === 'fs') return { existsSync: (file: string) => file === binary };
+                    if (name === 'child_process') return { spawnSync, execFileSync: () => { throw new Error('not installed'); } };
+                    throw new Error('native addon unavailable');
+                },
+            });
+            expect(spawnSync).toHaveBeenCalledWith(binary, args, expect.any(Object));
+            expect(process.exit).toHaveBeenCalledWith(0);
+        },
+    );
 
     it('has correct file structure', () => {
         // Test that the launcher file has the correct structure

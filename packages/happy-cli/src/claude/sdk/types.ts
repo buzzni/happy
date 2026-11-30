@@ -32,6 +32,8 @@ export type CanCallToolCallback = CanUseTool
  * used throughout the codebase. The query() wrapper handles the translation.
  */
 export interface QueryOptions {
+    /** Local lifetime capability; never accept this object from RPC/JSON. */
+    piiExecution?: Pick<Awaited<ReturnType<typeof import('../../piiGateway/execution').startPiiExecution>>, 'query'> & { mode?: 'host-masking' }
     /** Internal run policy, derived from the authenticated Happy execution identity. */
     isolatedAutomationContext?: boolean
     /** Process-local selected personal credential, delivered only over SDK stdin control. */

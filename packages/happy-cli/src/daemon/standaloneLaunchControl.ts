@@ -1,12 +1,20 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
-import { launchAuthProof, equalLaunchProof, launchBootstrapSchema, launchReplySchema, type StandaloneLaunchBootstrap } from './standaloneLaunchProtocol';
+import { launchAuthProof, launchPiiOneShotProof, launchPiiProof, equalLaunchProof, launchBootstrapSchema, launchReplySchema,
+  piiOneShotRequestSchema, type PiiOneShotRequest, type StandaloneLaunchBootstrap } from './standaloneLaunchProtocol';
+import { parsePiiChildLaunch, type PiiChildLaunch } from './piiChildBootstrap';
 
 type Proof = { stored: boolean; releaseAcknowledged: boolean };
+type OneShotResult = Extract<import('zod').infer<typeof launchReplySchema>, { type: 'pii-one-shot-result' }>['result'];
+/** The daemon keeps authority: the child can only ask for a fresh check and return one result. */
+export type PiiOneShotLaunchBinding = { request: PiiOneShotRequest; verify(): Promise<void>; settle(result: OneShotResult): void };
+const sessionFrameLimit = 4096;
 const nativeExitAndJournalReserveMs = 5500;
 const blocked: Proof = { stored: false, releaseAcknowledged: false };
 type Entry = { bootstrap: StandaloneLaunchBootstrap; claimed: boolean; socket?: WebSocket;
+  piiLaunch?: PiiChildLaunch;
+  oneShot?: { binding: PiiOneShotLaunchBinding; request?: PiiOneShotRequest; settled: boolean; checking: Promise<void> };
   retryable?: boolean; retiredNonce?: string; retiredFailed?: boolean; operationNonce?: string; ready: Promise<boolean>; markReady: (value: boolean) => void; operation?: Promise<Proof> };
 
 /** Per-launch transport only. Journal reservation, runtime exit and Job accounting belong to the launch owner. */
@@ -20,7 +28,8 @@ export class StandaloneLaunchControl {
     const control = new StandaloneLaunchControl(instanceId);
     // Validate identity before opening any listener.
     launchBootstrapSchema.parse({ version: 1, instanceId, launchId: 'validation', port: 1, secret: '0'.repeat(64) });
-    control.server = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/launch-control/v1', maxPayload: 4096,
+    // Only an authenticated one-shot launch may send a result frame above the session limit (checked per entry).
+    control.server = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/launch-control/v1', maxPayload: 2 * 1024 * 1024,
       perMessageDeflate: false, verifyClient: ({ req }, accept) => {
         const id = req.headers['x-launch-id'];
         const entry = typeof id === 'string' ? control.entries.get(id) : undefined;
@@ -36,16 +45,37 @@ export class StandaloneLaunchControl {
     control.server.on('connection', (socket, request) => {
       const entry = control.entries.get(request.headers['x-launch-id'] as string)!;
       entry.socket = socket;
-      socket.send(JSON.stringify({ type: 'authenticated', nonce: request.headers['x-launch-nonce'],
-        proof: launchAuthProof(entry.bootstrap, 'server', request.headers['x-launch-nonce'] as string) }), () => {});
+      const nonce = request.headers['x-launch-nonce'] as string;
+      const oneShot = entry.oneShot?.request;
+      const privatePayload = entry.piiLaunch ? { piiLaunch: entry.piiLaunch, piiProof: launchPiiProof(entry.bootstrap, nonce, entry.piiLaunch) }
+        : oneShot ? { piiOneShot: oneShot, piiOneShotProof: launchPiiOneShotProof(entry.bootstrap, nonce, oneShot) } : {};
+      entry.piiLaunch = undefined;
+      if (entry.oneShot) entry.oneShot.request = undefined;
+      socket.send(JSON.stringify({ type: 'authenticated', nonce,
+        proof: launchAuthProof(entry.bootstrap, 'server', nonce), ...privatePayload }), () => {});
       const timer = setTimeout(() => socket.terminate(), 5000); timer.unref?.();
       socket.on('error', () => {});
       socket.once('close', () => { clearTimeout(timer); entry.markReady(false); });
       socket.on('message', (raw, binary) => {
         try {
-          if (binary) throw new Error();
+          if (binary || (!entry.oneShot && (raw as Buffer).length > sessionFrameLimit)) throw new Error();
           const reply = launchReplySchema.parse(JSON.parse(raw.toString()));
           if (reply.launchId !== entry.bootstrap.launchId) throw new Error();
+          if (reply.type === 'pii-one-shot-verify' || reply.type === 'pii-one-shot-result') {
+            const oneShot = entry.oneShot;
+            if (!oneShot || oneShot.settled) throw new Error();
+            if (reply.type === 'pii-one-shot-result') {
+              oneShot.settled = true; oneShot.binding.settle(reply.result);
+              socket.send(JSON.stringify({ type: 'pii-one-shot-received' }), () => {});
+              return;
+            }
+            // Serialized: each answer reflects a check that started after the previous one finished.
+            oneShot.checking = oneShot.checking.then(() => oneShot.settled ? Promise.reject(new Error()) : oneShot.binding.verify())
+              .then(() => true, () => false).then(ok => {
+                if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'pii-one-shot-verified', nonce: reply.nonce, ok }), () => {});
+              });
+            return;
+          }
           if (reply.type === 'ready') {
             if (reply.instanceId !== instanceId) throw new Error();
             clearTimeout(timer); entry.markReady(true);
@@ -63,13 +93,16 @@ export class StandaloneLaunchControl {
     return control;
   }
   /** Caller must durably reserve the same ID before spawning with this bootstrap. */
-  reserve(launchId: string): StandaloneLaunchBootstrap {
-    if (this.closing || this.entries.has(launchId) || this.entries.size >= 256) throw new Error('Launch reservation unavailable');
+  reserve(launchId: string, input?: PiiChildLaunch, oneShotBinding?: PiiOneShotLaunchBinding): StandaloneLaunchBootstrap {
+    if (this.closing || this.entries.has(launchId) || this.entries.size >= 256 || (input && oneShotBinding)) throw new Error('Launch reservation unavailable');
+    const piiLaunch = input === undefined ? undefined : parsePiiChildLaunch(input);
+    const oneShot = oneShotBinding && { binding: oneShotBinding, request: piiOneShotRequestSchema.parse(oneShotBinding.request),
+      settled: false, checking: Promise.resolve() };
     const bootstrap = launchBootstrapSchema.parse({ version: 1, instanceId: this.instanceId, launchId, port: this.port,
       secret: randomBytes(32).toString('hex') });
     let markReady!: (value: boolean) => void;
     const ready = new Promise<boolean>(resolve => { markReady = resolve; });
-    this.entries.set(launchId, { bootstrap, claimed: false, ready, markReady });
+    this.entries.set(launchId, { bootstrap, claimed: false, ready, markReady, piiLaunch, oneShot });
     return { ...bootstrap };
   }
   drain(launchId: string, signal: AbortSignal, budget: { remainingMs(): number }): Promise<Proof> {
@@ -104,7 +137,8 @@ export class StandaloneLaunchControl {
         try {
           if (binary) throw new Error();
           const reply = launchReplySchema.parse(JSON.parse(raw.toString()));
-          if (reply.type === 'ready' || reply.nonce === entry.retiredNonce) return;
+          if (reply.type === 'ready' || reply.type === 'pii-one-shot-result' || reply.type === 'pii-one-shot-verify'
+            || reply.nonce === entry.retiredNonce) return;
           if (reply.launchId !== entry.bootstrap.launchId || reply.nonce !== nonce) throw new Error();
           if (reply.type === 'receipt') {
             if (releasing || !reply.stored || reply.ownership !== 'held') {

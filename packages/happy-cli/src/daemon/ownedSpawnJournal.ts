@@ -1,6 +1,6 @@
 /** Private durable creation records. Never exported to provider environment or RPC replies. */
 import { constants } from 'node:fs';
-import { mkdir, open, rename, unlink, readdir } from 'node:fs/promises';
+import { lstat, mkdir, open, rename, unlink, readdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { protectStandaloneObservationDirectory } from './standaloneLaunchJournal';
@@ -23,8 +23,17 @@ function claimedSession(text: string | undefined): string | null {
 }
 export function createOwnedSpawnJournal(home: string): OwnedSpawnJournal {
     const directory = join(home, 'owned-spawns');
+    // Windows FlushFileBuffers requires a handle with write access, even for a durability check.
+    const syncAccess = process.platform === 'win32' ? constants.O_RDWR : constants.O_RDONLY;
     const path = (id: string) => join(directory, createHash('sha256').update(id).digest('hex') + '.json');
     async function prepare() {
+        if (process.platform === 'win32') {
+            const existing = await lstat(directory).catch(error => {
+                if (error.code !== 'ENOENT') throw error;
+                return null;
+            });
+            return protectStandaloneObservationDirectory(directory, !existing);
+        }
         await mkdir(directory, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
         await protectStandaloneObservationDirectory(directory);
     }
@@ -68,7 +77,7 @@ export function createOwnedSpawnJournal(home: string): OwnedSpawnJournal {
         async read(id) {
             await prepare();
             let handle;
-            try { handle = await open(path(id), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); }
+            try { handle = await open(path(id), syncAccess | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); }
             catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw new Error('owned-spawn-journal-unavailable'); }
             try {
                 const stat = await handle.stat();
@@ -86,9 +95,18 @@ export function createOwnedSpawnJournal(home: string): OwnedSpawnJournal {
             await prepare();
             const file = path(value.intent.creationRequestId), temporary = file + '.' + randomUUID() + '.tmp';
             const handle = await open(temporary, 'wx', 0o600);
-            try { await handle.writeFile(encoded); await handle.sync(); } finally { await handle.close(); }
-            try { await rename(temporary, file); await syncDirectory(); }
-            finally { await unlink(temporary).catch(() => undefined); }
+            try {
+                try {
+                    await handle.writeFile(encoded);
+                    await handle.sync();
+                } finally {
+                    await handle.close();
+                }
+                await rename(temporary, file);
+                await syncDirectory();
+            } finally {
+                await unlink(temporary).catch(() => undefined);
+            }
         },
     };
     return journal;

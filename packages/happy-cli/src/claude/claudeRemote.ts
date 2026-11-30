@@ -151,6 +151,7 @@ export async function claudeRemote(opts: {
     claudeEnvVars?: Record<string, string>,
     managedSettingsLockdown?: boolean,
     personalClaudeAuth?: QueryOptions['personalClaudeAuth'],
+    piiExecution?: QueryOptions['piiExecution'],
     /** 관리 실행인가. 마지막 경계에서 계획을 덮을지 정한다. */
     managedRun?: boolean,
     /**
@@ -568,6 +569,7 @@ async function runClaudeRemote(
     const assembledOptions: QueryOptions = {
         isolatedAutomationContext: isolatedAutomation || undefined,
         personalClaudeAuth: opts.personalClaudeAuth,
+        piiExecution: opts.piiExecution,
         cwd: providerPath,
         additionalDirectories: readAdditionalDirectoriesEnvironment(process.env),
         resume: startFrom ?? undefined,
@@ -815,6 +817,7 @@ function readTurnText(content: unknown): string {
      * 필드를 몰라서 조용히 사라진다(실제로 `tools`·`effort` 가 그랬다).
      * 검증된 계획이 없으면 기존 동작으로 돌아가지 않고 여기서 멈춘다.
      */
+    if (opts.piiExecution && (opts.managedRun || (opts.mcpConfig && opts.piiExecution.mode !== 'host-masking'))) throw new Error('pii-provider-runtime-conflict');
     const boundOptions = bindManagedQueryOptions(assembledOptions, {
         managed: opts.managedRun === true,
         env: process.env,

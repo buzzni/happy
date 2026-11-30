@@ -60,3 +60,9 @@ describe('ensureLocalProxyBypass', () => {
         expect(env.NO_PROXY).toBe('127.0.0.1,localhost,::1')
     })
 })
+
+it('normalizes both spellings even when uppercase already contains every loopback', () => {
+    const env = { NO_PROXY: 'internal.corp,127.0.0.1,localhost,::1', no_proxy: 'other.corp' }
+    ensureLocalProxyBypass(env)
+    expect(env.no_proxy).toBe(env.NO_PROXY)
+})

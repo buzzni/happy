@@ -153,6 +153,30 @@ it.each(['prepare', 'commit'])('settles failed launch resources even when the %s
     expect(settled).toBe(1);
 });
 
+it('rejects a proof that adds masking absent from its signed intent before POST', async () => {
+    const f = await fixture(); const r = f.runtime(); const p = await f.prepare(r);
+    await expect(r.commit({ creationRequestId: 'creation', preparationId: p.preparationId,
+        ownershipProof: { ...f.proof, piiMode: 'host-masking' } })).rejects.toThrow();
+    expect(f.counts().commits).toBe(0);
+});
+it('never falls back to unsigned creation for a protected intent', async () => {
+    const f = await fixture(); const r = f.runtime();
+    const p = await r.prepare({ intent: { ...f.intent, piiMode: 'host-masking' }, spawn: f.spawn });
+    await expect(r.commit({ creationRequestId: 'creation', preparationId: p.preparationId,
+        unprovenReason: 'ownership-timeout' })).rejects.toThrow();
+    expect(f.counts().commits).toBe(0);
+});
+
+it('requires a confirmation receipt for host masking even under prefer-owned', async () => {
+ const f=await fixture(),r=f.runtime();
+ Object.assign(f.intent,{piiMode:'host-masking'});Object.assign(f.body,{piiMode:'host-masking'});
+ Object.assign(f.proof,{piiMode:'host-masking',createBodyHash:await sessionCreateBodyHash(f.body)});
+ const p=await f.prepare(r);
+ await r.commit({creationRequestId:'creation',preparationId:p.preparationId,ownershipProof:f.proof});
+ await expect(r.start({creationRequestId:'creation',preparationId:p.preparationId,sessionId:'session'})).rejects.toThrow('ownership-required');
+ expect(f.counts().starts).toBe(0);
+});
+
 it.each([
     ['no caller', { providerRuntimeId: 'runtime' }],
     ['a caller of another runtime', { providerRuntimeId: 'runtime', caller: { ...daemonCaller, runtimeId: 'other-runtime' } }],

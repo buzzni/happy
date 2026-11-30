@@ -35,6 +35,22 @@ describe('query adapter', () => {
         return (sdkQuery.mock.calls as unknown as [{ options: Record<string, unknown> }][]).at(-1)![0].options;
     }
 
+    it('hands final SDK options to the protected execution without ordinary auth rebinding', () => {
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', 'org-bundle');
+        vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-org-token');
+        const protectedQuery = vi.fn(() => ({ protected: true }));
+        const piiExecution = { query: protectedQuery } as never;
+        const cancelled = new AbortController(); cancelled.abort();
+        expect(query({ prompt: 'protected', options: { piiExecution, tools: ['Bash'], resume: 'same-session', abort: cancelled.signal } })).toEqual({ protected: true });
+        expect(protectedQuery).toHaveBeenCalledWith(sdkQuery, expect.objectContaining({
+            prompt: 'protected', options: expect.objectContaining({ resume: 'same-session', tools: ['Bash'] }),
+        }));
+        expect((protectedQuery.mock.calls as unknown as [unknown, { options: { abortController: AbortController } }][])[0][1].options.abortController.signal.aborted).toBe(true);
+        expect(sdkQuery).not.toHaveBeenCalled(); expect(pinnedQuery).not.toHaveBeenCalled();
+        expect(() => query({ prompt: 'conflict', options: { piiExecution, personalClaudeAuth: { oauthToken: 'other' } } })).toThrow('pii-provider-auth-conflict');
+        expect(protectedQuery).toHaveBeenCalledTimes(1);
+    });
+
     it('disables native automatic memory for an isolated run while preserving explicit tools and permission hooks', () => {
         const settingsPath = join(configDirectory, 'isolated-hooks.json');
         const hooks = { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: 'trusted-policy-hook' }] }] };
@@ -213,7 +229,15 @@ describe('query adapter', () => {
         expect(sdkQuery).not.toHaveBeenCalled();
     });
 
-    it.each(['personal-subscription', 'org-bundle-observed', undefined])('keeps ordinary token source %s on the existing route', source => {
+    it('pins a daemon-proven personal token so settings or a later disk login cannot replace it', () => {
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', 'personal-subscription');
+        vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-personal-token');
+        query({ prompt: 'hello', options: { settingSources: ['user', 'project'] } });
+        expect(pinnedQuery).toHaveBeenLastCalledWith(sdkQuery, expect.anything(), 'fixture-personal-token', 'personal');
+        expect(sdkQuery).not.toHaveBeenCalled();
+    });
+
+    it.each(['org-bundle-observed', undefined])('keeps ordinary token source %s on the existing route', source => {
         vi.stubEnv('HAPPY_AI_AUTH_SOURCE', source);
         vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-token');
         query({ prompt: 'hello' });

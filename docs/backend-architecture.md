@@ -1,5 +1,7 @@
 # Backend Architecture
 
+The standalone PGlite factory adapts scalar bytea and bytea-array cells to numeric arrays at the Prisma 6 driver boundary, including transaction connections. Adapter 0.7 returns Uint8Array, which the Prisma 6 Rust bridge serializes as an object and rejects when reading machine key envelopes. PostgreSQL clients and stored ciphertext remain unchanged. Revisit this compatibility boundary when upgrading Prisma or the PGlite adapter.
+
 Automation GET observability retains the existing HTTP metrics and adds
 `automation_read_requests_total{route,status,source}` with a fixed source allow-list.
 `automationReadDiagnostics` emits at most one structured sample per account per minute per replica

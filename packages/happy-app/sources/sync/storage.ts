@@ -1,3 +1,4 @@
+import { canUseSessionOnMobile } from './piiProtection';
 import { create } from "zustand";
 import { useShallow } from 'zustand/react/shallow'
 import equal from 'fast-deep-equal'
@@ -26,7 +27,7 @@ import { loadSettings, loadLocalSettings, saveLocalSettings, saveSettings, loadP
 import type { CustomerInfo } from './revenueCat/types';
 import React from "react";
 import { sync } from "./sync";
-import { getCurrentRealtimeSessionId, getVoiceSession } from '@/realtime/RealtimeSession';
+import { getCurrentRealtimeSessionId, getVoiceSession, stopRealtimeSession } from '@/realtime/RealtimeSession';
 import { isMutableTool } from "@/components/tools/knownTools";
 import { DecryptedArtifact } from "./artifactTypes";
 import { FeedItem } from "./feedTypes";
@@ -437,6 +438,9 @@ export const storage = create<StorageState>()((set, get) => {
 
                 mergedSessions[session.id] = {
                     ...session,
+                    // An older projection cannot erase a previously observed immutable flag.
+                    piiProtection: state.sessions[session.id]?.piiProtection === true || (session.piiMode !== undefined && session.piiMode !== 'none') ? true : session.piiProtection,
+                    piiMode: state.sessions[session.id]?.piiMode ?? session.piiMode,
                     presence,
                     draft: existingDraft || savedDraft || session.draft || null,
                     permissionMode: resolvedPermissionMode,
@@ -494,6 +498,9 @@ export const storage = create<StorageState>()((set, get) => {
             sessions.forEach(session => {
                 const oldSession = state.sessions[session.id];
                 const newSession = mergedSessions[session.id];
+                if (!canUseSessionOnMobile(newSession) && getCurrentRealtimeSessionId() === session.id) {
+                    void stopRealtimeSession();
+                }
 
                 // Check if sessionMessages exists AND agentStateVersion is newer
                 const existingSessionMessages = updatedSessionMessages[session.id];
@@ -513,7 +520,7 @@ export const storage = create<StorageState>()((set, get) => {
                     //     newRequests: Object.keys(newSession.agentState?.requests || {})
                     // });
 
-                    if (currentRealtimeSessionId === session.id && voiceSession) {
+                    if (canUseSessionOnMobile(newSession) && currentRealtimeSessionId === session.id && voiceSession) {
                         const oldRequests = oldSession?.agentState?.requests || {};
                         const newRequests = newSession.agentState?.requests || {};
 
@@ -573,6 +580,9 @@ export const storage = create<StorageState>()((set, get) => {
                 const wasActive = oldSession.thinking === true
                     || (oldSession.agentState?.requests && Object.keys(oldSession.agentState.requests).length > 0);
                 const newSession = mergedSessions[session.id];
+                if (!canUseSessionOnMobile(newSession) && getCurrentRealtimeSessionId() === session.id) {
+                    void stopRealtimeSession();
+                }
                 if (!newSession || !wasActive) return;
                 const isNowIdle = newSession.thinking !== true
                     && newSession.presence === 'online'

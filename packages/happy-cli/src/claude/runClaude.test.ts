@@ -19,6 +19,8 @@ const {
     mockCreateCheckpointEventPublisher,
     mockScopeBootstrap,
     mockPrepareScopeClaude,
+    mockPiiBootstrap,
+    mockPiiHostExecution,
     mockReportAutomationContextExit,
 } = vi.hoisted(() => ({
     mockApiClientCreate: vi.fn(),
@@ -33,12 +35,17 @@ const {
     mockCreateCheckpointEventPublisher: vi.fn(),
     mockScopeBootstrap: vi.fn(),
     mockPrepareScopeClaude: vi.fn(),
+    mockPiiBootstrap: vi.fn(),
+    mockPiiHostExecution: vi.fn(),
     mockReportAutomationContextExit: vi.fn(async () => true),
 }));
 
 vi.mock('@/utils/automationContextExit', () => ({
     reportAutomationContextExit: mockReportAutomationContextExit,
 }));
+
+vi.mock('@/daemon/piiChildBootstrap', () => ({ consumePiiChildBootstrap: mockPiiBootstrap }));
+vi.mock('@/piiGateway/hostExecution', async importOriginal => ({ ...await importOriginal<typeof import('@/piiGateway/hostExecution')>(), startPiiHostExecution: mockPiiHostExecution }));
 
 vi.mock('@/daemon/sessionWriteScopeReports', () => ({ initializeScopeReportSigner: vi.fn(async () => null), takeScopeLaunchBootstrap: mockScopeBootstrap }));
 vi.mock('@/daemon/sessionWriteScopeClaude', () => ({ prepareSessionWriteScopeClaude: mockPrepareScopeClaude }));
@@ -233,6 +240,9 @@ async function startRemoteRunClaudeHarness(opts: {
         shouldStartDaemon: false,
         ...opts.runOptions,
     });
+    // Expected startup failures can precede the harness's waitFor assertion.
+    // Keep their rejection observed while retaining the original promise below.
+    void runPromise.catch(() => {});
 
     /*
      * The run is going from here on, whatever happens next. Nothing below may
@@ -358,6 +368,7 @@ describe('runClaude remote JSONL scanner', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         mockScopeBootstrap.mockReturnValue(undefined);
+        mockPiiBootstrap.mockResolvedValue(undefined);
         mockPrepareScopeClaude.mockResolvedValue({ spawn: vi.fn(), close: vi.fn(async () => {}) });
         /*
          * A snapshot, because the list below is a **denylist** and a denylist
@@ -427,6 +438,77 @@ describe('runClaude remote JSONL scanner', () => {
             }
         }
         originalListeners.clear();
+    });
+
+    it.each(['user-start', 'native-args', 'environment-override', 'alternate-provider', 'missing-auth'])('refuses protected Claude %s before factory or provider startup', async conflict => {
+        mockPiiBootstrap.mockResolvedValue({ version: 1, mode: 'host-masking', agent: 'claude',
+            directory: process.cwd(), sessionId: 'happy-session-1', providerId: 'claude:happy-session-1',
+            projectId: 'fixture-project', stateRoot: '/tmp/synthetic-pii-records', state: 'create' });
+        mockApiClientCreate.mockResolvedValue({ getOrCreateMachine: vi.fn(async () => ({})) });
+        delete process.env.ANTHROPIC_BASE_URL;
+        process.env.ANTHROPIC_API_KEY = 'synthetic-key';
+        const options = { startingMode: 'remote', startedBy: 'daemon', shouldStartDaemon: false } as any;
+        if (conflict === 'user-start') options.startedBy = 'terminal';
+        if (conflict === 'native-args') options.claudeArgs = ['--resume', 'other'];
+        if (conflict === 'environment-override') options.claudeEnvVars = { ANTHROPIC_BASE_URL: 'https://other.invalid' };
+        if (conflict === 'alternate-provider') process.env.ANTHROPIC_BASE_URL = 'https://other.invalid';
+        if (conflict === 'missing-auth') {
+            delete process.env.ANTHROPIC_API_KEY; delete process.env.ANTHROPIC_AUTH_TOKEN; delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+        }
+        await expect(runClaude({ kind: 'account', credentials: { token: 'fixture', encryption: { type: 'legacy', secret: new Uint8Array(32) } } } as any, options)).rejects.toThrow(/^pii-/);
+        expect(mockPiiHostExecution).not.toHaveBeenCalled();
+        expect(mockLoop).not.toHaveBeenCalled();
+    });
+
+    it('constructs a private Claude host execution, carries it into the loop, and closes it on exit', async () => {
+        const execution = { mode: 'host-masking', query: vi.fn(), close: vi.fn(async () => true) };
+        mockPiiBootstrap.mockResolvedValue({ version: 1, mode: 'host-masking', agent: 'claude',
+            directory: process.cwd(), sessionId: 'happy-session-1', providerId: 'claude:happy-session-1',
+            projectId: 'fixture-project', stateRoot: '/tmp/synthetic-pii-records', state: 'create' });
+        mockPiiHostExecution.mockResolvedValue(execution);
+        process.env.ANTHROPIC_API_KEY = 'synthetic-key';
+        const harness = await startRemoteRunClaudeHarness({ runOptions: { startedBy: 'daemon' } });
+        try {
+            expect(mockPiiHostExecution).toHaveBeenCalledWith(expect.objectContaining({
+                providerId: 'claude:happy-session-1', sessionId: 'happy-session-1', state: { kind: 'create' },
+                gateway: { upstream: 'https://api.anthropic.com' },
+            }));
+            expect(harness.loopOptions.piiExecution).toBe(execution);
+            expect(harness.loopOptions.offTurnTitle).toBeUndefined();
+            harness.scannerOptions.onMessage({ type: 'user', message: { content: 'external transcript' } });
+            expect(harness.sessionClient.sendClaudeSessionMessage).not.toHaveBeenCalled();
+        } finally { await harness.finish(); }
+        expect(execution.close).toHaveBeenCalled();
+    });
+
+    it('keeps a daemon-proven personal login in the protected gateway, never handing it to the provider', async () => {
+        const execution = { mode: 'host-masking', query: vi.fn(), close: vi.fn(async () => true) };
+        mockPiiBootstrap.mockResolvedValue({ version: 1, mode: 'host-masking', agent: 'claude',
+            directory: process.cwd(), sessionId: 'happy-session-1', providerId: 'claude:happy-session-1',
+            projectId: 'fixture-project', stateRoot: '/tmp/synthetic-pii-records', state: 'create' });
+        mockPiiHostExecution.mockResolvedValue(execution);
+        delete process.env.ANTHROPIC_API_KEY;
+        Object.assign(process.env, { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-synthetic-personal', HAPPY_AI_AUTH_SOURCE: 'personal-subscription',
+            HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: '1800000000000' });
+        const harness = await startRemoteRunClaudeHarness({ runOptions: { startedBy: 'daemon' } });
+        try {
+            expect(mockPiiHostExecution).toHaveBeenCalledWith(expect.objectContaining({
+                selectedOAuth: { accessToken: 'sk-ant-oat01-synthetic-personal', expiresAt: 1_800_000_000_000 } }));
+            // The env the daemon pins for an unselected protected launch passes the initial auth guard and creates the session.
+            expect(harness.api.getOrCreateSession).toHaveBeenCalled();
+        } finally { await harness.finish(); }
+    });
+
+    it('refuses a protected personal launch without the daemon-written expiry before the factory', async () => {
+        mockPiiBootstrap.mockResolvedValue({ version: 1, mode: 'host-masking', agent: 'claude',
+            directory: process.cwd(), sessionId: 'happy-session-1', providerId: 'claude:happy-session-1',
+            projectId: 'fixture-project', stateRoot: '/tmp/synthetic-pii-records', state: 'create' });
+        mockApiClientCreate.mockResolvedValue({ getOrCreateMachine: vi.fn(async () => ({})) });
+        delete process.env.ANTHROPIC_API_KEY; delete process.env.ANTHROPIC_BASE_URL; delete process.env.HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT;
+        Object.assign(process.env, { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-synthetic-personal', HAPPY_AI_AUTH_SOURCE: 'personal-subscription' });
+        await expect(runClaude({ kind: 'account', credentials: { token: 'fixture', encryption: { type: 'legacy', secret: new Uint8Array(32) } } } as any,
+            { startingMode: 'remote', startedBy: 'daemon', shouldStartDaemon: false } as any)).rejects.toThrow('pii-provider-auth');
+        expect(mockPiiHostExecution).not.toHaveBeenCalled();
     });
 
     it('joins the isolated scanner before flushing storage and reporting drained writers', async () => {

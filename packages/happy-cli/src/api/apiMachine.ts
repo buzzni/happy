@@ -2,6 +2,7 @@ import { testPersonalEndpoint } from '@/daemon/personalEndpointProbe';
 import { callPersonalEndpointBroker, parsePersonalEndpointSelection, type PersonalEndpointSelection } from '@/daemon/personalLlmEndpoint';
 import { readPersonalClaudeCredentials } from '@/claude/personalClaudeCredential';
 import { registerOwnedSpawnRpc, type OwnedSpawnRpc } from '@/daemon/ownedSpawnRpc';
+import { registerPiiOneShotRpc, type PiiOneShotRpc } from '@/daemon/piiOneShotRpc';
 import { registerOrgSubagentRpc } from '@/daemon/orgEndpointSubagentRpc';
 import type { createOrgSubagentRuntime } from '@/daemon/orgEndpointSubagentRuntime';
 import { z } from 'zod';
@@ -638,16 +639,21 @@ function sessionKeyReply(
 }
 
 type MachineRpcHandlers = {
+    refreshPiiProject?: (request: unknown) => Promise<{ synchronized: true; projectId: string; machineId: string; directory: string; changeId: string; revision: string; executionReady: false }>;
+    recordPiiAdoptions?: (request: unknown) => Promise<{ recorded: true; finalized: false }>;
     sessionRetention?: import('@/daemon/sessionRetention').SessionRetention;
     /** aplus-dev-studio specs/cross-machine-agent-delegation. Absent = no links, no lane, no advertisement. */
     agentDelegation?: AgentDelegationHost;
     ownedSpawn?: OwnedSpawnRpc;
+    piiOneShot?: PiiOneShotRpc;
     orgSubagent?: ReturnType<typeof createOrgSubagentRuntime>;
     daemonSessionState?: (request: unknown) => Promise<DaemonSessionStateResponse>;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     /** The key a session reported when it started (persisted sessions), for `returnSessionKey`. Null when it never reported one. */
     readSessionEncryption?: (sessionId: string) => { encryptionKey: string; encryptionVariant: 'legacy' | 'dataKey' } | null;
     resumeSession?: (sessionId: string, options?: {
+        piiProtection?: unknown;
+        piiResumeReceipt?: unknown;
         model?: string;
         permissionMode?: string;
         environmentVariables?: Record<string, string>;
@@ -1000,6 +1006,8 @@ export class ApiMachineClient {
     // the browser; a CDP port cannot recreate or replace the pipe later.
     private browserCdpPipes = new Map<number, BrowserCdpPipe>();
     private resumeSessionHandler: ((sessionId: string, options?: {
+        piiProtection?: unknown;
+        piiResumeReceipt?: unknown;
         model?: string;
         permissionMode?: string;
         environmentVariables?: Record<string, string>;
@@ -1273,7 +1281,14 @@ export class ApiMachineClient {
         const allowed = new Set(['spawn-happy-session', 'resume-happy-session', 'recover-happy-session',
             'stop-session', 'daemon-session-state', 'readFile', 'readFileChunk', 'writeFile', 'listDirectory',
             'renameFile', 'deleteFile', 'copyFile', 'ensureDirectory', 'getDirectoryTree', 'listFilesPage',
-            'writeWorkspaceFile', 'allocate-port', 'get-port', 'release-port']);
+            'writeWorkspaceFile', 'allocate-port', 'get-port', 'release-port', 'owned-spawn-capabilities', 'prepare-owned-spawn',
+            'commit-owned-spawn', 'start-created-session', 'start-owned-spawn', 'create-session-status',
+            'owned-spawn-status', 'agent-caller-binding', 'pii:refresh-project', 'pii:record-adoptions', 'pii:one-shot-capabilities',
+            // Protected one-shots launch their provider only through the native owner's own Job root.
+            'pii:generate-text', 'pii:cancel-text',
+            // Protected folder receipts need an organization-approved device key. These only read or store keys;
+            // capabilities answers from the keys here instead of launching the credential runtime.
+            'ai-credential:capabilities', 'device:enroll', 'device:approve', 'device:status']);
         this.rpcHandlerManager.setMethodPolicy(method => allowed.has(method) ? null : {
             error: 'Method unavailable in the standalone Windows Codex trial', code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED',
         });
@@ -1306,6 +1321,8 @@ export class ApiMachineClient {
     }
 
     setRPCHandlers({
+        recordPiiAdoptions,
+        refreshPiiProject,
         sessionRetention,
         daemonSessionState,
         spawnSession,
@@ -1329,6 +1346,7 @@ export class ApiMachineClient {
         browserSessionPrepare,
         channelHostCall,
         ownedSpawn,
+        piiOneShot,
         orgSubagent,
         agentDelegation,
     }: MachineRpcHandlers) {
@@ -1336,8 +1354,13 @@ export class ApiMachineClient {
             this.rpcHandlerManager.registerHandler('session-retention-get-v1', sessionRetention.get, { customerBound: true });
             this.rpcHandlerManager.registerHandler('session-retention-set-v1', sessionRetention.set, { customerBound: true });
         }
-        if (!this.windowsStandaloneTrial) registerOwnedSpawnRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), ownedSpawn);
+        registerOwnedSpawnRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), ownedSpawn);
         registerOrgSubagentRpc((method, handler) => this.rpcHandlerManager.registerHandler(method, handler), this.windowsStandaloneTrial ? undefined : orgSubagent);
+        if (!this.managedHandlers) registerPiiOneShotRpc((method, handler, policy) => this.rpcHandlerManager.registerHandler(method, handler, policy), piiOneShot);
+        if (refreshPiiProject && !this.managedHandlers) this.rpcHandlerManager.registerHandler('pii:refresh-project', refreshPiiProject);
+        if (recordPiiAdoptions && !this.managedHandlers) {
+            this.rpcHandlerManager.registerHandler('pii:record-adoptions', recordPiiAdoptions);
+        }
         this.daemonSessionStateRpcAvailable = !!daemonSessionState;
         if (daemonSessionState) {
             this.rpcHandlerManager.registerHandler('daemon-session-state', daemonSessionState);
@@ -1426,6 +1449,9 @@ export class ApiMachineClient {
         this.rpcHandlerManager.registerHandler('ai-credential:collector-probe', params => aiCredentialRuntime.collectorProbe(params, this.machine.id), { customerBound: true });
         this.rpcHandlerManager.registerHandler('ai-credential:personal-claude-accounts', async () => ({ version: 1, accounts: (await readPersonalClaudeCredentials()).map(({ accountRef, label, roster }) => ({ accountRef, label, roster })) }), { customerBound: true });
         this.rpcHandlerManager.registerHandler('ai-credential:capabilities', async () => {
+            if (this.windowsStandaloneTrial) return { version: 1, ...(this.deviceKeys && this.deviceEnrollment ? { deviceKeyVersion: 1,
+                deviceSigningPublicKey: Buffer.from(this.deviceKeys.signing.publicKey).toString('base64url'),
+                recipientPublicKey: Buffer.from(this.deviceKeys.recipient.publicKey).toString('base64url') } : {}) };
             const baseCapabilities = await aiCredentialRuntime.capabilities(this.machine.id);
             const capabilities = { ...baseCapabilities, ...(orgSubagent && !this.windowsStandaloneTrial ? { orgEndpointSubagentVersion: 1 } : this.machine.encryptionVariant !== 'dataKey' ? { orgEndpointSubagentReason: 'ORG_LLM_ENDPOINT_MACHINE_KEY_REQUIRED' } : {}), ...(setupTokenCapacityBarrier ? { setupTokenUserCapacityVersion: 1 } : {}), ...(baseCapabilities.newSessionProfileBinding ? { personalClaudeSelectionVersion: 1 } : {}) };
             if (!setupTokenAssignmentKillSwitchEnabled()
@@ -1513,6 +1539,7 @@ export class ApiMachineClient {
             }
             const {
                 directory,
+                piiProtection,
                 sessionId,
                 machineId,
                 approvedNewDirectoryCreation,
@@ -1651,6 +1678,7 @@ export class ApiMachineClient {
 
             const result = await spawnSession({
                 directory,
+                piiProtection,
                 sessionId,
                 machineId,
                 approvedNewDirectoryCreation,
@@ -3818,6 +3846,8 @@ export class ApiMachineClient {
                 this.rpcHandlerManager.registerHandler(method, async (params: any) => {
                     const {
                         sessionId,
+                        piiProtection,
+                        piiResumeReceipt,
                         model,
                         permissionMode,
                         environmentVariables,
@@ -3865,6 +3895,8 @@ export class ApiMachineClient {
                     }
 
                     const result = await handler(sessionId, {
+                        piiProtection,
+                        ...(piiResumeReceipt !== undefined ? { piiResumeReceipt } : {}),
                         model,
                         permissionMode,
                         environmentVariables,
@@ -3907,6 +3939,7 @@ export class ApiMachineClient {
                 this.rpcHandlerManager.registerHandler(method, async (params: any) => {
                     const {
                         sessionId,
+                        piiProtection,
                         initialPrompt,
                         initialPromptLocalId,
                         appendSystemPrompt,
@@ -3986,6 +4019,7 @@ export class ApiMachineClient {
                         throw new Error('Recover session handler not available');
                     }
                     return handler(sessionId, {
+                        piiProtection,
                         initialPrompt,
                         initialPromptLocalId,
                         appendSystemPrompt,

@@ -73,6 +73,7 @@ export const NON_INHERITABLE_ENV: readonly NonInheritableEnvEntry[] = [
     { prefix: 'HAPPY_RESIDENT_MODULE_HOST', kind: 'spawn-seed' },
     { prefix: 'HAPPY_AUTOMATION_', kind: 'spawn-seed' },
     { prefix: 'HAPPY_SCOPE_REPORT_', kind: 'session-scope' },
+    { prefix: 'HAPPY_PII_CHILD_', kind: 'session-scope' },
     { prefix: 'HAPPY_WRITE_SCOPE_', kind: 'session-scope' },
     { prefix: 'HAPPY_ADDITIONAL_DIRECTORIES', kind: 'session-scope' },
     { prefix: 'HAPPY_APPROVED_WRITE_ROOTS', kind: 'session-scope' },

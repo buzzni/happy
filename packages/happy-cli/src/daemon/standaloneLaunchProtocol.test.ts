@@ -13,8 +13,14 @@ describe('standalone launch bootstrap capture', () => {
         }
     });
 
+    it('hands the bootstrap to the protected one-shot child only in its exact form', () => {
+        const env: NodeJS.ProcessEnv = { [STANDALONE_LAUNCH_ENV]: bootstrap };
+        captureStandaloneLaunchBootstrap(env, ['pii-one-shot']);
+        expect(takeStandaloneLaunchBootstrap({})).toMatchObject({ launchId: 'launch' });
+    });
+
     it('refuses a standalone launch of an agent without a drain, and leaves nothing to take', () => {
-        for (const args of [['acp'], ['acp', 'gemini'], ['acp', 'grok'], ['gemini'], ['openclaw'], []]) {
+        for (const args of [['acp'], ['acp', 'gemini'], ['acp', 'grok'], ['gemini'], ['openclaw'], [], ['pii-one-shot', 'claude']]) {
             const env: NodeJS.ProcessEnv = { [STANDALONE_LAUNCH_ENV]: bootstrap };
             expect(() => captureStandaloneLaunchBootstrap(env, args)).toThrow(/Standalone launch/);
             expect(env[STANDALONE_LAUNCH_ENV]).toBeUndefined();

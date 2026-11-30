@@ -316,6 +316,8 @@ export const en = {
     },
 
     session: {
+        piiReadOnly: "Protected projects are read-only here. Continue working in Saycode Desktop.",
+        piiLoadOlder: "Load earlier messages",
         inputPlaceholder: 'Type a message ...',
         inactiveArchived: 'This session is inactive.',
         resumeFromTerminal: 'To resume it from the terminal:',

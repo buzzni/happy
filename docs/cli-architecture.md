@@ -1,5 +1,98 @@
 # CLI Architecture
 
+The standalone Windows native owner admits the existing signed ownership coordinator and protection synchronization RPCs. It still refuses direct native fork RPCs and host command helpers. A trusted private host-masking launch for Claude or Codex goes through the same fresh canonical folder fence on Windows and POSIX; Windows forwards the descriptor through its authenticated suspended-child control channel. Missing signatures, trust configuration or folder acknowledgement cannot fall back to an ordinary launch. Public protected creation remains closed. Revisit when the standalone provider or RPC surface changes.
+
+## Protected one-shot foundations
+
+`piiGateway/oneShot` composes the existing verified host-masking query with an invocation-local
+memory table. It disables tools, MCP, file settings and native session persistence; only restored
+result text can cross the encrypted RPC. The table is cleared after gateway revocation and provider
+cleanup. Clearing drops JavaScript references, not physical memory. Durable conversation stores,
+including Codex provider namespaces, retain their existing persistence contract.
+
+`daemon/piiOneShotRpc` owns strict request/result parsing, per-project cancellation, bounded concurrent
+admission and deadlines. Generation/cancellation require customer-bound method/scope/nonces and never
+accept the server lane; replay cannot start another execution. Cancellation cannot release capacity before the underlying work settles.
+Unknown cleanup closes further admission. Gateway revocation refuses forwarding while retaining the
+listening port until the child can be proven stopped.
+
+`daemon/piiOneShotRuntime` wires POSIX host masking only after the existing owned-spawn journal and a
+fresh confirmed receipt identify the same Claude session/project/canonical directory. The RPC scope adds
+`sessionId` and `confirmedReceipt`; neither a descriptor nor credentials are accepted from the caller.
+The existing folder fence refreshes server state and holds its reader barrier through cleanup. The signed
+authority is checked again under the selected credential launch lock and before each model request.
+Only a positively resolved Anthropic credential is eligible: the daemon default, or a journaled explicit
+`org-bundle` selection that carries the same applied-source proof a normal spawn requires and is rechecked
+by the existing launch custody lock. A selected credential for another endpoint (a Z.AI trial lease, a
+non-Anthropic base URL or extra provider switches) is refused rather than sent to the Anthropic upstream.
+A personal Claude login is spent only on a positive proof (`daemon/claudePersonalLogin`): the daemon owner's
+native `.credentials.json` read no-follow/0600/single-link with bounded reads, an interactive token (both
+`user:inference` and `user:profile`), not near expiry, and an identity that no finished credential-group journal
+entry or active-generation provenance owns (an unfinished or unknown record is not evidence). On macOS the token comes
+only from the optional `cswap active-credential` contract (a fresh read of the active profile's Keychain item bound to
+a request nonce and the same identity; never the plaintext fallback, a degraded read or a backup); a cswap without it
+leaves the login unproven. Windows custody is separate. An explicit `machine-personal` selection resolves through the credential
+runtime, which pins the proven token like an organisation bundle (request/inherited credentials and routes are
+stripped, `verifyAiAuthSelection` requires the token and nothing else that authenticates or reroutes) and rechecks
+the same login under the launch queue; the child pins it with `queryWithPinnedCredential`. A resumed personal
+session is proven again or refused. On a mandatory machine a regular personal spawn is refused, since the sandbox
+user is never seeded from the agent user's login (sandbox/DEPLOYMENT.md S6). No refresh: expiry is refused.
+An ordinary unselected default session is unchanged. The app sends no selection for an ordinary personal login, so a
+verified protected launch (owned host-masking spawn) with a credential-free default and no inherited/request credential,
+header or route asks the runtime for the same private proof and pins it for the trusted wrapper; that default then
+rechecks the login at launch, and a resume is proven again. A confirmed protected one-shot does the same for its
+default environment and refuses when the daemon carries an inherited credential. Protected sessions and one-shots keep the token in the gateway (`messagesAuth`, expiry per request) and
+give the provider a local placeholder, including inside a mandatory launcher; each model request rechecks the same
+login inside the launch lock. Errors carry stable codes (`CLAUDE_PERSONAL_LOGIN_UNPROVEN|STALE|SANDBOX_REFUSED`).
+Project environment overrides/additional roots, managed runtimes and project sandbox policy remain unsupported. Inherited authentication cannot become the selected credential or override routing.
+
+The sandbox policy is the root-owned machine policy raised by the environment, read again at every authority
+check; a change during the call refuses it. Under mandatory policy disabled tools do not waive isolation: on
+Linux the provider runs inside the installed `agent-sbx` UID launcher (`piiGateway/sandboxProcess`
+`createPiiProviderIsolation`), in a blocked network namespace whose only route is a relay to the masked
+gateway port. The gateway's own upstream uses the installation proxy, keeping the mandatory egress policy.
+Capability is positive only after the installed launcher, live firewall, proxy, a relay-compatible daemon
+sandbox config and a `/work` folder are positively checked; a supplied factory alone advertises nothing.
+The launcher reports exit when its outer bwrap does, before its PID namespace finishes dying, so
+`sandbox/namespaceExit` observes the namespace init (bound to the launcher's start time) from the host
+`/proc`; the kernel lets it exit only after every member is reaped. An unobserved, unreadable or still-live
+namespace is unknown cleanup. macOS and Windows mandatory policy stay refused.
+
+Startup, shutdown and restart drain close admission. Active one-shots count as restart activity; shutdown
+and bundle handoff abort and await cleanup before releasing daemon ownership. Unknown cleanup refuses
+teardown; it cannot be presented as a completed stop. A failed drain can reopen only after work settled,
+and a permanently closed or unhealthy executor cannot reopen.
+
+On Windows the daemon never starts the provider itself: `daemon/piiOneShotWindows` asks the standalone
+native owner for a dedicated `pii-one-shot` Job root (same journal, receipts and termination) and the
+gateway and SDK provider run inside that child. The prompt, each pre-request authority check and the
+single result cross the authenticated launch channel under a separate HMAC domain; the selected credential
+reaches the child environment as for a session launch. The child exits successfully only after the daemon
+acknowledges its result, so the result is settled before the Job can be empty; only a classified receipt
+with an empty Job returns it. Cancellation and the deadline terminate the Job, and a missing or
+inconsistent receipt is unknown cleanup. Session launches keep their 4 KiB reply frame limit.
+
+An unconfigured runtime and requests without signed authority still report capability false. A Windows
+runtime without the native owner keeps refusing generation. Real Windows acceptance of the Job path and live
+personal-account acceptance remain separate; personal paths were verified with synthetic login files only. The Linux mandatory path was accepted
+only in a disposable container with the installed launcher fixture (`scripts/probe-pii-one-shot-sandbox.cjs`),
+not on a provisioned shared host. Signed-journal/encrypted-RPC/native-CLI tests use synthetic credentials and a
+loopback model; they do not establish live server/account or Windows acceptance. Public creation/receive
+rollout stays closed. Revisit when those remaining execution paths are implemented.
+
+## Protected host forks
+
+The owned-spawn journal validates a confirmed parent's signed scope and receipt before
+handing its native history ID to the one-use child channel. Native history is copied
+before cloning the latest encrypted masking table; repeated child recovery preserves
+its independent mappings after parent deletion. Claude validates complete JSONL before
+resume. Codex's copy-only source gateway refuses model requests, and its saved provider
+name comes only from encrypted lineage, pinned to the child's own gateway on restart.
+The native source header must match the recorded work folder and pinned provider before copying;
+mandatory isolation rejects host setup before any copy or gateway is created.
+The public creation/receive rollout remains closed; protected point truncation is unsupported.
+Revisit the lineage protocol when the official binary supports changing saved provider identity.
+
 ## Existing Desktop login for a personal browser
 
 A compatible Desktop main can attach an execution-scoped login relay to its local

@@ -1,3 +1,7 @@
+import { consumePiiChildBootstrap } from '@/daemon/piiChildBootstrap';
+import { startCodexHostExecution, type CodexHostExecution } from '@/piiGateway/codexHostExecution';
+import { PiiProtectionStore } from '@/pii/protectionStore';
+import { PiiKeyCustody } from '@/pii/keyCustody';
 import { installCodexUserInputBoundary } from './utils/codexUserInput';
 /** Orchestrates Codex sessions, initial prompts, MCP tools and session lifecycle. */
 import type { CodexBackgroundTask } from './codexBackgroundTasks';
@@ -115,6 +119,7 @@ import {
     mapCodexProcessorMessageToSessionEnvelopes,
 } from './utils/sessionProtocolMapper';
 import { resumeExistingThread } from './resumeExistingThread';
+import { forkProtectedThread } from './forkProtectedThread';
 import { CodexMcpConfigSynchronizer } from './codexMcpConfigSynchronizer';
 import {
     buildCodexMcpRecoveryMetadataStatuses,
@@ -263,6 +268,7 @@ export async function runCodex(opts: {
         sessionKind: LessonTurnKind;
     };
 }): Promise<void> {
+    let piiExecution: CodexHostExecution | undefined;
     // Desktop extension MCP servers for this launch (aplus/launchMcpServers.ts): first, before anything copies
     // the environment or starts a subprocess; usually the CLI bootstrap already took them into memory.
     const launchMcpServers = consumeLaunchMcpServersSeed(process.env);
@@ -322,6 +328,21 @@ export async function runCodex(opts: {
         threadsDir: agentPlanThreadsDir(configuration.happyHomeDir),
         threadIds: [opts.resumeThreadId, reconnectSession?.metadata?.codexThreadId, process.env.HAPPY_FORK_CODEX_THREAD_ID],
     });
+    const piiLaunch = await consumePiiChildBootstrap(process.env, { sessionId: reconnectSessionId, agent: 'codex', directory: process.cwd() }, launchControl?.takePiiLaunch?.());
+    if (piiLaunch && (managedStartup || agentPlanLaunch || scopeLaunch || opts.startedBy !== 'daemon' || resolveSessionSandboxPolicyMode(process.env) === 'mandatory')) throw new Error('pii-execution-unavailable');
+    let piiForkNativeId: string | undefined;
+    if (piiLaunch) {
+        if (process.env.OPENAI_BASE_URL && process.env.OPENAI_BASE_URL !== 'https://api.openai.com/v1') throw new Error('pii-provider-route');
+        const store = new PiiProtectionStore(join(piiLaunch.stateRoot, 'records'), new PiiKeyCustody(join(piiLaunch.stateRoot, 'keys')));
+        if (piiLaunch.fork) {
+            piiForkNativeId = await forkProtectedThread({ store, ...piiLaunch.fork, environment: { ...process.env },
+                oauth: piiLaunch.oauth, cwd: process.cwd() });
+            opts.resumeThreadId = piiForkNativeId;
+        }
+        piiExecution = await startCodexHostExecution({ store, sessionId: piiLaunch.sessionId, providerId: piiLaunch.providerId,
+            state: piiLaunch.fork ? { kind: 'fork', sourceProviderId: piiLaunch.fork.sourceProviderId } : { kind: piiLaunch.state as 'create' | 'resume' }, environment: { ...process.env }, oauth: piiLaunch.oauth,
+            gateway: { upstream: 'https://api.openai.com/v1' } });
+    }
     const allowAutomationReconnectPrompt = process.env.HAPPY_AUTOMATION_RESUME_PROMPT === '1';
     delete process.env.HAPPY_AUTOMATION_RESUME_PROMPT;
     const freshLaunch = consumeReconnectFreshLaunch(process.env);
@@ -345,6 +366,7 @@ export async function runCodex(opts: {
         console.error('  \x1b[36mbrew install --cask codex\x1b[0m\n');
         console.error('Alternatively, use Claude Code:');
         console.error('  \x1b[36mhappy claude\x1b[0m\n');
+        await piiExecution?.close();
         process.exit(1);
     }
 
@@ -391,6 +413,7 @@ export async function runCodex(opts: {
     // See runClaude: a managed child has no account home and no machine id.
     if (!machineId && !managedStartup) {
         console.error(`[START] No machine ID found in settings, which is unexpected since authAndSetupMachineIfNeeded should have created it. Please report this issue on https://github.com/slopus/happy-cli/issues`);
+        await piiExecution?.close();
         process.exit(1);
     }
     logger.debug(`Using machineId: ${machineId}`);
@@ -432,6 +455,11 @@ export async function runCodex(opts: {
         approvalLifecycle: true,
         linkedPullRequestTools,
     });
+
+    if (piiForkNativeId && piiLaunch?.fork) {
+        freshMetadata.codexThreadId = piiForkNativeId;
+        freshMetadata.parentSessionId = piiLaunch.fork.sourceSessionId;
+    }
 
     const skillCommands = await discoverCodexSkillCommands();
     if (skillCommands.length > 0) {
@@ -1165,7 +1193,7 @@ export async function runCodex(opts: {
      * Every failure resolves to null and the turn loop then behaves exactly as
      * it did before lessons existed.
      */
-    const lessonSession = opts.lessons
+    const lessonSession = piiLaunch || opts.lessons
         ? null
         : createLazyLessonSessionHost({
             accountToken,
@@ -1174,8 +1202,8 @@ export async function runCodex(opts: {
             happyHomeDir: configuration.happyHomeDir,
             announceCandidate: (envelope) => session.sendSessionProtocolMessage(envelope),
         });
-    const lessonTurn = opts.lessons?.turn ?? lessonSession?.turn ?? null;
-    const lessonReview = opts.lessons?.review ?? lessonSession?.review ?? null;
+    const lessonTurn = piiLaunch ? null : opts.lessons?.turn ?? lessonSession?.turn ?? null;
+    const lessonReview = piiLaunch ? null : opts.lessons?.review ?? lessonSession?.review ?? null;
     // Unknown means automation: a session this host cannot classify must not
     // be allowed to teach the project.
     const lessonSessionKind = opts.lessons?.sessionKind ?? lessonSession?.sessionKind ?? 'automation';
@@ -1390,9 +1418,11 @@ export async function runCodex(opts: {
             }
 
             logger.debug('[Codex] Session termination complete, exiting');
+            if (piiExecution && !await piiExecution.close()) throw new Error("pii-execution-close-unproven");
             process.exit(0);
         } catch (error) {
             logger.debug('[Codex] Error during session termination:', error);
+            await piiExecution?.close();
             process.exit(1);
         }
     };
@@ -1423,11 +1453,12 @@ export async function runCodex(opts: {
     // the Codex runner never grew them.
     const handleTerminationSignal = createTerminationSignalHandler({
         terminate: handleKillSession,
-        forceExit: (code) => {
+        forceExit: async (code) => {
             if (runtimeGate?.isFrozen()) {
                 logger.warn('[Codex] Signal timeout cannot force-exit a frozen runtime with live ownership');
                 return;
             }
+            if (piiExecution && !await piiExecution.close()) code = 1;
             process.exit(code);
         },
     });
@@ -1490,7 +1521,7 @@ export async function runCodex(opts: {
         sessionId: session.sessionId,
     });
     const projectMemoryPath = memoryScope.kind === 'project' ? memoryScope.projectPath : null;
-    const recallHost = await prepareCodexRecallHost({
+    const recallHost = piiLaunch ? null : await prepareCodexRecallHost({
         accountOwned: opts.principal.kind === 'account',
         sandboxEnabled: checkpointComposition.sandboxConfig?.enabled === true,
         sandboxPolicyMode,
@@ -1499,7 +1530,7 @@ export async function runCodex(opts: {
         report: ({ event, reason, contextChars }) => logger.debug('[CodexMemoryHost]', { event, reason, contextChars }),
     });
     logger.debug('[CodexMemoryHost]', { status: recallHost ? 'prepared' : sandboxPolicyMode === 'mandatory' ? 'policy_requires_binding' : 'unsupported' });
-    memoryIngestHost = await prepareCodexIngestHost({
+    memoryIngestHost = piiLaunch ? null : await prepareCodexIngestHost({
         accountOwned: opts.principal.kind === 'account',
         sandboxEnabled: checkpointComposition.sandboxConfig?.enabled === true,
         sandboxPolicyMode,
@@ -1541,6 +1572,7 @@ export async function runCodex(opts: {
         agentPlanSession?.providerArgs ?? null,
         isAutomationExecutionSessionId(session.sessionId),
         workspaceControl !== undefined,
+        piiExecution,
     );
 
     let ingestThreadMetadata: { threadId: string; path: Promise<string | null> } | null = null;
@@ -2451,8 +2483,8 @@ export async function runCodex(opts: {
             throw error;
         }
 
-        const forkCodexThreadId = process.env.HAPPY_FORK_CODEX_THREAD_ID;
-        if (!reconnectSessionId && forkCodexThreadId) {
+        const forkCodexThreadId = piiForkNativeId ?? process.env.HAPPY_FORK_CODEX_THREAD_ID;
+        if (forkCodexThreadId && (!reconnectSessionId || piiForkNativeId)) {
             try {
                 const turns = await client.readThreadTurns(forkCodexThreadId);
                 const envelopes = await buildCodexThreadBackfillEnvelopes({
@@ -2470,6 +2502,7 @@ export async function runCodex(opts: {
                 }));
                 logger.debug(`[CODEX FORK BACKFILL] Replayed ${envelopes.length} historical envelopes from thread ${forkCodexThreadId}`);
             } catch (error) {
+                if (piiForkNativeId) throw new Error('pii-fork-unavailable');
                 logger.debug(`[CODEX FORK BACKFILL] Failed to read thread ${forkCodexThreadId}:`, error);
             }
         }
@@ -3439,6 +3472,7 @@ export async function runCodex(opts: {
         }
     }
     } finally {
+        if (piiExecution && !await piiExecution.close()) process.exitCode = 1;
         launchControl?.close();
         await agentPlanSession?.close().catch(() => {
             if (automationExit) automationExit.evidence.writeProducersDrained = false;

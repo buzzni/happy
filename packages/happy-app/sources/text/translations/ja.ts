@@ -304,6 +304,8 @@ export const ja: TranslationStructure = {
     },
 
     session: {
+        piiReadOnly: "個人情報保護プロジェクトは閲覧専用です。作業はSaycodeデスクトップアプリで続けてください。",
+        piiLoadOlder: "以前のメッセージを読み込む",
         inputPlaceholder: 'メッセージを入力...',
         inactiveArchived: 'このセッションは非アクティブです。',
         resumeFromTerminal: 'ターミナルから再開するには:',

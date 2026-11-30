@@ -5,7 +5,7 @@ export function getToolDescriptor(toolName: string): { edit: boolean, exitPlan: 
     if (toolName === 'Edit' || toolName === 'MultiEdit' || toolName === 'Write' || toolName === 'NotebookEdit') {
         return { edit: true, exitPlan: false, dangerous: true };
     }
-    if (toolName === 'Bash') {
+    if (toolName === 'Bash' || toolName === 'PowerShell') {
         return { edit: false, exitPlan: false, dangerous: true };
     }
     return { edit: false, exitPlan: false, dangerous: false };

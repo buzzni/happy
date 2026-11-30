@@ -348,6 +348,24 @@ describe('managed Claude setup-token runtime', () => {
     expect(spawn).toHaveBeenCalledTimes(1)
   })
 
+  // PII one-shots: an explicit organisation selection spends this proof only, under the same launch custody recheck.
+  it('proves an explicit organisation selection only with the machine assignment and refuses its replaced generation', async () => {
+    const unassigned = fakeMachine([], null, { machineId: 'machine-1' }).runtime
+    const none = await unassigned.sessionEnvironment('claude', { kind: 'org-bundle' })
+    expect(verifyAiAuthSelection({ kind: 'org-bundle' }, none).rejection).toBeDefined()
+    const { runtime } = fakeMachine([], null, { machineId: 'machine-1' })
+    const shared = (generation: number, token: string) => runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-1',
+      provider: 'claude', generation, fingerprint: String(generation).padStart(64, '0'), payload: payload(managed(A, generation, token)) })
+    await shared(1, fakeToken('org-1'))
+    const env = await runtime.sessionEnvironment('claude', { kind: 'org-bundle' })
+    expect(verifyAiAuthSelection({ kind: 'org-bundle' }, env).rejection).toBeUndefined()
+    expect(env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: fakeToken('org-1'), ANTHROPIC_BASE_URL: '' })
+    await shared(2, fakeToken('org-2'))
+    const work = vi.fn(async () => 'generated')
+    await expect(runtime.launchSession(env, work)).rejects.toThrow('CLAUDE_SETUP_TOKEN_BINDING_STALE')
+    expect(work).not.toHaveBeenCalled()
+  })
+
   // Saycode specs/shared-pc-session-account-continuation — a shared PC moves its sessions within its own assignment.
   it('moves a shared machine session off a used-up account and keeps later launches off it until it resets', async () => {
     const clock = { now: NOW }

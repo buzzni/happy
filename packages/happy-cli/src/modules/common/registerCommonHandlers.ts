@@ -327,6 +327,8 @@ interface CopyFileResponse {
 */
 
 export interface SpawnSessionOptions {
+    /** Preserved verbatim until the daemon refuses or validates protection; never silently strip. */
+    piiProtection?: unknown;
     machineId?: string;
     directory: string;
     sessionId?: string;
@@ -554,6 +556,7 @@ export type ResumeSessionResult =
     };
 
 export type RecoverSessionOptions = {
+    piiProtection?: unknown;
     initialPrompt: string;
     initialPromptLocalId?: string;
     appendSystemPrompt?: string;

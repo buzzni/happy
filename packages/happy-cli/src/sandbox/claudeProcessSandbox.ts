@@ -26,6 +26,7 @@ export function encodeLauncherInput(options: { command: string; args: string[]; 
 export type ClaudeProcessSandbox = { claudeConfigDir: string; spawn: (options: SpawnOptions) => ChildProcess; close: () => Promise<void> };
 export async function prepareClaudeProcessSandbox(input: {
     sandboxConfig: SandboxConfig | undefined; sessionPath: string; mcpSocketPath?: string;
+    stderr?: 'pipe' | 'inherit';
     additionalDenyRead?: string[]; additionalDenyWrite?: string[];
 }): Promise<ClaudeProcessSandbox> {
     if (!input.sandboxConfig) throw new MandatorySandboxError('missing-config');
@@ -45,7 +46,7 @@ export async function prepareClaudeProcessSandbox(input: {
         checkSandboxPrerequisites(input.mcpSocketPath, configuration.happyHomeDir);
         const frame = encodeLauncherInput({ ...options, cwd }, read, write, input.sandboxConfig!.networkMode === 'blocked');
         const child = spawn('/usr/bin/sudo', ['-n', '-u', 'agent-sbx', SANDBOX_LAUNCHER, '0'], {
-            cwd, env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'inherit'],
+            cwd, env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' }, stdio: ['pipe', 'pipe', input.stderr ?? 'inherit'],
         });
         // stdin is the sole argv descriptor; the launcher consumes the prefix before SDK input.
         child.stdin!.on('error', () => {});

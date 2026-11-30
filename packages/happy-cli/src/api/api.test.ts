@@ -98,6 +98,18 @@ describe('Api server error handling', () => {
     });
 
     describe('getOrCreateSession', () => {
+        it.each([true, null, 'false', 0])('refuses protected or malformed authoritative flags (%s) before decoding or offline fallback', async piiProtection => {
+            mockPost.mockResolvedValue({ data: { session: { id: 'protected', piiProtection } } });
+            await expect(api.getOrCreateSession({ tag: 'protected-tag', metadata: testMetadata, state: null }))
+                .rejects.toThrow('pii-protection-not-ready');
+        });
+
+        it.each(['host-masking', 'isolated', 'unknown', null, false])('refuses non-ordinary authoritative modes (%s) before decoding or offline fallback', async piiMode => {
+            mockPost.mockResolvedValue({ data: { session: { id: 'protected', piiProtection: false, piiMode } } });
+            await expect(api.getOrCreateSession({ tag: 'protected-tag', metadata: testMetadata, state: null }))
+                .rejects.toThrow('pii-protection-not-ready');
+        });
+
         it('should return null when Happy server is unreachable (ECONNREFUSED)', async () => {
             const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 

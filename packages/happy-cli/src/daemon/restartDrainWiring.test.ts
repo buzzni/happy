@@ -26,9 +26,43 @@ describe('restart drain admission wiring', () => {
         // Cross review H4: an admitted launch still preparing counts as activity until it settles.
         expect(source).toContain("restartRefusal('launch') ?? admittedLaunches.track(() => spawnSession(options, trustedMcpContext))")
         expect(source).toContain("restartRefusal('resume') ?? admittedLaunches.track(() => resumeSession(happySessionId, options))")
-        expect(body(source, 'const getRestartDrainActivity = ', 'const handOffToInstalledBundle')).toContain(') + admittedLaunches.count(),')
+        expect(body(source, 'const getRestartDrainActivity = ', 'const handOffToInstalledBundle')).toContain(') + admittedLaunches.count() + (piiOneShot?.activeCount() ?? 0),')
         const channel = body(source, 'spawnSession: (options) => spawnSessionAdmitted(options),', 'channelHost = createChannelHostSupervisor')
         expect(channel).toContain('return await spawnSessionAdmitted(options);')
+    })
+
+    it('pauses protected one-shots before restart and refuses handoff before confirmed cleanup', async () => {
+        const source = await runSource()
+        expect(body(source, 'closeAdmission: (deadlineAt) => {', 'reopenAdmission: () => {')).toContain('piiOneShot?.pause()')
+        expect(body(source, 'reopenAdmission: () => {', 'closeTerminalsForRestart:')).toContain('piiOneShot?.reopen()')
+        const handoff = body(source, 'teardownCurrentDaemon: async () => {', 'apiMachine.shutdown()')
+        expect(handoff.indexOf('await piiOneShot.close()')).toBeLessThan(handoff.indexOf('await drainWorktreeOperations()'))
+        expect(handoff).toContain("throw new Error('pii-one-shot-cleanup-unconfirmed')")
+        const cleanup = body(source, 'const cleanupAndShutdown = async', '// A ready drain closes its terminals')
+        expect(cleanup).toContain('await piiOneShot.close()')
+        expect(cleanup).toContain('retaining daemon ownership and revoked gateways')
+        expect(source).toContain('shutdownRequested = true; piiOneShot?.pause()')
+        const fatal = source.slice(source.indexOf('await cleanupAndShutdown(shutdownRequest.source'))
+        expect(fatal.indexOf('clearTimeout(startupShutdownFallback)')).toBeLessThan(fatal.indexOf('await piiOneShot.close()'))
+        expect(fatal).toContain('shutdownRequested = true; shutdownCleanupStarted = true;')
+    })
+    it('wires protected one-shots only through current daemon authority and credentials', async () => {
+        const source = await runSource()
+        const runtime = body(source, 'piiOneShot = createDaemonPiiOneShotRuntime(', '// Set RPC handlers')
+        expect(runtime).toContain('!!piiStudioConfigUrl && !!piiReceiptSigner')
+        expect(runtime).toContain('!shutdownRequested && !shutdownCleanupStarted && launchReadiness.isReady()')
+        expect(runtime).toContain("managed: managedIdentity.status === 'active'")
+        expect(runtime).toContain('ownedSpawn?.preparePiiResume(sessionId, receipt)')
+        expect(runtime).toContain('sessionEnvironment: (agent, selection) => aiCredentialRuntime.sessionEnvironment(agent, selection)')
+        expect(runtime).toContain('launchSession: aiCredentialRuntime.launchSession')
+        // A personal selection is spent only through the runtime's proof and its in-lock recheck.
+        expect(runtime).toContain('personalCredential: environment => aiCredentialRuntime.personalCredential(environment), recheckPersonal: environment => aiCredentialRuntime.recheckPersonal(environment)')
+        expect(runtime).toContain('proveDefaultPersonal: environment => aiCredentialRuntime.proveDefaultPersonal(environment)')
+        expect(runtime).toContain('windowsExecute: standaloneWindows?.piiOneShot')
+        // Mandatory policy isolates the provider with the installed launcher and the daemon's own sandbox policy.
+        expect(runtime).toContain('mandatoryIsolation: createPiiProviderIsolation({')
+        expect(runtime).toContain("noSandbox: false, env: process.env, settings: await readSettings(), policyMode: 'mandatory'")
+        expect(body(source, 'apiMachine.setRPCHandlers({', 'daemonSessionState: createDaemonSessionStateHandler')).toContain('piiOneShot,')
     })
 
     it('lets the daemon\'s own automation spawns through: an in-flight tick is what the drain waits for', async () => {

@@ -1253,12 +1253,16 @@ describe('standalone Windows control admission', () => {
       standaloneDrain: drain, getChildren: () => [], stopSession: () => ({ stopped: false, reason: 'not-found' }),
       spawnSession: async () => ({ type: 'error', errorMessage: 'unused' }), requestShutdown: () => {}, onHappySessionWebhook: () => {},
       portRegistry: createPortRegistry({ filePath: path.join(dir, 'ports.json'), portMin: 30000, portMax: 30010, isPortBindable: async () => true }),
+      getDeviceEnrollment: () => ({ getStatus: async () => ({ companyId: 'company-1', machineId: 'machine-1' }), confirm: async () => {} }) as never,
     })
-    const request = (route: string, secret = server.controlSecret) => realFetch(`http://127.0.0.1:${server.port}${route}`, {
-      method: 'POST', headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' }, body: '{}',
+    const request = (route: string, secret = server.controlSecret, body = '{}') => realFetch(`http://127.0.0.1:${server.port}${route}`, {
+      method: 'POST', headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' }, body,
     })
     try {
-      for (const route of ['/start-server', '/stop-server', '/browser/request', '/proxy-http', '/terminal', '/future-host-spawn']) {
+      // A protected folder receipt needs an approved device key, confirmed on this PC; these only read or pin keys.
+      expect(await (await request('/device/status', server.controlSecret, JSON.stringify({ companyId: 'company-1' }))).json()).toEqual({ companyId: 'company-1', machineId: 'machine-1' })
+      expect(await (await request('/device/confirm-org-key')).json()).toEqual({ locallyConfirmed: true })
+      for (const route of ['/start-server', '/stop-server', '/browser/request', '/proxy-http', '/terminal', '/future-host-spawn', '/device/use-as-shared']) {
         const response = await request(route)
         expect(response.status).toBe(403)
         expect(await response.json()).toMatchObject({ code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED' })

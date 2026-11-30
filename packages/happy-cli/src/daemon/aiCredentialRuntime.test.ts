@@ -1,4 +1,4 @@
-import { mkdtemp, readFile as readTestFile, rm as removeTestDirectory, writeFile as writeTestFile } from 'node:fs/promises'
+import { mkdir as fsMkdir, mkdtemp, readFile as readTestFile, rm as removeTestDirectory, writeFile as writeTestFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import type { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
@@ -4297,6 +4297,105 @@ describe('third-party credential file compare-and-swap (aplus D4 C3)', () => {
     await configured.runtime.apply({ provider: 'codex', payload: JSON.stringify(codexMultiAuthBundle()) })
     expect(heldAtPoolWrite.length).toBeGreaterThan(0)
     expect(heldAtPoolWrite.every(Boolean)).toBe(true)
+  })
+})
+
+describe('explicit machine-personal Claude selection', () => {
+  const login = { accountRef: 'a'.repeat(64), accessToken: 'sk-ant-oat01-synthetic-personal', expiresAt: 3_600_000 }
+  const marker = '/home/operator/.happy/trial-ai-credential-leases.json'
+  it('writes the personal source only from a positive proof and rechecks the same login under the launch lock', async () => {
+    let current: typeof login | null = login
+    const { runtime } = setup({ personalClaudeLogin: vi.fn(async () => current) })
+    const environment = await runtime.sessionEnvironment('claude', { kind: 'machine-personal' })
+    // The proven token is pinned for the child; the native file is not re-read after launch.
+    expect(environment).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: login.accessToken, HAPPY_AI_AUTH_SOURCE: 'personal-subscription',
+      HAPPY_AI_AUTH_PERSONAL_EXPIRES_AT: String(login.expiresAt) })
+    expect(runtime.personalCredential(environment)).toEqual(login)
+    await expect(runtime.launchSession(environment, async () => 'started')).resolves.toBe('started')
+    for (const changed of [{ ...login, accountRef: 'b'.repeat(64) }, { ...login, accessToken: 'sk-ant-oat01-replaced' }, null]) {
+      current = changed
+      const start = vi.fn(async () => 'must-not-start')
+      await expect(runtime.launchSession(environment, start)).rejects.toThrow('CLAUDE_PERSONAL_LOGIN_STALE')
+      expect(start).not.toHaveBeenCalled()
+    }
+  })
+  it('stays unproven, never substituting a default or organisation credential', async () => {
+    const unproven = setup({ personalClaudeLogin: vi.fn(async () => null) })
+    const environment = await unproven.runtime.sessionEnvironment('claude', { kind: 'machine-personal' })
+    expect(environment).toEqual({}); expect(unproven.runtime.personalCredential(environment)).toBeUndefined()
+    const codex = setup({ personalClaudeLogin: vi.fn(async () => login) })
+    expect(await codex.runtime.sessionEnvironment('codex', { kind: 'machine-personal' })).toEqual({})
+    const leased = setup({ personalClaudeLogin: vi.fn(async () => login) })
+    leased.files.set(marker, JSON.stringify({ version: 1, leases: { zai: { leaseId: 'lease', contentHash: 'c'.repeat(64), bundleVersion: 1 } } }))
+    expect(await leased.runtime.sessionEnvironment('claude', { kind: 'machine-personal' })).toEqual({})
+    const broken = setup({ personalClaudeLogin: vi.fn(async () => login) })
+    broken.files.set(marker, '{not json')
+    expect(await broken.runtime.sessionEnvironment('claude', { kind: 'machine-personal' })).toEqual({})
+  })
+  it('rechecks the same login inside its own launch lock without re-queuing behind it', async () => {
+    let current: typeof login | null = login
+    const { runtime } = setup({ personalClaudeLogin: vi.fn(async () => current) })
+    const environment = await runtime.sessionEnvironment('claude', { kind: 'machine-personal' })
+    const inside = await Promise.race([runtime.launchSession(environment, async () => {
+      const first = await runtime.recheckPersonal(environment)
+      current = { ...login, accessToken: 'sk-ant-oat01-replaced' }
+      return [first, await runtime.recheckPersonal(environment)]
+    }), new Promise(resolve => setTimeout(() => resolve('deadlocked'), 1000))])
+    expect(inside).toEqual([true, false])
+    await expect(runtime.recheckPersonal({ HAPPY_AI_AUTH_SOURCE: 'personal-subscription' })).resolves.toBe(false)
+  })
+  it('proves the unselected default login only on request, without changing the default environment or its launch path', async () => {
+    let current: typeof login | null = login
+    const personalClaudeLogin = vi.fn(async () => current)
+    const { runtime } = setup({ personalClaudeLogin })
+    const environment = await runtime.sessionEnvironment('claude')
+    expect(environment).toEqual({}) // the regular default child keeps its native login and refresh
+    expect(personalClaudeLogin).not.toHaveBeenCalled() // ordinary default spawns never read the personal login
+    expect(runtime.personalCredential(environment)).toBeUndefined()
+    await expect(runtime.proveDefaultPersonal(environment)).resolves.toEqual(login)
+    expect(runtime.personalCredential(environment)).toEqual(login)
+    current = { ...login, accessToken: 'sk-ant-oat01-refreshed-by-cli' }
+    // A proven (protected) default rechecks the same login at launch; an ordinary default never does.
+    await expect(runtime.launchSession(environment, async () => 'must-not-start')).rejects.toThrow('CLAUDE_PERSONAL_LOGIN_STALE')
+    const ordinary = await runtime.sessionEnvironment('claude')
+    await expect(runtime.launchSession(ordinary, async () => 'default-start')).resolves.toBe('default-start')
+    await expect(runtime.launchSession(ordinary, async () => runtime.recheckPersonal(ordinary))).resolves.toBe(false)
+    // Only an environment the default resolver produced, and only while it carries no credential.
+    await expect(runtime.proveDefaultPersonal({})).resolves.toBeUndefined()
+    const explicit = await runtime.sessionEnvironment('claude', { kind: 'machine-personal' })
+    await expect(runtime.proveDefaultPersonal(explicit)).resolves.toBeUndefined()
+    const unproven = setup({ personalClaudeLogin: vi.fn(async () => null) })
+    await expect(unproven.runtime.proveDefaultPersonal(await unproven.runtime.sessionEnvironment('claude'))).resolves.toBeUndefined()
+  })
+  it('runs the macOS cswap proof with the same profile environment the proof reads, not the daemon process env', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'personal-mac-')), profile = join(home, 'profile'), secure = join(home, 'secure')
+    await fsMkdir(profile, { recursive: true })
+    await writeTestFile(join(profile, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'person@example.com', organizationUuid: 'personal-org' } }), { mode: 0o600 })
+    const seen: Array<{ args: string[]; environment?: NodeJS.ProcessEnv }> = []
+    let answer = (nonce: string) => JSON.stringify({ version: 1, nonce, source: 'keychain', degraded: false, email: 'person@example.com', organizationUuid: 'personal-org',
+      accessToken: 'sk-ant-oat01-keychain', expiresAt: Date.now() + 3_600_000, scopes: ['user:inference', 'user:profile'] })
+    const execFile = vi.fn(async (_command: string, args: string[], options?: { environment?: NodeJS.ProcessEnv }) => {
+      seen.push({ args, environment: options?.environment })
+      return { stdout: answer(args[args.indexOf('--nonce') + 1]), stderr: '' }
+    })
+    vi.stubEnv('CLAUDE_CONFIG_DIR', '/stale/daemon/process/profile')
+    try {
+      const { runtime } = setup({ homeDir: home, platform: 'darwin', env: { CLAUDE_CONFIG_DIR: profile, CLAUDE_SECURESTORAGE_CONFIG_DIR: secure }, execFile })
+      const environment = await runtime.sessionEnvironment('claude', { kind: 'machine-personal' })
+      expect(environment.CLAUDE_CODE_OAUTH_TOKEN).toBe('sk-ant-oat01-keychain')
+      expect(seen[0].args.slice(0, 2)).toEqual(['active-credential', '--nonce'])
+      expect(seen[0].environment).toMatchObject({ CLAUDE_CONFIG_DIR: profile, CLAUDE_SECURESTORAGE_CONFIG_DIR: secure })
+      // Nonce, identity and the Keychain source are each enforced by the consumer.
+      for (const forged of [(_n: string) => answer('x'.repeat(43)), (n: string) => answer(n).replace('person@example.com', 'other@example.com'),
+        (n: string) => answer(n).replace('"keychain"', '"file"')]) {
+        answer = forged
+        expect(await runtime.sessionEnvironment('claude', { kind: 'machine-personal' })).toEqual({})
+      }
+    } finally { vi.unstubAllEnvs(); await removeTestDirectory(home, { recursive: true, force: true }) }
+  })
+  it('never exposes a credential for an environment it did not prove', async () => {
+    const { runtime } = setup({ personalClaudeLogin: vi.fn(async () => login) })
+    expect(runtime.personalCredential({ HAPPY_AI_AUTH_SOURCE: 'personal-subscription' })).toBeUndefined()
   })
 })
 

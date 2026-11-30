@@ -363,3 +363,51 @@ it('accepts a proof and confirm/lookup assertions from an A+ clock two seconds a
     expect(inspected.statusCode, inspected.body).toBe(200);
     expect(inspected.json().sessions[0].ownership).toMatchObject({ state: 'confirmed', ownerSubject: { userId: 'alice' } });
 });
+
+it.skipIf(!process.env.OWNERSHIP_ISSUER_SOURCE)('round trips Studio issuance, Happy binding, confirmation and lookup without re-signing', async () => {
+    const root = process.env.OWNERSHIP_ISSUER_SOURCE!;
+    const { createOwnershipIssuer } = await import(/* @vite-ignore */ root + '/server/sessionOwnershipIssuer.ts');
+    const { createMachineRotationSigner } = await import(/* @vite-ignore */ root + '/server/claudeSetupTokenMachineSigner.ts');
+    const { generateKeyPairSync } = await import('node:crypto');
+    const issuerDb = new PGlite();
+    try {
+        await issuerDb.exec(await readFile(root + '/prisma/migrations/20261106000000_session_ownership_issuance/migration.sql', 'utf8'));
+        const signer = createMachineRotationSigner({ privateKeyBase64: generateKeyPairSync('ed25519').privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'), studioOrigin: 'https://studio.example', happyOrigin: 'https://happy.example' });
+        process.env.HAPPY_SESSION_OWNERSHIP_ISSUER = signer.studioOrigin;
+        process.env.HAPPY_SESSION_OWNERSHIP_AUDIENCE = signer.happyOrigin;
+        process.env.HAPPY_SESSION_OWNERSHIP_PUBLIC_KEYS = JSON.stringify({ [signer.keyId]: signer.publicKey });
+        const issuer = createOwnershipIssuer({
+            database: { transaction: (work: any) => issuerDb.transaction(tx => work({ query: async (text: string, values: unknown[]) => (await tx.query(text, values)).rows })) },
+            signer: () => signer, account: async () => 'personal-account',
+            authorize: async () => ({ companyId: null, projectId: 'project', machineId: 'machine-1', machineAccountId: 'company-account', sessionAccountId: 'personal-account', piiMode: 'host-masking' }),
+            happy: async (path: string, payload: any) => {
+                const reply = await app.inject({ method: 'POST', url: '/v1/session-ownership' + path, payload });
+                expect(reply.statusCode, reply.body).toBe(200); return reply.json();
+            },
+        });
+        const intent = await issuer.intent('alice', { operationId: 'op-live', creationRequestId: 'create-live', ownershipPolicy: 'require-owned', projectId: 'project', machineId: 'machine-1', parentHubSessionId: null, normalizedSpawnDigest: 'a'.repeat(64) });
+        const body = { ...createBody, piiMode: 'host-masking' as const };
+        const prepared = { preparationId: 'prepared', operationId: intent.operationId, intentDigest: await ownershipDigest(intent), sessionCreateBodyHash: await sessionCreateBodyHash(body), sessionTagHash: await sessionTagHash(body.tag) };
+        const sealed = await issuer.seal('alice', intent.intentId, prepared);
+        const created = await createOwnershipBoundSession('personal-account', body, sealed);
+        const input = { requestId: intent.creationRequestId, intentId: intent.intentId, bindingId: created.ownership.ownershipBindingId, createDigest: created.ownership.createDigest };
+        const result = await issuer.confirm('alice', created.session.id, input);
+        const { OwnershipConfirmedReceiptSchema, verifyOwnership } = await import('@session-ownership');
+        const receipt = OwnershipConfirmedReceiptSchema.parse(result.receipt);
+        expect(verifyOwnership(receipt, Buffer.from(signer.publicKey, 'base64url'))).toBe(true);
+        expect(await issuer.lookup('alice', { sessionIds: [created.session.id] })).toMatchObject({ ownership: [{ state: 'confirmed', bindingId: input.bindingId }] });
+        expect((await issuer.confirm('alice', created.session.id, input)).receipt).toMatchObject({ sessionId: created.session.id, createDigest: input.createDigest });
+        expect(await client.sessionOwnershipBinding.count()).toBe(1);
+        const forkIntent=await issuer.intent('alice',{operationId:'op-fork',creationRequestId:'create-fork',ownershipPolicy:'require-owned',projectId:'project',machineId:'machine-1',parentHubSessionId:created.session.id,normalizedSpawnDigest:'b'.repeat(64)});
+        const forkBody={...body,tag:'owned-fork'};
+        const forkPrepared={preparationId:'fork-prepared',operationId:forkIntent.operationId,intentDigest:await ownershipDigest(forkIntent),sessionCreateBodyHash:await sessionCreateBodyHash(forkBody),sessionTagHash:await sessionTagHash(forkBody.tag)};
+        const forkProof=await issuer.seal('alice',forkIntent.intentId,forkPrepared);
+        const fork=await createOwnershipBoundSession('personal-account',forkBody,forkProof);
+        const forkInput={requestId:forkIntent.creationRequestId,intentId:forkIntent.intentId,bindingId:fork.ownership.ownershipBindingId,createDigest:fork.ownership.createDigest};
+        expect((await issuer.confirm('alice',fork.session.id,forkInput)).receipt.parentHubSessionId).toBe(created.session.id);
+        expect(fork.session.piiMode).toBe('host-masking');
+        await client.session.delete({where:{id:created.session.id}});
+        expect((await issuer.confirm('alice',fork.session.id,forkInput)).state).toBe('confirmed');
+        expect(await client.sessionOwnershipBinding.count()).toBe(2);
+    } finally { await issuerDb.close(); }
+});

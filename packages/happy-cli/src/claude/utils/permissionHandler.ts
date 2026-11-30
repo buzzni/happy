@@ -259,7 +259,7 @@ export class PermissionHandler implements PolicyApprover {
 
         // Handle
         if (pending.toolName === 'exit_plan_mode' || pending.toolName === 'ExitPlanMode') {
-            logger.debug('Plan mode result received', response);
+            logger.debug('Plan mode result received');
             if (response.approved) {
                 // Switch permission mode via SDK before allowing ExitPlanMode
                 const newMode = (response.mode && ['default', 'acceptEdits', 'bypassPermissions'].includes(response.mode))
@@ -690,7 +690,7 @@ export class PermissionHandler implements PolicyApprover {
 
     private setupClientHandler(): void {
         this.session.client.rpcHandlerManager.registerHandler<PermissionResponse, PermissionAck>('permission', async (message) => {
-            logger.debugLargeJson('Permission response:', message);
+            logger.debug('Permission response received');
             const id = message.id;
             const pending = this.pendingRequests.get(id);
             if (!pending) return this.missingRequestAck(id);
@@ -711,7 +711,7 @@ export class PermissionHandler implements PolicyApprover {
         this.session.client.rpcHandlerManager.registerHandler<PermissionResponse, PermissionAck>(
             PermissionHandler.CHANNEL_PERMISSION_METHOD,
             async (message) => {
-                logger.debugLargeJson('Channel permission response:', message);
+                logger.debug('Channel permission response received');
                 const id = message.id;
                 const pending = this.pendingRequests.get(id);
                 if (!pending) return this.missingRequestAck(id);

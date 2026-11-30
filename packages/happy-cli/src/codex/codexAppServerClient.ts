@@ -1,3 +1,4 @@
+import type { CodexHostExecution } from '@/piiGateway/codexHostExecution';
 import { CodexRolloutUsage } from './codexRolloutUsage';
 import { takeScopeConfirmation, confirmSessionWriteScope } from '@/daemon/sessionWriteScopeConfirmation';
 import { isSessionDigestMcpInvocation } from './utils/sessionDigestMcpInvocation';
@@ -598,7 +599,9 @@ export class CodexAppServerClient {
         private readonly isolatedAutomationContext = false,
         /** Set only by a launch-bound workspace owner; it must not alter manual memory/configuration. */
         private readonly workspaceExitObservation = false,
+        private readonly piiExecution?: CodexHostExecution,
     ) {
+        if (piiExecution && (managedProviderArgs || agentPlanProviderArgs)) throw new Error('pii-provider-runtime-conflict');
         this.sandboxConfig = sandboxConfig;
         this.sandboxPolicyMode = sandboxPolicyMode;
         this.beforeTurn = beforeTurn;
@@ -1341,7 +1344,7 @@ export class CodexAppServerClient {
         // The agent works inside this session: lineage and spawn seeds stop here.
         let env: Record<string, string> = sanitizeChildEnv(process.env, { boundary: 'in-session' });
         env = await resolveCodexStateEnvironment({ ...env, ...this.startupEnvironment });
-        if (!this.managedProviderArgs && !this.agentPlanProviderArgs) {
+        if (!this.managedProviderArgs && !this.agentPlanProviderArgs && !this.piiExecution) {
             // Account rotation swaps in another account's proxy, its own
             // client key and its own base URL. For a managed run that is a
             // different payer and a provider outside the approval, so the
@@ -1355,6 +1358,10 @@ export class CodexAppServerClient {
         }
 
         // Older/missing hosts must never inherit another launch's ownership marker.
+        if (this.piiExecution) {
+            this.piiExecution.assertOpen();
+            env = sanitizeChildEnv({ ...env, ...this.piiExecution.environment }, { boundary: 'in-session' });
+        }
         env = withCodexRecallOwnership(env, this.recallHostPrepared && !this.managedProviderArgs && this.sandboxPolicyMode === 'owner-choice');
 
         let command = 'codex';
@@ -1363,7 +1370,7 @@ export class CodexAppServerClient {
             '--listen',
             'stdio://',
             '-c', 'features.default_mode_request_user_input=true',
-            ...(this.managedProviderArgs ?? this.agentPlanProviderArgs ?? this.multiAuthProxy?.args ?? []),
+            ...(this.piiExecution?.args ?? this.managedProviderArgs ?? this.agentPlanProviderArgs ?? this.multiAuthProxy?.args ?? []),
             ...(this.isolatedAutomationContext ? ['-c', 'memories.use_memories=false', '-c', 'memories.generate_memories=false',
                 '-c', 'features.memories=false', '-c', 'features.hooks=false'] : []),
         ];
@@ -1427,7 +1434,7 @@ export class CodexAppServerClient {
             delete env.CODEX_SANDBOX;
         }
 
-        logger.debug(`[CodexAppServer] Spawning: ${command} ${args.join(' ')}`);
+        logger.debug(this.piiExecution ? '[CodexAppServer] Spawning host-masked provider' : `[CodexAppServer] Spawning: ${command} ${args.join(' ')}`);
 
         const epoch = ++this.processEpoch;
         // Approvals issued by a previous process can never be answered against this
@@ -1443,6 +1450,7 @@ export class CodexAppServerClient {
         try {
             this.assertInputOpen();
             if (revision !== this.disconnectRevision) throw new Error('Codex connection cancelled by disconnect');
+            this.piiExecution?.assertOpen();
             proc = crossSpawn(command, args, {
                 stdio: ['pipe', 'pipe', 'pipe'],
                 env,
@@ -1454,6 +1462,7 @@ export class CodexAppServerClient {
             throw error;
         }
         this.process = proc;
+        this.piiExecution?.track(proc);
         if (observeExit) {
             const observer = createProviderExitObserver(); observer.watch(proc);
             this.automationProcesses.push({ process: proc, observer });
@@ -2463,7 +2472,7 @@ export class CodexAppServerClient {
      * sandboxes guard shared machines, so neither gets a second process.
      */
     get sideCommandAllowed(): boolean {
-        return !this.managedProviderArgs && !this.agentPlanProviderArgs && this.sandboxPolicyMode !== 'mandatory';
+        return !this.piiExecution && !this.managedProviderArgs && !this.agentPlanProviderArgs && this.sandboxPolicyMode !== 'mandatory';
     }
 
     /**
@@ -2519,7 +2528,7 @@ export class CodexAppServerClient {
     }
 
     get authRecoverySource(): CodexAuthSource {
-        if (this.managedProviderArgs || this.agentPlanProviderArgs || this.sandboxPolicyMode === 'mandatory') return 'managed';
+        if (this.piiExecution || this.managedProviderArgs || this.agentPlanProviderArgs || this.sandboxPolicyMode === 'mandatory') return 'managed';
         if (this.multiAuthProxy) return 'multi-auth';
         if (process.env.CODEX_ACCESS_TOKEN || process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL) return 'unknown';
         return process.env.CODEX_HOME ? 'custom-home' : 'cli-login';
@@ -3206,6 +3215,8 @@ export class CodexAppServerClient {
         // The private workspace drain still needs a fresh read-only background snapshot after input freeze.
         const workspaceBackgroundRead = this.workspaceExitObservation && method === 'thread/backgroundTerminals/list';
         if (this.shutdownInputFrozen && method !== 'turn/interrupt' && !workspaceBackgroundRead) return Promise.reject(new Error('Codex input is frozen for shutdown'));
+        try { if (this.piiExecution) params = this.piiExecution.request(method, params); }
+        catch (error) { return Promise.reject(error); }
         const timeout = timeoutMs ?? CodexAppServerClient.REQUEST_TIMEOUT_MS;
         return new Promise((resolve, reject) => {
             if (!this.process?.stdin?.writable) {

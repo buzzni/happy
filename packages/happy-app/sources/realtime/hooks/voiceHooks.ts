@@ -1,3 +1,4 @@
+import { canUseSessionOnMobile } from '@/sync/piiProtection';
 import { getCurrentRealtimeSessionId, getVoiceSession, isVoiceSessionStarted, setCurrentRealtimeSessionId } from '../RealtimeSession';
 import {
     formatNewMessages,
@@ -32,7 +33,8 @@ interface SessionMetadata {
 let shownSessions = new Set<string>();
 
 // Prompt queue — batched text messages that trigger agent responses
-let pendingPrompts: string[] = [];
+let pendingPrompts: { sessionId: string; text: string }[] = [];
+const canForward = (sessionId: string) => canUseSessionOnMobile(storage.getState().sessions[sessionId]);
 
 // Subscribe to realtimeMode changes to flush when idle
 let unsubscribeMode: (() => void) | null = null;
@@ -59,9 +61,9 @@ function flushPendingPrompts() {
         pendingPrompts = [];
         return;
     }
-    const batched = pendingPrompts.join('\n\n');
+    const batched = pendingPrompts.filter(item => canForward(item.sessionId)).map(item => item.text).join('\n\n');
     pendingPrompts = [];
-    voice.sendTextMessage(batched);
+    if (batched) voice.sendTextMessage(batched);
 }
 
 /**
@@ -81,7 +83,7 @@ function sendContext(update: string | null | undefined) {
  * Send a prompt that triggers an agent response.
  * Queued while anyone (user or agent) is speaking, flushed on idle.
  */
-function sendPrompt(update: string | null | undefined) {
+function sendPrompt(sessionId: string, update: string | null | undefined) {
     if (VOICE_CONFIG.ENABLE_DEBUG_LOGGING) {
         console.log('🎤 Voice: sendPrompt:', update);
     }
@@ -93,7 +95,7 @@ function sendPrompt(update: string | null | undefined) {
     if (mode === 'idle') {
         voice.sendTextMessage(update);
     } else {
-        pendingPrompts.push(update);
+        pendingPrompts.push({ sessionId, text: update });
     }
 }
 
@@ -103,7 +105,7 @@ function sendPrompt(update: string | null | undefined) {
  * Returns the formatted string (for initial prompt building) or null if already shown.
  */
 function injectSessionContext(sessionId: string): string | null {
-    if (shownSessions.has(sessionId)) return null;
+    if (!canForward(sessionId) || shownSessions.has(sessionId)) return null;
     shownSessions.add(sessionId);
     const session = storage.getState().sessions[sessionId];
     if (!session) return null;
@@ -115,7 +117,7 @@ function injectSessionContext(sessionId: string): string | null {
  * Build a one-line directory of all active sessions (id + summary).
  */
 function formatSessionDirectory(): string {
-    const activeSessions = storage.getState().getActiveSessions();
+    const activeSessions = storage.getState().getActiveSessions().filter(canUseSessionOnMobile);
     if (activeSessions.length === 0) return 'No active sessions.';
     const lines = activeSessions.map(s => {
         const summary = s.metadata?.summary?.text ?? 'No summary';
@@ -130,6 +132,7 @@ export const voiceHooks = {
      * Called when a session comes online/connects
      */
     onSessionOnline(sessionId: string, metadata?: SessionMetadata) {
+        if (!canForward(sessionId)) return;
         if (VOICE_CONFIG.DISABLE_SESSION_STATUS) return;
 
         const ctx = injectSessionContext(sessionId);
@@ -141,6 +144,7 @@ export const voiceHooks = {
      * Called when a session goes offline/disconnects
      */
     onSessionOffline(sessionId: string, metadata?: SessionMetadata) {
+        if (!canForward(sessionId)) return;
         if (VOICE_CONFIG.DISABLE_SESSION_STATUS) return;
 
         const ctx = injectSessionContext(sessionId);
@@ -152,6 +156,7 @@ export const voiceHooks = {
      * Called when user navigates to/views a session
      */
     onSessionFocus(sessionId: string, metadata?: SessionMetadata) {
+        if (!canForward(sessionId)) return;
         if (VOICE_CONFIG.DISABLE_SESSION_FOCUS) return;
         if (getCurrentRealtimeSessionId() === sessionId) return;
         setCurrentRealtimeSessionId(sessionId);
@@ -164,17 +169,19 @@ export const voiceHooks = {
      * Called when Claude requests permission for a tool use
      */
     onPermissionRequested(sessionId: string, requestId: string, toolName: string, toolArgs: any) {
+        if (!canForward(sessionId)) return;
         if (VOICE_CONFIG.DISABLE_PERMISSION_REQUESTS) return;
 
         const ctx = injectSessionContext(sessionId);
         if (ctx) sendContext(ctx);
-        sendPrompt(formatPermissionRequest(sessionId, requestId, toolName, toolArgs));
+        sendPrompt(sessionId, formatPermissionRequest(sessionId, requestId, toolName, toolArgs));
     },
 
     /**
      * Called when agent sends a message/response
      */
     onMessages(sessionId: string, messages: Message[]) {
+        if (!canForward(sessionId)) return;
         if (VOICE_CONFIG.DISABLE_MESSAGES) return;
 
         const ctx = injectSessionContext(sessionId);
@@ -187,6 +194,7 @@ export const voiceHooks = {
      * Builds initial prompt with session directory + full current session context.
      */
     onVoiceStarted(sessionId: string): string {
+        if (!canForward(sessionId)) { pendingPrompts = []; return ''; }
         if (VOICE_CONFIG.ENABLE_DEBUG_LOGGING) {
             console.log('🎤 Voice session started for:', sessionId);
         }
@@ -212,11 +220,12 @@ export const voiceHooks = {
      * Called when Claude Code finishes processing (ready event)
      */
     onReady(sessionId: string) {
+        if (!canForward(sessionId)) return;
         if (VOICE_CONFIG.DISABLE_READY_EVENTS) return;
 
         const ctx = injectSessionContext(sessionId);
         if (ctx) sendContext(ctx);
-        sendPrompt(formatReadyEvent(sessionId));
+        sendPrompt(sessionId, formatReadyEvent(sessionId));
     },
 
     /**

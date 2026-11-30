@@ -1,19 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import type { ChildProcess } from 'node:child_process'
 import { z } from 'zod'
-import { launchCommandSchema, launchReplySchema } from '@/daemon/standaloneLaunchProtocol'
+import { drainCommandSchema, drainReplySchema } from '@/daemon/standaloneLaunchProtocol'
 import { SessionDrain, type DrainReceipt } from '@/sessionDrain/sessionDrain'
 import type { RuntimeProducerGate } from '@/sessionDrain/runtimeProducerGate'
 import type { AutomationContextExitEvidence } from './automationContextExit'
 import { logger } from '@/ui/logger'
 
 const identity = z.string().min(1).max(128).regex(/^[A-Za-z0-9._-]+$/)
-const commandSchema = z.strictObject({ type: z.literal('workspace-context-command'), version: z.literal(1), launchId: identity, command: launchCommandSchema })
-const replySchema = z.strictObject({ type: z.literal('workspace-context-reply'), version: z.literal(1), launchId: identity, reply: launchReplySchema })
+const commandSchema = z.strictObject({ type: z.literal('workspace-context-command'), version: z.literal(1), launchId: identity, command: drainCommandSchema })
+const replySchema = z.strictObject({ type: z.literal('workspace-context-reply'), version: z.literal(1), launchId: identity, reply: drainReplySchema })
 const exitSchema = z.strictObject({ type: z.literal('workspace-context-exit'), version: z.literal(1), launchId: identity,
   evidence: z.strictObject({ foregroundDrained: z.boolean(), backgroundDrained: z.boolean(), providerExitedCleanly: z.boolean(), writeProducersDrained: z.boolean() }) })
-type Command = z.infer<typeof launchCommandSchema>
-type Reply = z.infer<typeof launchReplySchema>
+type Command = z.infer<typeof drainCommandSchema>
+type Reply = z.infer<typeof drainReplySchema>
 type Transport = {
   connected: boolean
   send?: (value: any, done: (error: Error | null) => void) => unknown

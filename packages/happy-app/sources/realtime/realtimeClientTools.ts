@@ -1,3 +1,4 @@
+import { canUseSessionOnMobile } from '@/sync/piiProtection';
 import { z } from 'zod';
 import { sync } from '@/sync/sync';
 import { sessionAllow, sessionDeny } from '@/sync/ops';
@@ -30,6 +31,7 @@ export const realtimeClientTools = {
         }
 
         const { sessionId, message } = parsed.data;
+        if (!canUseSessionOnMobile(storage.getState().sessions[sessionId])) return 'error (session unavailable)';
         console.log('📤 Sending message to session:', sessionId);
         await sync.sendMessage(sessionId, message, { source: 'voice' });
         incrementVoiceMessageCount();
@@ -64,7 +66,7 @@ export const realtimeClientTools = {
         const sessions = storage.getState().sessions;
         let sessionId: string | null = null;
         for (const [id, session] of Object.entries(sessions)) {
-            if (session?.agentState?.requests?.[requestId]) {
+            if (canUseSessionOnMobile(session) && session?.agentState?.requests?.[requestId]) {
                 sessionId = id;
                 break;
             }

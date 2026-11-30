@@ -157,6 +157,8 @@ export function createOwnedSpawn(deps: OwnedSpawnDependencies) {
                 if (r.commitIssued) return recover(r);
                 if (r.state !== 'prepared') refusal();
                 if (proof) {
+                    if ((proof.piiMode ?? 'none') !== (r.intent.piiMode ?? 'none')
+                        || (proof.piiMode ?? 'none') !== (r.snapshot!.body.piiMode ?? 'none')) refusal('ownership-proof-mismatch');
                     const { type: _type, signature: _signature, keyId: _keyId, issuedAt: _issued, expiresAt: _expires, ...intentScope } = r.intent;
                     for (const [key, expected] of Object.entries(intentScope)) {
                         if (await ownershipDigest((proof as Record<string, unknown>)[key]) !== await ownershipDigest(expected)) refusal('ownership-proof-mismatch');
@@ -164,7 +166,8 @@ export function createOwnedSpawn(deps: OwnedSpawnDependencies) {
                     if (!ownershipFresh(proof, deps.now()) || !await deps.verify(proof)
                         || proof.createBodyHash !== await sessionCreateBodyHash(r.snapshot!.body)
                         || proof.tagHash !== await sessionTagHash(r.snapshot!.body.tag)) refusal('ownership-proof-mismatch');
-                } else if (r.intent.ownershipPolicy !== 'prefer-owned') refusal('ownership-required');
+                } else if (r.intent.ownershipPolicy !== 'prefer-owned' || (r.intent.piiMode ?? 'none') !== 'none'
+                    || (r.snapshot!.body.piiMode ?? 'none') !== 'none') refusal('ownership-required');
                 r.creationMode = mode; r.proof = proof; r.unprovenReason = input.unprovenReason;
                 await scope(r);
                 r.commitIssued = true; r.state = 'committing'; await deps.journal.write(r);
@@ -198,7 +201,7 @@ export function createOwnedSpawn(deps: OwnedSpawnDependencies) {
                         || c.subject.issuer !== i.subject.issuer || c.subject.userId !== i.subject.userId) refusal('confirmation-mismatch');
                     r.confirmedReceipt = c; r.ownershipOutcome = 'confirmed';
                     r.created = { ...candidate, ownershipBindingId: c.bindingId, registrationState: 'confirmed' }; r.unprovenReason = undefined;
-                } else if (r.intent.ownershipPolicy === 'require-owned') refusal('ownership-required');
+                } else if (r.intent.ownershipPolicy === 'require-owned' || (r.intent.piiMode ?? 'none') !== 'none') refusal('ownership-required');
                 else if (r.creationMode === 'signed') r.unprovenReason = 'confirmation-pending';
                 if (submitted) { await scope(r); await deps.journal.write(r); return view(r); }
                 await deps.prepareStart?.(r);

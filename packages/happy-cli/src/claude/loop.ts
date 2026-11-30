@@ -24,6 +24,7 @@ export type { PermissionMode } from "@/api/types"
 import type { PermissionMode } from "@/api/types"
 import type { ClaudeTitleBridge } from './claudeOffTurnTitle'
 import type { ClaudeOutputFormat } from './structuredOutput'
+import type { QueryOptions } from './sdk/types'
 import type { ClaudeAppProfile } from './appProfile'
 import type { ClaudeOrgRequirements, OrgModelRequest } from './claudeOrgRequirements'
 import { assertRemoteOnlyForOrgEndpoint } from './utils/orgEndpointLocalMode'
@@ -55,6 +56,7 @@ export interface EnhancedMode {
 }
 
 interface LoopOptions {
+    piiExecution?: QueryOptions['piiExecution']
     scopeProcessSandbox?: ScopeClaudeSandbox
     path: string
     model?: string
@@ -136,6 +138,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
         claudeArgs: opts.claudeArgs,
         managedSettingsLockdown: opts.managedSettingsLockdown,
         managedRun: opts.managedRun,
+        piiExecution: opts.piiExecution,
         standaloneDrain: opts.standaloneDrain,
         scopeProcessSandbox: opts.scopeProcessSandbox,
         mcpServers: opts.mcpServers,
@@ -182,6 +185,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
         assertRemoteOnlyForOrgEndpoint(process.env, mode);
         switch (mode) {
             case 'local': {
+                if (opts.piiExecution) throw new Error('pii-execution-unavailable');
                 // The terminal draws no card and archives nothing.
                 opts.turnCards?.set(false);
                 opts.turnCards?.setArchives(false);

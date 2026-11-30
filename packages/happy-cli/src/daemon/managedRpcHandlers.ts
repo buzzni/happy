@@ -110,6 +110,7 @@ export const MANAGED_RPC_METHODS = [
 ] as const;
 
 export type ManagedSpawnRequest = {
+    piiProtection?: unknown;
     directory: string;
     agent?: string;
     environmentVariables?: Record<string, string>;

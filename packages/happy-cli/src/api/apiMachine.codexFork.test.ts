@@ -203,6 +203,33 @@ describe('ApiMachineClient Codex fork RPCs', () => {
     });
 });
 
+it('binds protected one-shot generation to the encrypted customer method/scope/nonce and strips private output', async () => {
+    const { ApiMachineClient } = await import('./apiMachine');
+    const { createPiiOneShotRpc } = await import('@/daemon/piiOneShotRpc');
+    const { bindRpcRequest, readBoundRpcResponse } = await import('@slopus/happy-wire');
+    const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
+    const execute = vi.fn(async () => ({ ok: true as const, text: 'restored fixture', snapshot: 'private-only' }));
+    const rpc = createPiiOneShotRpc({ admit: async (_scope, work) => work(), execute });
+    const machine = machineClient(), client = new ApiMachineClient('token', machine);
+    client.setRPCHandlers(rpcHandlers({ piiOneShot: rpc }));
+    const manager = (client as any).rpcHandlerManager, method = 'pii:generate-text';
+    const params = { projectId: 'protected', cwd: '/fixture', prompt: 'synthetic-only', runId: 'run1' };
+    const invoke = async (value: unknown) => {
+        const encrypted = await manager.handleRequest({ method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', value)) });
+        return decrypt(machine.encryptionKey, 'legacy', decodeBase64(encrypted));
+    };
+    expect(await invoke(params)).toMatchObject({ code: 'RPC_UNBOUND_REQUEST' });
+    expect(execute).not.toHaveBeenCalled();
+    const nonce = Buffer.alloc(16, 47).toString('base64');
+    const bound = bindRpcRequest({ method, scope: 'machine-1', params, issuedAt: Date.now(), nonce });
+    const answer = await invoke(bound);
+    expect(readBoundRpcResponse(answer, nonce)).toEqual({ ok: true, result: { ok: true, text: 'restored fixture' } });
+    expect(JSON.stringify(answer)).not.toContain('private-only');
+    expect(execute).toHaveBeenCalledOnce();
+    await invoke(bound);
+    expect(execute).toHaveBeenCalledOnce();
+});
+
 describe('standalone Windows machine admission', () => {
     it.each(['bash', 'start-server', 'browser-setup:launch', 'browser-viewer:start-bound', 'gui-display:ensure',
         'difficulty-routing:classify', 'ai-credential:rotation', 'autonomous-quality-gate:start',
@@ -217,6 +244,47 @@ describe('standalone Windows machine admission', () => {
         const encrypted = await manager.handleRequest({ method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', {})) });
         expect(decrypt(machine.encryptionKey, 'legacy', decodeBase64(encrypted))).toMatchObject({ code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED' });
         expect(handler).not.toHaveBeenCalled();
+    });
+    // A protected folder receipt is accepted only under an organization-approved device key, so the trial must take
+    // part in device enrollment. Those methods only read or store keys; capabilities must not launch cswap here.
+    it('admits device enrollment and answers device-key capabilities without launching the credential runtime', async () => {
+        const { ApiMachineClient } = await import('./apiMachine');
+        const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
+        const keys = { signing: { publicKey: new Uint8Array(32).fill(1) }, recipient: { publicKey: new Uint8Array(32).fill(2), secretKey: new Uint8Array(32).fill(3) } } as any;
+        const enrollment = { begin: vi.fn(async () => ({ transcript: 'fixture' })), approve: vi.fn(async () => {}), getStatus: vi.fn(async () => ({ state: 'none' })) } as any;
+        const machine = machineClient(), client = new ApiMachineClient('token', machine, keys, enrollment);
+        const capabilities = vi.fn(async () => ({ version: 1 }));
+        client.setWindowsStandaloneTrial(); client.setRPCHandlers(rpcHandlers({ aiCredentialRuntime: { capabilities } }));
+        const manager = (client as any).rpcHandlerManager;
+        const call = async (method: string, params: unknown) => decrypt(machine.encryptionKey, 'legacy', decodeBase64(
+            await manager.handleRequest({ method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', params)) })));
+        expect(await call('ai-credential:capabilities', {})).toEqual({ version: 1, deviceKeyVersion: 1,
+            deviceSigningPublicKey: Buffer.from(keys.signing.publicKey).toString('base64url'), recipientPublicKey: Buffer.from(keys.recipient.publicKey).toString('base64url') });
+        expect(capabilities).not.toHaveBeenCalled();
+        expect(await call('device:status', { companyId: 'company-1' })).toEqual({ state: 'none' });
+        expect(await call('device:enroll', { companyId: 'company-1' })).toEqual({ transcript: 'fixture' });
+        expect(enrollment.begin).toHaveBeenCalledOnce();
+        expect(await call('device:use-as-shared', {})).toMatchObject({ code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED' });
+    });
+    it('answers protected one-shot capability false through encrypted RPC without admitting execution', async () => {
+        const { ApiMachineClient } = await import('./apiMachine');
+        const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
+        const machine = machineClient(), client = new ApiMachineClient('token', machine);
+        client.setWindowsStandaloneTrial(); client.setRPCHandlers(rpcHandlers());
+        const manager = (client as any).rpcHandlerManager;
+        const encrypted = await manager.handleRequest({ method: 'machine-1:pii:one-shot-capabilities',
+            params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', { projectId: 'protected', cwd: '/fixture' })) });
+        expect(decrypt(machine.encryptionKey, 'legacy', decodeBase64(encrypted))).toEqual({ piiOneShotV1: false });
+    });
+    it.each(['pii:generate-text', 'pii:cancel-text'])('admits %s to the runtime, which launches only through the native Job owner', async method => {
+        const { ApiMachineClient } = await import('./apiMachine');
+        const { encodeBase64, encrypt } = await import('./encryption');
+        const machine = machineClient(), client = new ApiMachineClient('token', machine);
+        client.setWindowsStandaloneTrial(); client.setRPCHandlers(rpcHandlers());
+        const manager = (client as any).rpcHandlerManager;
+        const handler = vi.fn(async () => ({ ok: false, code: 'unavailable' })); manager.registerHandler(method, handler);
+        await manager.handleRequest({ method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', {})) });
+        expect(handler).toHaveBeenCalledOnce();
     });
     // aplus-dev-studio#5176: the link-safe digest write must not be refused where writeFile is admitted.
     it('admits the link-safe workspace write, which spawns nothing', async () => {
@@ -241,4 +309,23 @@ describe('standalone Windows machine admission', () => {
         expect(decrypt(machine.encryptionKey, 'legacy', decodeBase64(encrypted))).toMatchObject({ type: 'success', sessionId: 'owned-session' });
         expect(spawnSession).toHaveBeenCalledOnce();
     });
+});
+
+it('connects ownership RPC and protection synchronization on the native-owned Windows runtime', async () => {
+    const { ApiMachineClient } = await import('./apiMachine');
+    const { encodeBase64, decodeBase64, encrypt, decrypt } = await import('./encryption');
+    const machine = machineClient(), client = new ApiMachineClient('token', machine);
+    const owned = { capabilities: vi.fn(async () => ({ ownedSpawnPrepareV1: false })),
+        prepare: vi.fn(async () => ({ preparationId: 'signed-only' })), commit: vi.fn(), start: vi.fn(), status: vi.fn(), callerBinding: vi.fn() };
+    const refresh = vi.fn(async () => ({ synced: true }));
+    client.setWindowsStandaloneTrial();
+    client.setRPCHandlers(rpcHandlers({ ownedSpawn: owned, refreshPiiProject: refresh }));
+    const call = async (method: string) => decrypt(machine.encryptionKey, 'legacy', decodeBase64(await (client as any).rpcHandlerManager.handleRequest({
+        method: `machine-1:${method}`, params: encodeBase64(encrypt(machine.encryptionKey, 'legacy', {})),
+    })));
+    expect(await call('owned-spawn-capabilities')).toEqual({ ownedSpawnPrepareV1: false });
+    expect(await call('prepare-owned-spawn')).toEqual({ preparationId: 'signed-only' });
+    expect(await call('pii:refresh-project')).toEqual({ synced: true });
+    expect(owned.prepare).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
 });

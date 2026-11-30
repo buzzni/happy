@@ -43,6 +43,18 @@ describe('claudeSessionFork', () => {
     }
 
     describe('forkSession', () => {
+        it('refuses partial or malformed protected history and removes the rejected copy', async () => {
+            const { readdir } = await import('node:fs/promises');
+            for (const raw of ['', '{"type":"user"}', '{bad}\n']) {
+                await writeFile(join(projectDir, `${sourceId}.jsonl`), raw);
+                await expect(forkSession(projectDir, sourceId, { validate: true })).rejects.toThrow('pii-fork-unavailable');
+                expect(await readdir(projectDir)).toEqual([`${sourceId}.jsonl`]);
+            }
+            await writeSource([{ type: 'user', message: { role: 'user', content: 'hello' } }]);
+            const target = await forkSession(projectDir, sourceId, { validate: true });
+            expect(await readJsonl(target)).toEqual(await readJsonl(sourceId));
+        });
+
         it('produces a byte-identical copy with a fresh session id', async () => {
             await writeSource([
                 { type: 'user', uuid: 'u1', message: { role: 'user', content: 'hi' } },

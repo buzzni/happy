@@ -15,7 +15,7 @@ async function runSource(): Promise<string> {
 }
 
 function resumeBody(source: string): string {
-  const start = source.indexOf('const spawnResumedSession = async')
+  const start = source.indexOf('const spawnResumedSessionUnchecked = async')
   return source.slice(start, source.indexOf('const resumeInFlight = new Map', start))
 }
 

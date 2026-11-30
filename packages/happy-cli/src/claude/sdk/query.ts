@@ -28,6 +28,7 @@ const isolatedMemoryEnvironment = Object.freeze({
  */
 export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): Query {
     const opts = params.options
+    if (opts?.piiExecution && opts.personalClaudeAuth) throw new Error('pii-provider-auth-conflict')
     const endpointRouting = orgEndpointRoutingSettingsEnv(process.env)
     const settings = resolveSettings(opts, endpointRouting)
 
@@ -81,6 +82,7 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     if (opts?.abort) {
         const controller = new AbortController()
         opts.abort.addEventListener('abort', () => controller.abort(), { once: true })
+        if (opts.abort.aborted) controller.abort()
         sdkOptions.abortController = controller
     }
 
@@ -121,16 +123,26 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
         }
     }
 
+    // A local protected execution owns both routing and selected authentication. Do
+    // not run an ordinary credential wrapper afterward and replace that binding.
+    if (opts?.piiExecution) return opts.piiExecution.query(sdkQuery, {
+        prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
+    })
+
     if (opts?.personalClaudeAuth) return queryWithPinnedCredential(sdkQuery, {
         prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
     }, opts.personalClaudeAuth.oauthToken)
 
     // The daemon already selected this session's organization OAuth token. Pin it after
     // filesystem settings load too: settings.env can otherwise replace the spawn's token.
-    // API-key/gateway and ordinary personal sessions keep their existing authentication.
+    // API-key/gateway sessions keep their existing authentication.
     if (env.HAPPY_AI_AUTH_SOURCE === 'org-bundle' && env.CLAUDE_CODE_OAUTH_TOKEN) return queryWithPinnedCredential(sdkQuery, {
         prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
     }, env.CLAUDE_CODE_OAUTH_TOKEN, 'organization')
+    // A daemon-proven personal login is pinned the same way: a later native login swap cannot change the account.
+    if (env.HAPPY_AI_AUTH_SOURCE === 'personal-subscription' && env.CLAUDE_CODE_OAUTH_TOKEN) return queryWithPinnedCredential(sdkQuery, {
+        prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
+    }, env.CLAUDE_CODE_OAUTH_TOKEN, 'personal')
 
     // An organization LLM endpoint's address, token and models would otherwise be replaced by the same keys in a
     // user or project settings file. No fallback: a session whose environment the pin cannot read does not start.

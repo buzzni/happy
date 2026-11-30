@@ -9,7 +9,7 @@ import type { EnhancedMode } from './loop';
 import { isOrgEndpointConversation } from './utils/orgEndpointConversation';
 import { getProjectPath } from './utils/path';
 
-function createSession(overrides: { startingMode?: 'local' | 'remote' } = {}) {
+function createSession(overrides: { startingMode?: 'local' | 'remote'; piiExecution?: any } = {}) {
     const keepAlive = vi.fn();
     const resetContextUsage = vi.fn();
     const hideContextUsage = vi.fn();
@@ -26,11 +26,24 @@ function createSession(overrides: { startingMode?: 'local' | 'remote' } = {}) {
         onModeChange,
         hookSettingsPath: '/tmp/settings.json',
         startingMode: overrides.startingMode,
+        piiExecution: overrides.piiExecution,
     });
     return { session, keepAlive, resetContextUsage, hideContextUsage, onModeChange };
 }
 
 describe('Session mode', () => {
+    it('retains its private execution and refuses a terminal escape before changing mode', () => {
+        const piiExecution = { mode: 'host-masking', query: vi.fn() };
+        const { session, keepAlive, onModeChange } = createSession({ startingMode: 'remote', piiExecution });
+        try {
+            expect(session.piiExecution).toBe(piiExecution);
+            keepAlive.mockClear();
+            expect(() => session.onModeChange('local')).toThrow('pii-execution-unavailable');
+            expect(session.mode).toBe('remote');
+            expect(onModeChange).not.toHaveBeenCalled();
+            expect(keepAlive).not.toHaveBeenCalled();
+        } finally { session.cleanup(); }
+    });
     it('reports the given startingMode on the very first keepalive', () => {
         const { session, keepAlive } = createSession({ startingMode: 'remote' });
         expect(session.mode).toBe('remote');

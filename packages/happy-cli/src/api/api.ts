@@ -87,6 +87,10 @@ export class OwnershipSessionCreationError extends Error {
   }
 }
 
+class ProtectedSessionAdmissionError extends Error {
+  constructor() { super('pii-protection-not-ready'); }
+}
+
 export class ApiClient {
 
   static async create(credential: Credentials) {
@@ -422,6 +426,13 @@ export class ApiClient {
         }
       )
 
+      // Authoritative server protection must never be dropped by the ordinary
+      // session decoder. A protected producer needs its own verified binding.
+      const authoritative = response.data.session;
+      if (('piiProtection' in authoritative && authoritative.piiProtection !== undefined && authoritative.piiProtection !== false)
+        || ('piiMode' in authoritative && authoritative.piiMode !== undefined && authoritative.piiMode !== 'none')) {
+        throw new ProtectedSessionAdmissionError();
+      }
       if (ownershipProof) {
         const receipt = ownershipCreatedSchema.parse(response.data.ownership);
         if (receipt.sessionId !== response.data.session.id || receipt.createDigest !== ownershipProof.createBodyHash) {
@@ -449,6 +460,7 @@ export class ApiClient {
         throw new OwnershipSessionCreationError(true, axios.isAxiosError(error) ? error.response?.status : undefined);
       }
       if (opts.executionProof) throw new Error('Execution-bound session creation failed');
+      if (error instanceof ProtectedSessionAdmissionError) throw error;
       logger.debug('[API] [ERROR] Failed to get or create session:', error);
 
       // Classify on whether the server answered at all, before looking at any
