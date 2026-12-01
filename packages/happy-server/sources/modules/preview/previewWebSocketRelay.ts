@@ -562,11 +562,9 @@ function writeHttpError(socket: NetSocket, status: number, reason: string): void
  * Serialize an upgrade request back into raw HTTP/1.1 bytes for the daemon to
  * replay against the local upstream. Preserves original header order/case via
  * `rawHeaders`, but rewrites `Host` to the loopback target so name-based vhosts
- * on the dev server resolve correctly. `Origin` is rewritten the same way
- * (specs/preview-relay-origin-normalization) — otherwise it stays the preview
- * domain while `Host` becomes loopback, and any dev-server WS handler that
- * compares the two (Vite/webpack HMR, Expo Metro) rejects the handshake as
- * cross-origin.
+ * on the dev server resolve correctly. `Origin` normally matches the same
+ * loopback target (specs/preview-relay-origin-normalization). Next.js checks
+ * HMR against its development origin allowlist, which includes localhost.
  */
 export function serializeUpgradeRequest(
     method: string,
@@ -574,16 +572,27 @@ export function serializeUpgradeRequest(
     port: number,
     rawHeaders: string[],
     head: Buffer,
+    targetMachineId?: string,
 ): Buffer {
     const loopback = `127.0.0.1:${port}`;
+    const isNextHmr = method === 'GET' && upstreamPath.split('?', 1)[0].endsWith('/_next/webpack-hmr');
+    const hostIndex = isNextHmr ? rawHeaders.findIndex((header, i) => i % 2 === 0 && header.toLowerCase() === 'host') : -1;
+    const previewHost = hostIndex < 0 ? undefined : rawHeaders[hostIndex + 1];
+    const parsedHost = parsePreviewHost(previewHost);
+    const nextHmrPreviewOrigin = previewHost && parsedHost?.machineId === targetMachineId && parsedHost?.port === port
+        ? `https://${previewHost.toLowerCase()}`
+        : null;
+
     let lines = `${method} ${upstreamPath} HTTP/1.1\r\n`;
     for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
         const key = rawHeaders[i];
         const lower = key.toLowerCase();
+        const originalValue = rawHeaders[i + 1];
         const value =
             lower === 'host' ? loopback :
+            lower === 'origin' && originalValue === nextHmrPreviewOrigin ? `http://localhost:${port}` :
             lower === 'origin' ? `http://${loopback}` :
-            rawHeaders[i + 1];
+            originalValue;
         lines += `${key}: ${value}\r\n`;
     }
     lines += '\r\n';
@@ -766,6 +775,7 @@ async function handleUpgrade(req: IncomingMessage, socket: NetSocket, head: Buff
         port,
         stripPreviewAuthCookie(req.rawHeaders, machineId, port),
         head,
+        machineId,
     );
 
     // Defense-in-depth: keep the raw socket buffered (it is already paused after
