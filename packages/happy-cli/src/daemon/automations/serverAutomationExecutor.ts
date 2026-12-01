@@ -212,7 +212,7 @@ export interface ServerAutomationExecutorInput {
     claimToken: string
     sessionId: string
   }) => Promise<{ ok: boolean; error?: string; skipped?: boolean }>
-  deliverConversation?: (input: { runId: string; claimToken: string; sessionId: string; directory: string; prompt: string; mcpSpawnContext?: AutomationMcpSpawnContext; resultDelivered?: boolean }) => Promise<{ ok: true; sessionId: string } | { ok: false; error: string }>
+  deliverConversation?: (input: { runId: string; claimToken: string; sessionId: string; directory: string; prompt: string; mcpSpawnContext?: AutomationMcpSpawnContext; resultTargetMachineId?: string }) => Promise<{ ok: true; sessionId: string } | { ok: false; error: string }>
   /** Private run-owned runtime. The payload is the authored snapshot, never an assembled legacy conversation prompt. */
   /** A failed host recovery holds isolated occurrences before claim, preserving once schedules. */
   isolatedContextReady?: boolean
@@ -2138,7 +2138,7 @@ async function executeStartedRun(
   } else {
     step(payload.conversation ? 'deliver-conversation' : 'spawn-session')
     spawned = payload.conversation
-      ? await input.deliverConversation?.({ ...run, sessionId: payload.conversation.sessionId, directory: payload.directory, prompt: initialPrompt, ...(spawnMcpContext ? { mcpSpawnContext: spawnMcpContext } : {}), ...(payload.delivery?.result ? { resultDelivered: true } : {}) }) ?? { ok: false, error: 'conversation delivery unsupported' }
+      ? await input.deliverConversation?.({ ...run, sessionId: payload.conversation.sessionId, directory: payload.directory, prompt: initialPrompt, ...(spawnMcpContext ? { mcpSpawnContext: spawnMcpContext } : {}), ...(payload.delivery?.result ? { resultTargetMachineId: payload.delivery.result.machineId } : {}) }) ?? { ok: false, error: 'conversation delivery unsupported' }
       : await input.spawnSession(workerSpawnInput)
   }
   if (spawned.ok && agentTaskDispatch) input.maintainAgentTaskLease(agentTaskDispatch)

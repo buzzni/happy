@@ -504,6 +504,10 @@ export const MessageMetaSchema = z.object({
   // this question). Claude gets those with the turn input, never in the system prompt, so they cannot force a
   // provider restart (Saycode specs/claude-turn-relaunch-latency). .catch(): a malformed list is "none marked".
   turnOnlyPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
+  // "the app sends this scheduled turn's result itself" (Saycode specs/automation-result-channel-delivery R9). Set by
+  // the daemon only, for this one turn. Top-level rather than in saycodePromptBlocks: a session process from before
+  // this key strips it and keeps the user's block overrides, where an emptied saycodePromptBlocks would reset them.
+  automationDelivery: z.boolean().optional().catch(undefined),
   // Per-block overrides for individually toggleable Saycode-owned blocks. Delegation
   // blocks default on; other missing entries inherit saycodeSystemPromptEnabled. The
   // chat title instruction is deliberately excluded because it is always on.
@@ -523,9 +527,6 @@ export const MessageMetaSchema = z.object({
     // Not a preference either: "the client sending this turn archives the conversation when the
     // agent asks" (specs/chat-agent-self-archive). Turn-scoped like nextSteps.
     archiveRequest: z.boolean().optional(),
-    // "the app sends this scheduled turn's result itself" (Saycode specs/automation-result-channel-delivery R9).
-    // Set by the daemon only; turn-scoped like nextSteps.
-    automationDelivery: z.boolean().optional(),
   }).nullable().optional().catch(undefined),
   allowedTools: z.array(z.string()).nullable().optional(), // Allowed tools for this message (null = reset)
   disallowedTools: z.array(z.string()).nullable().optional(), // Disallowed tools for this message (null = reset)

@@ -5879,6 +5879,7 @@ export async function startDaemon(): Promise<void> {
           sessionId,
         }),
         deliverConversation: (input) => deliverAutomationConversation(input, {
+          machineId,
           resolveSession: (sessionId) => {
             const tracked = findTrackedSessionById(sessionId);
             const directory = tracked?.happySessionMetadataFromLocalWebhook?.path ?? tracked?.directory;

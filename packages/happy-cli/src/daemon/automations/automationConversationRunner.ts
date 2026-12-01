@@ -1,8 +1,13 @@
 import type { AutomationConversationDeliverRequest } from '@slopus/happy-wire'
 import type { AutomationMcpSpawnContext } from './automationMcpCallerGrant'
 type Binding = { directory: string; encryptionKey: Uint8Array; encryptionVariant: 'legacy' | 'dataKey' }
-/** `resultDelivered`: the app sends this turn's result itself, so the turn is told not to (Saycode specs/automation-result-channel-delivery R9). */
-export async function deliverAutomationConversation(input: { runId: string; claimToken: string; sessionId: string; directory: string; prompt: string; mcpSpawnContext?: AutomationMcpSpawnContext; resultDelivered?: boolean }, deps: {
+/**
+ * `resultTargetMachineId`: the machine the schedule's result goes out from. When it is this one (`deps.machineId`) the app
+ * sends the result itself, so the turn is told not to (Saycode specs/automation-result-channel-delivery R9); a target on
+ * another machine is skipped by the delivery, so then the turn is told nothing.
+ */
+export async function deliverAutomationConversation(input: { runId: string; claimToken: string; sessionId: string; directory: string; prompt: string; mcpSpawnContext?: AutomationMcpSpawnContext; resultTargetMachineId?: string }, deps: {
+  machineId?: string
   resolveSession(sessionId: string): Binding | null | undefined
   sameDirectory(left: string, right: string): Promise<boolean>
   /** A stopped conversation is resumed with the run's exchanged grant, or it comes back without connectors. */
@@ -17,7 +22,7 @@ export async function deliverAutomationConversation(input: { runId: string; clai
   const contentCiphertext = deps.encryptUserMessage(binding, {
     role: 'user', content: { type: 'text', text: input.prompt },
     localKey: `happy-automation:${input.runId}`,
-    meta: { sentFrom: 'automation', ...(input.resultDelivered ? { saycodePromptBlocks: { automationDelivery: true } } : {}) },
+    meta: { sentFrom: 'automation', ...(input.resultTargetMachineId !== undefined && input.resultTargetMachineId === deps.machineId ? { automationDelivery: true } : {}) },
   })
   let activationRetries = 0
   for (let attempt = 0; attempt < 3;) {

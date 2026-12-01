@@ -200,7 +200,8 @@ export type SaycodePromptBlockName =
  * It rides here so it reaches the runners turn by turn exactly like `nextSteps`.
  *
  * `automationDelivery` says "the app sends this scheduled turn's result itself" (Saycode
- * specs/automation-result-channel-delivery R9). Only the daemon sets it, on that one turn. Its block
+ * specs/automation-result-channel-delivery R9). The daemon sets it as the message's top-level
+ * `meta.automationDelivery`, on that one turn; it joins the turn's blocks here. Its block
  * (`claude:automation-delivery`) is operational plumbing, not a preference a user turns off.
  */
 export type SaycodePromptBlockOverrides = Partial<Record<SaycodePromptBlockName, boolean>> & { archiveRequest?: boolean; automationDelivery?: boolean };
@@ -259,11 +260,11 @@ export function isSaycodePromptBlockEnabled(
  */
 export function resolveMessagePromptBlocks(
   current: SaycodePromptBlockOverrides | undefined,
-  meta: { saycodePromptBlocks?: SaycodePromptBlockOverrides | null } | undefined,
+  meta: { saycodePromptBlocks?: SaycodePromptBlockOverrides | null; automationDelivery?: boolean } | undefined,
 ): { standing: SaycodePromptBlockOverrides | undefined; turn: SaycodePromptBlockOverrides | undefined } {
   const standing = standingPromptBlocks(current, meta);
-  const incoming = meta?.saycodePromptBlocks;
-  const turnScoped = TURN_SCOPED_KEYS.filter((key) => incoming?.[key] === true);
+  const incoming = { ...meta?.saycodePromptBlocks, automationDelivery: meta?.automationDelivery };
+  const turnScoped = TURN_SCOPED_KEYS.filter((key) => incoming[key] === true);
   if (turnScoped.length === 0) return { standing, turn: standing };
   return { standing, turn: { ...standing, ...Object.fromEntries(turnScoped.map((key) => [key, true])) } };
 }

@@ -347,7 +347,7 @@ describe('nextSteps turn-card block', () => {
 
   // Saycode specs/automation-result-channel-delivery R9: "the app sends this scheduled turn's result".
   it('treats automationDelivery as turn-scoped: the scheduled turn has it, the user\'s next turn does not', () => {
-    const scheduled = resolveMessagePromptBlocks({ axBase: false }, { saycodePromptBlocks: { automationDelivery: true } });
+    const scheduled = resolveMessagePromptBlocks({ axBase: false }, { automationDelivery: true });
     expect(scheduled.turn).toEqual({ axBase: false, automationDelivery: true });
     expect(scheduled.standing).toEqual({ axBase: false });
     expect(resolveMessagePromptBlocks(scheduled.standing, {}).turn).toEqual({ axBase: false });

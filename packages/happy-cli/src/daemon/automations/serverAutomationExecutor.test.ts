@@ -4785,12 +4785,12 @@ describe('ordinary scheduled conversation execution', () => {
       f.input.decryptPayload = () => ({ ...base, conversation: { sessionId: 'ordinary' }, ...(delivery ? { delivery } : {}) } as never);
       const deliver = vi.fn(async () => ({ ok: true as const, sessionId: 'ordinary' })); f.input.deliverConversation = deliver;
       await runServerAutomationTick(f.input);
-      return (deliver.mock.calls[0] as unknown[] | undefined)?.[0] as { resultDelivered?: boolean } | undefined;
+      return (deliver.mock.calls[0] as unknown[] | undefined)?.[0] as { resultTargetMachineId?: string } | undefined;
     };
     const target = { machineId: 'm', connectionId: 'c', grantKey: 'k' };
-    expect((await run({ version: 1, result: target, failure: null }))?.resultDelivered).toBe(true);
-    expect((await run({ version: 1, result: null, failure: target }))?.resultDelivered).toBeUndefined();
-    expect((await run(null))?.resultDelivered).toBeUndefined();
+    expect((await run({ version: 1, result: target, failure: null }))?.resultTargetMachineId).toBe('m');
+    expect((await run({ version: 1, result: null, failure: target }))?.resultTargetMachineId).toBeUndefined();
+    expect((await run(null))?.resultTargetMachineId).toBeUndefined();
   });
   it('revalidates the Project directory on each timer and never delivers after access is revoked', async () => {
     const f = setup({ claim: { ok: true, value: { runId: 'r', claimToken: 't' } } });
