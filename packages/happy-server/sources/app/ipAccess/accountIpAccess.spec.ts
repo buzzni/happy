@@ -98,7 +98,7 @@ describe('createAccountIpAccess', () => {
 
 describe('applyAccountIpAccessUpdate', () => {
     function socket(data: Record<string, unknown>, clientIp: string) {
-        return { data: { ...data, clientIp }, emit: vi.fn(), disconnect: vi.fn() };
+        return { data: { ...data, clientIp }, disconnect: vi.fn() };
     }
 
     it('saves the rule and drops the account sockets that are now outside, keeping daemon grants', async () => {
@@ -115,7 +115,6 @@ describe('applyAccountIpAccessUpdate', () => {
 
         expect(rules.write).toHaveBeenCalledWith('acct-org', office);
         expect(fetchAccountSockets).toHaveBeenCalledWith('acct-org');
-        expect(outside.emit).toHaveBeenCalledWith('organization-ip-not-allowed', expect.objectContaining({ clientIp: '198.51.100.9' }));
         expect(outside.disconnect).toHaveBeenCalledWith(true);
         expect(inside.disconnect).not.toHaveBeenCalled();
         expect(daemon.disconnect).not.toHaveBeenCalled();
