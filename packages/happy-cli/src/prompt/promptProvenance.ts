@@ -282,6 +282,18 @@ function standingPromptBlocks(
   return withoutTurnScopedBlocks(incoming);
 }
 
+/**
+ * The blocks a provider is started with. `automationDelivery` is left out: its guidance rides the
+ * scheduled turn's input (claudeRemote), so a turn differing only by it needs no new provider.
+ */
+export function launchPromptBlocks(
+  blocks: SaycodePromptBlockOverrides | undefined,
+): SaycodePromptBlockOverrides | undefined {
+  if (!blocks || !('automationDelivery' in blocks)) return blocks;
+  const { automationDelivery: _delivery, ...rest } = blocks;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
 /** Drops the turn-scoped keys from a standing value (an initial env value or a pre-split cache). */
 export function withoutTurnScopedBlocks(
   blocks: SaycodePromptBlockOverrides | undefined,

@@ -542,7 +542,6 @@ async function runClaudeRemote(
         connectorGuidance,
         checkpointGuidance: await opts.checkpointGuidance?.(),
         nextStepsPrompt: turnCardsDrawn ? NEXT_STEPS_PROMPT : undefined,
-        automationDeliveryPrompt: AUTOMATION_DELIVERY_PROMPT,
         saycodeSystemPromptEnabled: initial.mode.saycodeSystemPromptEnabled,
         saycodePromptBlocks: initial.mode.saycodePromptBlocks,
     });
@@ -793,7 +792,12 @@ function readTurnText(content: unknown): string {
      */
     const withTurnPrompt = (raw: string | ContentBlockParam[], content: string | ContentBlockParam[], turnMode: EnhancedMode) => {
         if (isCommandInput(raw) || raw === CLAUDE_TRANSIENT_CONTINUE_PROMPT) return content;
-        const turnPrompt = clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added;
+        // A scheduled turn whose result the app sends (Saycode specs/automation-result-channel-delivery R9) carries
+        // its guidance the same way: a provider kept for background work never reads a new system prompt.
+        const turnPrompt = [
+            turnMode.saycodePromptBlocks?.automationDelivery === true ? AUTOMATION_DELIVERY_PROMPT : undefined,
+            clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added,
+        ].filter(Boolean).join('\n\n');
         if (!turnPrompt) return content;
         return typeof content === 'string' ? `${turnPrompt}\n\n${content}` : [{ type: 'text' as const, text: turnPrompt }, ...content];
     };

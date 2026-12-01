@@ -87,7 +87,7 @@ import {
 } from './claudeTransientRetry';
 import { SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_RESUME_REBOUND_ENV, sharedMachineSetupTokenAuthority } from '@/daemon/sessionEnv';
 import { orgEndpointLocalModeRefusal } from './utils/orgEndpointLocalMode';
-import { clientTurnPromptChange, describeClientPromptChange, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { clientTurnPromptChange, describeClientPromptChange, launchPromptBlocks, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
 
 /** Sent when the member retries a turn the organization account refused to authenticate (Saycode specs/org-auth-failure-account-switch). */
 const AUTHENTICATION_RETRY_PROMPT = 'The previous request stopped because the organization Claude account could not authenticate. Try the request again from where you stopped.';
@@ -1584,8 +1584,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             // A turn that starts like a command cannot carry a block in front of its text.
                             const turnBlocksOnly = promptChange !== null && !promptChange.restart && launched !== null
                                 && !(promptChange.added && isCommandText(msg.message))
-                                && session.queue.modeHasher({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens })
-                                    === session.queue.modeHasher(launched);
+                                && session.queue.modeHasher({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens,
+                                    saycodePromptBlocks: launchPromptBlocks(msg.mode.saycodePromptBlocks) })
+                                    === session.queue.modeHasher({ ...launched, saycodePromptBlocks: launchPromptBlocks(launched.saycodePromptBlocks) });
                             if ((hashChanged && !turnBlocksOnly) || engineModeChanged || msg.isolate) {
                                 /*
                                  * A restart ends this provider's input and waits for it to
