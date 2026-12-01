@@ -78,9 +78,16 @@ export async function createWarmPlatformConnection(input: {
     } catch {
         return null;
     }
-    const undici = await (input.loadUndici ?? (() => import('undici')))();
-    const undiciFetch = undici.fetch;
-    const agent = new undici.Agent({ keepAliveTimeout: KEEP_ALIVE_MS, keepAliveMaxTimeout: KEEP_ALIVE_MS });
+    let undiciFetch: typeof import('undici').fetch;
+    let agent: import('undici').Agent;
+    try {
+        const undici = await (input.loadUndici ?? (() => import('undici')))();
+        undiciFetch = undici.fetch;
+        agent = new undici.Agent({ keepAliveTimeout: KEEP_ALIVE_MS, keepAliveMaxTimeout: KEEP_ALIVE_MS });
+    } catch (error) {
+        input.log?.(`[app-warm] Studio keep-alive unavailable: ${error instanceof Error ? error.message : 'unknown'}`);
+        return null;
+    }
     if (!input.applies()) {
         await agent.destroy().catch(() => undefined);
         input.log?.('[app-warm] Studio keep-alive not used: the global dispatcher changed while undici loaded');

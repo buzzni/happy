@@ -225,6 +225,19 @@ describe('createWarmPlatformConnection', () => {
         } finally { await connection.close(); }
     });
 
+    // Final review #2: no undici, or an Agent that cannot be built, leaves the session on the global path.
+    it.each([
+        ['undici does not load', async () => { throw new Error('Cannot find package undici'); }],
+        ['its Agent cannot be built', async () => ({ ...(await import('undici')), Agent: class { constructor() { throw new Error('bad options'); } } })],
+    ])('has nothing, and says why, when %s', async (_label, loadUndici) => {
+        const platform = await studio();
+        const log = vi.fn();
+
+        await expect(createWarmPlatformConnection({ applies: always, configUrl: platform.configUrl, log, loadUndici: loadUndici as never })).resolves.toBeNull();
+        expect(log).toHaveBeenCalledWith(expect.stringMatching(/unavailable/));
+        expect(platform.seen).toEqual([]);
+    });
+
     it('has nothing for a config URL it cannot read', async () => {
         await expect(createWarmPlatformConnection({ applies: always, configUrl: 'not a url' })).resolves.toBeNull();
     });
