@@ -5,6 +5,7 @@ import type { Session } from './session';
 import type { EnhancedMode } from './loop';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
+import { AUTOMATION_DELIVERY_PROMPT } from '@/prompt/automationDeliveryPrompt';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => ({
     ...await original<typeof import('@anthropic-ai/claude-agent-sdk')>(),
@@ -195,6 +196,64 @@ describe('Claude model changes across provider restarts', () => {
         // Once the work is done, the next message restarts the provider with every setting applied.
         expect(launches).toHaveLength(2);
         expect(launches[1]).toMatchObject({ model: 'claude-fable-5-2', effort: 'high', systemPrompt: { append: expect.stringContaining('turn context B') } });
+    }, 15_000);
+
+    // Saycode specs/automation-result-channel-delivery R9: the guidance rides on the scheduled turn's input.
+    it.each([true, false])('tells only the scheduled turn that the app sends its result, in one provider (background work live: %s)', async (backgroundWork) => {
+        const user: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5', appendSystemPrompt: 'turn context' };
+        const scheduled: EnhancedMode = { ...user, saycodePromptBlocks: { automationDelivery: true } };
+        const turns = [user, scheduled, user];
+        const queue = new MessageQueue2<EnhancedMode>(hashObject);
+        const handlers = new Map<string, () => Promise<unknown>>();
+        const received: Array<{ text: unknown; generation: number }> = [];
+        const launches: Options[] = [];
+        const client = {
+            sessionId: 'automation-delivery-test',
+            rpcHandlerManager: { registerHandler: (name: string, handler: () => Promise<unknown>) => handlers.set(name, handler) },
+            updateAgentState: vi.fn(), updateMetadata: vi.fn(), getMetadata: () => ({}),
+            setClaudeRuntimeAccount: vi.fn(), sendClaudeSessionMessage: vi.fn(), sendStreamDelta: vi.fn(),
+            setPendingTurnRequestId: vi.fn(), sendFinalAnswerForChannelTurn: vi.fn(),
+            applyClaudeTurnResult: vi.fn(), noteContextUsageSignal: vi.fn(), closeClaudeSessionTurn: vi.fn(), sendSessionEvent: vi.fn(),
+        };
+        vi.mocked(query).mockImplementation(({ prompt, options }) => {
+            launches.push(options!);
+            const generation = launches.length;
+            let backgroundWorkLive = false;
+            const response = (async function* () {
+                yield { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [] };
+                for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
+                    received.push({ text: message.message.content, generation });
+                    if (received.length === 1 && backgroundWork) {
+                        backgroundWorkLive = true;
+                        yield { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'dev-server', task_type: 'local_bash', description: 'dev server' }] };
+                    }
+                    yield { type: 'result', subtype: 'success', result: '', is_error: false, uuid: `result-${received.length}` };
+                    if (received.length === turns.length) {
+                        void handlers.get('switch')!();
+                        return;
+                    }
+                    queue.push(`turn-${received.length}`, turns[received.length]);
+                }
+                if (backgroundWorkLive) await new Promise((resolve) => options!.abortController!.signal.addEventListener('abort', resolve));
+            })();
+            return Object.assign(response, { mcpServerStatus: async () => [], setPermissionMode: async () => {} }) as unknown as ReturnType<typeof query>;
+        });
+        queue.push('turn-0', turns[0]);
+        const session = {
+            lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 },
+            cancelLessonReview: vi.fn(),
+            sessionId: null, path: process.cwd(), queue, client, mcpServers: {},
+            api: { push: () => ({ sendSessionNotification: vi.fn() }) },
+            consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(),
+        } as unknown as Session;
+        await claudeRemoteLauncher(session);
+        expect(launches).toHaveLength(1);
+        expect((launches[0].systemPrompt as { append?: string }).append).not.toContain(AUTOMATION_DELIVERY_PROMPT);
+        expect(received).toEqual([
+            { text: 'turn-0', generation: 1 },
+            { text: `${AUTOMATION_DELIVERY_PROMPT}\n\nturn-1`, generation: 1 },
+            { text: 'turn-2', generation: 1 },
+        ]);
     }, 15_000);
 
     it('tries a failed in-place model switch again on the next turn', async () => {

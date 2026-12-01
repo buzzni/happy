@@ -1576,7 +1576,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                              * sends with the turn instead. The provider stays when that is the whole
                              * difference: every other hashed setting matches the one it started with,
                              * the standing context is the same, and no block it started with is gone.
-                             * A block the client marked for one turn was never in the provider's prompt.
+                             * A block the client marked for one turn was never in the provider's prompt,
+                             * and neither is a scheduled turn's `automationDelivery` guidance.
                              */
                             const hashChanged = Boolean(modeHash) && msg.hash !== modeHash;
                             const promptChange = hashChanged ? clientTurnPromptChange(providerPromptOf(launched), providerPromptOf(msg.mode)) : null;
@@ -1584,8 +1585,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             // A turn that starts like a command cannot carry a block in front of its text.
                             const turnBlocksOnly = promptChange !== null && !promptChange.restart && launched !== null
                                 && !(promptChange.added && isCommandText(msg.message))
-                                && session.queue.modeHasher({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens })
-                                    === session.queue.modeHasher(launched);
+                                && session.queue.modeHasher(withoutAutomationDelivery({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens }))
+                                    === session.queue.modeHasher(withoutAutomationDelivery(launched));
                             if ((hashChanged && !turnBlocksOnly) || engineModeChanged || msg.isolate) {
                                 /*
                                  * A restart ends this provider's input and waits for it to
@@ -2127,6 +2128,15 @@ function detectClaudeImageMime(bytes: Uint8Array): 'image/jpeg' | 'image/png' | 
 /** What a provider's system prompt may hold of a mode's prompt: everything but the blocks marked for one turn. */
 function providerPromptOf(mode: EnhancedMode | null): string | undefined {
     return splitTurnOnlyPromptBlocks(mode?.appendSystemPrompt, mode?.turnOnlyPromptTokens).provider;
+}
+
+/**
+ * A scheduled turn's `automationDelivery` goes with that turn's input (`claudeRemote`), so it never decides the provider.
+ * It still splits batches, by the queue's hash. No other override left is the same as no overrides.
+ */
+function withoutAutomationDelivery(mode: EnhancedMode): EnhancedMode {
+    const { automationDelivery: _delivery, ...blocks } = mode.saycodePromptBlocks ?? {};
+    return { ...mode, saycodePromptBlocks: Object.keys(blocks).length > 0 ? blocks : undefined };
 }
 
 /** For a note sent in a turn's place: it is not the turn that turn's one-turn blocks were written for. */

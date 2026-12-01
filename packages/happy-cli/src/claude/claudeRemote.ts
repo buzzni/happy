@@ -542,7 +542,6 @@ async function runClaudeRemote(
         connectorGuidance,
         checkpointGuidance: await opts.checkpointGuidance?.(),
         nextStepsPrompt: turnCardsDrawn ? NEXT_STEPS_PROMPT : undefined,
-        automationDeliveryPrompt: AUTOMATION_DELIVERY_PROMPT,
         saycodeSystemPromptEnabled: initial.mode.saycodeSystemPromptEnabled,
         saycodePromptBlocks: initial.mode.saycodePromptBlocks,
     });
@@ -790,10 +789,17 @@ function readTurnText(content: unknown): string {
      * than instructions for the turn. A slash command stays the first input token (the launcher
      * restarts rather than keep a provider for a block such a turn adds), and the transient retry note
      * joins a request that already carried its blocks.
+     *
+     * A scheduled turn whose result the app sends (`automationDelivery`) gets its guidance here too, never in
+     * the system prompt: the launcher keeps the provider across that one key, so a provider kept for its
+     * background work still tells the agent, and the user's next turn neither restarts it nor inherits it.
      */
     const withTurnPrompt = (raw: string | ContentBlockParam[], content: string | ContentBlockParam[], turnMode: EnhancedMode) => {
         if (isCommandInput(raw) || raw === CLAUDE_TRANSIENT_CONTINUE_PROMPT) return content;
-        const turnPrompt = clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added;
+        const turnPrompt = [
+            clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added,
+            turnMode.saycodePromptBlocks?.automationDelivery === true ? AUTOMATION_DELIVERY_PROMPT : undefined,
+        ].filter(Boolean).join('\n\n');
         if (!turnPrompt) return content;
         return typeof content === 'string' ? `${turnPrompt}\n\n${content}` : [{ type: 'text' as const, text: turnPrompt }, ...content];
     };
