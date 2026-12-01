@@ -134,6 +134,7 @@ import { existsSync, statSync } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { projectPath } from '@/projectPath';
 import { getTmuxUtilities, isTmuxAvailable, parseTmuxSessionIdentifier, formatTmuxSessionIdentifier } from '@/utils/tmux';
+import { selectTmuxSpawn } from './tmuxSpawnSelection';
 import { expandEnvironmentVariables } from '@/utils/expandEnvVars';
 import {
   AI_AUTH_SELECTION_CAPABILITY,
@@ -211,6 +212,8 @@ import { readStaleRuntimeRestartConfig, sweepStaleRuntimeSessions } from './stal
 import { stageInitialPromptEnvironment } from '@/utils/initialPrompt';
 import { outputFormatSeed, STRUCTURED_OUTPUT_CAPABILITY } from '@/claude/structuredOutput';
 import { APP_PROFILE_CAPABILITY, appProfileSeed } from '@/claude/appProfile';
+import { appWarmSeed } from '@/claude/appWarm';
+import { appWarmLaunchPipe, createAppWarmTurnGrants, newAppWarmLaunchToken } from './appWarmTurnGrants';
 import {
   removeDeferredContinuationContextFile,
   stageDeferredContinuationContext,
@@ -1288,6 +1291,10 @@ export async function startDaemon(): Promise<void> {
         generation: executionBinding.generation,
       },
     });
+    // aplus-dev-studio specs/agent-app-session-prewarm D7: a warm app session's turn grant is opened by the same consumer.
+    const appWarmTurnGrants = createAppWarmTurnGrants({
+      consume: (envelope, context) => mcpCallerGrantConsumer.consume(envelope, context),
+    });
     // aplus specs/org-agent-plan §6.3-2: the Studio seals plan grants to the same published key.
     const agentPlanGrantConsumer = new AgentPlanGrantEnvelopeConsumer({
       machineId,
@@ -2275,6 +2282,8 @@ export async function startDaemon(): Promise<void> {
         let appliedPersonalEndpoint: ReturnType<typeof personalEndpointMarker>;
         // Set once the managed environment is resolved; stays undefined for every selection but `org-endpoint`.
         let appliedOrgLlmEndpoint: { bindingId: string; targetId: string } | undefined;
+        // A warm app session's launch capability and project, registered once its session id exists.
+        let appWarmLaunch: { launchToken: string; projectId: string | null } | undefined;
         const finishSpawn = async (
           spawn: Promise<SpawnSessionResult>,
           appliedAiAuthSource?: AiAuthSource,
@@ -2295,6 +2304,7 @@ export async function startDaemon(): Promise<void> {
               return result;
             }
             personalLeaseEnvironment = undefined; // The confirmed child now owns release.
+            if (appWarmLaunch) appWarmTurnGrants.register(result.sessionId, appWarmLaunch);
             const launchMcpDropped = await launchMcp?.report();
             const withAuthSource: SpawnSessionResult = appliedAiAuthSource === undefined
               ? result
@@ -2662,6 +2672,12 @@ export async function startDaemon(): Promise<void> {
         if (options.appProfile) {
           Object.assign(extraEnv, appProfileSeed(options.appProfile));
         }
+        // A warm app session (aplus agent-app-session-prewarm): only with its profile, which the child checks again.
+        if (options.appWarm && options.appProfile) {
+          // The capability itself goes down a private pipe at spawn, never into the environment.
+          appWarmLaunch = { launchToken: newAppWarmLaunchToken(), projectId: mcpConfigProjectId };
+          Object.assign(extraEnv, appWarmSeed());
+        }
         if (options.exitAfterFirstTurn) {
           extraEnv.HAPPY_AUTOMATION_RUN_ONCE = '1';
           // Captured into the session's agentEnvironment, so an attention resume keeps it.
@@ -2723,25 +2739,18 @@ export async function startDaemon(): Promise<void> {
           filterCredentials: filterInheritedCredentials,
         });
 
-        // Check if tmux is available and should be used
-        const tmuxAvailable = !standaloneWindows && await isTmuxAvailable();
-        let useTmux = tmuxAvailable;
-
         // Get tmux session name from environment variables (now set by profile system)
         // Empty string means "use current/most recent session" (tmux default behavior)
         let tmuxSessionName: string | undefined = extraEnv.TMUX_SESSION_NAME;
-        // tmux launches carry no owner-contact pipe, so an owned child holding its own key starts directly.
-        const ownerPipeRequired = ownedPipeOnlyLaunch?.(options) === true;
-
-        // If tmux is not available or session name is explicitly undefined, fall back to regular spawning
-        // Note: Empty string is valid (means use current/most recent tmux session)
-        if (!tmuxAvailable || tmuxSessionName === undefined || ownerPipeRequired || contextOwnedChildren.has(options)) {
-          useTmux = false;
-          if (tmuxSessionName !== undefined) {
-            logger.debug(ownerPipeRequired ? `[DAEMON RUN] owned child needs the owner-contact pipe, using regular spawning instead of tmux`
-              : `[DAEMON RUN] tmux session name specified but tmux not available, falling back to regular spawning`);
-          }
-        }
+        const tmuxSelection = selectTmuxSpawn({
+          tmuxAvailable: !standaloneWindows && await isTmuxAvailable(),
+          tmuxSessionName,
+          ownerPipeRequired: ownedPipeOnlyLaunch?.(options) === true,
+          contextOwned: contextOwnedChildren.has(options),
+          appWarmLaunch: appWarmLaunch !== undefined,
+        });
+        let useTmux = tmuxSelection.useTmux;
+        if (tmuxSelection.fallbackLog) logger.debug(tmuxSelection.fallbackLog);
 
         if (useTmux && tmuxSessionName !== undefined) {
           // Try to spawn in tmux session
@@ -2934,6 +2943,7 @@ export async function startDaemon(): Promise<void> {
             env: spawnEnvironment,
             managedAiCredentialEnvironment,
             launchAuthorityEnvironment,
+            ...(appWarmLaunch ? { appWarmLaunchToken: appWarmLaunch.launchToken } : {}),
             directoryCreated,
             message: directoryCreated ? `The path '${directory}' did not exist. We created a new folder and spawned a new session there.` : undefined,
             userHomeDir: stagedUserHomeDir,
@@ -2976,6 +2986,7 @@ export async function startDaemon(): Promise<void> {
       resumeTargetSessionId,
       managedAiCredentialEnvironment = {},
       launchAuthorityEnvironment = managedAiCredentialEnvironment,
+      appWarmLaunchToken,
     }: {
       /** Internal dispatch evidence; never transported in provider env or RPC options. */
       onOwnedChild?: (child: import('node:child_process').ChildProcess) => void;
@@ -2998,10 +3009,14 @@ export async function startDaemon(): Promise<void> {
       resumeTargetSessionId?: string;
       managedAiCredentialEnvironment?: Record<string, string>;
       launchAuthorityEnvironment?: Record<string, string>;
+      /** A warm app session's launch capability (appWarmTurnGrants.ts), for its private pipe. */
+      appWarmLaunchToken?: string;
     }): Promise<SpawnSessionResult> => {
       if (standaloneWindows && (!standaloneWindows.owner.acceptingLaunches || !acceptsStandaloneWindowsLaunch(args))) {
         return { type: 'error', errorMessage: 'Windows trial launch is closed or this provider is unsupported' };
       }
+      // Its launcher takes no extra pipe, so the launch capability could not reach the child (not advertised there).
+      if (appWarmLaunchToken && standaloneWindows) return { type: 'error', errorMessage: 'A warm app session cannot start on this launcher' };
       const workspaceReservation = contextWorkspace && !onOwnedChild
         ? await contextWorkspace.beginManualLaunch([cwd, ...readAdditionalDirectoriesEnvironment(env)]) : null;
       if (workspaceReservation && !workspaceReservation.acquired) return manualLaunchRefusal(workspaceReservation);
@@ -3026,8 +3041,12 @@ export async function startDaemon(): Promise<void> {
       const owned = prepared || !ownedSessionId || !ownedLaunchLineage ? null
         : await ownedLaunchLineage(ownedSessionId).catch(() => 'unknown' as const);
       const ownerLaunch = prepared ? null : callerLaunches?.prepareLaunch({ cwd, agentEnvironment: captureSaycodeAgentEnvironment(env), owned }) ?? null;
-      const withOwnerPipe = (base: import('child_process').SpawnOptions['stdio']) =>
-        ownerLaunch?.stdio(base ?? 'ignore') ?? { stdio: base, environment: {} };
+      const appWarmPipe = appWarmLaunchToken ? appWarmLaunchPipe(appWarmLaunchToken) : null;
+      const withOwnerPipe = (base: import('child_process').SpawnOptions['stdio']) => {
+        const owner = ownerLaunch?.stdio(base ?? 'ignore') ?? { stdio: base, environment: {} };
+        const warm = appWarmPipe?.stdio(owner.stdio ?? 'ignore');
+        return warm ? { stdio: warm.stdio, environment: { ...owner.environment, ...warm.environment } } : owner;
+      };
       const startupLogFileName = 'daemon-session-startup.log';
       const happyProcess = prepared?.childProcess ?? await launchManagedAiCredentialSession(launchAuthorityEnvironment,
         () => {
@@ -3071,6 +3090,10 @@ export async function startDaemon(): Promise<void> {
         });
       scopeReports?.attach(happyProcess);
       ownerLaunch?.attach(happyProcess);
+      if (appWarmPipe) {
+        try { appWarmPipe.attach(happyProcess); }
+        catch (error) { happyProcess.kill('SIGTERM'); throw error; }
+      }
       const rootPid = prepared?.pid ?? happyProcess.pid;
       if (!rootPid) return { type: 'error', errorMessage: 'Failed to spawn Happy process - no PID returned' };
       if (managedAiCredentialEnvironment[PERSONAL_ENDPOINT_BINDING_ENV]) {
@@ -4419,6 +4442,7 @@ export async function startDaemon(): Promise<void> {
         logger.debug(`[DAEMON RUN] Child exit of PID ${pid} not yet on a receipt; deferred`);
       }
       if (tracked?.happySessionId) autonomousQualityGateRegistry.noteSessionStopped(tracked.happySessionId);
+      if (tracked?.happySessionId) appWarmTurnGrants.forget(tracked.happySessionId);
       // Process exit revokes execution grants only; the broker's orphan TTL preserves tasks for resume.
       if (tracked?.happySessionId) void browserTaskBroker?.revoke({ agentSessionId: tracked.happySessionId }).catch(reportBrowserTaskRevokeFailure);
       const preservedForResume = tracked ? preserveSessionForResume(tracked, `process-exit:${pid}`) : false;
@@ -4729,6 +4753,7 @@ export async function startDaemon(): Promise<void> {
     const { port: controlPort, stop: stopControlServer, controlSecret, adoptTerminals } = await startDaemonControlServer({
       ...(managedRuntimeActive ? {} : { sessionRetention }),
       terminalWorkers,
+      takeAppWarmTurnGrant: (sessionId, launchToken) => appWarmTurnGrants.take(sessionId, launchToken),
       restartDrain: restartDrainControlPort,
       canRefreshCodexRunner: () => {
         if (!launchReadiness.isReady() || !restartDrainRuntime) return null;
@@ -6246,6 +6271,7 @@ export async function startDaemon(): Promise<void> {
       } }),
       ownedSpawn,
       orgSubagent,
+      appWarmTurn: async (params: unknown) => appWarmTurnGrants.deliver(params),
       readSessionEncryption: sessionId => {
         const persisted = readPersistedSessions()[sessionId];
         return persisted ? { encryptionKey: persisted.encryptionKey, encryptionVariant: persisted.encryptionVariant } : null;

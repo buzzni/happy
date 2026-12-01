@@ -293,6 +293,12 @@ export const MachineMetadataSchema = z.object({
    */
   appProfile: z.object({ version: z.literal(1) }).optional(),
   /**
+   * aplus-dev-studio specs/agent-app-session-prewarm — `spawn-happy-session` accepts `appWarm` beside `appProfile`
+   * (a run-once app session started without a prompt) and the machine RPC `app-warm-turn` hands it its turn's
+   * end-user MCP caller grant. Absent on an older daemon, which would refuse the spawn.
+   */
+  appWarm: z.object({ version: z.literal(1) }).optional(),
+  /**
    * Saycode specs/claude-cli-benchmark-followups R2 — `spawn-happy-session` accepts `outputFormat`
    * for these agents. Absent on an older daemon, which would drop the field and run the session
    * without it, so a client must not send one. `agents` is a plain string array so a newer value
