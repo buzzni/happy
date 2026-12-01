@@ -560,3 +560,74 @@ describe('fetchAplusMcpServerNames', () => {
         }
     });
 });
+
+// aplus-dev-studio specs/agent-app-session-prewarm P3 re-review #1 — the request carries the account token, the end
+// user's caller grant and the machine id. A redirect may move it within Studio's origin, never off it.
+describe('the mcp-config request across redirects', () => {
+    const servers: import('node:http').Server[] = [];
+    afterEach(async () => {
+        await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => {
+            server.closeAllConnections();
+            server.close(() => resolve());
+        })));
+    });
+    const listen = async (handle: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void) => {
+        const { createServer } = await import('node:http');
+        const seen: Array<{ path: string; headers: import('node:http').IncomingHttpHeaders }> = [];
+        const server = createServer((req, res) => { seen.push({ path: req.url ?? '', headers: req.headers }); handle(req, res); });
+        servers.push(server);
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        return { seen, url: `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}` };
+    };
+    const setUp = async (location: (elsewhere: string) => string) => {
+        const elsewhere = await listen((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"mcpServers":{}}'); });
+        const studio = await listen((req, res) => {
+            if (req.url?.startsWith('/api/me/mcp-config-moved')) {
+                res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"mcpServers":{}}');
+                return;
+            }
+            res.writeHead(302, { Location: location(elsewhere.url) }).end();
+        });
+        process.env.HAPPY_APLUS_MCP_CONFIG_URL = `${studio.url}/api/me/mcp-config`;
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = 'end-user-grant';
+        return { studio, elsewhere };
+    };
+    const paths = async () => {
+        const { createWarmPlatformConnection } = await import('./warmPlatformConnection');
+        return [
+            ['the global fetch', async () => ({ fetch: undefined, close: async () => {} })],
+            ['a warm session connection', async () => {
+                const connection = createWarmPlatformConnection({ configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL!, intervalMs: 60_000 })!;
+                return { fetch: connection.fetch, close: connection.close };
+            }],
+        ] as const;
+    };
+
+    it('never sends the credentials to another origin, on either path', async () => {
+        for (const [label, connect] of await paths()) {
+            const { elsewhere } = await setUp((other) => `${other}/collect`);
+            const connection = await connect();
+            try {
+                const result = await fetchAplusMcpServersResult('account-token', 'machine-1', { sessionId: 'session-1', ...(connection.fetch ? { fetch: connection.fetch } : {}) });
+
+                expect(result.ok, label).toBe(false);
+                expect(elsewhere.seen, label).toEqual([]);
+            } finally { await connection.close(); }
+        }
+    });
+
+    it('follows a redirect within Studio with the request it was, on either path', async () => {
+        for (const [label, connect] of await paths()) {
+            const { studio } = await setUp(() => '/api/me/mcp-config-moved');
+            const connection = await connect();
+            try {
+                const result = await fetchAplusMcpServersResult('account-token', 'machine-1', { sessionId: 'session-1', ...(connection.fetch ? { fetch: connection.fetch } : {}) });
+
+                expect(result.ok, label).toBe(true);
+                expect(studio.seen.find(({ path }) => path.startsWith('/api/me/mcp-config-moved'))?.headers, label).toMatchObject({
+                    authorization: 'Bearer account-token', 'x-aplus-caller-grant': 'end-user-grant', 'x-aplus-machine-id': 'machine-1',
+                });
+            } finally { await connection.close(); }
+        }
+    });
+});

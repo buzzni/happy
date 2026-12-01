@@ -13,6 +13,7 @@
  * never queues behind one; `close` ends everything. Nothing here fails the session or keeps the process alive.
  */
 import { Agent, fetch as undiciFetch } from 'undici';
+import { fetchWithinOrigin } from './originBoundFetch';
 
 export type WarmPlatformFetch = (url: string, init: NonNullable<Parameters<typeof fetch>[1]>) => Promise<Response>;
 
@@ -76,9 +77,10 @@ export function createWarmPlatformConnection(input: {
     timer.unref();
 
     return {
+        // Its requests carry credentials: redirects are followed only within the origin (originBoundFetch.ts).
         fetch: (url, init) => {
             stopWaiting();
-            return undiciFetch(url, { ...(init as object), dispatcher: agent }) as unknown as Promise<Response>;
+            return fetchWithinOrigin((target, request) => undiciFetch(target, { ...(request as object), dispatcher: agent }) as unknown as Promise<Response>, url, init);
         },
         close: async () => {
             stopWaiting();
