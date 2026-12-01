@@ -11,6 +11,7 @@ import { refreshMcpCallerGrantIfExpiring } from '@/aplus/refreshMcpCallerGrant';
 import { readMcpCallerGrant } from '@/aplus/mcpCallerGrantPipe';
 import { readCredentials } from '@/persistence';
 import { readMachineAutomationKey } from '@/daemon/automations/machineAutomationKey';
+import { computeNextRunAt, isOnceSchedule } from '@/daemon/automations/automationDomain';
 import { judgePayload } from '@/daemon/automations/payloadTrust';
 
 export { scheduledTaskToolRequestSchema } from '@slopus/happy-wire';
@@ -62,17 +63,29 @@ export function createScheduledTaskTools(options: {
       || !options.projectId.startsWith('chat:') && value.conversation.sessionId !== options.sessionId) throw new Error('SCHEDULED_TASK_SCOPE_MISMATCH');
     return value;
   }
-  async function summary(row: AutomationPublic) {
-    const value = await payload(row);
+  function summarize(row: AutomationPublic, value: AutomationPayload) {
     return { id: row.id, name: value.name, prompt: value.prompt, schedule: value.schedule, paused: row.paused, revision: row.revision,
       conversationSessionId: value.conversation!.sessionId, currentConversation: value.conversation!.sessionId === options.sessionId,
       executionContext: value.contextPolicy ? { kind: 'isolated', reference: value.contextPolicy.reference?.kind ?? null } : { kind: 'continued' },
-      timeZone: 'execution-pc', runnerApplied: row.appliedRevision === row.revision, appliedRevision: row.appliedRevision, executionConfirmed: false };
+      timeZone: 'timeZone' in value.schedule ? value.schedule.timeZone : 'execution-pc', runnerApplied: row.appliedRevision === row.revision, appliedRevision: row.appliedRevision, executionConfirmed: false };
+  }
+  async function summary(row: AutomationPublic) {
+    return summarize(row, await payload(row));
+  }
+  function assertFutureOnce(schedule: AutomationPayload['schedule']) {
+    if (isOnceSchedule(schedule) && computeNextRunAt(schedule, Date.now()) === null) {
+      throw new Error('SCHEDULED_TASK_TIME_PASSED');
+    }
+  }
+  async function ensureScheduleRunnable(schedule: AutomationPayload['schedule'], isolatedRow?: AutomationPublic) {
+    assertFutureOnce(schedule);
+    await options.ensureExecutionSupported(isolatedRow ? 6 : 4, isolatedRow, schedule.kind);
+    assertFutureOnce(schedule);
   }
   async function read(automationId: string) {
     const row = rowResponse.parse(await options.request({ operation: 'get', automationId })).automation;
     if (!row || row.id !== automationId) throw new Error('SCHEDULED_TASK_NOT_FOUND');
-    await payload(row); return row;
+    return { row, value: await payload(row) };
   }
   async function registration(registrationKey: string) {
     const row = rowResponse.parse(await options.request({ operation: 'get_registration', registrationKey })).automation;
@@ -94,29 +107,30 @@ export function createScheduledTaskTools(options: {
       const rows = z.object({ automations: z.array(responseRow) }).parse(await options.request(input)).automations;
       return Promise.all(rows.map(summary));
     }
-    if (input.operation === 'get') return summary(await read(input.automationId));
+    if (input.operation === 'get') {
+      const { row, value } = await read(input.automationId);
+      return summarize(row, value);
+    }
     if (input.operation === 'set_paused') {
-      const before = await read(input.automationId);
-      if (!input.paused) {
-        if (before.payloadVersion === 6) await options.ensureExecutionSupported(6, before);
-        else await options.ensureExecutionSupported();
-      }
+      const { row: before, value } = await read(input.automationId);
       if (before.revision !== input.expectedRevision) throw new Error('REVISION_CONFLICT');
-      if (!input.paused && (await payload(before)).conversation!.sessionId !== options.sessionId) throw new Error('CHAT_SESSION_CHANGED');
-      if (before.paused === input.paused) return summary(before);
+      if (!input.paused && value.conversation!.sessionId !== options.sessionId) throw new Error('CHAT_SESSION_CHANGED');
+      if (before.paused === input.paused) return summarize(before, value);
+      if (!input.paused) {
+        await ensureScheduleRunnable(value.schedule, before.payloadVersion === 6 ? before : undefined);
+      }
       let row: AutomationPublic;
       try {
         const response = rowResponse.parse(await options.request(input)).automation;
         if (!response) throw new Error('SCHEDULED_TASK_UNAVAILABLE'); row = response;
       } catch (error) {
         const recovered = await read(input.automationId).catch(() => null);
-        if (!recovered || !pauseMatches(before, recovered, input.paused)) throw error;
-        row = recovered;
+        if (!recovered || !pauseMatches(before, recovered.row, input.paused)) throw error;
+        return summarize(recovered.row, recovered.value);
       }
       if (!pauseMatches(before, row, input.paused)) throw new Error('SCHEDULED_TASK_RESPONSE_INVALID');
       return summary(row);
     }
-    await options.ensureExecutionSupported(4, undefined, input.schedule.kind);
     const schedule = input.schedule.kind === 'weekly' ? { ...input.schedule, days: [...input.schedule.days].sort((a, b) => a - b) } : input.schedule;
     const intended = { name: input.name, prompt: input.prompt, schedule, directory: options.directory,
       conversation: { sessionId: options.sessionId }, agent: null, scriptCommand: null, suppressSilent: false };
@@ -124,18 +138,12 @@ export function createScheduledTaskTools(options: {
       if (row.payloadVersion !== 4 || !isDeepStrictEqual(await payload(row), intended)) throw new Error('REGISTRATION_CONFLICT');
       return row;
     };
-    // This tool runs on the execution PC, so its clock is the one the daemon will use for the once slot.
-    const assertOnceAhead = () => {
-      if (schedule.kind !== 'once') return;
-      const [year, month, day] = schedule.date.split('-').map(Number);
-      if (new Date(year, month - 1, day, schedule.hour, schedule.minute).getTime() <= Date.now()) throw new Error('SCHEDULED_TASK_TIME_PASSED');
-    };
     const existing = await registration(input.registrationKey);
     if (existing) {
       await matching(existing);
       // An explicitly paused/edited reservation is never reactivated by retrying create.
       if (existing.revision !== 1 || !existing.paused) return summary(existing);
-      assertOnceAhead();
+      await ensureScheduleRunnable(schedule);
       let completed: AutomationPublic | null;
       try { completed = rowResponse.parse(await options.request({ operation: 'complete_registration', registrationKey: input.registrationKey, payloadCiphertext: existing.payloadCiphertext })).automation; }
       catch { completed = await registration(input.registrationKey); }
@@ -144,7 +152,7 @@ export function createScheduledTaskTools(options: {
       if (completed.revision === 1 && completed.paused) throw new Error('SCHEDULED_TASK_PREPARATION_PENDING');
       return summary(completed);
     }
-    assertOnceAhead();
+    await ensureScheduleRunnable(schedule);
     let encrypted: z.infer<typeof import('@slopus/happy-wire').scheduledTaskEncryptedCreateSchema>;
     {
       let rawTarget: unknown;
@@ -170,6 +178,7 @@ export function createScheduledTaskTools(options: {
       encrypted = { ...await encryptAutomationPayload({ payload: intended, viewer: { publicKey: viewerKey, keyVersion: target.viewerKeyVersion },
         machine: { publicKey: crypto.decodeBase64(target.machinePublicKey), keyVersion: target.machineKeyVersion }, crypto }), payloadVersion: 4, paused: true };
     }
+    assertFutureOnce(schedule);
     let row: AutomationPublic;
     try {
       const response = rowResponse.parse(await options.request({ operation: 'create', registrationKey: input.registrationKey, encrypted })).automation;
@@ -217,29 +226,45 @@ export async function runScheduledTaskTool(raw: unknown, session: { sessionId: s
       if (!response.ok) throw new Error(typeof value.error === 'string' && /^[A-Z0-9_-]{1,100}$/.test(value.error) ? value.error : 'SCHEDULED_TASK_UNAVAILABLE');
       return value;
   };
+  async function readRunner<T>(suffix: '' | '/automation-reader-key', schema: z.ZodType<T>, unsupported: string) {
+    const unavailable = 'SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE';
+    const response = await fetch(`${configuration.serverUrl}/v1/machines/${encodeURIComponent(machineId)}${suffix}`, {
+      headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(10000),
+    }).catch(() => { throw new Error(unavailable); });
+    if (response.status === 401) throw new Error('AUTHENTICATION_REQUIRED');
+    if (response.status === 403) throw new Error('SCHEDULED_TASK_ACCESS_DENIED');
+    if (response.status === 408 || response.status === 429 || response.status >= 500) throw new Error(unavailable);
+    if (!response.ok) throw new Error(unsupported);
+    const result = schema.safeParse(await response.json().catch(() => null));
+    if (!result.success) throw new Error(unavailable);
+    return result.data;
+  }
   const tools = createScheduledTaskTools({ projectId: scope, sessionId: session.sessionId, directory: session.directory, machineId,
     ...(credentials ? { viewerKeyPair: credentials.contentKeyPair } : { viewerPublicKey: encryption!.publicKey, storedViewerPublicKey: encryption!.viewerPublicKey, machineKey: machineKey! }),
     ensureExecutionSupported: async (payloadVersion = 4, row, scheduleKind) => {
       if (payloadVersion === 4 && configuration.machineControl === 'strict') throw new Error('SCHEDULED_TASK_SEALING_UNSUPPORTED');
-      const response = await fetch(`${configuration.serverUrl}/v1/machines/${encodeURIComponent(machineId)}`, {
-        headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(10000) });
-      if (!response.ok) throw new Error('SCHEDULED_TASK_RUNNER_UNSUPPORTED');
-      const machine = z.object({ machine: z.object({ id: z.string(), metadata: z.string() }) }).parse(await response.json()).machine;
+      const { machine } = await readRunner('', z.object({ machine: z.object({ id: z.string(), metadata: z.string() }) }),
+        'SCHEDULED_TASK_RUNNER_UNSUPPORTED');
       if (machine.id !== machineId) throw new Error('SCHEDULED_TASK_SCOPE_MISMATCH');
-      const metadata = credentials ? decryptLegacy(decodeBase64(machine.metadata), credentials.secret) : decryptWithDataKey(decodeBase64(machine.metadata), encryption!.machineKey);
+      let metadata;
+      try {
+        const ciphertext = decodeBase64(machine.metadata);
+        metadata = credentials ? decryptLegacy(ciphertext, credentials.secret) : decryptWithDataKey(ciphertext, encryption!.machineKey);
+      } catch {
+        throw new Error('SCHEDULED_TASK_RUNNER_UNSUPPORTED');
+      }
       if (metadata?.automationSupport?.conversation !== true || metadata?.automationSupport?.serverBacked !== true) throw new Error('SCHEDULED_TASK_RUNNER_UNSUPPORTED');
       if (payloadVersion === 6 && metadata.automationSupport.contextIsolationVersion !== 1) throw new Error('SCHEDULED_TASK_RUNNER_UNSUPPORTED');
       if (payloadVersion === 4 && metadata.automationSupport.authenticatedEnvelopes?.required) throw new Error('SCHEDULED_TASK_SEALING_UNSUPPORTED');
-      // Older daemons skip kinds they cannot parse, so weekly/once need the runner to advertise them.
-      if (scheduleKind && scheduleKind !== 'interval' && scheduleKind !== 'daily'
+      // This list covers prompt schedules. Keep the existing resume behavior for GitHub triggers.
+      if (scheduleKind && scheduleKind !== 'interval' && scheduleKind !== 'daily' && scheduleKind !== 'github'
         && !(Array.isArray(metadata.automationSupport.scheduleKinds) && metadata.automationSupport.scheduleKinds.includes(scheduleKind))) throw new Error('SCHEDULED_TASK_SCHEDULE_UNSUPPORTED');
       const executionKey = machineKey ?? (payloadVersion === 6 ? readMachineAutomationKey(configuration.automationKeyFile) : undefined);
       if (payloadVersion === 6 && (!executionKey || executionKey.registeredKeyVersion < 1)) throw new Error('SCHEDULED_TASK_SEALING_UNSUPPORTED');
       if (executionKey) {
-        const response = await fetch(`${configuration.serverUrl}/v1/machines/${encodeURIComponent(machineId)}/automation-reader-key`, {
-          headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(10000) });
-        if (!response.ok) throw new Error('SCHEDULED_TASK_MACHINE_KEY_UNAVAILABLE');
-        const key = z.object({ machineId: z.string(), publicKey: z.string(), keyVersion: z.number().int().positive() }).parse(await response.json());
+        const key = await readRunner('/automation-reader-key',
+          z.object({ machineId: z.string(), publicKey: z.string(), keyVersion: z.number().int().positive() }),
+          'SCHEDULED_TASK_MACHINE_KEY_UNAVAILABLE');
         if (key.machineId !== machineId || key.publicKey !== crypto.encodeBase64(executionKey.publicKey)
           || key.keyVersion !== executionKey.registeredKeyVersion) throw new Error('SCHEDULED_TASK_MACHINE_KEY_MISMATCH');
       }

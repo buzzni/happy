@@ -5417,6 +5417,31 @@ describe('one-time and weekly schedules (desktop-schedule-kinds)', () => {
     expect(fixture.transport.claim).not.toHaveBeenCalled()
   })
 
+  it('claims a Friday-only schedule at 17:00 and does not start outside that slot', async () => {
+    const fixture = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-token' } } })
+    withSchedule(fixture, { kind: 'weekly', days: [5], hour: 17, minute: 0 })
+    fixture.store.write({ ...fixture.store.read(), schedules: [] })
+    const friday = new Date(2026, 11, 4, 17).getTime()
+    const cache = fixture.input.cache.read()!
+    const tick = async (now: number) => runServerAutomationTick({
+      ...fixture.input, now, cache: { read: () => ({ ...cache, serverTime: now, syncedAt: now }) },
+    })
+
+    await tick(new Date(2026, 11, 3, 17).getTime())
+    await tick(friday - 60_000)
+    expect(fixture.transport.claim).not.toHaveBeenCalled()
+    expect(fixture.spawnSession).not.toHaveBeenCalled()
+
+    await tick(friday)
+    expect(fixture.transport.claim).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ scheduledFor: friday }))
+    expect(fixture.spawnSession).toHaveBeenCalledTimes(1)
+
+    await tick(friday + 60_000)
+    await tick(new Date(2026, 11, 5, 17).getTime())
+    expect(fixture.transport.claim).toHaveBeenCalledTimes(1)
+    expect(fixture.spawnSession).toHaveBeenCalledTimes(1)
+  })
+
   it('places a weekly schedule on its next selected weekday after a run', async () => {
     const fixture = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-token' } } })
     const weekday = new Date(fixture.now).getDay()
