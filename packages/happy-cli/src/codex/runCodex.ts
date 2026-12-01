@@ -2300,7 +2300,7 @@ export async function runCodex(opts: {
             approver: () => permissionHandler,
             unattended: () => turnAttendance?.policyUnattended() ?? exitAfterFirstTurn,
             terminalPrompt: () => false,
-            ...(orgGate ? { orgRules: () => orgGate?.toolRules() ?? null, orgAudit: (entry: { tool: string; decision: string; reasonCode: string; ruleId: string }) => orgGate?.auditToolRule(entry) } : {}),
+            ...(orgGate ? { orgRules: () => orgGate?.toolRules() ?? null, orgAudit: (entry: { tool: string; decision: string; reasonCode: string; ruleId: string }) => orgGate?.auditToolRule(entry), chromeScope: () => orgGate.confirmedScope() } : {}),
             grantTtlMs: REMOTE_GRANT_TTL_MS,
             rpc: session.rpcHandlerManager,
         });

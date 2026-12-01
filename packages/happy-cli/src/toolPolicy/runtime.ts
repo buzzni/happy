@@ -20,6 +20,7 @@ import type { OrgToolRules } from './evaluate';
 import { createToolPolicyGate, type PolicyApprover, type ToolPolicyGate } from './policyGate';
 import { createMachinePolicyLoader } from './rules';
 import { createTargetResolver } from './targetResolver';
+import type { ConfirmedOrgScope } from '@/orgRequirements/snapshot';
 
 export interface ToolPolicyRuntime {
     gate: ToolPolicyGate;
@@ -41,6 +42,7 @@ export function createToolPolicyRuntime(input: {
     terminalPrompt: () => boolean;
     /** The session's organization tool rules (codexcli-org-requirements R10.4); absent outside any organization. */
     orgRules?: () => OrgToolRules | null;
+    chromeScope?: () => ConfirmedOrgScope | null;
     orgAudit?: (entry: { tool: string; decision: string; reasonCode: string; ruleId: string }) => void;
     grantTtlMs: number | null;
     /** The session's RPC handlers; every adapter shares the one grant store these revoke from. */
@@ -62,10 +64,16 @@ export function createToolPolicyRuntime(input: {
         checkPolicy(scope) {
             const machine = loadMachinePolicy();
             const org = input.orgRules?.() ?? null;
+            const chrome = scope.toolName.startsWith('mcp__happy__browser_');
+            const chromeScope = chrome ? input.chromeScope?.() ?? null : null;
             const verdict = evaluateToolCall({ toolName: scope.toolName, args: scope.args ?? {}, platform: process.platform }, machine,
                 { hasGrant: () => false, recentlyDenied: () => false }, undefined, Date.now(), org);
             if (verdict.decision === 'blocked') throw new Error('TOOL_ACCESS_POLICY_DENIED');
-            return createHash('sha256').update(JSON.stringify([machine, org])).digest('hex');
+            const policy = chrome ? [machine, org, chromeScope, verdict.policyVersion] : [machine, org];
+            return {
+                revision: createHash('sha256').update(JSON.stringify(policy)).digest('hex'),
+                mayRememberChrome: chromeScope !== null && verdict.decision === 'allow',
+            };
         },
     });
     const gate = createToolPolicyGate({

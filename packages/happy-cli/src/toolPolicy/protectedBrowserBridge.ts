@@ -1,4 +1,5 @@
-import { BrowserClientError, readDaemonControlPort, fetchBrowserStatus, requestBrowser } from '@/daemon/browserClient';
+import { BrowserClientError, readDaemonControlPort, fetchBrowserStatus, requestBrowser, rememberChromeBasicAccess } from '@/daemon/browserClient';
+import { isChromeBasicOperation, type ChromeBasicGrant } from '@/daemon/chromeBasicAccess';
 import type { BridgeRequest } from '@/claude/utils/browserTools';
 import type { createProtectedToolAccess } from './protectedToolAccess';
 import { hostBinding } from './hostToolCatalog';
@@ -28,12 +29,17 @@ export function protectedBrowserRequest(options: {
             throw new BrowserClientError('BROWSER_TAB_REQUIRED', 'List tabs first and pass an explicit tabId; approval cannot follow whichever tab becomes active');
         }
         const toolName = { tabs_list: 'browser_tabs', tabs_open: 'browser_open_tab', tabs_close: 'browser_close_tab' }[method] ?? `browser_${method}`;
-        return access.run({ toolName: `mcp__happy__${toolName}`, binding: hostBinding([daemon, viewerKey, selected.connectionId]),
+        const connectionId = selected.connectionId;
+        const chrome = viewerKey && selected.pairingId && selected.chromeBasicAccess && isChromeBasicOperation(method, args)
+            ? { current: selected.chromeBasicAccess,
+                remember: (grant: ChromeBasicGrant, signal: AbortSignal) => rememberChromeBasicAccess(daemon, { viewerKey, connectionId, grant }, signal) }
+            : undefined;
+        return access.run({ toolName: `mcp__happy__${toolName}`, binding: hostBinding([daemon, viewerKey, connectionId]),
             target: { browser: 'Chrome', profile: selected.profile, ...(typeof args.tabId === 'number' ? { tabId: args.tabId } : {}) }, args }, options.signal,
-        (approvedScope, assertCurrent, signal) => {
+        (approvedScope, assertCurrent, signal, chromeBasicGrant) => {
             const execute = () => { assertCurrent(); return requestBrowser({ ...daemon, method, params: approvedScope.args, profile: selected.profile,
-                viewerKey, expectedConnectionId: selected.connectionId, signal }); };
+                viewerKey, expectedConnectionId: connectionId, signal, chromeBasicGrant }); };
             return options.admit ? options.admit(execute) : execute();
-        });
+        }, chrome);
     };
 }
