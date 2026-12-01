@@ -98,22 +98,24 @@ export function isIpAllowed(ip: string, entries: readonly { cidr: string }[]): b
     });
 }
 
-/**
- * The caller's address. Behind the deployed ingress the first `X-Forwarded-For` value is the one the
- * ingress wrote; the web server's `/v1` proxy passes that header on unchanged. Without
- * `HAPPY_TRUST_PROXY=1` the header is caller-controlled, so only the peer address counts.
- */
-export function clientIpOf(headers: Record<string, unknown>, remoteAddress: string | undefined, trustProxy: boolean): string {
-    if (trustProxy) {
-        const forwarded = String(headers['x-forwarded-for'] ?? '').split(',')[0].trim();
-        if (forwarded) return forwarded;
-    }
-    return remoteAddress ?? '';
-}
+/** Private and loopback ranges: the ingress controller and the web server's `/v1` proxy connect from here. */
+const INTERNAL_PEERS = [
+    '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '127.0.0.0/8',
+    '::1/128', 'fc00::/7', 'fe80::/10',
+].map((cidr) => ({ cidr }));
 
-/** Off until operations confirm this server sees real client addresses (T17). Rules are stored either way. */
-export function readIpAccessEnforcement(env: Record<string, string | undefined>): boolean {
-    return env.HAPPY_IP_ACCESS_ENFORCEMENT === '1';
+/**
+ * The caller's address. In production nobody reaches this server directly: the ingress writes the
+ * real client into `X-Forwarded-For` (its first value) and the web server's `/v1` proxy passes that
+ * header on unchanged, both connecting from inside the network. So the header is believed only when
+ * the peer is internal; from any other peer it is caller-controlled and the peer address counts.
+ * No setting is needed, which keeps the organization admin's switch the only on/off.
+ */
+export function clientIpOf(headers: Record<string, unknown>, remoteAddress: string | undefined): string {
+    const peer = remoteAddress ?? '';
+    if (!isIpAllowed(peer, INTERNAL_PEERS)) return peer;
+    const forwarded = String(headers['x-forwarded-for'] ?? '').split(',')[0].trim();
+    return parseAddress(forwarded) ? forwarded : peer;
 }
 
 /** Device-bound daemon credentials stay out of IP control; account bearers and browser credentials do not. */
@@ -172,10 +174,10 @@ type DroppableSocket = {
 /** Store the pushed rule, then drop the account's open sockets that the new rule shuts out (R7a). */
 export async function applyAccountIpAccessUpdate(
     input: z.infer<typeof AccountIpAccessUpdateSchema>,
-    deps: { access: AccountIpAccess; fetchAccountSockets: (accountId: string) => Promise<DroppableSocket[]>; enforcing: boolean },
-): Promise<{ ok: true; enforcing: boolean; disconnected: number }> {
+    deps: { access: AccountIpAccess; fetchAccountSockets: (accountId: string) => Promise<DroppableSocket[]> },
+): Promise<{ ok: true; disconnected: number }> {
     await deps.access.save(input.accountId, input.entries);
-    if (!deps.enforcing || input.entries === null) return { ok: true, enforcing: deps.enforcing, disconnected: 0 };
+    if (input.entries === null) return { ok: true, disconnected: 0 };
     let disconnected = 0;
     for (const socket of await deps.fetchAccountSockets(input.accountId)) {
         if (isIpAccessExemptSocket(socket.data)) continue;
@@ -187,5 +189,5 @@ export async function applyAccountIpAccessUpdate(
         socket.disconnect(true);
         disconnected += 1;
     }
-    return { ok: true, enforcing: deps.enforcing, disconnected };
+    return { ok: true, disconnected };
 }

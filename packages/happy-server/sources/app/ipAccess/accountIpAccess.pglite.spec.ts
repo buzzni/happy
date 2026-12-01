@@ -16,8 +16,6 @@ import type { Fastify } from '@/app/api/types';
  * from elsewhere are refused with the code every client shows as "access restricted".
  */
 const state = vi.hoisted(() => {
-    process.env.HAPPY_IP_ACCESS_ENFORCEMENT = '1';
-    process.env.HAPPY_TRUST_PROXY = '1';
     process.env.INTERNAL_FEED_TOKEN = 'internal-secret-for-test';
     process.env.HANDY_MASTER_SECRET = 'test-master-secret-not-a-production-key';
     return { client: null as unknown };
@@ -88,7 +86,7 @@ describe('organization account IP access', () => {
     it('refuses the organization account from outside and lets it in from inside', async () => {
         const pushed = await push([{ cidr: '203.0.113.0/24' }]);
         expect(pushed.statusCode).toBe(200);
-        expect(pushed.json()).toMatchObject({ ok: true, enforcing: true });
+        expect(pushed.json()).toMatchObject({ ok: true });
 
         const outside = await profile(orgToken, '198.51.100.9');
         expect(outside.statusCode).toBe(403);
