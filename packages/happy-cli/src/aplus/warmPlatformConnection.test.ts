@@ -225,6 +225,28 @@ describe('createWarmPlatformConnection', () => {
         } finally { await connection.close(); }
     });
 
+    // Last finding: a redirect is more than one request; each hop asks again.
+    it('sends the hops after the check stopped holding by the global path', async () => {
+        let holds = true;
+        const platform = await studio((req, res) => {
+            if (req.url !== '/start') return false;
+            holds = false;
+            res.writeHead(302, { Location: '/target' }).end();
+            return true;
+        });
+        const connection = (await createWarmPlatformConnection({ applies: () => holds, configUrl: platform.configUrl, intervalMs: 60_000 }))!;
+        const globalFetch = vi.fn(fetch);
+        vi.stubGlobal('fetch', globalFetch);
+        try {
+            const response = await connection.fetch(`${platform.origin}/start`, { method: 'GET', headers: {} });
+
+            expect(response.status).toBe(200);
+            expect(platform.seen.map(({ path }) => path)).toEqual(expect.arrayContaining(['/start', '/target']));
+            // /start went over the warm connection; /target, asked after the check stopped holding, over the global one.
+            expect(globalFetch.mock.calls.map(([url]) => String(url))).toEqual([`${platform.origin}/target`]);
+        } finally { vi.unstubAllGlobals(); await connection.close(); }
+    });
+
     // Final review #2: no undici, or an Agent that cannot be built, leaves the session on the global path.
     it.each([
         ['undici does not load', async () => { throw new Error('Cannot find package undici'); }],
@@ -306,6 +328,31 @@ describe('warmPlatformConnectionApplies', () => {
             const outcome = await connection.fetch(${JSON.stringify(platform.configUrl)}, { method: 'GET', headers: {} }).then((response) => String(response.status), () => 'refused');
             console.log(outcome);
             await connection.close();`)).toEqual(['true', 'refused']);
+    }, 15_000);
+
+    it('lets a dispatcher installed between redirect hops decide the next hop', async () => {
+        // The module first: an ESM import of node:http installs Node's default dispatcher, after which provenance is unknown.
+        expect(await inFreshProcess(`const { createWarmPlatformConnection, warmPlatformConnectionApplies } = await import(${modulePath});
+            const { createServer } = await import('node:http');
+            const { Agent, setGlobalDispatcher } = await import('undici');
+            const server = createServer((req, res) => {
+                if (req.url === '/start') {
+                    // An egress policy that refuses this target, installed while the first hop is answered.
+                    setGlobalDispatcher(new Agent({ connect: (_options, callback) => callback(new Error('egress policy'), null) }));
+                    res.writeHead(302, { Location: '/target' }).end();
+                    return;
+                }
+                res.writeHead(200).end('{}');
+            });
+            await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+            const origin = 'http://127.0.0.1:' + server.address().port;
+            const connection = await createWarmPlatformConnection({ applies: () => warmPlatformConnectionApplies({}), configUrl: origin + '/api/me/mcp-config', intervalMs: 60_000 });
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            const outcome = await connection.fetch(origin + '/start', { method: 'GET', headers: {} }).then((response) => String(response.status), () => 'refused');
+            console.log(outcome);
+            await connection.close();
+            server.closeAllConnections();
+            server.close();`)).toEqual(['refused']);
     }, 15_000);
 
     it('does not apply when a dispatcher was already installed before it could tell whose it is', async () => {
