@@ -34,7 +34,7 @@ import { hashObject } from '@/utils/deterministicJson';
 import { specialCommandResponse } from '@/claude/specialCommandResponse';
 import { getEnvironmentInfo } from '@/ui/doctor';
 import { configuration } from '@/configuration';
-import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
+import { notifyDaemonSessionStarted, takeDaemonAppWarmTurnGrant } from '@/daemon/controlClient';
 import { initialMachineMetadata } from '@/daemon/run';
 import { createChangeTitleHandler, startHappyServer } from '@/claude/utils/startHappyServer';
 import { linkedPullRequestToolsAllowed } from '@/claude/utils/linkedPullRequestTools';
@@ -82,6 +82,7 @@ import {
     CALLER_GRANT_EXPIRED_NOTICE,
     onMcpCallerGrantExpired,
     refreshMcpCallerGrantIfExpiring,
+    replaceMcpCallerGrant,
     startMcpCallerGrantRefreshTimer,
 } from '@/aplus/refreshMcpCallerGrant';
 import { mergeAplusMcpServers } from '@/aplus/mergeAplusMcpServers';
@@ -109,7 +110,8 @@ import { takeSessionSourceFromEnv } from '@/utils/sessionSource';
 import { consumeAutomationRunOnce } from '@/utils/automationRunOnce';
 import { createManagedFollowUpHandler } from '@/managed/managedFollowUp';
 import { consumeOutputFormatSeed } from './structuredOutput';
-import { consumeAppProfileSeed } from './appProfile';
+import { APP_PROFILE_ENV, consumeAppProfileSeed } from './appProfile';
+import { consumeAppWarmSeed, installAppWarmTurnGrant, takeAppWarmLaunchCapability } from './appWarm';
 import { claudeLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside, readClaudeMcpServerNames } from '@/aplus/launchMcpServers';
 import { consumePendingInitialAppendSystemPrompt, consumePendingInitialEffort, consumePendingInitialModel, consumePendingInitialSaycodePromptBlocks, consumePendingInitialSaycodeSystemPromptEnabled, defaultClaudeModelForRuntime, normalizeClaudeModelForRuntime, resolveClaudeModelForRuntime, resolveInitialPromptPermissionMode } from '@/utils/initialPrompt';
 import {
@@ -444,12 +446,17 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const allowAutomationReconnectPrompt = process.env.HAPPY_AUTOMATION_RESUME_PROMPT === '1';
     delete process.env.HAPPY_AUTOMATION_RESUME_PROMPT;
     const freshLaunch = consumeReconnectFreshLaunch(process.env);
+    // aplus-dev-studio specs/agent-app-session-prewarm — before the prompt, which a warm session has none of.
+    // The profile seed itself is parsed (and a malformed one refused) further down.
+    const appWarm = consumeAppWarmSeed(process.env, process.env[APP_PROFILE_ENV]);
+    const appWarmLaunchToken = await takeAppWarmLaunchCapability(process.env, appWarm !== null);
     const preparedInitialPrompt = prepareClaudeInitialPrompt({
         env: process.env,
         reconnectSessionId,
         automationRunOnceRequested,
         allowAutomationReconnectPrompt,
         freshLaunch,
+        appWarm: appWarm !== null,
     });
     const exitAfterFirstTurn = preparedInitialPrompt.exitAfterFirstTurn;
 
@@ -2393,6 +2400,15 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         exitAfterFirstTurn,
         outputFormat,
         appProfile,
+        // The mode its provider starts on is the one the session has now, at spawn (specs/agent-app-session-prewarm).
+        ...(appWarm ? { appWarm: {
+            mode: currentEnhancedMode(),
+            takeTurnGrant: async () => (await installAppWarmTurnGrant({
+                take: (budget) => takeDaemonAppWarmTurnGrant(session.sessionId, appWarmLaunchToken, budget),
+                // After any exchange of the spawn grant still in flight, which would otherwise land on top of it.
+                install: replaceMcpCallerGrant,
+            })).ok,
+        } } : {}),
         ...(claudeOrgRequirements ? { orgRequirements: claudeOrgRequirements } : {}),
         getSaycodeSystemPromptEnabled: () => currentSaycodeSystemPromptEnabled,
         getSaycodePromptBlocks: () => currentSaycodePromptBlocks,

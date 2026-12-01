@@ -5,6 +5,7 @@ import {
     grantExpiresWithin,
     onMcpCallerGrantExpired,
     refreshMcpCallerGrantIfExpiring,
+    replaceMcpCallerGrant,
     REFRESH_CHECK_INTERVAL_MS,
     REFRESH_THRESHOLD_MS,
     startMcpCallerGrantRefreshTimer,
@@ -55,6 +56,25 @@ describe('refreshMcpCallerGrantIfExpiring', () => {
                 'X-Aplus-Work-Machine-Execution': 'wmx_active', 'X-Aplus-Session-Id': 'session-1', 'X-Aplus-Project-Id': 'P-1',
             }),
         }));
+    });
+
+    // aplus-dev-studio specs/agent-app-session-prewarm D7 — a warm app session's turn grant replaces its spawn grant.
+    // An exchange of the spawn grant still in flight must not land on top of it and take the end user away.
+    it('replaces the grant after an exchange in flight, which then does not overwrite it', async () => {
+        let answer!: (response: Response) => void;
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>(() => new Promise<Response>((resolve) => { answer = resolve; })));
+        const exchange = refreshMcpCallerGrantIfExpiring('account', 'machine-1', { now: 99_000 });
+        await vi.waitFor(() => expect(answer).toBeDefined());
+
+        const replaced = replaceMcpCallerGrant('end-user-turn-grant');
+        answer(Response.json({ grant: 'renewed-spawn-grant' }));
+        await exchange;
+        await replaced;
+
+        expect(process.env.HAPPY_APLUS_MCP_CALLER_GRANT).toBe('end-user-turn-grant');
+        // The next check sees the turn grant, which is not the one it set out to exchange.
+        await expect(refreshMcpCallerGrantIfExpiring('account', 'machine-1', { now: 99_000 })).resolves.toBe(false);
+        expect(process.env.HAPPY_APLUS_MCP_CALLER_GRANT).toBe('end-user-turn-grant');
     });
 
     it('exchanges an expiring grant and updates the child env', async () => {

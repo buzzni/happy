@@ -56,9 +56,9 @@ export const automationAgentSchema = z.enum(['claude', 'codex', 'gemini', 'openc
 export type AutomationAgent = z.infer<typeof automationAgentSchema>;
 
 const wallClockTime = { hour: z.number().int().min(0).max(23), minute: z.number().int().min(0).max(59) };
-const calendarDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(isCalendarDate, 'not a calendar date');
+export const calendarDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(isCalendarDate, 'not a calendar date');
 // 0 = Sunday, as Date#getDay.
-const weekdaysSchema = z.array(z.number().int().min(0).max(6)).min(1).max(7)
+export const weekdaysSchema = z.array(z.number().int().min(0).max(6)).min(1).max(7)
   .refine((days) => new Set(days).size === days.length, 'duplicate day');
 
 export const automationScheduleSchema = z.discriminatedUnion('kind', [

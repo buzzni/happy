@@ -138,6 +138,49 @@ describe('current-Chat scheduled task tools', () => {
       await expect(f.tools.execute(input)).rejects.toThrow();
     }
   });
+  it('registers weekly and once reservations on the execution PC clock after the runner accepts the kind', async () => {
+    vi.useFakeTimers({ now: new Date(2026, 10, 29, 23, 0), toFake: ['Date'] });
+    try {
+      const weekly = fixture();
+      expect(await weekly.tools.execute({ ...create, schedule: { kind: 'weekly', days: [5, 1, 3], hour: 8, minute: 30 } }))
+        .toMatchObject({ schedule: { kind: 'weekly', days: [1, 3, 5], hour: 8, minute: 30 }, timeZone: 'execution-pc' });
+      expect(weekly.ensureExecutionSupported).toHaveBeenCalledWith(4, undefined, 'weekly');
+      const once = fixture();
+      expect(await once.tools.execute({ ...create, schedule: { kind: 'once', date: '2026-12-01', hour: 10, minute: 0 } }))
+        .toMatchObject({ schedule: { kind: 'once', date: '2026-12-01', hour: 10, minute: 0 } });
+      expect(once.ensureExecutionSupported).toHaveBeenCalledWith(4, undefined, 'once');
+    } finally { vi.useRealTimers(); }
+  });
+  it('refuses a once time already passed on this PC and malformed weekly or once schedules without a write', async () => {
+    vi.useFakeTimers({ now: new Date(2026, 10, 29, 23, 0), toFake: ['Date'] });
+    try {
+      const f = fixture();
+      await expect(f.tools.execute({ ...create, schedule: { kind: 'once', date: '2026-11-29', hour: 23, minute: 0 } })).rejects.toThrow('SCHEDULED_TASK_TIME_PASSED');
+      for (const schedule of [{ kind: 'weekly', days: [], hour: 8, minute: 0 }, { kind: 'weekly', days: [1, 1], hour: 8, minute: 0 },
+        { kind: 'weekly', days: [7], hour: 8, minute: 0 }, { kind: 'once', date: '2026-02-30', hour: 8, minute: 0 }, { kind: 'once', date: '2026-12-01', hour: 24, minute: 0 }]) {
+        await expect(f.tools.execute({ ...create, schedule })).rejects.toThrow();
+      }
+      expect(f.request.mock.calls.filter(([r]) => r.operation === 'create')).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+  it('does not activate a pending once registration retried after its time but returns an active one unchanged', async () => {
+    vi.useFakeTimers({ now: new Date(2026, 10, 29, 23, 0), toFake: ['Date'] });
+    try {
+      const f = fixture(), original = f.request.getMockImplementation()!, once = { ...create, schedule: { kind: 'once', date: '2026-11-29', hour: 23, minute: 30 } };
+      f.request.mockImplementation(async input => {
+        if (input.operation === 'complete_registration') { f.rows[0].revision = 2; f.rows[0].paused = false; return { automation: f.rows[0] }; }
+        const result = await original(input);
+        if (input.operation === 'create') { f.rows[0].revision = 1; f.rows[0].paused = true; throw new Error('SCHEDULED_TASK_BINDING_PENDING'); }
+        return result;
+      });
+      await expect(f.tools.execute(once)).rejects.toThrow('SCHEDULED_TASK_PREPARATION_PENDING');
+      vi.setSystemTime(new Date(2026, 10, 29, 23, 45));
+      await expect(f.tools.execute(once)).rejects.toThrow('SCHEDULED_TASK_TIME_PASSED');
+      expect(f.request.mock.calls.filter(([r]) => r.operation === 'complete_registration')).toHaveLength(0);
+      f.rows[0].revision = 2; f.rows[0].paused = false;
+      expect(await f.tools.execute(once)).toMatchObject({ paused: false, revision: 2 });
+    } finally { vi.useRealTimers(); }
+  });
   it('does not overwrite a mismatched viewer key or report failed activation as a registered schedule', async () => {
     const f = fixture();
     f.request.mockImplementation(async input => input.operation === 'get_registration' ? { automation: null } : { machineAccountId: 'owner', machineId: 'pc',
@@ -199,6 +242,13 @@ describe('scheduled tool runtime authority and runner capability', () => {
     runtime.configuration.machineControl = 'strict';
     await expect(runScheduledTaskTool(create, session)).rejects.toThrow('SCHEDULED_TASK_SEALING_UNSUPPORTED');
     expect(f.calls).toEqual([]);
+  });
+  it('refuses a weekly or once schedule the runner does not advertise before any management request', async () => {
+    for (const schedule of [{ kind: 'weekly', days: [1], hour: 9, minute: 0 }, { kind: 'once', date: '2999-01-01', hour: 9, minute: 0 }]) {
+      const f = runtimeFixture({ automationSupport: { conversation: true, serverBacked: true, scheduleKinds: ['interval', 'daily'] } });
+      await expect(runScheduledTaskTool({ ...create, schedule }, session)).rejects.toThrow('SCHEDULED_TASK_SCHEDULE_UNSUPPORTED');
+      expect(f.calls.map(call => call.url)).toEqual(['http://happy.fixture/v1/machines/pc']);
+    }
   });
   it('refuses project configuration and unavailable local key credentials without a remote request', async () => {
     const f = runtimeFixture({});

@@ -20,6 +20,17 @@ describe('Claude plan routing', () => {
         expect(orgEndpointRoutingSettingsEnv(env)).not.toHaveProperty('ANTHROPIC_AUTH_TOKEN')
         expect(orgEndpointLocalModeRefusal(env)).toBeTruthy()
     })
+
+    // The plan gateway caps these models' output; a larger CLI request would exceed the grant.
+    it.each([
+        ['moonshotai/kimi-k3.1-pro', '8192'],
+        ['google/gemini-2.5-flash-lite', '8192'],
+        ['google/gemini-3.5-flash-lite', '32000'],
+    ])('asks %s for at most %s output tokens', (model, limit) => {
+        const env = {} as NodeJS.ProcessEnv
+        configureClaudePlanEnvironment(env, buildAgentPlanDescriptor({ origin: 'https://saycode.ai', grantId: 'grant-1', model })!, 'http://127.0.0.1:12345', 'proxy-only-key')
+        expect(env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe(limit)
+    })
 })
 
 describe('Claude resume arguments', () => {
