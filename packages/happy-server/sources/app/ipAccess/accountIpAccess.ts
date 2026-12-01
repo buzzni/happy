@@ -1,0 +1,190 @@
+/**
+ * aplus-dev-studio-desktop specs/org-ip-access-control — an organization's sync account may be reached
+ * only from the addresses its web console allows.
+ *
+ * The web server owns the policy and pushes each organization account's list here
+ * (`/v1/internal/account-ip-access`) because this server cannot see organizations. Every REST call
+ * and socket of that account is then decided here, where the credential kind is known: device-bound
+ * daemon credentials (work-machine execution, managed runtime) are exempt, account bearers and
+ * browser credentials are not (R11 — a daemon holding an account bearer cannot be told from an app).
+ *
+ * The address matcher mirrors aplus-dev-studio `packages/web-ui/src/lib/ipAccessPolicy.ts`, which
+ * also validates the list before it is sent. Change both together.
+ */
+import { z } from 'zod';
+
+export const ORGANIZATION_IP_NOT_ALLOWED_CODE = 'ORGANIZATION_IP_NOT_ALLOWED';
+export const ORGANIZATION_IP_NOT_ALLOWED_MESSAGE = '해당 조직에서 허용한 IP 주소가 아닙니다. 사내 네트워크 또는 VPN에 연결한 후 다시 시도해 주세요.';
+/** Emitted to a socket right before it is dropped, so a client can show why. */
+export const ORGANIZATION_IP_NOT_ALLOWED_EVENT = 'organization-ip-not-allowed';
+
+export type IpAccessEntry = { cidr: string; note?: string };
+
+const IPV4_MAPPED_HIGH = 0xffffn;
+
+function parseIpv4(text: string): bigint | null {
+    const parts = text.split('.');
+    if (parts.length !== 4) return null;
+    let value = 0n;
+    for (const part of parts) {
+        if (!/^\d{1,3}$/.test(part) || Number(part) > 255) return null;
+        value = (value << 8n) | BigInt(Number(part));
+    }
+    return value;
+}
+
+function parseIpv6(text: string): bigint | null {
+    if (!/^[0-9a-fA-F:.]+$/.test(text)) return null;
+    const halves = text.split('::');
+    if (halves.length > 2) return null;
+    const groups = (half: string): number[] | null => {
+        if (!half) return [];
+        const out: number[] = [];
+        const pieces = half.split(':');
+        for (let i = 0; i < pieces.length; i++) {
+            const piece = pieces[i];
+            if (i === pieces.length - 1 && piece.includes('.')) {
+                const v4 = parseIpv4(piece);
+                if (v4 === null) return null;
+                out.push(Number(v4 >> 16n), Number(v4 & 0xffffn));
+                continue;
+            }
+            if (!/^[0-9a-fA-F]{1,4}$/.test(piece)) return null;
+            out.push(parseInt(piece, 16));
+        }
+        return out;
+    };
+    const head = groups(halves[0]);
+    const tail = halves.length === 2 ? groups(halves[1]) : [];
+    if (!head || !tail) return null;
+    const missing = 8 - head.length - tail.length;
+    if (halves.length === 2 ? missing < 1 : missing !== 0) return null;
+    const all = [...head, ...Array<number>(halves.length === 2 ? missing : 0).fill(0), ...tail];
+    return all.reduce((value, group) => (value << 16n) | BigInt(group), 0n);
+}
+
+function parseAddress(text: string): { version: 4 | 6; value: bigint } | null {
+    const v4 = parseIpv4(text);
+    if (v4 !== null) return { version: 4, value: v4 };
+    const v6 = parseIpv6(text);
+    if (v6 === null) return null;
+    if (v6 >> 32n === IPV4_MAPPED_HIGH) return { version: 4, value: v6 & 0xffffffffn };
+    return { version: 6, value: v6 };
+}
+
+function mask(version: 4 | 6, bits: number): bigint {
+    const width = version === 4 ? 32 : 128;
+    return bits === 0 ? 0n : ((1n << BigInt(bits)) - 1n) << BigInt(width - bits);
+}
+
+function parseNetwork(cidr: string): { version: 4 | 6; network: bigint; bits: number } | null {
+    const [addressText, prefixText, ...rest] = cidr.trim().split('/');
+    if (rest.length) return null;
+    const address = parseAddress(addressText);
+    if (!address) return null;
+    const width = address.version === 4 ? 32 : 128;
+    const bits = prefixText === undefined ? width : Number(prefixText);
+    if (!Number.isInteger(bits) || bits < 1 || bits > width) return null;
+    return { version: address.version, network: address.value & mask(address.version, bits), bits };
+}
+
+export function isIpAllowed(ip: string, entries: readonly { cidr: string }[]): boolean {
+    const address = parseAddress(ip.trim());
+    if (!address) return false;
+    return entries.some((entry) => {
+        const network = parseNetwork(entry.cidr);
+        return network !== null && network.version === address.version
+            && (address.value & mask(network.version, network.bits)) === network.network;
+    });
+}
+
+/**
+ * The caller's address. Behind the deployed ingress the first `X-Forwarded-For` value is the one the
+ * ingress wrote; the web server's `/v1` proxy passes that header on unchanged. Without
+ * `HAPPY_TRUST_PROXY=1` the header is caller-controlled, so only the peer address counts.
+ */
+export function clientIpOf(headers: Record<string, unknown>, remoteAddress: string | undefined, trustProxy: boolean): string {
+    if (trustProxy) {
+        const forwarded = String(headers['x-forwarded-for'] ?? '').split(',')[0].trim();
+        if (forwarded) return forwarded;
+    }
+    return remoteAddress ?? '';
+}
+
+/** Off until operations confirm this server sees real client addresses (T17). Rules are stored either way. */
+export function readIpAccessEnforcement(env: Record<string, string | undefined>): boolean {
+    return env.HAPPY_IP_ACCESS_ENFORCEMENT === '1';
+}
+
+/** Device-bound daemon credentials stay out of IP control; account bearers and browser credentials do not. */
+export function isIpAccessExemptSocket(data: Record<string, unknown> | undefined): boolean {
+    return Boolean(data?.workMachineExecution || data?.managedDaemon);
+}
+
+export type AccountIpRuleStore = {
+    read(accountId: string): Promise<IpAccessEntry[] | null>;
+    write(accountId: string, entries: IpAccessEntry[] | null): Promise<void>;
+};
+
+const DEFAULT_TTL_MS = 30_000;
+
+/**
+ * Rules cached per process. Another replica follows a change within the TTL; sockets already open
+ * there are dropped right away by the push (`applyAccountIpAccessUpdate`, cluster-wide).
+ */
+export function createAccountIpAccess(store: AccountIpRuleStore, opts: { now?: () => number; ttlMs?: number } = {}) {
+    const now = opts.now ?? Date.now;
+    const ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
+    const cache = new Map<string, { entries: IpAccessEntry[] | null; expiresAt: number }>();
+
+    async function rule(accountId: string): Promise<IpAccessEntry[] | null> {
+        const cached = cache.get(accountId);
+        if (cached && cached.expiresAt > now()) return cached.entries;
+        const entries = await store.read(accountId);
+        cache.set(accountId, { entries, expiresAt: now() + ttlMs });
+        return entries;
+    }
+
+    return {
+        async allowed(accountId: string, ip: string): Promise<boolean> {
+            const entries = await rule(accountId);
+            return entries === null || isIpAllowed(ip, entries);
+        },
+        async save(accountId: string, entries: IpAccessEntry[] | null): Promise<void> {
+            await store.write(accountId, entries);
+            cache.delete(accountId);
+        },
+    };
+}
+
+export type AccountIpAccess = ReturnType<typeof createAccountIpAccess>;
+
+export const AccountIpAccessUpdateSchema = z.object({
+    accountId: z.string().min(1).max(200),
+    entries: z.array(z.object({ cidr: z.string().min(1).max(100), note: z.string().max(500).optional() })).max(100).nullable(),
+});
+
+type DroppableSocket = {
+    data: Record<string, unknown> & { clientIp?: unknown };
+    emit(event: string, payload: unknown): unknown;
+    disconnect(close?: boolean): unknown;
+};
+
+/** Store the pushed rule, then drop the account's open sockets that the new rule shuts out (R7a). */
+export async function applyAccountIpAccessUpdate(
+    input: z.infer<typeof AccountIpAccessUpdateSchema>,
+    deps: { access: AccountIpAccess; fetchAccountSockets: (accountId: string) => Promise<DroppableSocket[]>; enforcing: boolean },
+): Promise<{ ok: true; enforcing: boolean; disconnected: number }> {
+    await deps.access.save(input.accountId, input.entries);
+    if (!deps.enforcing || input.entries === null) return { ok: true, enforcing: deps.enforcing, disconnected: 0 };
+    let disconnected = 0;
+    for (const socket of await deps.fetchAccountSockets(input.accountId)) {
+        if (isIpAccessExemptSocket(socket.data)) continue;
+        const clientIp = typeof socket.data.clientIp === 'string' ? socket.data.clientIp : '';
+        if (isIpAllowed(clientIp, input.entries)) continue;
+        socket.emit(ORGANIZATION_IP_NOT_ALLOWED_EVENT, { code: ORGANIZATION_IP_NOT_ALLOWED_CODE, clientIp });
+        socket.disconnect(true);
+        disconnected += 1;
+    }
+    return { ok: true, enforcing: deps.enforcing, disconnected };
+}

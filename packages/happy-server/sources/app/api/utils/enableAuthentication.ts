@@ -7,6 +7,27 @@ import { authorizeWorkMachineExecution, authorizeWorkMachineSession } from "@/ap
 import type { Principal, SessionScopedTokenIssuer } from "@/app/auth/sessionScopedToken";
 import { authorizeManagedSessionRequest } from "@/app/managed/managedSessionAccess";
 import { resolveBrowserSyncRestPrincipal } from "./browserSyncRestAuth";
+import { ipAccessDenial, requestClientIp } from "@/app/ipAccess/accountIpAccessRuntime";
+
+/**
+ * specs/org-ip-access-control — an organization's sync account answers only from the addresses it
+ * allows. Runs after an account bearer or browser credential is recognised; device-bound daemon
+ * credentials use their own decorators and never reach it. A lookup failure is not a bad
+ * credential, so it answers 503 rather than a 401 a client would treat as "log in again".
+ */
+async function refuseOutsideAllowedIps(request: FastifyRequest, reply: FastifyReply, accountId: string): Promise<boolean> {
+    let denial;
+    try {
+        denial = await ipAccessDenial(accountId, requestClientIp(request.headers, request.socket?.remoteAddress));
+    } catch (error) {
+        log({ module: 'auth-decorator', level: 'warn' }, 'IP access lookup failed');
+        reply.code(503).send({ error: 'Access policy unavailable' });
+        return true;
+    }
+    if (!denial) return false;
+    reply.code(403).send(denial);
+    return true;
+}
 
 export async function verifyWorkMachineDaemonBearer(request: FastifyRequest) {
     const token = request.headers.authorization?.match(/^Bearer (wmx_\S+)$/)?.[1];
@@ -38,6 +59,7 @@ export function enableAuthentication(app: Fastify) {
                     accountId: verified.userId,
                     ...(verified.extras !== undefined ? { extras: verified.extras } : {}),
                 };
+                if (await refuseOutsideAllowedIps(request, reply, verified.userId)) return reply;
                 return;
             }
 
@@ -76,6 +98,7 @@ export function enableAuthentication(app: Fastify) {
                 kind: 'browser-sync', accountId: browserSync.userId,
                 ...(browserSync.workMachineIngress ? { workMachineIngress: true } : {}),
             };
+            if (await refuseOutsideAllowedIps(request, reply, browserSync.userId)) return reply;
         } catch (error) {
             return reply.code(401).send({ error: 'Authentication failed' });
         }
@@ -149,6 +172,7 @@ export function enableSessionScopeAuthentication(
         if (principal.kind === 'account' || principal.kind === 'browser-sync') {
             request.userId = principal.accountId;
             request.principal = principal;
+            if (await refuseOutsideAllowedIps(request, reply, principal.accountId)) return reply;
             return;
         }
 
