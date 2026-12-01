@@ -125,7 +125,7 @@ describe('current-Chat scheduled task tools', () => {
   it('refuses unsupported execution before bootstrap/write and leaves pause available', async () => {
     const f = fixture(); f.ensureExecutionSupported.mockRejectedValue(new Error('SCHEDULED_TASK_RUNNER_UNSUPPORTED'));
     await expect(f.tools.execute(create)).rejects.toThrow('SCHEDULED_TASK_RUNNER_UNSUPPORTED');
-    expect(f.request).not.toHaveBeenCalled();
+    expect(f.request.mock.calls.map(([request]) => request.operation)).toEqual(['get_registration']);
     f.ensureExecutionSupported.mockResolvedValue(); await f.tools.execute(create);
     f.ensureExecutionSupported.mockRejectedValue(new Error('SCHEDULED_TASK_RUNNER_UNSUPPORTED'));
     expect(await f.tools.execute({ operation: 'set_paused', automationId: 'reservation', expectedRevision: 2, paused: true })).toMatchObject({ paused: true });
@@ -151,11 +151,50 @@ describe('current-Chat scheduled task tools', () => {
       expect(once.ensureExecutionSupported).toHaveBeenCalledWith(4, undefined, 'once');
     } finally { vi.useRealTimers(); }
   });
+  it('recovers the same weekly registration without checking PC capability again', async () => {
+    const f = fixture();
+    const schedule = { kind: 'weekly', days: [5, 1], hour: 17, minute: 0 };
+    await f.tools.execute({ ...create, schedule });
+    f.ensureExecutionSupported.mockRejectedValue(new Error('SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'));
+    f.ensureExecutionSupported.mockClear();
+    f.request.mockClear();
+    expect(await f.tools.execute({ ...create, schedule: { ...schedule, days: [1, 5] } }))
+      .toMatchObject({ id: 'reservation', schedule: { ...schedule, days: [1, 5] } });
+    expect(f.ensureExecutionSupported).not.toHaveBeenCalled();
+    expect(f.request.mock.calls.map(([request]) => request.operation)).toEqual(['get_registration']);
+  });
+
+  it('checks weekly support before completing a pending registration or resuming a paused task', async () => {
+    const f = fixture();
+    const weekly = { ...create, schedule: { kind: 'weekly', days: [5], hour: 17, minute: 0 } };
+    await f.tools.execute(weekly);
+    Object.assign(f.rows[0], { revision: 1, paused: true });
+    f.request.mockClear();
+    f.ensureExecutionSupported.mockRejectedValue(new Error('SCHEDULED_TASK_SCHEDULE_UNSUPPORTED'));
+    await expect(f.tools.execute(weekly)).rejects.toThrow('SCHEDULED_TASK_SCHEDULE_UNSUPPORTED');
+    expect(f.request.mock.calls.map(([request]) => request.operation)).toEqual(['get_registration']);
+
+    f.request.mockClear();
+    f.ensureExecutionSupported.mockImplementation(async (...args: unknown[]) => {
+      if (args[2] === 'weekly') throw new Error('SCHEDULED_TASK_SCHEDULE_UNSUPPORTED');
+    });
+    await expect(f.tools.execute({ operation: 'set_paused', automationId: 'reservation', expectedRevision: 1, paused: false }))
+      .rejects.toThrow('SCHEDULED_TASK_SCHEDULE_UNSUPPORTED');
+    expect(f.request.mock.calls.map(([request]) => request.operation)).toEqual(['get']);
+    expect(f.rows[0]).toMatchObject({ revision: 1, paused: true });
+    f.ensureExecutionSupported.mockClear();
+    await expect(f.tools.execute({ operation: 'set_paused', automationId: 'reservation', expectedRevision: 2, paused: false }))
+      .rejects.toThrow('REVISION_CONFLICT');
+    expect(f.ensureExecutionSupported).not.toHaveBeenCalled();
+  });
+
   it('refuses a once time already passed on this PC and malformed weekly or once schedules without a write', async () => {
     vi.useFakeTimers({ now: new Date(2026, 10, 29, 23, 0), toFake: ['Date'] });
     try {
       const f = fixture();
+      f.ensureExecutionSupported.mockRejectedValue(new Error('SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'));
       await expect(f.tools.execute({ ...create, schedule: { kind: 'once', date: '2026-11-29', hour: 23, minute: 0 } })).rejects.toThrow('SCHEDULED_TASK_TIME_PASSED');
+      expect(f.ensureExecutionSupported).not.toHaveBeenCalled();
       for (const schedule of [{ kind: 'weekly', days: [], hour: 8, minute: 0 }, { kind: 'weekly', days: [1, 1], hour: 8, minute: 0 },
         { kind: 'weekly', days: [7], hour: 8, minute: 0 }, { kind: 'once', date: '2026-02-30', hour: 8, minute: 0 }, { kind: 'once', date: '2026-12-01', hour: 24, minute: 0 }]) {
         await expect(f.tools.execute({ ...create, schedule })).rejects.toThrow();
@@ -163,6 +202,17 @@ describe('current-Chat scheduled task tools', () => {
       expect(f.request.mock.calls.filter(([r]) => r.operation === 'create')).toHaveLength(0);
     } finally { vi.useRealTimers(); }
   });
+  it('does not create a one-time booking whose slot passes during the PC status check', async () => {
+    const f = fixture();
+    vi.useFakeTimers({ now: new Date(2026, 10, 29, 16, 59, 59), toFake: ['Date'] });
+    try {
+      f.ensureExecutionSupported.mockImplementation(async () => { vi.setSystemTime(new Date(2026, 10, 29, 17)); });
+      await expect(f.tools.execute({ ...create, schedule: { kind: 'once', date: '2026-11-29', hour: 17, minute: 0 } }))
+        .rejects.toThrow('SCHEDULED_TASK_TIME_PASSED');
+      expect(f.request.mock.calls.map(([request]) => request.operation)).toEqual(['get_registration']);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('does not activate a pending once registration retried after its time but returns an active one unchanged', async () => {
     vi.useFakeTimers({ now: new Date(2026, 10, 29, 23, 0), toFake: ['Date'] });
     try {
@@ -219,7 +269,7 @@ describe('scheduled tool runtime authority and runner capability', () => {
       calls.push({ url: String(url), init });
       return new Response(JSON.stringify(String(url).includes('/v1/machines/')
         ? { machine: { id: 'pc', metadata: Buffer.from(encryptLegacy(metadata, secret)).toString('base64') } }
-        : { automations: [] }), { status: 200 });
+        : JSON.parse(String(init?.body)).request.operation === 'get_registration' ? { automation: null } : { automations: [] }), { status: 200 });
     }));
     return { calls, grant };
   }
@@ -236,20 +286,45 @@ describe('scheduled tool runtime authority and runner capability', () => {
     for (const support of [{ conversation: false, serverBacked: true }, { conversation: true, serverBacked: true, authenticatedEnvelopes: { required: true } }]) {
       const f = runtimeFixture({ automationSupport: support });
       await expect(runScheduledTaskTool(create, session)).rejects.toThrow(support.conversation ? 'SCHEDULED_TASK_SEALING_UNSUPPORTED' : 'SCHEDULED_TASK_RUNNER_UNSUPPORTED');
-      expect(f.calls.map(call => call.url)).toEqual(['http://happy.fixture/v1/machines/pc']);
+      expect(f.calls.map(call => call.url)).toEqual(['http://studio.fixture/api/automation/scheduled-management', 'http://happy.fixture/v1/machines/pc']);
+      expect(JSON.parse(String(f.calls[0].init?.body)).request.operation).toBe('get_registration');
     }
     const f = runtimeFixture({ automationSupport: { conversation: true, serverBacked: true } });
     runtime.configuration.machineControl = 'strict';
     await expect(runScheduledTaskTool(create, session)).rejects.toThrow('SCHEDULED_TASK_SEALING_UNSUPPORTED');
-    expect(f.calls).toEqual([]);
+    expect(f.calls).toHaveLength(1);
+    expect(JSON.parse(String(f.calls[0].init?.body)).request.operation).toBe('get_registration');
   });
-  it('refuses a weekly or once schedule the runner does not advertise before any management request', async () => {
+  it('refuses a weekly or once schedule the runner does not advertise before any management write', async () => {
     for (const schedule of [{ kind: 'weekly', days: [1], hour: 9, minute: 0 }, { kind: 'once', date: '2999-01-01', hour: 9, minute: 0 }]) {
       const f = runtimeFixture({ automationSupport: { conversation: true, serverBacked: true, scheduleKinds: ['interval', 'daily'] } });
       await expect(runScheduledTaskTool({ ...create, schedule }, session)).rejects.toThrow('SCHEDULED_TASK_SCHEDULE_UNSUPPORTED');
-      expect(f.calls.map(call => call.url)).toEqual(['http://happy.fixture/v1/machines/pc']);
+      expect(f.calls.map(call => call.url)).toEqual(['http://studio.fixture/api/automation/scheduled-management', 'http://happy.fixture/v1/machines/pc']);
+      expect(JSON.parse(String(f.calls[0].init?.body)).request.operation).toBe('get_registration');
     }
   });
+  it.each([
+    ['server failure', () => new Response('', { status: 503 }), 'SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'],
+    ['rate limit', () => new Response('', { status: 429 }), 'SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'],
+    ['request timeout', () => new Response('', { status: 408 }), 'SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'],
+    ['network error', () => { throw new Error('network offline'); }, 'SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'],
+    ['network timeout', () => { throw new DOMException('timed out', 'TimeoutError'); }, 'SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'],
+    ['invalid JSON', () => new Response('not JSON'), 'SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'],
+    ['invalid shape', () => Response.json({ machine: null }), 'SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'],
+    ['unknown machine', () => new Response('', { status: 404 }), 'SCHEDULED_TASK_RUNNER_UNSUPPORTED'],
+    ['unauthenticated', () => new Response('', { status: 401 }), 'AUTHENTICATION_REQUIRED'],
+    ['forbidden', () => new Response('', { status: 403 }), 'SCHEDULED_TASK_ACCESS_DENIED'],
+    ['unreadable metadata', () => Response.json({ machine: { id: 'pc', metadata: 'invalid' } }), 'SCHEDULED_TASK_RUNNER_UNSUPPORTED'],
+  ] as const)('classifies %s from the execution PC lookup without writing', async (_case, response, code) => {
+    runtimeFixture({});
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockImplementation(async url => !String(url).includes('/v1/machines/') ? Response.json({ automation: null }) : response());
+    await expect(runScheduledTaskTool({ ...create, schedule: { kind: 'weekly', days: [5], hour: 17, minute: 0 } }, session))
+      .rejects.toThrow(code);
+    const operations = fetchMock.mock.calls.flatMap(([, init]) => init?.body ? [JSON.parse(String(init.body)).request.operation] : []);
+    expect(operations).toEqual(['get_registration']);
+  });
+
   it('refuses project configuration and unavailable local key credentials without a remote request', async () => {
     const f = runtimeFixture({});
     vi.stubEnv('HAPPY_APLUS_MCP_CONFIG_URL', 'http://studio.fixture/api/me/mcp-config?project_id=other');
@@ -342,6 +417,23 @@ describe('isolated scheduled-task management', () => {
       expect(await f.tools.execute({ operation: 'get', automationId: 'reservation' })).toMatchObject({ id: 'reservation', prompt: create.prompt });
     }
   });
+  it('reports the saved zone and refuses to resume a past one-time booking', async () => {
+    const f = fixture();
+    const schedule = { kind: 'once-zoned', date: '2026-12-01', hour: 17, minute: 0, timeZone: 'Asia/Seoul' };
+    await isolated(f, false, { schedule });
+    f.rows[0].paused = true;
+    f.ensureExecutionSupported.mockRejectedValue(new Error('SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE'));
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 1, 8, 1), toFake: ['Date'] });
+    try {
+      await expect(f.tools.execute({ operation: 'set_paused', automationId: 'reservation', expectedRevision: 2, paused: false }))
+        .rejects.toThrow('SCHEDULED_TASK_TIME_PASSED');
+      expect(f.request.mock.calls.some(([request]) => request.operation === 'set_paused')).toBe(false);
+      expect(f.ensureExecutionSupported).not.toHaveBeenCalled();
+      expect(await f.tools.execute({ operation: 'get', automationId: 'reservation' }))
+        .toMatchObject({ schedule, timeZone: schedule.timeZone, paused: true });
+    } finally { vi.useRealTimers(); }
+  });
+
   it('pauses and recovers a lost v6 receipt once and gates resume against isolated support', async () => {
     const f = fixture(true); await isolated(f, true); f.loseUpdate();
     const cipher = f.rows[0].payloadCiphertext;
@@ -352,7 +444,7 @@ describe('isolated scheduled-task management', () => {
     await expect(f.tools.execute({ operation: 'set_paused', automationId: 'reservation', expectedRevision: 3, paused: false })).rejects.toThrow('SCHEDULED_TASK_RUNNER_UNSUPPORTED');
     expect(f.rows[0]).toMatchObject({ paused: true, revision: 3, payloadCiphertext: cipher });
     expect(await f.tools.execute({ operation: 'set_paused', automationId: 'reservation', expectedRevision: 3, paused: false })).toMatchObject({ paused: false, revision: 4 });
-    expect(f.ensureExecutionSupported).toHaveBeenLastCalledWith(6, expect.objectContaining({ id: 'reservation', payloadVersion: 6, machineKeyEnvelope: f.rows[0].machineKeyEnvelope }));
+    expect(f.ensureExecutionSupported).toHaveBeenLastCalledWith(6, expect.objectContaining({ id: 'reservation', payloadVersion: 6, machineKeyEnvelope: f.rows[0].machineKeyEnvelope }), 'interval');
     expect(f.rows[0].payloadCiphertext).toBe(cipher);
   });
   it('refuses cross-conversation resume and foreign scope without a mutation', async () => {
@@ -402,11 +494,14 @@ it('rejects signed definitions sealed for another machine or project before a pa
   }
 })
 it.each(['ready', 'missing-capability', 'wrong-key', 'anonymous-strict', 'anonymous-required',
-  'untrusted-compat', 'machine-sender', 'viewer-strict', 'viewer-compatible', 'viewer-missing-key'] as const)(
+  'untrusted-compat', 'machine-sender', 'viewer-strict', 'viewer-compatible', 'viewer-missing-key', 'reader-key-offline', 'weekly-zone-unsupported'] as const)(
   'uses the daemon sealing policy before any v6 resume mutation (%s)', async variant => {
     const viewerMode = variant.startsWith('viewer-'), anonymous = variant.startsWith('anonymous-') || viewerMode;
     const sender = variant === 'untrusted-compat' ? nacl.box.keyPair() : variant === 'machine-sender' ? machine : viewer;
-    const f = fixture(true); await isolated(f, !anonymous, {}, sender); f.rows[0].paused = true;
+    const f = fixture(true);
+    const saved = variant === 'weekly-zone-unsupported' ? { schedule: { kind: 'weekly-zoned', days: [5], hour: 17, minute: 0, timeZone: 'Asia/Seoul' } } : {};
+    await isolated(f, !anonymous, saved, sender);
+    f.rows[0].paused = true;
     const metadataKey = nacl.randomBytes(32), legacySecret = nacl.randomBytes(32);
     runtime.credentials.mockReturnValue(viewerMode ? { token: 'fixture-token', secret: legacySecret, contentKeyPair: viewer } : null);
     runtime.machineCredentials.mockResolvedValue({ token: 'fixture-token', encryption: { type: 'dataKey', publicKey: viewer.publicKey, machineKey: metadataKey } });
@@ -415,10 +510,13 @@ it.each(['ready', 'missing-capability', 'wrong-key', 'anonymous-strict', 'anonym
     vi.stubEnv('HAPPY_APLUS_MCP_CONFIG_URL', 'http://studio.fixture/api/me/mcp-config');
     vi.stubEnv('HAPPY_APLUS_MCP_CALLER_GRANT', Buffer.from(JSON.stringify({ personalChatId: 'chat', projectId: null })).toString('base64url') + '.fixture-signature');
     vi.stubGlobal('fetch', vi.fn(async (url, init) => {
-      if (String(url).endsWith('/automation-reader-key')) return Response.json({ machineId: 'pc', publicKey: Buffer.from(machine.publicKey).toString('base64'), keyVersion: variant === 'wrong-key' ? 2 : 1 });
+      if (String(url).endsWith('/automation-reader-key')) {
+        if (variant === 'reader-key-offline') throw new Error('network offline');
+        return Response.json({ machineId: 'pc', publicKey: Buffer.from(machine.publicKey).toString('base64'), keyVersion: variant === 'wrong-key' ? 2 : 1 });
+      }
       if (String(url).includes('/v1/machines/')) {
         const metadata = { automationSupport: { conversation: true, serverBacked: true,
-          contextIsolationVersion: variant === 'missing-capability' ? 0 : 1,
+          contextIsolationVersion: variant === 'missing-capability' ? 0 : 1, scheduleKinds: ['interval', 'weekly'],
           authenticatedEnvelopes: { required: ['ready', 'wrong-key', 'missing-capability', 'anonymous-required'].includes(variant) } } };
         return Response.json({ machine: { id: 'pc', metadata: Buffer.from(viewerMode ? encryptLegacy(metadata, legacySecret) : encryptWithDataKey(metadata, metadataKey)).toString('base64') } });
       }
@@ -428,8 +526,15 @@ it.each(['ready', 'missing-capability', 'wrong-key', 'anonymous-strict', 'anonym
     const result = runScheduledTaskTool({ operation: 'set_paused', automationId: 'reservation', expectedRevision: 2, paused: false }, { sessionId: 'session', machineId: 'pc', directory: '/work/chat' });
     const success = variant === 'ready' || variant === 'viewer-compatible';
     if (success) expect(await result).toMatchObject({ paused: false, revision: 3 });
-    else await expect(result).rejects.toThrow(variant === 'wrong-key' ? 'SCHEDULED_TASK_MACHINE_KEY_MISMATCH'
-      : variant === 'missing-capability' ? 'SCHEDULED_TASK_RUNNER_UNSUPPORTED' : 'SCHEDULED_TASK_SEALING_UNSUPPORTED');
+    else {
+      const errorCodes: Partial<Record<typeof variant, string>> = {
+        'wrong-key': 'SCHEDULED_TASK_MACHINE_KEY_MISMATCH',
+        'missing-capability': 'SCHEDULED_TASK_RUNNER_UNSUPPORTED',
+        'reader-key-offline': 'SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE',
+        'weekly-zone-unsupported': 'SCHEDULED_TASK_SCHEDULE_UNSUPPORTED',
+      };
+      await expect(result).rejects.toThrow(errorCodes[variant] ?? 'SCHEDULED_TASK_SEALING_UNSUPPORTED');
+    }
     expect(f.request.mock.calls.filter(([r]) => r.operation === 'set_paused')).toHaveLength(success ? 1 : 0);
     if (!success) expect(f.rows[0]).toMatchObject({ paused: true, revision: 2 });
   })

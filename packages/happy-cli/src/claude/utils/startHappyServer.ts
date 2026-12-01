@@ -210,7 +210,20 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
 
     if (!handlers.mandatorySandbox && !scopedSession) mcp.registerTool('scheduled_tasks', {
         title: 'Manage AI Repeating Tasks',
-        description: 'Manage AI repeating tasks in the current Work Chat or owned Project conversation only. list/get/create/set_paused. List first and use the returned exact ID and revision; if the task or time is ambiguous, ask the user. create uses a stable registrationKey (16-128 letters, digits, _ or -) for the same request across retries, a name, prompt, and a schedule: interval (minimum 15 minutes), daily time, weekly days (0=Sunday..6=Saturday) with a time, or once on a date (YYYY-MM-DD) with a future time. Times are in the execution PC timezone. Pick the schedule that matches the request exactly instead of a daily run that skips days. Results are displayed in the same conversation. executionContext.kind distinguishes continued tasks (shared AI context) from isolated tasks (fresh context for each run, optional explicit references). list/get/set_paused support both. create registers a continued-context task; use the web UI to configure isolated execution. Never infer shared AI context from the display conversation. set_paused=true stops future runs, preserves history and does not abort a running turn; false resumes. Do not retry with a new key after uncertain creation. A registration receipt is not proof that its first run finished. Never install cron, hidden timers, or use script_automations for AI prompts.',
+        description: [
+            'Manage AI repeating tasks in the current Work Chat or owned Project conversation only. list/get/create/set_paused.',
+            'List first and use the returned exact ID and revision. If the task or time is ambiguous, ask the user.',
+            'create takes a name, prompt, schedule, and stable registrationKey (16-128 letters, digits, _ or -). Reuse that key when retrying the same request.',
+            'Choose interval (minimum 15 minutes), daily time, weekly days (0=Sunday..6=Saturday) with a time, or once on a future date (YYYY-MM-DD) with a time. Creation uses the execution PC clock.',
+            'On SCHEDULED_TASK_SCHEDULE_UNSUPPORTED or SCHEDULED_TASK_RUNNER_UNSUPPORTED, suggest updating the execution PC or using a supported PC. Do not substitute a daily or interval schedule or add a weekday check as a workaround.',
+            'On SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE, report that the PC status could not be checked. If retrying, reuse the registration key for creation or reread the reservation and its revision before resuming.',
+            'On SCHEDULED_TASK_TIME_PASSED, ask for a future time. Use a new registration key only for a new create request with the changed time. To change an existing reservation, use its editor to preserve history.',
+            'Report the stored schedule and timeZone (execution-pc means the PC clock). Results are displayed in the same conversation.',
+            'executionContext.kind distinguishes continued tasks (shared AI context) from isolated tasks (fresh context for each run, optional explicit references). list/get/set_paused support both. create registers a continued-context task. Use the web UI to configure isolated execution. Never infer shared AI context from the display conversation.',
+            'set_paused=true stops future runs and preserves history and the active turn. false resumes future runs.',
+            'runnerApplied means the execution PC received this revision. It does not confirm the runner can execute it, the next occurrence, or a completed run.',
+            'Never install cron, hidden timers, or use script_automations for AI prompts.',
+        ].join(' '),
         inputSchema: { request: scheduledTaskToolRequestSchema },
     }, async ({ request }) => runTool(async () => {
         try {

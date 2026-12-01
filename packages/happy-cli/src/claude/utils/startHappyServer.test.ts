@@ -533,6 +533,29 @@ describe('startHappyServer tool registration', () => {
         }
     });
 
+    it('advertises weekly schedule creation and its unsupported-PC guidance over MCP', async () => {
+        const client = { hasTitle: () => false, sendClaudeSessionMessage: vi.fn(), sessionId: 'test' } as unknown as ApiSessionClient;
+        const server = await startHappyServer(client);
+        try {
+            const response = await mcpFetch(server)(server.url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+            });
+            expect(response.status).toBe(200);
+            const raw = await response.text();
+            const payload = JSON.parse(raw.startsWith('event:') ? raw.slice(raw.indexOf('data: ') + 6) : raw);
+            const scheduled = payload.result.tools.find((tool: { name: string }) => tool.name === 'scheduled_tasks');
+            expect(scheduled).toBeDefined();
+            expect(JSON.stringify(scheduled.inputSchema)).toContain('"const":"weekly"');
+            expect(scheduled.description).toContain('SCHEDULED_TASK_SCHEDULE_UNSUPPORTED');
+            expect(scheduled.description).toContain('SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE');
+            expect(scheduled.description).toContain('runnerApplied means the execution PC received this revision');
+        } finally {
+            server.stop();
+        }
+    });
+
     it('rejects a zero browser scroll before reaching the daemon', async () => {
         const client = { hasTitle: () => false, sendClaudeSessionMessage: vi.fn(), sessionId: 'test' } as unknown as ApiSessionClient;
         const server = await startHappyServer(client);
