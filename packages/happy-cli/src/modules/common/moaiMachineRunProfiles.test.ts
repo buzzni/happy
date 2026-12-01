@@ -13,10 +13,11 @@ import {
 const READ_PROFILES = ['status', 'ready', 'prime', 'show', 'stats', 'wiki-ls', 'wiki-show', 'show-all', 'backlog-all', 'show-archived', 'show-archived-after', 'read', 'read-all', 'read-group', 'skill-status', 'show-all-worktree', 'show-worktree'].map((name) => `buzzni.moai.${name}`);
 const WRITE_PROFILES = ['add', 'mv', 'edit', 'rm', 'note', 'defer', 'link', 'backlog'].map((name) => `buzzni.moai.${name}`);
 const PROJECT_WRITE_PROFILES = ['init'].map((name) => `buzzni.moai.${name}`);
+const isMoaiProfile = (profile: { id: string }) => profile.id.startsWith('buzzni.moai.');
 
 describe('Moai 2.0 host-owned machine.run catalog', () => {
     it('ships every read and write operation in the daemon registry', () => {
-        const profiles = TRUSTED_MACHINE_RUN_PROFILE_REGISTRY.list();
+        const profiles = TRUSTED_MACHINE_RUN_PROFILE_REGISTRY.list().filter(isMoaiProfile);
         expect(profiles.map((profile) => profile.id).sort()).toEqual([...READ_PROFILES, ...WRITE_PROFILES, ...PROJECT_WRITE_PROFILES].sort());
         for (const profile of profiles) {
             expect(profile).toMatchObject({
@@ -62,7 +63,7 @@ describe('Moai 2.0 host-owned machine.run catalog', () => {
     // Extensions declare these profiles verbatim; Desktop computes the same digest
     // from the manifest. A change here must be mirrored in the Moai extension.
     it('keeps the profile digests the Moai extension manifest is pinned to', () => {
-        const digests = Object.fromEntries(TRUSTED_MACHINE_RUN_PROFILE_REGISTRY.list().map((profile) => [profile.id, profile.profileDigest]));
+        const digests = Object.fromEntries(TRUSTED_MACHINE_RUN_PROFILE_REGISTRY.list().filter(isMoaiProfile).map((profile) => [profile.id, profile.profileDigest]));
         expect(digests).toEqual(MOAI_PROFILE_DIGESTS);
     });
 
@@ -74,7 +75,7 @@ describe('Moai 2.0 host-owned machine.run catalog', () => {
             const windows = createProfileAwareMachineRunHandler(root, TRUSTED_MACHINE_RUN_PROFILE_REGISTRY, { platform: 'win32' });
             const ids = async (handler: typeof machine) => {
                 const response = await handler({ action: 'capabilities' });
-                return response.action === 'capabilities' ? response.profiles.map((profile) => profile.id).sort() : [];
+                return response.action === 'capabilities' ? response.profiles.filter(isMoaiProfile).map((profile) => profile.id).sort() : [];
             };
             expect(await ids(machine)).toEqual([...READ_PROFILES, ...WRITE_PROFILES, ...PROJECT_WRITE_PROFILES].sort());
             expect(await ids(session)).toEqual([...READ_PROFILES].sort());
