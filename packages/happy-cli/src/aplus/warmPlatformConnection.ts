@@ -133,10 +133,13 @@ export async function createWarmPlatformConnection(input: {
 
     return {
         // Its requests carry credentials: redirects are followed only within the origin (originBoundFetch.ts).
+        // Each hop of a redirect is a request of its own: the check is asked again right before it is sent, and once it
+        // no longer holds that hop and the rest go by the global path (still bound to the origin).
         fetch: (url, init) => {
             stopWaiting();
-            if (!stillWarm()) return fetchWithinOrigin(fetch, url, init);
-            return fetchWithinOrigin((target, request) => undiciFetch(target, { ...(request as object), dispatcher: agent }) as unknown as Promise<Response>, url, init);
+            return fetchWithinOrigin((target, request) => (stillWarm()
+                ? undiciFetch(target, { ...(request as object), dispatcher: agent }) as unknown as Promise<Response>
+                : fetch(target, request)), url, init);
         },
         close: async () => {
             stopWaiting();
