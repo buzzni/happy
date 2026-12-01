@@ -111,6 +111,7 @@ import { consumeAutomationRunOnce } from '@/utils/automationRunOnce';
 import { createManagedFollowUpHandler } from '@/managed/managedFollowUp';
 import { consumeOutputFormatSeed } from './structuredOutput';
 import { APP_PROFILE_ENV, consumeAppProfileSeed } from './appProfile';
+import { createWarmPlatformConnection } from '@/aplus/warmPlatformConnection';
 import { consumeAppWarmSeed, installAppWarmTurnGrant, takeAppWarmLaunchCapability } from './appWarm';
 import { claudeLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside, readClaudeMcpServerNames } from '@/aplus/launchMcpServers';
 import { consumePendingInitialAppendSystemPrompt, consumePendingInitialEffort, consumePendingInitialModel, consumePendingInitialSaycodePromptBlocks, consumePendingInitialSaycodeSystemPromptEnabled, defaultClaudeModelForRuntime, normalizeClaudeModelForRuntime, resolveClaudeModelForRuntime, resolveInitialPromptPermissionMode } from '@/utils/initialPrompt';
@@ -2237,6 +2238,14 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined,
             workMachineExecution,
         }));
+    // A warm app session keeps its Studio connection open while it waits, so its turn's config fetch does not pay for a
+    // new one (agent-app-session-prewarm P3 B2). Closed with the session; never fails it.
+    const warmPlatformConnection = appWarm && process.env.HAPPY_APLUS_MCP_CONFIG_URL
+        ? createWarmPlatformConnection({
+            configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL,
+            onPingFailure: (error) => logger.debug(`[app-warm] Studio keep-alive ping failed: ${error instanceof Error ? error.message : 'unknown'}`),
+        })
+        : null;
     // 체인 상한(7일) 등으로 더는 교환할 수 없게 되면 한 번 알린다. 대화를 다시 시작하면 새 grant 를 받는다.
     const stopCallerGrantExpiryNotice = onMcpCallerGrantExpired(() => {
         session.sendSessionEvent({ type: 'message', message: CALLER_GRANT_EXPIRED_NOTICE });
@@ -2385,7 +2394,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 const account = requireAccountMachineId(machineId);
                 const refresh = () => refreshMcpCallerGrantIfExpiring(token, account, { sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined, workMachineExecution });
                 if (renewsCallerGrant) await (measure ? measure('mcp-grant', refresh) : refresh());
-                const fetchConfig = () => fetchAplusMcpServersResult(token, account, { sessionId: session.sessionId, lifecycle: 'turn', workMachineExecution, ...(orgGate ? { onRequirements: orgGate.onRequirements } : {}) });
+                const fetchConfig = () => fetchAplusMcpServersResult(token, account, { sessionId: session.sessionId, lifecycle: 'turn', workMachineExecution, ...(orgGate ? { onRequirements: orgGate.onRequirements } : {}), ...(warmPlatformConnection ? { fetch: warmPlatformConnection.fetch } : {}) });
                 const fetched = await (measure ? measure('mcp-fetch', fetchConfig) : fetchConfig());
                 return fetched.ok ? { ...fetched, servers: shadowSafe(fetched.servers) } : fetched;
             },
@@ -2420,6 +2429,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     } finally {
         await planSession?.close();
         stopCallerGrantRefresh();
+        warmPlatformConnection?.close();
         stopCallerGrantExpiryNotice();
         await scopeProcessSandbox?.close();
         process.removeListener('SIGTERM', closeLessonsOnSignal);
