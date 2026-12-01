@@ -2343,6 +2343,26 @@ describe('runClaude remote JSONL scanner', () => {
             } finally { await platform.close(); }
         });
 
+        it('keeps the global fetch path for a warm session whose fetches go through a proxy', async () => {
+            const platform = await studio();
+            process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
+            process.env.HAPPY_INITIAL_APP_PROFILE = appProfile;
+            process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1 });
+            process.env.NODE_USE_ENV_PROXY = '1';
+            const pipeFile = join(await mkdtemp(join(tmpdir(), 'app-warm-launch-')), 'pipe');
+            await writeFile(pipeFile, 'L'.repeat(43));
+            process.env.HAPPY_APP_WARM_LAUNCH_FD = String(openSync(pipeFile, 'r'));
+            try {
+                const harness = await startRemoteRunClaudeHarness();
+                await harness.loopOptions.mcpConfig.fetchAplusServers();
+                await new Promise((resolve) => setTimeout(resolve, 50));
+
+                expect(platform.requests).not.toContain('GET /healthz');
+                expect(platform.requests.at(-1)).toBe('GET /api/me/mcp-config');
+                await harness.finish();
+            } finally { await platform.close(); }
+        });
+
         it('keeps no such connection for an app session that is not warm', async () => {
             const platform = await studio();
             process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';

@@ -1,74 +1,177 @@
 import { spawn } from 'node:child_process';
-import { createServer, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createWarmPlatformConnection } from './warmPlatformConnection';
+import { createWarmPlatformConnection, warmPlatformConnectionApplies } from './warmPlatformConnection';
 
 /*
  * aplus-dev-studio specs/agent-app-session-prewarm P3 (B2) — a warm session's turn MCP config fetch found its
  * connection gone (idle keep-alive ~4s) after minutes of waiting and paid DNS + TCP + TLS again (~0.1-0.3s on Fly).
  */
-type Seen = { path: string; port: number };
+type Seen = { path: string; port: number; authorization?: string };
+type Handler = (req: IncomingMessage, res: ServerResponse) => boolean;
 
-let server: Server | undefined;
+const servers: Server[] = [];
 afterEach(async () => {
-    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
-    server = undefined;
+    await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+    })));
 });
 
-async function studio(handle: (path: string, res: import('node:http').ServerResponse) => boolean = () => false) {
+async function studio(handle: Handler = () => false) {
     const seen: Seen[] = [];
-    server = createServer((req, res) => {
+    const server = createServer((req, res) => {
         const path = req.url?.split('?')[0] ?? '';
-        seen.push({ path, port: req.socket.remotePort! });
-        if (handle(path, res)) return;
+        seen.push({ path, port: req.socket.remotePort!, authorization: req.headers.authorization });
+        if (handle(req, res)) return;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(path === '/healthz' ? '{"ok":true}' : '{"mcpServers":{}}');
     });
-    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     return { seen, origin, configUrl: `${origin}/api/me/mcp-config?project_id=P-1` };
 }
+
+const stallHealth: Handler = (req) => req.url === '/healthz';
+const pings = (seen: Seen[]) => seen.filter(({ path }) => path === '/healthz').length;
 
 describe('createWarmPlatformConnection', () => {
     it('keeps a connection to the origin open while waiting and runs the turn fetch over it', async () => {
         const platform = await studio();
         const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 30 })!;
         try {
-            await vi.waitFor(() => expect(platform.seen.filter(({ path }) => path === '/healthz').length).toBeGreaterThanOrEqual(2));
+            await vi.waitFor(() => expect(pings(platform.seen)).toBeGreaterThanOrEqual(2));
 
             const response = await connection.fetch(platform.configUrl, { method: 'GET', headers: { Authorization: 'Bearer t' } });
 
             expect(response.status).toBe(200);
             expect(await response.json()).toEqual({ mcpServers: {} });
-            const ports = new Set(platform.seen.map(({ port }) => port));
-            expect(ports.size).toBe(1);
-        } finally { connection.close(); }
+            expect(new Set(platform.seen.map(({ port }) => port)).size).toBe(1);
+        } finally { await connection.close(); }
     });
 
     it('stops waiting once the turn uses it, and on close', async () => {
         const platform = await studio();
         const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20 })!;
         await vi.waitFor(() => expect(platform.seen.length).toBeGreaterThanOrEqual(1));
-        await connection.fetch(platform.configUrl, { method: 'GET', headers: {} });
+        await (await connection.fetch(platform.configUrl, { method: 'GET', headers: {} })).text();
         // A ping already on the wire when it stopped may still land; a running pinger would add about ten here.
         const afterTurn = platform.seen.length;
         await new Promise((resolve) => setTimeout(resolve, 200));
         expect(platform.seen.length - afterTurn).toBeLessThanOrEqual(1);
-        connection.close();
+        await connection.close();
 
         const idle = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20 })!;
-        await vi.waitFor(() => expect(platform.seen.length).toBeGreaterThan(afterTurn));
-        idle.close();
+        await vi.waitFor(() => expect(platform.seen.length).toBeGreaterThan(afterTurn + 1));
+        await idle.close();
         const afterClose = platform.seen.length;
         await new Promise((resolve) => setTimeout(resolve, 200));
         expect(platform.seen.length - afterClose).toBeLessThanOrEqual(1);
     });
 
+    // Review #1: a ping that never answers holds the socket. The turn must not queue behind it.
+    it('does not hold the turn fetch behind a ping that never answers', async () => {
+        const platform = await studio(stallHealth);
+        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000, pingTimeoutMs: 10_000 })!;
+        try {
+            await vi.waitFor(() => expect(pings(platform.seen)).toBe(1));
+            const startedAt = Date.now();
+
+            const response = await connection.fetch(platform.configUrl, { method: 'GET', headers: {}, signal: AbortSignal.timeout(2_000) });
+
+            expect(response.status).toBe(200);
+            expect(Date.now() - startedAt).toBeLessThan(1_000);
+        } finally { await connection.close(); }
+    });
+
+    it('cancels a ping still out when the turn starts, instead of leaving it to its deadline', async () => {
+        let pingClosed = false;
+        const platform = await studio((req) => {
+            if (req.url !== '/healthz') return false;
+            req.socket.once('close', () => { pingClosed = true; });
+            return true;
+        });
+        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000, pingTimeoutMs: 10_000 })!;
+        try {
+            await vi.waitFor(() => expect(pings(platform.seen)).toBe(1));
+
+            await (await connection.fetch(platform.configUrl, { method: 'GET', headers: {} })).text();
+
+            await vi.waitFor(() => expect(pingClosed).toBe(true), { timeout: 1_000 });
+        } finally { await connection.close(); }
+    });
+
+    it('lets the turn fetch end on its own signal', async () => {
+        const platform = await studio((req) => req.url?.startsWith('/api/me/mcp-config') === true);
+        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000 })!;
+        try {
+            const startedAt = Date.now();
+            await expect(connection.fetch(platform.configUrl, { method: 'GET', headers: {}, signal: AbortSignal.timeout(200) })).rejects.toThrow();
+            expect(Date.now() - startedAt).toBeLessThan(1_500);
+        } finally { await connection.close(); }
+    });
+
+    // Review #1: pings never pile up — one at a time, each bounded.
+    it('never runs a second ping while one is out', async () => {
+        const platform = await studio(stallHealth);
+        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20, pingTimeoutMs: 5_000 })!;
+        try {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            expect(pings(platform.seen)).toBe(1);
+        } finally { await connection.close(); }
+    });
+
+    // Review #2: status at headers, as fetch gives it, whatever the body does after.
+    it.each([401, 503])('answers %s as soon as its headers arrive', async (status) => {
+        const platform = await studio((req, res) => {
+            if (!req.url?.startsWith('/api/me/mcp-config')) return false;
+            res.writeHead(status, { 'Content-Type': 'application/json' });
+            res.write('{');
+            return true;
+        });
+        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000 })!;
+        try {
+            const startedAt = Date.now();
+            const response = await connection.fetch(platform.configUrl, { method: 'GET', headers: {}, signal: AbortSignal.timeout(3_000) });
+            expect(response.status).toBe(status);
+            expect(Date.now() - startedAt).toBeLessThan(1_000);
+            await response.body?.cancel();
+        } finally { await connection.close(); }
+    });
+
+    // Review #3: redirects as fetch handles them for the global path.
+    it('follows a same-origin redirect, drops credentials across origins, and keeps redirect: error', async () => {
+        const other = await studio();
+        const platform = await studio((req, res) => {
+            if (req.url?.split('?')[0] === '/api/me/mcp-config') {
+                res.writeHead(302, { Location: '/api/me/mcp-config-moved' }).end();
+                return true;
+            }
+            if (req.url === '/elsewhere') {
+                res.writeHead(302, { Location: `${other.origin}/api/me/mcp-config` }).end();
+                return true;
+            }
+            return false;
+        });
+        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000 })!;
+        try {
+            const followed = await connection.fetch(platform.configUrl, { method: 'GET', headers: { Authorization: 'Bearer t' } });
+            expect(followed.status).toBe(200);
+            expect(platform.seen.find(({ path }) => path === '/api/me/mcp-config-moved')?.authorization).toBe('Bearer t');
+
+            const crossed = await connection.fetch(`${platform.origin}/elsewhere`, { method: 'GET', headers: { Authorization: 'Bearer t' } });
+            expect(crossed.status).toBe(200);
+            expect(other.seen.find(({ path }) => path === '/api/me/mcp-config')?.authorization).toBeUndefined();
+
+            await expect(connection.fetch(platform.configUrl, { method: 'GET', headers: {}, redirect: 'error' })).rejects.toThrow();
+        } finally { await connection.close(); }
+    });
+
     it('reports a failed ping and leaves the turn fetch unaffected', async () => {
-        const platform = await studio((path, res) => {
-            if (path !== '/healthz') return false;
+        const platform = await studio((req, res) => {
+            if (req.url !== '/healthz') return false;
             res.socket?.destroy();
             return true;
         });
@@ -76,29 +179,41 @@ describe('createWarmPlatformConnection', () => {
         const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20, onPingFailure })!;
         try {
             await vi.waitFor(() => expect(onPingFailure).toHaveBeenCalled());
-
             const response = await connection.fetch(platform.configUrl, { method: 'GET', headers: {} });
             expect(await response.json()).toEqual({ mcpServers: {} });
-        } finally { connection.close(); }
+        } finally { await connection.close(); }
     });
 
     it('has nothing for a config URL it cannot read', () => {
         expect(createWarmPlatformConnection({ configUrl: 'not a url' })).toBeNull();
     });
 
-    it('never keeps a process alive by itself', async () => {
-        const platform = await studio();
-        const modulePath = fileURLToPath(new URL('./warmPlatformConnection.ts', import.meta.url));
-        const script = `const { createWarmPlatformConnection } = await import(${JSON.stringify(modulePath)});
-            createWarmPlatformConnection({ configUrl: ${JSON.stringify(platform.configUrl)}, intervalMs: 50 });
-            setTimeout(() => {}, 300);`;
-        const child = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script], { stdio: 'ignore' });
+    it('never keeps a process alive by itself, even with a ping out', async () => {
+        const platform = await studio(stallHealth);
+        const script = `const { createWarmPlatformConnection } = await import(${JSON.stringify(new URL('./warmPlatformConnection.ts', import.meta.url).pathname)});
+            createWarmPlatformConnection({ configUrl: ${JSON.stringify(platform.configUrl)}, intervalMs: 50, pingTimeoutMs: 300 });`;
+        const child = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script], {
+            stdio: 'ignore', cwd: new URL('../..', import.meta.url).pathname,
+        });
         const code = await new Promise<number | null>((resolve) => {
             const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(-1); }, 5_000);
             child.once('exit', (exitCode) => { clearTimeout(timer); resolve(exitCode); });
         });
 
         expect(code).toBe(0);
-        expect(platform.seen.some(({ path }) => path === '/healthz')).toBe(true);
+        expect(pings(platform.seen)).toBe(1);
     }, 10_000);
+});
+
+// Review: the global fetch path honours a proxy (NODE_USE_ENV_PROXY) or a global dispatcher; the warm one must not
+// silently bypass either, so it steps aside and the old path runs.
+describe('warmPlatformConnectionApplies', () => {
+    it('applies only where the global fetch would go straight to the origin too', () => {
+        expect(warmPlatformConnectionApplies({}, undefined)).toBe(true);
+        expect(warmPlatformConnectionApplies({ NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://egress:8080' }, undefined)).toBe(false);
+        expect(warmPlatformConnectionApplies({ HTTPS_PROXY: 'http://egress:8080' }, undefined)).toBe(false);
+        expect(warmPlatformConnectionApplies({ https_proxy: 'http://egress:8080' }, undefined)).toBe(false);
+        expect(warmPlatformConnectionApplies({}, { constructor: { name: 'ProxyAgent' } })).toBe(false);
+        expect(warmPlatformConnectionApplies({}, { constructor: { name: 'Agent' } })).toBe(true);
+    });
 });

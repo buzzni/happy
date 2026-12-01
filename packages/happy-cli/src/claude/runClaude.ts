@@ -111,7 +111,7 @@ import { consumeAutomationRunOnce } from '@/utils/automationRunOnce';
 import { createManagedFollowUpHandler } from '@/managed/managedFollowUp';
 import { consumeOutputFormatSeed } from './structuredOutput';
 import { APP_PROFILE_ENV, consumeAppProfileSeed } from './appProfile';
-import { createWarmPlatformConnection } from '@/aplus/warmPlatformConnection';
+import { createWarmPlatformConnection, warmPlatformConnectionApplies } from '@/aplus/warmPlatformConnection';
 import { consumeAppWarmSeed, installAppWarmTurnGrant, takeAppWarmLaunchCapability } from './appWarm';
 import { claudeLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside, readClaudeMcpServerNames } from '@/aplus/launchMcpServers';
 import { consumePendingInitialAppendSystemPrompt, consumePendingInitialEffort, consumePendingInitialModel, consumePendingInitialSaycodePromptBlocks, consumePendingInitialSaycodeSystemPromptEnabled, defaultClaudeModelForRuntime, normalizeClaudeModelForRuntime, resolveClaudeModelForRuntime, resolveInitialPromptPermissionMode } from '@/utils/initialPrompt';
@@ -2239,8 +2239,10 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             workMachineExecution,
         }));
     // A warm app session keeps its Studio connection open while it waits, so its turn's config fetch does not pay for a
-    // new one (agent-app-session-prewarm P3 B2). Closed with the session; never fails it.
+    // new one (agent-app-session-prewarm P3 B2). Closed with the session; never fails it. Not where the global fetch
+    // would go through a proxy or a dispatcher someone installed: that path is kept as it is.
     const warmPlatformConnection = appWarm && process.env.HAPPY_APLUS_MCP_CONFIG_URL
+        && warmPlatformConnectionApplies(process.env, (globalThis as Record<symbol, unknown>)[Symbol.for('undici.globalDispatcher.1')])
         ? createWarmPlatformConnection({
             configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL,
             onPingFailure: (error) => logger.debug(`[app-warm] Studio keep-alive ping failed: ${error instanceof Error ? error.message : 'unknown'}`),
@@ -2429,7 +2431,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     } finally {
         await planSession?.close();
         stopCallerGrantRefresh();
-        warmPlatformConnection?.close();
+        await warmPlatformConnection?.close();
         stopCallerGrantExpiryNotice();
         await scopeProcessSandbox?.close();
         process.removeListener('SIGTERM', closeLessonsOnSignal);
