@@ -124,6 +124,17 @@ vi.mock('@/claude/claudeLocal', () => ({
     claudeLocal: vi.fn(),
 }));
 
+/*
+ * Whether the warm Studio connection may replace the global fetch depends on the process's dispatcher history, which
+ * this worker does not start clean (warmPlatformConnection.test.ts checks that rule in fresh processes). Here only
+ * the runner's use of the answer is under test.
+ */
+const { mockWarmPlatformConnectionApplies } = vi.hoisted(() => ({ mockWarmPlatformConnectionApplies: vi.fn((_env: NodeJS.ProcessEnv) => true) }));
+vi.mock('@/aplus/warmPlatformConnection', async (importOriginal) => ({
+    ...await importOriginal<typeof import('@/aplus/warmPlatformConnection')>(),
+    warmPlatformConnectionApplies: mockWarmPlatformConnectionApplies,
+}));
+
 import { runClaude } from './runClaude';
 import { logger } from '@/ui/logger';
 
@@ -2345,12 +2356,12 @@ describe('runClaude remote JSONL scanner', () => {
             } finally { await platform.close(); }
         });
 
-        it('keeps the global fetch path for a warm session whose fetches go through a proxy', async () => {
+        it('keeps the global fetch path for a warm session where the global fetch is not the plain one (proxy, dispatcher)', async () => {
             const platform = await studio();
             process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
             process.env.HAPPY_INITIAL_APP_PROFILE = appProfile;
             process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1 });
-            process.env.NODE_USE_ENV_PROXY = '1';
+            mockWarmPlatformConnectionApplies.mockReturnValueOnce(false);
             const pipeFile = join(await mkdtemp(join(tmpdir(), 'app-warm-launch-')), 'pipe');
             await writeFile(pipeFile, 'L'.repeat(43));
             process.env.HAPPY_APP_WARM_LAUNCH_FD = String(openSync(pipeFile, 'r'));
@@ -2361,6 +2372,7 @@ describe('runClaude remote JSONL scanner', () => {
 
                 expect(platform.requests).not.toContain('GET /healthz');
                 expect(platform.requests.at(-1)).toBe('GET /api/me/mcp-config');
+                expect(mockWarmPlatformConnectionApplies).toHaveBeenCalledWith(process.env);
                 await harness.finish();
             } finally { await platform.close(); }
         });

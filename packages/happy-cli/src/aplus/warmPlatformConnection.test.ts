@@ -40,7 +40,7 @@ const pings = (seen: Seen[]) => seen.filter(({ path }) => path === '/healthz').l
 describe('createWarmPlatformConnection', () => {
     it('keeps a connection to the origin open while waiting and runs the turn fetch over it', async () => {
         const platform = await studio();
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 60_000 })!;
+        const connection = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 60_000 }))!;
         try {
             await vi.waitFor(() => expect(pings(platform.seen)).toBe(1));
             // The turn cancels a ping still out (tested below), which costs that socket: let this one finish first.
@@ -56,7 +56,7 @@ describe('createWarmPlatformConnection', () => {
 
     it('stops waiting once the turn uses it, and on close', async () => {
         const platform = await studio();
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20 })!;
+        const connection = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20 }))!;
         await vi.waitFor(() => expect(platform.seen.length).toBeGreaterThanOrEqual(1));
         await (await connection.fetch(platform.configUrl, { method: 'GET', headers: {} })).text();
         // A ping already on the wire when it stopped may still land; a running pinger would add about ten here.
@@ -65,7 +65,7 @@ describe('createWarmPlatformConnection', () => {
         expect(platform.seen.length - afterTurn).toBeLessThanOrEqual(1);
         await connection.close();
 
-        const idle = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20 })!;
+        const idle = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20 }))!;
         await vi.waitFor(() => expect(platform.seen.length).toBeGreaterThan(afterTurn + 1));
         await idle.close();
         const afterClose = platform.seen.length;
@@ -76,7 +76,7 @@ describe('createWarmPlatformConnection', () => {
     // Review #1: a ping that never answers holds the socket. The turn must not queue behind it.
     it('does not hold the turn fetch behind a ping that never answers', async () => {
         const platform = await studio(stallHealth);
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000, pingTimeoutMs: 10_000 })!;
+        const connection = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000, pingTimeoutMs: 10_000 }))!;
         try {
             await vi.waitFor(() => expect(pings(platform.seen)).toBe(1));
             const startedAt = Date.now();
@@ -95,7 +95,7 @@ describe('createWarmPlatformConnection', () => {
             req.socket.once('close', () => { pingClosed = true; });
             return true;
         });
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000, pingTimeoutMs: 10_000 })!;
+        const connection = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000, pingTimeoutMs: 10_000 }))!;
         try {
             await vi.waitFor(() => expect(pings(platform.seen)).toBe(1));
 
@@ -107,7 +107,7 @@ describe('createWarmPlatformConnection', () => {
 
     it('lets the turn fetch end on its own signal', async () => {
         const platform = await studio((req) => req.url?.startsWith('/api/me/mcp-config') === true);
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000 })!;
+        const connection = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000 }))!;
         try {
             const startedAt = Date.now();
             await expect(connection.fetch(platform.configUrl, { method: 'GET', headers: {}, signal: AbortSignal.timeout(200) })).rejects.toThrow();
@@ -118,7 +118,7 @@ describe('createWarmPlatformConnection', () => {
     // Review #1: pings never pile up — one at a time, each bounded.
     it('never runs a second ping while one is out', async () => {
         const platform = await studio(stallHealth);
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20, pingTimeoutMs: 5_000 })!;
+        const connection = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20, pingTimeoutMs: 5_000 }))!;
         try {
             await new Promise((resolve) => setTimeout(resolve, 200));
             expect(pings(platform.seen)).toBe(1);
@@ -133,7 +133,7 @@ describe('createWarmPlatformConnection', () => {
             res.write('{');
             return true;
         });
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000 })!;
+        const connection = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000 }))!;
         try {
             const startedAt = Date.now();
             const response = await connection.fetch(platform.configUrl, { method: 'GET', headers: {}, signal: AbortSignal.timeout(3_000) });
@@ -157,7 +157,7 @@ describe('createWarmPlatformConnection', () => {
             }
             return false;
         });
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000 })!;
+        const connection = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 10_000 }))!;
         try {
             const followed = await connection.fetch(platform.configUrl, { method: 'GET', headers: { Authorization: 'Bearer t' } });
             expect(followed.status).toBe(200);
@@ -178,7 +178,7 @@ describe('createWarmPlatformConnection', () => {
             return true;
         });
         const onPingFailure = vi.fn();
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20, onPingFailure })!;
+        const connection = (await createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20, onPingFailure }))!;
         try {
             await vi.waitFor(() => expect(onPingFailure).toHaveBeenCalled());
             const response = await connection.fetch(platform.configUrl, { method: 'GET', headers: {} });
@@ -186,14 +186,14 @@ describe('createWarmPlatformConnection', () => {
         } finally { await connection.close(); }
     });
 
-    it('has nothing for a config URL it cannot read', () => {
-        expect(createWarmPlatformConnection({ configUrl: 'not a url' })).toBeNull();
+    it('has nothing for a config URL it cannot read', async () => {
+        await expect(createWarmPlatformConnection({ configUrl: 'not a url' })).resolves.toBeNull();
     });
 
     it('never keeps a process alive by itself, even with a ping out', async () => {
         const platform = await studio(stallHealth);
         const script = `const { createWarmPlatformConnection } = await import(${JSON.stringify(new URL('./warmPlatformConnection.ts', import.meta.url).pathname)});
-            createWarmPlatformConnection({ configUrl: ${JSON.stringify(platform.configUrl)}, intervalMs: 50, pingTimeoutMs: 300 });`;
+            await createWarmPlatformConnection({ configUrl: ${JSON.stringify(platform.configUrl)}, intervalMs: 50, pingTimeoutMs: 300 });`;
         const child = spawn(process.execPath, ['--import', 'tsx', '--no-warnings', '--input-type=module', '-e', script], {
             stdio: 'ignore', cwd: new URL('../..', import.meta.url).pathname,
         });
@@ -209,14 +209,44 @@ describe('createWarmPlatformConnection', () => {
 });
 
 // Review: the global fetch path honours a proxy (NODE_USE_ENV_PROXY) or a global dispatcher; the warm one must not
-// silently bypass either, so it steps aside and the old path runs.
+// silently bypass either, so it steps aside and the old path runs. Re-review #2: a configured Agent (corporate CA,
+// client certificate, egress routing) is an Agent too, so only Node's own untouched default counts.
 describe('warmPlatformConnectionApplies', () => {
-    it('applies only where the global fetch would go straight to the origin too', () => {
-        expect(warmPlatformConnectionApplies({}, undefined)).toBe(true);
-        expect(warmPlatformConnectionApplies({ NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://egress:8080' }, undefined)).toBe(false);
-        expect(warmPlatformConnectionApplies({ HTTPS_PROXY: 'http://egress:8080' }, undefined)).toBe(false);
-        expect(warmPlatformConnectionApplies({ https_proxy: 'http://egress:8080' }, undefined)).toBe(false);
-        expect(warmPlatformConnectionApplies({}, { constructor: { name: 'ProxyAgent' } })).toBe(false);
-        expect(warmPlatformConnectionApplies({}, { constructor: { name: 'Agent' } })).toBe(true);
+    it('steps aside for a proxy environment', () => {
+        expect(warmPlatformConnectionApplies({ NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://egress:8080' })).toBe(false);
+        expect(warmPlatformConnectionApplies({ HTTPS_PROXY: 'http://egress:8080' })).toBe(false);
+        expect(warmPlatformConnectionApplies({ https_proxy: 'http://egress:8080' })).toBe(false);
     });
+
+    const inFreshProcess = async (script: string) => {
+        const child = spawn(process.execPath, ['--import', 'tsx', '--no-warnings', '--input-type=module', '-e', script], {
+            stdio: ['ignore', 'pipe', 'inherit'], cwd: new URL('../..', import.meta.url).pathname,
+            env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !/proxy/i.test(name))),
+        });
+        let out = '';
+        child.stdout!.on('data', (chunk) => { out += chunk; });
+        await new Promise((resolve) => child.once('exit', resolve));
+        return out.trim().split('\n');
+    };
+    const modulePath = JSON.stringify(new URL('./warmPlatformConnection.ts', import.meta.url).pathname);
+
+    it('applies with Node\'s own default dispatcher and not once a configured Agent is installed', async () => {
+        expect(await inFreshProcess(`const { createWarmPlatformConnection, warmPlatformConnectionApplies } = await import(${modulePath});
+            console.log(warmPlatformConnectionApplies({}));
+            try { await fetch('http://127.0.0.1:9/'); } catch {}
+            console.log(warmPlatformConnectionApplies({}));
+            // Making a warm connection loads undici, which must leave Node's default dispatcher in place.
+            await (await createWarmPlatformConnection({ configUrl: 'http://127.0.0.1:9/api/me/mcp-config', intervalMs: 60_000, pingTimeoutMs: 100 }))?.close();
+            console.log(warmPlatformConnectionApplies({}));
+            const { Agent, setGlobalDispatcher } = await import('undici');
+            setGlobalDispatcher(new Agent({ connect: { rejectUnauthorized: false } }));
+            console.log(warmPlatformConnectionApplies({}));`)).toEqual(['true', 'true', 'true', 'false']);
+    }, 15_000);
+
+    it('does not apply when a dispatcher was already installed before it could tell whose it is', async () => {
+        expect(await inFreshProcess(`const { Agent, setGlobalDispatcher } = await import('undici');
+            setGlobalDispatcher(new Agent({ connect: { rejectUnauthorized: false } }));
+            const { warmPlatformConnectionApplies } = await import(${modulePath});
+            console.log(warmPlatformConnectionApplies({}));`)).toEqual(['false']);
+    }, 15_000);
 });

@@ -597,7 +597,7 @@ describe('the mcp-config request across redirects', () => {
         return [
             ['the global fetch', async () => ({ fetch: undefined, close: async () => {} })],
             ['a warm session connection', async () => {
-                const connection = createWarmPlatformConnection({ configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL!, intervalMs: 60_000 })!;
+                const connection = (await createWarmPlatformConnection({ configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL!, intervalMs: 60_000 }))!;
                 return { fetch: connection.fetch, close: connection.close };
             }],
         ] as const;

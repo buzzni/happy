@@ -11,8 +11,11 @@
  * `GET /healthz` every interval keeps the connection alive (well inside the 300s load balancer idle timeout): one at a
  * time, each bounded, its body discarded. The first fetch ends the waiting and cancels a ping still out, so the turn
  * never queues behind one; `close` ends everything. Nothing here fails the session or keeps the process alive.
+ *
+ * `undici` is loaded only here, when a warm connection is made: on load it installs its own Agent as the process's
+ * global dispatcher if none is there yet, which would move every other fetch of the CLI onto it. Loaded after
+ * Node's default exists (below), it leaves that one in place.
  */
-import { Agent, fetch as undiciFetch } from 'undici';
 import { fetchWithinOrigin } from './originBoundFetch';
 
 export type WarmPlatformFetch = (url: string, init: NonNullable<Parameters<typeof fetch>[1]>) => Promise<Response>;
@@ -24,23 +27,40 @@ export const WARM_PLATFORM_PING_TIMEOUT_MS = 5_000;
 const KEEP_ALIVE_MS = 10 * 60 * 1000;
 
 const PROXY_ENV = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NODE_USE_ENV_PROXY'];
+const GLOBAL_DISPATCHER = Symbol.for('undici.globalDispatcher.1');
+
+/**
+ * Node's own default dispatcher, when this module can prove it is: none was installed when it loaded (it loads on the
+ * CLI's synchronous startup path, before any fetch), so the one Node installs for the first fetch — made here with a
+ * `data:` URL that touches no network — is Node's. Anything already there could be anyone's; then this is null.
+ */
+const nodeDefaultDispatcher: unknown = (() => {
+    const registry = globalThis as Record<symbol, unknown>;
+    if (registry[GLOBAL_DISPATCHER] !== undefined) return null;
+    try {
+        void fetch('data:,').catch(() => undefined);
+    } catch {
+        return null;
+    }
+    return registry[GLOBAL_DISPATCHER] ?? null;
+})();
 
 /**
  * Whether the warm connection may stand in for the global fetch: only where that one goes straight to the origin
- * too. With a proxy configured, or a global dispatcher someone installed, the global path is kept as it is.
+ * too — no proxy environment, and the global dispatcher still Node's untouched default. A configured Agent
+ * (corporate CA, client certificate, routing) is an Agent as well, so only that identity counts.
  */
-export function warmPlatformConnectionApplies(env: NodeJS.ProcessEnv, globalDispatcher: unknown): boolean {
+export function warmPlatformConnectionApplies(env: NodeJS.ProcessEnv): boolean {
     if (PROXY_ENV.some((name) => env[name])) return false;
-    if (globalDispatcher === undefined) return true;
-    return (globalDispatcher as { constructor?: { name?: string } }).constructor?.name === 'Agent';
+    return nodeDefaultDispatcher !== null && (globalThis as Record<symbol, unknown>)[GLOBAL_DISPATCHER] === nodeDefaultDispatcher;
 }
 
-export function createWarmPlatformConnection(input: {
+export async function createWarmPlatformConnection(input: {
     configUrl: string;
     intervalMs?: number;
     pingTimeoutMs?: number;
     onPingFailure?: (error: unknown) => void;
-}): { fetch: WarmPlatformFetch; close: () => Promise<void> } | null {
+}): Promise<{ fetch: WarmPlatformFetch; close: () => Promise<void> } | null> {
     let health: string;
     try {
         const origin = new URL(new URL(input.configUrl).origin);
@@ -49,6 +69,7 @@ export function createWarmPlatformConnection(input: {
     } catch {
         return null;
     }
+    const { Agent, fetch: undiciFetch } = await import('undici');
     const agent = new Agent({ keepAliveTimeout: KEEP_ALIVE_MS, keepAliveMaxTimeout: KEEP_ALIVE_MS });
 
     let waiting = true;

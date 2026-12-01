@@ -2242,12 +2242,13 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // new one (agent-app-session-prewarm P3 B2). Closed with the session; never fails it. Not where the global fetch
     // would go through a proxy or a dispatcher someone installed: that path is kept as it is.
     const warmPlatformConnection = appWarm && process.env.HAPPY_APLUS_MCP_CONFIG_URL
-        && warmPlatformConnectionApplies(process.env, (globalThis as Record<symbol, unknown>)[Symbol.for('undici.globalDispatcher.1')])
-        ? createWarmPlatformConnection({
+        && warmPlatformConnectionApplies(process.env)
+        ? await createWarmPlatformConnection({
             configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL,
             onPingFailure: (error) => logger.debug(`[app-warm] Studio keep-alive ping failed: ${error instanceof Error ? error.message : 'unknown'}`),
         })
         : null;
+    if (appWarm && !warmPlatformConnection) logger.debug('[app-warm] Studio keep-alive not used (no config URL, a proxy or a non-default global dispatcher); the turn fetch opens its own connection');
     // 체인 상한(7일) 등으로 더는 교환할 수 없게 되면 한 번 알린다. 대화를 다시 시작하면 새 grant 를 받는다.
     const stopCallerGrantExpiryNotice = onMcpCallerGrantExpired(() => {
         session.sendSessionEvent({ type: 'message', message: CALLER_GRANT_EXPIRED_NOTICE });
