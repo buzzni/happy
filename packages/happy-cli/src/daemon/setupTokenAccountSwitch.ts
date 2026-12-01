@@ -392,7 +392,9 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
           if (!authority || authority.companyId !== actor.companyId) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' };
           generation = authority.credentialGeneration;
           if (operation === 'observe') extra = { ...extra, managedAccountId: currentId, credentialGeneration: generation, startSource: parsed ? 'bound' : 'legacy' };
-          const disabled = await deps.disabledSetupTokenAccounts?.() ?? [];
+          // Observe re-checks a start permit that expires 15 s after issue; the disabled list (cswap, behind the
+          // credential queue) only matters to claim and reserve, and waiting for it there let the permit lapse.
+          const disabled = operation === 'observe' ? [] : await deps.disabledSetupTokenAccounts?.() ?? [];
           if (operation === 'claim' && (extra?.managedAccountId !== currentId || extra?.credentialGeneration !== generation || disabled.includes(currentId))) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' };
           if (operation === 'reserve') extra = { ...extra, excludeManagedAccountIds: disabled };
         }

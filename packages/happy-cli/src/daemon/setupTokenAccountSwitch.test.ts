@@ -59,6 +59,14 @@ describe('setup-token account switch (specs/claude-setup-token-account-selection
     expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', { ...actor, machineId: 'other' }, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_ACTOR_FORBIDDEN' })
     expect(deps.fetch).not.toHaveBeenCalled()
   })
+  it('observes an admitted start without reading the local disabled accounts, so a busy credential queue cannot outlast its permit', async () => {
+    const disabledSetupTokenAccounts = vi.fn(async (): Promise<string[]> => { throw new Error('cswap list still queued') })
+    const { switcher, requests } = setup({ disabledSetupTokenAccounts })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    expect(await switcher.capacity('session-a', RUNNING_A, 'observe', actor, 'runtime', { legacyRequestId: 'permit-r' })).toHaveProperty('ok', true)
+    expect(disabledSetupTokenAccounts).not.toHaveBeenCalled()
+    expect(requests[0]).toMatchObject({ url: 'https://studio.test/api/claude-setup-token/capacity/observe', body: { legacyRequestId: 'permit-r', managedAccountId: A, credentialGeneration: 1, startSource: 'bound' } })
+  })
   it('passes the capacity handler code through but names any other Studio refusal by its HTTP status', async () => {
     const { switcher, deps } = setup()
     const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
