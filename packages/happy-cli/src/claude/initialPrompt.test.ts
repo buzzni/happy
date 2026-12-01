@@ -53,6 +53,23 @@ describe('prepareClaudeInitialPrompt', () => {
     })).toThrow('Claude automation cannot start without a fresh initial prompt')
   })
 
+  // aplus-dev-studio specs/agent-app-session-prewarm P1-2 — a warm app session takes its one turn as a later message.
+  it('startsAWarmAppSessionWithoutAPromptAndStillExitsAfterItsFirstTurn', () => {
+    expect(prepareClaudeInitialPrompt({
+      env: {},
+      automationRunOnceRequested: true,
+      appWarm: true,
+    })).toEqual({ prompt: null, exitAfterFirstTurn: true })
+  })
+
+  it('rejectsAWarmAppSessionThatWasGivenAPrompt', () => {
+    expect(() => prepareClaudeInitialPrompt({
+      env: { HAPPY_INITIAL_PROMPT: 'hello' },
+      automationRunOnceRequested: true,
+      appWarm: true,
+    })).toThrow('A warm app session starts without an initial prompt')
+  })
+
   it('rejectsRunOnceAutomationInsteadOfReplayingItsPromptOnReconnect', () => {
     const env = { HAPPY_INITIAL_PROMPT: 'stale prompt' }
 

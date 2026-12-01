@@ -44,6 +44,7 @@ import { installManagedMachineTool, managedMachineToolPlatform, managedMachineTo
 import { sanitizeChildEnv, type ChildEnvBoundary } from '@/utils/childEnv';
 import type { ClaudeOutputFormat } from '@/claude/structuredOutput';
 import type { ClaudeAppProfile } from '@/claude/appProfile';
+import type { AppWarmSpawnParam } from '@/claude/appWarm';
 import type { LaunchMcpDropped, LaunchMcpRequest } from '@/aplus/launchMcpServers';
 
 const execAsync = promisify(exec);
@@ -476,6 +477,8 @@ export interface SpawnSessionOptions {
     outputFormat?: ClaudeOutputFormat;
     /** aplus-dev-studio specs/agent-app-api T5 — a run-once Claude session's app profile, validated at the RPC boundary. */
     appProfile?: ClaudeAppProfile;
+    /** aplus-dev-studio specs/agent-app-session-prewarm — started ahead of its turn; only with `appProfile`. */
+    appWarm?: AppWarmSpawnParam;
     /**
      * MCP servers a Desktop extension adds to this launch, checked at the RPC boundary
      * (aplus/launchMcpServers.ts). Only sent to a daemon advertising `daemonState.launchMcpServers`.

@@ -56,6 +56,8 @@ export function prepareClaudeInitialPrompt(input: {
   allowAutomationReconnectPrompt?: boolean
   /** The reconnect target is the session the daemon created for this very launch (aplus Phase 3d). */
   freshLaunch?: boolean
+  /** A warm app session (claude/appWarm.ts): run-once, its one turn arriving as a later message. */
+  appWarm?: boolean
 }): PreparedClaudeInitialPrompt {
   const consumedPrompt = consumePendingInitialPrompt(input.env)
   const localId = consumePendingInitialPromptLocalId(input.env)
@@ -65,7 +67,10 @@ export function prepareClaudeInitialPrompt(input: {
     ? consumedPrompt
     : null
 
-  if ((input.automationRunOnceRequested || input.allowAutomationReconnectPrompt) && !prompt) {
+  if (input.appWarm && consumedPrompt) {
+    throw new Error('A warm app session starts without an initial prompt')
+  }
+  if ((input.automationRunOnceRequested || input.allowAutomationReconnectPrompt) && !prompt && !input.appWarm) {
     throw new Error('Claude automation cannot start without a fresh initial prompt')
   }
 
@@ -73,7 +78,7 @@ export function prepareClaudeInitialPrompt(input: {
     prompt,
     ...(prompt && localId ? { localId } : {}),
     ...(requireConfirmedDelivery ? { requireConfirmedDelivery } : {}),
-    exitAfterFirstTurn: input.automationRunOnceRequested && prompt !== null,
+    exitAfterFirstTurn: input.automationRunOnceRequested && (prompt !== null || input.appWarm === true),
   }
 }
 
