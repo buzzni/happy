@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import * as tar from 'tar';
 import { installManagedMachineTool, managedMachineToolPlatform } from './managedMachineTool';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
     createManagedProjectWriteScopePolicy,
@@ -13,7 +13,7 @@ import {
     TRUSTED_MACHINE_RUN_PROFILE_REGISTRY,
     type MachineRunProfile,
 } from './machineRunProfile';
-import type { TypedMachineRunRequest, TypedMachineRunResponse } from './typedMachineRun';
+import type { TrustedMachineRunSpawn, TypedMachineRunRequest, TypedMachineRunResponse } from './typedMachineRun';
 
 function profile(overrides: Partial<MachineRunProfile> = {}): MachineRunProfile {
     return {
@@ -40,6 +40,110 @@ async function waitForStatus(handler: (input: unknown) => Promise<any>, operatio
 }
 
 describe('profile-aware machine.run adapter', () => {
+    it('requires the work PC operator to enable remote use of the Codex login', async () => {
+        const profileId = 'buzzni.seima.web-campaign-review';
+        const registry = TRUSTED_MACHINE_RUN_PROFILE_REGISTRY;
+        const disabled = createProfileAwareMachineRunHandler(tmpdir(), registry, { platform: 'darwin', environment: {} });
+        const enabled = createProfileAwareMachineRunHandler(tmpdir(), registry, {
+            platform: 'darwin', environment: { SAYCODE_SEIMA_WEB_CAMPAIGN_ENABLED: '1' },
+        });
+        const disabledCapabilities = await disabled({ action: 'capabilities' });
+        const enabledCapabilities = await enabled({ action: 'capabilities' });
+        expect(disabledCapabilities).toMatchObject({ profiles: expect.not.arrayContaining([expect.objectContaining({ id: profileId })]) });
+        expect(enabledCapabilities).toMatchObject({ profiles: expect.arrayContaining([expect.objectContaining({
+            id: profileId, writeScope: 'none', descendantAllowlist: ['codex'],
+        })]) });
+        await expect(disabled({
+            action: 'start', profileId, profileDigest: registry.resolve(profileId)!.profileDigest,
+            workspaceRoot: tmpdir(), parameters: { runId: 'a'.repeat(32), brief: 'eyJiIjoxfQ' },
+        })).rejects.toThrow('MACHINE_RUN_PROFILE_NOT_FOUND');
+    });
+
+    it('returns one web campaign operation when the same start is retried', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'happy-profile-campaign-'));
+        const workspaceRoot = join(root, 'project');
+        const bin = join(root, 'tools', 'bin');
+        try {
+            await mkdir(workspaceRoot);
+            await mkdir(bin, { recursive: true });
+            await writeFile(join(bin, '..', 'package.json'), JSON.stringify({
+                name: '@buzzni/shorts-director', bin: { 'shorts-director': 'bin/shorts-director.mjs' },
+            }));
+            await writeFile(join(bin, 'shorts-director.mjs'), '', { mode: 0o700 });
+            await symlink(join(bin, 'shorts-director.mjs'), join(bin, 'shorts-director'));
+            await writeFile(join(bin, 'codex'), '', { mode: 0o700 });
+            const typedHandler = vi.fn(async (_input: TypedMachineRunRequest, trusted?: TrustedMachineRunSpawn) => {
+                trusted?.onSettled?.();
+                return { version: 1 as const, action: 'start' as const, operationId: 'campaign-op', state: 'accepted' as const };
+            });
+            const registry = TRUSTED_MACHINE_RUN_PROFILE_REGISTRY;
+            const profileId = 'buzzni.seima.web-campaign-review';
+            const handler = createProfileAwareMachineRunHandler(root, registry, {
+                platform: 'darwin', environment: { PATH: bin, SAYCODE_SEIMA_WEB_CAMPAIGN_ENABLED: '1' }, typedHandler,
+            });
+            const request = { action: 'start', workspaceRoot, profileId, profileDigest: registry.resolve(profileId)!.profileDigest,
+                parameters: { runId: 'a'.repeat(32), brief: 'eyJiIjoxfQ' } };
+            const results = await Promise.all([handler(request), handler(request)]);
+            expect(results[0]).toEqual(results[1]);
+            expect(typedHandler).toHaveBeenCalledTimes(1);
+            await expect(handler({ ...request, parameters: { ...request.parameters, brief: 'Zm9v' } }))
+                .rejects.toThrow('MACHINE_RUN_INVALID: campaign ID already bound');
+            await writeFile(join(workspaceRoot, 'codex'), '', { mode: 0o700 });
+            const projectPathHandler = createProfileAwareMachineRunHandler(root, registry, {
+                platform: 'darwin', environment: { PATH: [workspaceRoot, bin].join(delimiter), SAYCODE_SEIMA_WEB_CAMPAIGN_ENABLED: '1' }, typedHandler,
+            });
+            await expect(projectPathHandler(request)).rejects.toThrow('installed Codex outside the project required');
+            expect(typedHandler).toHaveBeenCalledTimes(1);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it.skipIf(process.platform === 'win32')('runs the npm-installed Codex launcher without exposing node on the restricted PATH', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'happy-seima-npm-codex-'));
+        const workspaceRoot = join(root, 'project');
+        const bin = join(root, 'shorts-director', 'bin');
+        const codexPackage = join(root, 'node_modules', '@openai', 'codex');
+        const codexLauncher = join(codexPackage, 'bin', 'codex.js');
+        try {
+            await mkdir(workspaceRoot);
+            await mkdir(bin, { recursive: true });
+            await mkdir(join(codexPackage, 'bin'), { recursive: true });
+            await writeFile(join(bin, '..', 'package.json'), JSON.stringify({
+                name: '@buzzni/shorts-director', bin: { 'shorts-director': 'bin/shorts-director.mjs' },
+            }));
+            await writeFile(join(bin, 'shorts-director.mjs'), `
+                import { spawnSync } from 'node:child_process';
+                process.exitCode = spawnSync('codex', ['--version'], { stdio: 'inherit' }).status ?? 1;
+            `, { mode: 0o700 });
+            await symlink(join(bin, 'shorts-director.mjs'), join(bin, 'shorts-director'));
+            await writeFile(join(codexPackage, 'package.json'), JSON.stringify({
+                name: '@openai/codex', type: 'module', bin: { codex: 'bin/codex.js' },
+            }));
+            await writeFile(codexLauncher, `#!/usr/bin/env node\n
+                import { existsSync } from 'node:fs';
+                import { join } from 'node:path';
+                if (existsSync(join(process.env.PATH, 'node'))) process.exit(1);
+                console.log(process.argv[2]);
+            `, { mode: 0o700 });
+            await symlink(codexLauncher, join(bin, 'codex'));
+
+            const registry = TRUSTED_MACHINE_RUN_PROFILE_REGISTRY;
+            const profileId = 'buzzni.seima.web-campaign-review';
+            const handler = createProfileAwareMachineRunHandler(root, registry, {
+                platform: 'darwin', environment: { PATH: bin, SAYCODE_SEIMA_WEB_CAMPAIGN_ENABLED: '1' },
+            });
+            const started = await handler({ action: 'start', workspaceRoot, profileId, profileDigest: registry.resolve(profileId)!.profileDigest,
+                parameters: { runId: 'a'.repeat(32), brief: 'eyJiIjoxfQ' } });
+            if (started.action !== 'start') throw new Error('not started');
+            await expect(waitForStatus(handler, started.operationId)).resolves.toMatchObject({
+                state: 'passed', exitCode: 0, stdout: '--version\n',
+            });
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
     it('includes the requested workspace when a trusted profile executes from a temporary cwd', async () => {
         const root = await mkdtemp(join(tmpdir(), 'happy-profile-admission-'));
         try {

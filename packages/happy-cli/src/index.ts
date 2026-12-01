@@ -44,6 +44,14 @@ if (args[0] === 'browser-client') {
     console.error(error instanceof Error ? error.message : 'Work machine command failed')
     process.exitCode = 1
   })
+} else if (args[0] === 'claude-setup-token') {
+  // Saycode Desktop reads its stdout (one JSON event per line); nothing else may be written there.
+  void import('./commands/claudeSetupTokenCommand').then(({ handleClaudeSetupTokenCommand }) =>
+    handleClaudeSetupTokenCommand(args.slice(1)),
+  ).catch(() => {
+    process.stderr.write('Claude setup-token command failed\n')
+    process.exit(1)
+  })
 } else if (args[0] === 'personal-endpoint-probe') {
   void import('./daemon/personalEndpointProbeWorker')
 } else if (args[0] === 'difficulty-routing-worker') {

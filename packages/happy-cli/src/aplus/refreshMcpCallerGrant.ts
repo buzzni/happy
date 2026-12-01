@@ -99,6 +99,16 @@ async function readRefusalCode(res: Response): Promise<string | undefined> {
 }
 
 /**
+ * Makes `next` the session's caller grant once any exchange in flight has written its result, so that exchange
+ * cannot overwrite it (aplus-dev-studio specs/agent-app-session-prewarm D7: a warm app session's turn grant).
+ */
+export function replaceMcpCallerGrant(next: string): Promise<void> {
+    return exchangeLock(async () => {
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = next
+    })
+}
+
+/**
  * @returns 교환에 성공해 env 를 갱신했으면 `true`.
  */
 export async function refreshMcpCallerGrantIfExpiring(

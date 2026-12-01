@@ -26,6 +26,7 @@ import type { ClaudeTitleBridge } from './claudeOffTurnTitle';
 import type { PolicyApprover } from '@/toolPolicy/policyGate';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import type { ClaudeAppProfile } from './appProfile';
+import type { ClaudeAppWarmStart } from './appWarm';
 
 /** Survives SDK generations, but is reset with the actual conversation. */
 export interface ClaudeLessonReviewLifecycle {
@@ -92,6 +93,8 @@ export class Session {
     readonly outputFormat?: ClaudeOutputFormat;
     /** aplus-dev-studio specs/agent-app-api T5 — fixed for the process. */
     readonly appProfile?: ClaudeAppProfile;
+    /** aplus-dev-studio specs/agent-app-session-prewarm — its provider starts before its one turn. */
+    readonly appWarm?: ClaudeAppWarmStart;
 
     sessionId: string | null;
     /** Always assigned from opts.startingMode in the constructor — the single
@@ -165,6 +168,7 @@ export class Session {
         exitAfterFirstTurn?: boolean,
         outputFormat?: ClaudeOutputFormat,
         appProfile?: ClaudeAppProfile,
+        appWarm?: ClaudeAppWarmStart,
         turnAttendance?: TurnAttendanceState,
         orgRequirements?: ClaudeOrgRequirements,
     }) {
@@ -205,6 +209,7 @@ export class Session {
         this.exitAfterFirstTurn = opts.exitAfterFirstTurn === true;
         this.outputFormat = opts.outputFormat;
         this.appProfile = opts.appProfile;
+        this.appWarm = opts.appWarm;
 
         // Start keep alive
         this.client.keepAlive(this.thinking, this.mode);

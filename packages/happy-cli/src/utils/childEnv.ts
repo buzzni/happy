@@ -109,6 +109,8 @@ export const NON_INHERITABLE_ENV: readonly NonInheritableEnvEntry[] = [
     // The launch capability descriptor is read once by that host; neither crosses a session boundary.
     { prefix: 'SAYCODE_OWNER_CONTACT_', kind: 'session-scope' },
     { prefix: 'HAPPY_OWNER_CONTACT_FD', kind: 'spawn-seed' },
+    // A warm app session's launch capability descriptor, read once by its runner (agent-app-session-prewarm).
+    { prefix: 'HAPPY_APP_WARM_LAUNCH_FD', kind: 'spawn-seed' },
 ]
 
 /**

@@ -5,6 +5,7 @@ import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { buildPersonalEndpointEnvironment, PERSONAL_ENDPOINT_BINDING_ENV, personalEndpointMarker } from './personalLlmEndpoint'
 import { prepareWorkMachineNewSession } from './workMachineNewSession'
+import { selectTmuxSpawn } from './tmuxSpawnSelection'
 import { buildManagedSessionSpawnEnvironment, buildSpawnRequestEnvironment, overlayManagedCredentialEnvironment, stripManagedCredentialConflicts, verifyAiAuthSelection } from './sessionEnv'
 
 // Execute the actual daemon closure with process/network boundaries replaced. This catches
@@ -48,7 +49,7 @@ function fixture() {
         resolveSandboxTrustFloor: () => 'fixture', browserTaskBroker: undefined, browserTaskLineage: () => ({}),
         browserTaskSpawnSeed: () => ({ registration: undefined, environment: {} }),
         prepareLaunchMcpServers: () => ({ environment: {}, report: async () => undefined }),
-        shouldFilterSpawnCredentials: () => false, resolveInheritedSpawnEnvironment: () => ({}), isTmuxAvailable: async () => false,
+        shouldFilterSpawnCredentials: () => false, resolveInheritedSpawnEnvironment: () => ({}), isTmuxAvailable: async () => false, selectTmuxSpawn,
         ownedPipeOnlyLaunch: undefined, contextOwnedChildren: new Map(), resolveRegularSpawnAgentArgs: () => ['claude'],
         applyAppliedAiAuthSourceEnv: (value: object) => value, applyConfirmedPromptDeliveryFlag: (value: object) => value,
         buildManagedSessionSpawnEnvironment, verifyAiAuthSelection, writeScopeRuntime: undefined, spawnTrackedHappyProcess: spawn,

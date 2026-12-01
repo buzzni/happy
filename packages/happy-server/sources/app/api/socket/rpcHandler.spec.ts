@@ -22,6 +22,7 @@ class FakeSocket {
     timeoutCalls: number[] = [];
     emitted: Array<{ event: string; payload: unknown }> = [];
     handlers = new Map<string, (...args: any[]) => unknown>();
+    flags: { local?: boolean } = {};
 
     get volatile() { return this; }
 
@@ -563,6 +564,51 @@ it('delivers completion over a real socket after the caller ACK deadline without
         vi.unstubAllEnvs();
     }
 }, 10_000);
+
+it('relays an RPC to a daemon on this replica without writing it to the cluster bus', async () => {
+    const { Server } = await import('socket.io');
+    const { ClusterAdapter } = await import('socket.io-adapter');
+    const { io: connect } = await import('socket.io-client');
+    const { createServer } = await import('node:http');
+    const published: unknown[] = [];
+    class RecordingBus extends ClusterAdapter {
+        constructor(nsp: any) { super(nsp); }
+        protected doPublish(message: unknown) { published.push(message); return Promise.resolve('1-0'); }
+        protected doPublishResponse(_uid: unknown, response: unknown) { published.push(response); return Promise.resolve(); }
+    }
+    const http = createServer();
+    // Prod runs with recovery on, which is what routes a direct emit through the adapter.
+    const server = new Server(http, {
+        adapter: RecordingBus as any,
+        connectionStateRecovery: { maxDisconnectionDuration: 2 * 60 * 1000 },
+    });
+    const clients: ReturnType<typeof connect>[] = [];
+    try {
+        server.on('connection', socket => {
+            rpcHandler('u1', socket, server);
+            if (socket.handshake.auth.role === 'daemon') socket.join('rpc:u1:machine:bash');
+        });
+        await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+        const address = server.httpServer.address() as { port: number };
+        for (const role of ['daemon', 'caller']) {
+            const client = connect(`http://127.0.0.1:${address.port}`, { transports: ['websocket'], auth: { role }, autoConnect: false });
+            clients.push(client);
+            const ready = new Promise<void>(resolve => client.once('connect', resolve));
+            client.connect();
+            await ready;
+        }
+        clients[0].on('rpc-request', (request, ack) => ack(`ran ${request.params}`));
+        published.length = 0;
+
+        const reply = await clients[1].timeout(5000).emitWithAck('rpc-call', { method: 'machine:bash', params: 'large-output' });
+
+        expect(reply).toEqual({ ok: true, result: 'ran large-output' });
+        expect(JSON.stringify(published)).not.toContain('rpc-request');
+    } finally {
+        clients.forEach(client => client.disconnect());
+        await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+});
 
 describe('protected session RPC delivery', () => {
     it('withholds protected RPC from a caller without the receive declaration', async () => {

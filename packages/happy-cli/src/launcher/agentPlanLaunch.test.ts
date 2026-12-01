@@ -44,6 +44,13 @@ describe('buildAgentPlanDescriptor', () => {
         expect(descriptor).toMatchObject({ model, contextWindow: 200000, autoCompactTokenLimit: 150000 })
         expect(agentPlanGatewayUrl(descriptor!)).toBe(ORIGIN + '/api/agent-plan/v1/messages')
     })
+    // web-ui specs/agent-plan-opengateway-claude P12 — Messages measured on OpenGateway 2026-11-30.
+    it.each(['google/gemini-3.5-flash-lite', 'google/gemini-2.5-flash-lite'])('advertises %s and restores it as a Claude Messages descriptor', (model) => {
+        expect(AGENT_PLAN_CAPABILITY.claudeModels).toContain(model)
+        const descriptor = readAgentPlanDescriptor(serialized(model), ORIGIN)
+        expect(descriptor).toMatchObject({ model, contextWindow: 200000, autoCompactTokenLimit: 150000 })
+        expect(agentPlanGatewayUrl(descriptor!)).toBe(ORIGIN + '/api/agent-plan/v1/messages')
+    })
     it('fixes the per-model context settings from the grant model (spec §6.3-2)', () => {
         expect(buildAgentPlanDescriptor({ origin: ORIGIN, grantId: GRANT, model: 'gpt-6-luna' })).toMatchObject({
             contextWindow: 1050000, autoCompactTokenLimit: 900000,
