@@ -2306,8 +2306,10 @@ describe('runClaude remote JSONL scanner', () => {
         const appProfile = JSON.stringify({ version: 1, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' });
         const studio = async () => {
             const requests: string[] = [];
+            const ports: number[] = [];
             const server = createServer((req, res) => {
                 requests.push(`${req.method} ${req.url?.split('?')[0]}`);
+                ports.push(req.socket.remotePort!);
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(req.url?.includes('refresh') ? JSON.stringify({ grant: 'renewed-grant' }) : JSON.stringify({ mcpServers: {} }));
             });
@@ -2316,8 +2318,45 @@ describe('runClaude remote JSONL scanner', () => {
             process.env.HAPPY_APLUS_MCP_CONFIG_URL = `${origin}/api/me/mcp-config?project_id=P-1`;
             const exp = Date.now() + 15 * 60 * 1000;
             process.env.HAPPY_APLUS_MCP_CALLER_GRANT = `${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.signature`;
-            return { requests, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+            return { requests, ports, close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }) };
         };
+
+        // B2: the warm wait keeps the Studio connection open, and the turn's config fetch runs over it.
+        it('keeps a warm app session connection to Studio open while it waits and fetches its turn config over it', async () => {
+            const platform = await studio();
+            process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
+            process.env.HAPPY_INITIAL_APP_PROFILE = appProfile;
+            process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1 });
+            const pipeFile = join(await mkdtemp(join(tmpdir(), 'app-warm-launch-')), 'pipe');
+            await writeFile(pipeFile, 'L'.repeat(43));
+            process.env.HAPPY_APP_WARM_LAUNCH_FD = String(openSync(pipeFile, 'r'));
+            try {
+                const harness = await startRemoteRunClaudeHarness();
+                await vi.waitFor(() => expect(platform.requests).toContain('GET /healthz'));
+                const pingPort = platform.ports[platform.requests.indexOf('GET /healthz')];
+
+                await harness.loopOptions.mcpConfig.fetchAplusServers();
+
+                expect(platform.requests.at(-1)).toBe('GET /api/me/mcp-config');
+                expect(platform.ports.at(-1)).toBe(pingPort);
+                await harness.finish();
+            } finally { await platform.close(); }
+        });
+
+        it('keeps no such connection for an app session that is not warm', async () => {
+            const platform = await studio();
+            process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
+            process.env.HAPPY_INITIAL_PROMPT = '운동화 추천해줘';
+            process.env.HAPPY_INITIAL_APP_PROFILE = appProfile;
+            try {
+                const harness = await startRemoteRunClaudeHarness();
+                await harness.loopOptions.mcpConfig.fetchAplusServers();
+                await new Promise((resolve) => setTimeout(resolve, 50));
+
+                expect(platform.requests).not.toContain('GET /healthz');
+                await harness.finish();
+            } finally { await platform.close(); }
+        });
 
         it('fetches an app session turn config directly, with no renewal exchange before it or on a timer', async () => {
             const intervals = vi.spyOn(globalThis, 'setInterval');
