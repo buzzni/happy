@@ -45,7 +45,8 @@ it.runIf(realChrome || process.env.BROWSER_CLIENT_HTTP_SMOKE === '1')(realChrome
         const origin = `http://127.0.0.1:${(site.address() as { port: number }).port}`
         let driver: BrowserDriver
         if (realChrome) {
-            const chrome = await launchChrome(); cleanups.push(() => chrome.stop())
+            // Hosted runners can take longer than the driver suites' default to start Chrome.
+            const chrome = await launchChrome(60_000); cleanups.push(() => chrome.stop())
             const cdp = new CdpDriver({ browserWsUrl: chrome.browserWsUrl, browserInstanceIdProvider: async () => 'smoke-browser' as never })
             await cdp.connect(); cleanups.push(() => cdp.close()); driver = cdp
         } else driver = new FakeBrowserDriver()
@@ -109,4 +110,4 @@ it.runIf(realChrome || process.env.BROWSER_CLIENT_HTTP_SMOKE === '1')(realChrome
         await expect(collect()).rejects.toMatchObject({ code: 3 })
         expect(store.getSpace(space.taskSpaceId)?.tabs).toHaveLength(0)
     } finally { for (const cleanup of cleanups.reverse()) await cleanup() }
-}, 60000)
+}, 120_000)
