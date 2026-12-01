@@ -54,6 +54,9 @@ describe('MessageMetaSchema saycodePromptBlocks resilience', () => {
   it('keeps nextSteps and strips a key it does not know without touching the rest', () => {
     expect(MessageMetaSchema.parse({ saycodePromptBlocks: { axBase: false, nextSteps: true } }).saycodePromptBlocks)
       .toEqual({ axBase: false, nextSteps: true });
+    // Saycode specs/automation-result-channel-delivery R9: the daemon's scheduled turn whose result the app sends.
+    expect(MessageMetaSchema.parse({ saycodePromptBlocks: { automationDelivery: true } }).saycodePromptBlocks)
+      .toEqual({ automationDelivery: true });
     const future = MessageMetaSchema.safeParse({ permissionMode: 'default', saycodePromptBlocks: { axBase: false, someLaterBlock: true } });
     expect(future.success && future.data.saycodePromptBlocks).toEqual({ axBase: false });
   });

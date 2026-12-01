@@ -28,6 +28,7 @@ export const PROMPT_BLOCK_PROVENANCE = {
   'claude:orchestrator': 'selected-feature',
   'claude:worker-delegation': 'saycode',
   'claude:connector-guidance': 'operational',
+  'claude:automation-delivery': 'operational',
   'claude:ax-base': 'saycode',
   'claude:ax-step-guide': 'selected-feature',
   'claude:ax-dynamic-context': 'selected-feature',
@@ -197,10 +198,14 @@ export type SaycodePromptBlockName =
  * `archiveRequest` is a client capability with no prompt block of its own: "the client sending
  * this turn archives the conversation when the agent asks" (Saycode specs/chat-agent-self-archive).
  * It rides here so it reaches the runners turn by turn exactly like `nextSteps`.
+ *
+ * `automationDelivery` says "the app sends this scheduled turn's result itself" (Saycode
+ * specs/automation-result-channel-delivery R9). Only the daemon sets it, on that one turn. Its block
+ * (`claude:automation-delivery`) is operational plumbing, not a preference a user turns off.
  */
-export type SaycodePromptBlockOverrides = Partial<Record<SaycodePromptBlockName, boolean>> & { archiveRequest?: boolean };
+export type SaycodePromptBlockOverrides = Partial<Record<SaycodePromptBlockName, boolean>> & { archiveRequest?: boolean; automationDelivery?: boolean };
 
-const TURN_SCOPED_KEYS = ['nextSteps', 'archiveRequest'] as const;
+const TURN_SCOPED_KEYS = ['nextSteps', 'archiveRequest', 'automationDelivery'] as const;
 
 /**
  * Ties each toggle to its entry in {@link PROMPT_BLOCK_PROVENANCE}. Without this link
@@ -281,6 +286,6 @@ export function withoutTurnScopedBlocks(
   blocks: SaycodePromptBlockOverrides | undefined,
 ): SaycodePromptBlockOverrides | undefined {
   if (!blocks || !TURN_SCOPED_KEYS.some((key) => key in blocks)) return blocks;
-  const { nextSteps: _card, archiveRequest: _archive, ...rest } = blocks;
+  const { nextSteps: _card, archiveRequest: _archive, automationDelivery: _delivery, ...rest } = blocks;
   return rest;
 }

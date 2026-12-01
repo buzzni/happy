@@ -1,7 +1,8 @@
 import type { AutomationConversationDeliverRequest } from '@slopus/happy-wire'
 import type { AutomationMcpSpawnContext } from './automationMcpCallerGrant'
 type Binding = { directory: string; encryptionKey: Uint8Array; encryptionVariant: 'legacy' | 'dataKey' }
-export async function deliverAutomationConversation(input: { runId: string; claimToken: string; sessionId: string; directory: string; prompt: string; mcpSpawnContext?: AutomationMcpSpawnContext }, deps: {
+/** `resultDelivered`: the app sends this turn's result itself, so the turn is told not to (Saycode specs/automation-result-channel-delivery R9). */
+export async function deliverAutomationConversation(input: { runId: string; claimToken: string; sessionId: string; directory: string; prompt: string; mcpSpawnContext?: AutomationMcpSpawnContext; resultDelivered?: boolean }, deps: {
   resolveSession(sessionId: string): Binding | null | undefined
   sameDirectory(left: string, right: string): Promise<boolean>
   /** A stopped conversation is resumed with the run's exchanged grant, or it comes back without connectors. */
@@ -15,7 +16,8 @@ export async function deliverAutomationConversation(input: { runId: string; clai
   if (!await deps.ensureRunning(input.sessionId, input.mcpSpawnContext)) return { ok: false, error: 'conversation resume failed' }
   const contentCiphertext = deps.encryptUserMessage(binding, {
     role: 'user', content: { type: 'text', text: input.prompt },
-    localKey: `happy-automation:${input.runId}`, meta: { sentFrom: 'automation' },
+    localKey: `happy-automation:${input.runId}`,
+    meta: { sentFrom: 'automation', ...(input.resultDelivered ? { saycodePromptBlocks: { automationDelivery: true } } : {}) },
   })
   let activationRetries = 0
   for (let attempt = 0; attempt < 3;) {

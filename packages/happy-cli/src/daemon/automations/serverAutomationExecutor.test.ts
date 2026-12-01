@@ -4776,6 +4776,22 @@ describe('ordinary scheduled conversation execution', () => {
     await runServerAutomationTick(f.input);
     expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'ordinary', mcpSpawnContext: context }));
   });
+  // Saycode specs/automation-result-channel-delivery R9: the turn is told the app sends its result only when it does.
+  it('tells the conversation turn the app sends its result only when a result target is set', async () => {
+    const run = async (delivery: unknown) => {
+      const f = setup({ claim: { ok: true, value: { runId: 'r', claimToken: 't' } } });
+      f.input.resolveMcpSpawnContext = async () => ({ ok: true, value: { mcpCallerGrant: 'grant', mcpConfigProjectId: 'chat:c', bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [] } });
+      const base = f.input.decryptPayload(cacheRecord(), new Uint8Array(32));
+      f.input.decryptPayload = () => ({ ...base, conversation: { sessionId: 'ordinary' }, ...(delivery ? { delivery } : {}) } as never);
+      const deliver = vi.fn(async () => ({ ok: true as const, sessionId: 'ordinary' })); f.input.deliverConversation = deliver;
+      await runServerAutomationTick(f.input);
+      return (deliver.mock.calls[0] as unknown[] | undefined)?.[0] as { resultDelivered?: boolean } | undefined;
+    };
+    const target = { machineId: 'm', connectionId: 'c', grantKey: 'k' };
+    expect((await run({ version: 1, result: target, failure: null }))?.resultDelivered).toBe(true);
+    expect((await run({ version: 1, result: null, failure: target }))?.resultDelivered).toBeUndefined();
+    expect((await run(null))?.resultDelivered).toBeUndefined();
+  });
   it('revalidates the Project directory on each timer and never delivers after access is revoked', async () => {
     const f = setup({ claim: { ok: true, value: { runId: 'r', claimToken: 't' } } });
     f.input.resolveMcpSpawnContext = async () => ({ ok: true, value: { mcpCallerGrant: 'grant', mcpConfigProjectId: 'project', bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [] } });

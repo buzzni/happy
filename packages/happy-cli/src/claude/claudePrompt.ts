@@ -17,6 +17,7 @@ export function buildClaudeSystemPromptOptions({
   connectorGuidance,
   checkpointGuidance,
   nextStepsPrompt,
+  automationDeliveryPrompt,
   saycodeSystemPromptEnabled,
   saycodePromptBlocks,
 }: {
@@ -41,6 +42,8 @@ export function buildClaudeSystemPromptOptions({
   checkpointGuidance?: string;
   /** Turn-card guidance (common:next-steps); only on a turn whose client draws the card. */
   nextStepsPrompt?: string;
+  /** Scheduled-result guidance (claude:automation-delivery); only on a turn whose result the app sends, not under the master switch. */
+  automationDeliveryPrompt?: string;
   saycodeSystemPromptEnabled?: boolean;
   /** Per-block overrides; default-on blocks do not inherit saycodeSystemPromptEnabled. */
   saycodePromptBlocks?: SaycodePromptBlockOverrides;
@@ -69,6 +72,7 @@ export function buildClaudeSystemPromptOptions({
       checkpointGuidance,
       saycodeSystemPromptEnabled !== false ? SAYCODE_API_GATEWAY_PROMPT : undefined,
       isSaycodePromptBlockEnabled('nextSteps', saycodePromptBlocks, saycodeSystemPromptEnabled) ? nextStepsPrompt : undefined,
+      saycodePromptBlocks?.automationDelivery === true ? automationDeliveryPrompt : undefined,
     ]),
   };
 }

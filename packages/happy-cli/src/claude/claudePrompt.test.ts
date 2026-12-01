@@ -1,5 +1,6 @@
 import { SAYCODE_API_GATEWAY_PROMPT } from '@/prompt/saycodeApiGatewayPrompt';
 import { NEXT_STEPS_PROMPT } from '@/prompt/nextStepsPrompt';
+import { AUTOMATION_DELIVERY_PROMPT } from '@/prompt/automationDeliveryPrompt';
 import { describe, expect, it } from 'vitest';
 import { buildClaudeSystemPromptOptions } from './claudePrompt';
 
@@ -122,5 +123,23 @@ describe('next-steps card guidance', () => {
 
   it('keeps the answer above the card from being written again after it', () => {
     expect(build({ saycodePromptBlocks: { nextSteps: true } })).toContain('After the card is shown, do not write your answer again');
+  });
+});
+
+// Saycode specs/automation-result-channel-delivery R9 (plan D6).
+describe('scheduled result delivery guidance', () => {
+  const build = (extra: Partial<Parameters<typeof buildClaudeSystemPromptOptions>[0]>) =>
+    buildClaudeSystemPromptOptions({ saycodeSystemPrompt: '', appendSystemPrompt: 'USER', automationDeliveryPrompt: AUTOMATION_DELIVERY_PROMPT, ...extra }).appendSystemPrompt;
+
+  it('rides only on a scheduled turn whose result the app sends, even with Saycode instructions off', () => {
+    expect(build({ saycodePromptBlocks: { automationDelivery: true } })).toContain(AUTOMATION_DELIVERY_PROMPT);
+    expect(build({})).not.toContain(AUTOMATION_DELIVERY_PROMPT);
+    // Plumbing that keeps a scheduled run from stopping on an approval nobody answers, not guidance a user turns off.
+    expect(build({ saycodePromptBlocks: { automationDelivery: true }, saycodeSystemPromptEnabled: false })).toContain(AUTOMATION_DELIVERY_PROMPT);
+  });
+
+  it('tells the agent not to send the result itself, without naming where it goes', () => {
+    expect(AUTOMATION_DELIVERY_PROMPT).toMatch(/do not send/i);
+    expect(AUTOMATION_DELIVERY_PROMPT).not.toMatch(/#|C0|D0/);
   });
 });
