@@ -8,7 +8,6 @@ import { db } from '@/storage/db';
 import {
     clientIpOf,
     createAccountIpAccess,
-    readIpAccessEnforcement,
     ORGANIZATION_IP_NOT_ALLOWED_CODE,
     ORGANIZATION_IP_NOT_ALLOWED_MESSAGE,
     type IpAccessEntry,
@@ -28,16 +27,13 @@ export const accountIpAccess = createAccountIpAccess({
     },
 });
 
-export const ipAccessEnforcing = readIpAccessEnforcement(process.env);
-const trustProxy = process.env.HAPPY_TRUST_PROXY === '1';
-
 export function requestClientIp(headers: Record<string, unknown>, remoteAddress: string | undefined): string {
-    return clientIpOf(headers, remoteAddress, trustProxy);
+    return clientIpOf(headers, remoteAddress);
 }
 
 /** Null when the account may proceed; otherwise the 403 body every client shows as "access restricted". */
 export async function ipAccessDenial(accountId: string, clientIp: string): Promise<null | { code: string; error: string; clientIp: string }> {
-    if (!ipAccessEnforcing || await accountIpAccess.allowed(accountId, clientIp)) return null;
+    if (await accountIpAccess.allowed(accountId, clientIp)) return null;
     return { code: ORGANIZATION_IP_NOT_ALLOWED_CODE, error: ORGANIZATION_IP_NOT_ALLOWED_MESSAGE, clientIp };
 }
 

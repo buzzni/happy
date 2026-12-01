@@ -4,7 +4,6 @@ import {
     createAccountIpAccess,
     isIpAllowed,
     isIpAccessExemptSocket,
-    readIpAccessEnforcement,
     applyAccountIpAccessUpdate,
     AccountIpAccessUpdateSchema,
 } from './accountIpAccess';
@@ -31,23 +30,23 @@ describe('isIpAllowed', () => {
 });
 
 describe('clientIpOf', () => {
-    it('reads the address the ingress wrote only when the server is told to trust it', () => {
-        const headers = { 'x-forwarded-for': '203.0.113.25, 10.0.0.2' };
-        expect(clientIpOf(headers, '10.0.0.9', true)).toBe('203.0.113.25');
-        expect(clientIpOf(headers, '10.0.0.9', false)).toBe('10.0.0.9');
+    const headers = { 'x-forwarded-for': '203.0.113.25, 10.0.0.2' };
+
+    it.each(['10.0.0.9', '172.20.1.4', '192.168.0.3', '127.0.0.1', '::1', '::ffff:10.1.2.3', 'fd00::5'])(
+        'reads the address the ingress wrote when the peer %s is inside the network',
+        (peer) => {
+            expect(clientIpOf(headers, peer)).toBe('203.0.113.25');
+        },
+    );
+
+    it('ignores the header from a peer on the internet, where anyone could write it', () => {
+        expect(clientIpOf(headers, '198.51.100.7')).toBe('198.51.100.7');
     });
 
-    it('falls back to the peer address when no header is present', () => {
-        expect(clientIpOf({}, '::ffff:198.51.100.7', true)).toBe('::ffff:198.51.100.7');
-        expect(clientIpOf({}, undefined, true)).toBe('');
-    });
-});
-
-describe('readIpAccessEnforcement', () => {
-    it('enforces only when explicitly switched on', () => {
-        expect(readIpAccessEnforcement({ HAPPY_IP_ACCESS_ENFORCEMENT: '1' })).toBe(true);
-        expect(readIpAccessEnforcement({})).toBe(false);
-        expect(readIpAccessEnforcement({ HAPPY_IP_ACCESS_ENFORCEMENT: 'true' })).toBe(false);
+    it('falls back to the peer when the header is missing or is not an address', () => {
+        expect(clientIpOf({}, '10.0.0.9')).toBe('10.0.0.9');
+        expect(clientIpOf({ 'x-forwarded-for': 'unknown' }, '10.0.0.9')).toBe('10.0.0.9');
+        expect(clientIpOf({}, undefined)).toBe('');
     });
 });
 
@@ -110,7 +109,7 @@ describe('applyAccountIpAccessUpdate', () => {
         const fetchAccountSockets = vi.fn(async () => [inside, outside, daemon]);
 
         const result = await applyAccountIpAccessUpdate({ accountId: 'acct-org', entries: office }, {
-            access, fetchAccountSockets, enforcing: true,
+            access, fetchAccountSockets,
         });
 
         expect(rules.write).toHaveBeenCalledWith('acct-org', office);
@@ -118,17 +117,7 @@ describe('applyAccountIpAccessUpdate', () => {
         expect(outside.disconnect).toHaveBeenCalledWith(true);
         expect(inside.disconnect).not.toHaveBeenCalled();
         expect(daemon.disconnect).not.toHaveBeenCalled();
-        expect(result).toEqual({ ok: true, enforcing: true, disconnected: 1 });
-    });
-
-    it('stores the rule but leaves sockets alone while enforcement is off', async () => {
-        const access = createAccountIpAccess(store());
-        const outside = socket({ clientType: 'user-scoped' }, '198.51.100.9');
-        const result = await applyAccountIpAccessUpdate({ accountId: 'acct-org', entries: office }, {
-            access, fetchAccountSockets: async () => [outside], enforcing: false,
-        });
-        expect(outside.disconnect).not.toHaveBeenCalled();
-        expect(result).toEqual({ ok: true, enforcing: false, disconnected: 0 });
+        expect(result).toEqual({ ok: true, disconnected: 1 });
     });
 });
 

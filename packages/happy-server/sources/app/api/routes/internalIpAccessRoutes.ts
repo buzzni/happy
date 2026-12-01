@@ -6,7 +6,7 @@
 import { Fastify } from '../types';
 import { verifyInternalToken } from './internalFeedRoutes';
 import { applyAccountIpAccessUpdate, AccountIpAccessUpdateSchema } from '@/app/ipAccess/accountIpAccess';
-import { accountIpAccess, fetchAccountSockets, ipAccessEnforcing } from '@/app/ipAccess/accountIpAccessRuntime';
+import { accountIpAccess, fetchAccountSockets } from '@/app/ipAccess/accountIpAccessRuntime';
 
 const HEADER_NAME = 'x-internal-token';
 
@@ -22,7 +22,6 @@ export function internalIpAccessRoutes(app: Fastify) {
         return reply.send(await applyAccountIpAccessUpdate(request.body, {
             access: accountIpAccess,
             fetchAccountSockets,
-            enforcing: ipAccessEnforcing,
         }));
     });
 }
