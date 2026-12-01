@@ -450,7 +450,7 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             void ipAccessDenial(userId, socket.data.clientIp).then((denial) => {
                 if (!denial) return;
                 socket.emit(ORGANIZATION_IP_NOT_ALLOWED_EVENT, denial);
-                socket.disconnect(true);
+                socket.disconnect(false);
             }, () => log({ module: 'websocket', level: 'warn' }, 'IP access lookup failed for a recovered socket'));
         }
         const clientType = socket.data.clientType as 'session-scoped' | 'user-scoped' | 'machine-scoped' | undefined;

@@ -166,7 +166,6 @@ export const AccountIpAccessUpdateSchema = z.object({
 
 type DroppableSocket = {
     data: Record<string, unknown> & { clientIp?: unknown };
-    emit(event: string, payload: unknown): unknown;
     disconnect(close?: boolean): unknown;
 };
 
@@ -182,7 +181,9 @@ export async function applyAccountIpAccessUpdate(
         if (isIpAccessExemptSocket(socket.data)) continue;
         const clientIp = typeof socket.data.clientIp === 'string' ? socket.data.clientIp : '';
         if (isIpAllowed(clientIp, input.entries)) continue;
-        socket.emit(ORGANIZATION_IP_NOT_ALLOWED_EVENT, { code: ORGANIZATION_IP_NOT_ALLOWED_CODE, clientIp });
+        // No notice event here: a socket fetched across the cluster is driven through the adapter, and an
+        // emit there does not reliably arrive before the disconnect. The client learns why when it
+        // reconnects — the handshake refuses it with ORGANIZATION_IP_NOT_ALLOWED and the same `data`.
         socket.disconnect(true);
         disconnected += 1;
     }
