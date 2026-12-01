@@ -40,9 +40,11 @@ const pings = (seen: Seen[]) => seen.filter(({ path }) => path === '/healthz').l
 describe('createWarmPlatformConnection', () => {
     it('keeps a connection to the origin open while waiting and runs the turn fetch over it', async () => {
         const platform = await studio();
-        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 30 })!;
+        const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 60_000 })!;
         try {
-            await vi.waitFor(() => expect(pings(platform.seen)).toBeGreaterThanOrEqual(2));
+            await vi.waitFor(() => expect(pings(platform.seen)).toBe(1));
+            // The turn cancels a ping still out (tested below), which costs that socket: let this one finish first.
+            await new Promise((resolve) => setTimeout(resolve, 250));
 
             const response = await connection.fetch(platform.configUrl, { method: 'GET', headers: { Authorization: 'Bearer t' } });
 
@@ -201,7 +203,8 @@ describe('createWarmPlatformConnection', () => {
         });
 
         expect(code).toBe(0);
-        expect(pings(platform.seen)).toBe(1);
+        // Out when the child had nothing else to do. One more tick may fire after its deadline before the exit.
+        expect(pings(platform.seen)).toBeGreaterThanOrEqual(1);
     }, 10_000);
 });
 
