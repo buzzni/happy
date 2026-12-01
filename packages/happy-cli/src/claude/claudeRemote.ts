@@ -55,6 +55,7 @@ import { buildConnectorToolGuidance, listExpectedMcpServices } from '@/aplus/con
 import { buildClaudeSystemPromptOptions } from './claudePrompt';
 import { AGENT_ORCHESTRATION_SYSTEM_PROMPT } from '@/prompt/agentOrchestrationPrompt';
 import { NEXT_STEPS_PROMPT } from '@/prompt/nextStepsPrompt';
+import { AUTOMATION_DELIVERY_PROMPT } from '@/prompt/automationDeliveryPrompt';
 import { readAdditionalDirectoriesEnvironment } from '@/utils/additionalDirectoriesEnv';
 import type { CheckpointSessionComposition, CheckpointTurnPreparation } from '@/checkpoint/checkpointSessionComposition';
 import { CheckpointWriterProcessTree } from '@/checkpoint/checkpointWriterProcessTree';
@@ -800,7 +801,12 @@ function readTurnText(content: unknown): string {
      */
     const withTurnPrompt = (raw: string | ContentBlockParam[], content: string | ContentBlockParam[], turnMode: EnhancedMode) => {
         if (isCommandInput(raw) || raw === CLAUDE_TRANSIENT_CONTINUE_PROMPT) return content;
-        const turnPrompt = clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added;
+        // A scheduled turn whose result the app sends (Saycode specs/automation-result-channel-delivery R9) carries
+        // its guidance the same way: a provider kept for background work never reads a new system prompt.
+        const turnPrompt = [
+            turnMode.saycodePromptBlocks?.automationDelivery === true ? AUTOMATION_DELIVERY_PROMPT : undefined,
+            clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added,
+        ].filter(Boolean).join('\n\n');
         if (!turnPrompt) return content;
         return typeof content === 'string' ? `${turnPrompt}\n\n${content}` : [{ type: 'text' as const, text: turnPrompt }, ...content];
     };
