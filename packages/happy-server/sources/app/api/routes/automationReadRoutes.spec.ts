@@ -6,6 +6,7 @@ import type { Fastify } from '../types';
 
 const db = vi.hoisted(() => ({
     $transaction: vi.fn(),
+    $queryRaw: vi.fn(),
     project: { findUnique: vi.fn() },
     projectMember: { findUnique: vi.fn() },
     machine: { findUnique: vi.fn() },
@@ -43,6 +44,7 @@ describe('automation reads without interactive transaction expiry', () => {
             automationKeyVersion: 1, automationProtocolVersion: 1,
         });
         db.automation.findMany.mockResolvedValue([]);
+        db.$queryRaw.mockResolvedValue([]);
         db.automationRun.findMany.mockResolvedValue([]);
     });
     afterEach(() => vi.unstubAllEnvs());
@@ -114,23 +116,21 @@ describe('automation reads without interactive transaction expiry', () => {
         expect(response.statusCode).toBe(404);
         expect(response.json()).toEqual({ error: 'not-found' });
         expect(db.automation.findMany).not.toHaveBeenCalled();
+        expect(db.$queryRaw).not.toHaveBeenCalled();
         expect(db.automationRun.findMany).not.toHaveBeenCalled();
         expect(db.machine.findUnique).not.toHaveBeenCalled();
     });
 
     it('keeps run filtering, ordering and the validated limit', async () => {
-        db.automation.findMany.mockResolvedValue([{ id: 'automation-1' }]);
+        db.$queryRaw.mockResolvedValue([{ id: 'run-1' }]);
         const response = await app.inject({
             method: 'GET', url: '/v1/projects/project-1/automation-runs?automationId=automation-1&limit=100',
         });
         expect(response.statusCode).toBe(200);
-        expect(db.automation.findMany).toHaveBeenCalledWith({
-            where: { projectId: 'project-1', id: 'automation-1' }, select: { id: true },
-        });
-        expect(db.automationRun.findMany).toHaveBeenCalledWith({
-            where: { automationId: 'automation-1' },
-            orderBy: [{ claimedAt: 'desc' }, { scheduledFor: 'desc' }], take: 100,
-        });
+        expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+        // Interpolated values: per-automation limit, project, automation filter (twice), page limit.
+        expect(db.$queryRaw.mock.calls[0].slice(1)).toEqual([100, 'project-1', 'automation-1', 'automation-1', 100]);
+        expect(db.automationRun.findMany).toHaveBeenCalledWith({ where: { id: { in: ['run-1'] } } });
     });
 
     it('reads an existing machine public key without creating a project or rotating a key', async () => {
