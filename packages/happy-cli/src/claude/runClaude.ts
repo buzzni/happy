@@ -2227,7 +2227,11 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // 2시간 동안 쉬던 세션은 grant 가 만료돼 대화를 다시 열 때까지 커넥터를
     // 되찾지 못한다(서버는 만료된 grant 를 교환해주지 않는다).
     const grantMachineId = machineId;
-    const stopCallerGrantRefresh = accountToken === null || !grantMachineId
+    // An app session (agent-app-api, agent-app-session-prewarm) runs one turn on a grant the platform minted for that
+    // turn: there is nothing to renew, and the session-bound exchange (lesson-host refresh) has no project session
+    // behind it — on dev a failed round trip in front of the turn's MCP config fetch.
+    const renewsCallerGrant = appProfile === undefined;
+    const stopCallerGrantRefresh = accountToken === null || !grantMachineId || !renewsCallerGrant
         ? () => {}
         : startMcpCallerGrantRefreshTimer(() => refreshMcpCallerGrantIfExpiring(accountToken, grantMachineId, {
             sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined,
@@ -2380,7 +2384,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 const token = requireAccountToken(accountToken);
                 const account = requireAccountMachineId(machineId);
                 const refresh = () => refreshMcpCallerGrantIfExpiring(token, account, { sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined, workMachineExecution });
-                await (measure ? measure('mcp-grant', refresh) : refresh());
+                if (renewsCallerGrant) await (measure ? measure('mcp-grant', refresh) : refresh());
                 const fetchConfig = () => fetchAplusMcpServersResult(token, account, { sessionId: session.sessionId, lifecycle: 'turn', workMachineExecution, ...(orgGate ? { onRequirements: orgGate.onRequirements } : {}) });
                 const fetched = await (measure ? measure('mcp-fetch', fetchConfig) : fetchConfig());
                 return fetched.ok ? { ...fetched, servers: shadowSafe(fetched.servers) } : fetched;

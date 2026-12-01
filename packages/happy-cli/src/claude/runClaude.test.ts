@@ -1,6 +1,9 @@
 /** Claude startup, reconnect, run-once context and lifecycle regression contracts. */
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { openSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { REFRESH_CHECK_INTERVAL_MS } from '@/aplus/refreshMcpCallerGrant';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -2291,6 +2294,65 @@ describe('runClaude remote JSONL scanner', () => {
         expect(process.env.HAPPY_INITIAL_APP_WARM).toBeUndefined();
         expect(process.env.HAPPY_APP_WARM_LAUNCH_FD).toBeUndefined();
         await harness.finish();
+    });
+
+    /*
+     * aplus-dev-studio specs/agent-app-session-prewarm P3 — an app session runs one turn on a grant the platform
+     * minted for that turn. Its 15-minute grant always looks "expiring" to the 2-hour renewal threshold, and the
+     * session-bound exchange it would take (lesson-host refresh) has no project session behind it: on dev it was a
+     * failed round trip (permanent 401) in front of the turn's MCP config fetch.
+     */
+    describe('caller grant renewal around the turn MCP config fetch', () => {
+        const appProfile = JSON.stringify({ version: 1, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' });
+        const studio = async () => {
+            const requests: string[] = [];
+            const server = createServer((req, res) => {
+                requests.push(`${req.method} ${req.url?.split('?')[0]}`);
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(req.url?.includes('refresh') ? JSON.stringify({ grant: 'renewed-grant' }) : JSON.stringify({ mcpServers: {} }));
+            });
+            await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+            const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+            process.env.HAPPY_APLUS_MCP_CONFIG_URL = `${origin}/api/me/mcp-config?project_id=P-1`;
+            const exp = Date.now() + 15 * 60 * 1000;
+            process.env.HAPPY_APLUS_MCP_CALLER_GRANT = `${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.signature`;
+            return { requests, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+        };
+
+        it('fetches an app session turn config directly, with no renewal exchange before it or on a timer', async () => {
+            const intervals = vi.spyOn(globalThis, 'setInterval');
+            const platform = await studio();
+            process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
+            process.env.HAPPY_INITIAL_PROMPT = '운동화 추천해줘';
+            process.env.HAPPY_INITIAL_APP_PROFILE = appProfile;
+            try {
+                const harness = await startRemoteRunClaudeHarness();
+                platform.requests.length = 0;
+
+                await harness.loopOptions.mcpConfig.fetchAplusServers();
+
+                expect(platform.requests).toEqual(['GET /api/me/mcp-config']);
+                expect(intervals.mock.calls.some(([, delay]) => delay === REFRESH_CHECK_INTERVAL_MS)).toBe(false);
+                await harness.finish();
+            } finally { intervals.mockRestore(); await platform.close(); }
+        });
+
+        it('still renews an expiring grant before the turn config fetch of any other session', async () => {
+            const intervals = vi.spyOn(globalThis, 'setInterval');
+            const platform = await studio();
+            try {
+                const harness = await startRemoteRunClaudeHarness();
+                platform.requests.length = 0;
+
+                await harness.loopOptions.mcpConfig.fetchAplusServers();
+
+                expect(platform.requests).toHaveLength(2);
+                expect(platform.requests[0]).toMatch(/^POST .*refresh$/);
+                expect(platform.requests[1]).toBe('GET /api/me/mcp-config');
+                expect(intervals.mock.calls.some(([, delay]) => delay === REFRESH_CHECK_INTERVAL_MS)).toBe(true);
+                await harness.finish();
+            } finally { intervals.mockRestore(); await platform.close(); }
+        });
     });
 
     it('exposes the latest Saycode prompt policy to local mode transitions', async () => {
