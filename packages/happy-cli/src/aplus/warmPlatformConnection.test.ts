@@ -143,8 +143,8 @@ describe('createWarmPlatformConnection', () => {
         } finally { await connection.close(); }
     });
 
-    // Review #3: redirects as fetch handles them for the global path.
-    it('follows a same-origin redirect, drops credentials across origins, and keeps redirect: error', async () => {
+    // Review #3 and re-review #1: same-origin redirects followed as fetch does; the request never goes to another origin.
+    it('follows a same-origin redirect, sends nothing to another origin, and keeps redirect: error', async () => {
         const other = await studio();
         const platform = await studio((req, res) => {
             if (req.url?.split('?')[0] === '/api/me/mcp-config') {
@@ -163,9 +163,9 @@ describe('createWarmPlatformConnection', () => {
             expect(followed.status).toBe(200);
             expect(platform.seen.find(({ path }) => path === '/api/me/mcp-config-moved')?.authorization).toBe('Bearer t');
 
-            const crossed = await connection.fetch(`${platform.origin}/elsewhere`, { method: 'GET', headers: { Authorization: 'Bearer t' } });
-            expect(crossed.status).toBe(200);
-            expect(other.seen.find(({ path }) => path === '/api/me/mcp-config')?.authorization).toBeUndefined();
+            await expect(connection.fetch(`${platform.origin}/elsewhere`, { method: 'GET', headers: { Authorization: 'Bearer t', 'X-Aplus-Caller-Grant': 'g' } }))
+                .rejects.toThrow(/another origin/);
+            expect(other.seen).toEqual([]);
 
             await expect(connection.fetch(platform.configUrl, { method: 'GET', headers: {}, redirect: 'error' })).rejects.toThrow();
         } finally { await connection.close(); }
@@ -194,7 +194,7 @@ describe('createWarmPlatformConnection', () => {
         const platform = await studio(stallHealth);
         const script = `const { createWarmPlatformConnection } = await import(${JSON.stringify(new URL('./warmPlatformConnection.ts', import.meta.url).pathname)});
             createWarmPlatformConnection({ configUrl: ${JSON.stringify(platform.configUrl)}, intervalMs: 50, pingTimeoutMs: 300 });`;
-        const child = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script], {
+        const child = spawn(process.execPath, ['--import', 'tsx', '--no-warnings', '--input-type=module', '-e', script], {
             stdio: 'ignore', cwd: new URL('../..', import.meta.url).pathname,
         });
         const code = await new Promise<number | null>((resolve) => {

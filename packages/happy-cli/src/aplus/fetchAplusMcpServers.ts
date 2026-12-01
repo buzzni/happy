@@ -11,6 +11,7 @@
  */
 
 import type { WarmPlatformFetch } from './warmPlatformConnection'
+import { fetchWithinOrigin } from './originBoundFetch'
 import { logger } from '@/ui/logger'
 import { OrgRequirementsStatusSchema, ORG_REQUIREMENTS_VERSION_HEADER, type McpRuntimeServerStatus } from '@slopus/happy-wire'
 import type { OrgRequirementsFetchOutcome } from '@/orgRequirements/snapshot'
@@ -266,7 +267,8 @@ async function fetchConfigSnapshot(
         const ctl = new AbortController()
         const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS)
         try {
-            const res = await (context.fetch ?? fetch)(configUrl, {
+            // Carries the account token, the caller grant and the machine id: redirects stay within Studio's origin.
+            const res = await fetchWithinOrigin(context.fetch ?? fetch, configUrl, {
                 method: 'GET',
                 ...(proof ? { redirect: 'error' } : {}),
                 headers: {
