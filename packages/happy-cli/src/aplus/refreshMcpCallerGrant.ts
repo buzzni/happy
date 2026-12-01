@@ -1,7 +1,7 @@
 /**
  * 살아있는 세션의 caller grant 교환.
  *
- * grant 는 spawn/resume 때 child env 에 한 번 주입되고 끝이다. 기본 수명이
+ * grant 는 spawn/resume 때 세션에 전달된다. 기본 수명이
  * 24시간이므로, 그보다 오래 사는 child 는 그 뒤로 mcp-config 조회가 403 이
  * 되고 마지막 정상 설정에 갇힌다. 그 설정 안의 커넥터 capability 토큰도 같은
  * 24시간에 만료되므로 커넥터부터 죽는다.
@@ -105,12 +105,12 @@ async function readRefusalCode(res: Response): Promise<string | undefined> {
  */
 export function replaceMcpCallerGrant(next: string): Promise<void> {
     return exchangeLock(async () => {
-        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = next
+        writeMcpCallerGrant(next)
     })
 }
 
 /**
- * @returns 교환에 성공해 env 를 갱신했으면 `true`.
+ * @returns 교환에 성공해 현재 grant 를 갱신했으면 `true`.
  */
 export async function refreshMcpCallerGrantIfExpiring(
     token: string,

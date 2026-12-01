@@ -12,6 +12,7 @@ import {
     readMcpCallerGrant,
     writeMcpCallerGrant,
 } from './mcpCallerGrantPipe'
+import { replaceMcpCallerGrant } from './refreshMcpCallerGrant'
 
 const GRANT = 'eyJ2ZXJzaW9uIjoxfQ.signature-of-a-caller-grant'
 
@@ -94,13 +95,16 @@ describe('MCP caller grant launch pipe', () => {
         expect(() => fstatSync(fd)).toThrow()
     })
 
-    it('keeps a renewed piped grant out of process.env', () => {
+    it.each([
+        ['renewed', writeMcpCallerGrant],
+        ['replaced', replaceMcpCallerGrant],
+    ] as const)('keeps a %s piped grant out of process.env', async (grant, update) => {
         const path = join(mkdtempSync(join(tmpdir(), 'grant-pipe-')), 'pipe')
         writeFileSync(path, GRANT)
         captureMcpCallerGrantFromPipe({ [MCP_CALLER_GRANT_FD_ENV]: String(openSync(path, 'r')) })
         const before = process.env[MCP_CALLER_GRANT_ENV]
-        writeMcpCallerGrant('renewed')
-        expect(readMcpCallerGrant()).toBe('renewed')
+        await update(grant)
+        expect(readMcpCallerGrant()).toBe(grant)
         expect(process.env[MCP_CALLER_GRANT_ENV]).toBe(before)
     })
 
