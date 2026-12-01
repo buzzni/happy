@@ -1482,3 +1482,60 @@ it('protects Desktop-login capability and attach and does not expose issuer erro
     expect(cookies.status).toBe(503); expect(await cookies.json()).toEqual({ error: 'AI_BROWSER_UNAVAILABLE' })
   } finally { await server.stop() }
 })
+
+// aplus-dev-studio specs/agent-app-session-prewarm D7 — a warm app session takes its turn's MCP caller grant here.
+describe('controlServer app warm turn grant', () => {
+  let baseUrl: string
+  let stopServer: () => Promise<void>
+  let controlSecret = ''
+  const takeAppWarmTurnGrant = vi.fn()
+
+  beforeEach(async () => {
+    takeAppWarmTurnGrant.mockReset()
+    const dir = mkdtempSync(path.join(tmpdir(), 'control-server-warm-'))
+    const { port, stop, controlSecret: secret } = await startDaemonControlServer({
+      getChildren: () => [],
+      stopSession: () => ({ stopped: false, reason: 'not-found' }),
+      spawnSession: async () => ({ type: 'error', errorMessage: 'unused in this test' }),
+      requestShutdown: () => {},
+      onHappySessionWebhook: () => {},
+      portRegistry: createPortRegistry({ filePath: path.join(dir, 'port-registry.json'), portMin: 30000, portMax: 30010, isPortBindable: async () => true }),
+      takeAppWarmTurnGrant,
+    })
+    baseUrl = `http://127.0.0.1:${port}`
+    stopServer = stop
+    controlSecret = secret
+  })
+
+  afterEach(async () => {
+    await stopServer()
+  })
+
+  const post = (body: unknown, bearer = true) => realFetch(`${baseUrl}/app-warm-turn/grant`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(bearer ? { Authorization: `Bearer ${controlSecret}` } : {}) },
+    body: JSON.stringify(body),
+  })
+
+  it('hands out what the registry grants to the launch that asks with its capability', async () => {
+    takeAppWarmTurnGrant.mockReturnValueOnce({ status: 'pending' }).mockReturnValueOnce({ status: 'granted', grant: 'end-user-grant' })
+
+    expect(await (await post({ sessionId: 'warm-session', launchToken: 'launch-token' })).json()).toEqual({ status: 'pending' })
+    expect(await (await post({ sessionId: 'warm-session', launchToken: 'launch-token' })).json()).toEqual({ status: 'granted', grant: 'end-user-grant' })
+    expect(takeAppWarmTurnGrant).toHaveBeenCalledWith('warm-session', 'launch-token')
+  })
+
+  it('answers a refusal with 403 and no grant', async () => {
+    takeAppWarmTurnGrant.mockReturnValue({ status: 'refused' })
+
+    const response = await post({ sessionId: 'warm-session', launchToken: 'wrong' })
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual({ error: 'app warm turn grant refused', code: 'APP_WARM_TURN_REFUSED' })
+  })
+
+  it('still asks for the daemon bearer, and for a launch capability on top of it', async () => {
+    expect((await post({ sessionId: 'warm-session', launchToken: 'launch-token' }, false)).status).toBe(401)
+    expect((await post({ sessionId: 'warm-session' })).status).toBe(400)
+    expect(takeAppWarmTurnGrant).not.toHaveBeenCalled()
+  })
+})
