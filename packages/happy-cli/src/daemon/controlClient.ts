@@ -230,6 +230,11 @@ export async function isDaemonCallerBindingCurrent(binding: { sessionId: string;
   return result?.current === true;
 }
 
+export async function consumeLocalCodexSkillPermit(selection: { machineId: string; sessionId: string; cwd: string; ref: string; turnHash: string; permit: string }): Promise<boolean> {
+  const reply = await daemonPost('/codex-skills/local-v1', { action: 'consume', ...selection });
+  return reply?.status === 'consumed';
+}
+
 const SESSION_STARTED_RETRY_TIMEOUT_MS = 3000;
 async function scopeReportHeaders(kind: ManagedReportKind, body: unknown): Promise<Record<string, string>> {
   const signer = await initializeScopeReportSigner();
