@@ -401,6 +401,11 @@ describe('stripPreviewAuthCookie', () => {
 });
 
 describe('serializeUpgradeRequest', () => {
+    const machineId = '3c78fd5e-c77f-4d1e-9783-62b6df5d12ef';
+    const previewHost = `${machineId}-30003.preview.saycode.ai`;
+    const differentPortHost = previewHost.replace('-30003.', '-30004.');
+    const differentMachineHost = '6b8a8c22-9439-4d4f-b4c6-9e7f13027818-30003.preview.saycode.ai';
+
     it('rebuilds a valid HTTP upgrade request with Host rewritten to loopback', () => {
         const rawHeaders = [
             'Host', 'preview.example.com',
@@ -440,6 +445,33 @@ describe('serializeUpgradeRequest', () => {
         const text = bytes.toString('utf-8');
 
         expect(text).toContain('Host: 127.0.0.1:30003\r\n');
+        expect(text).toContain('Origin: http://127.0.0.1:30003\r\n');
+    });
+
+    it.each(['/_next/webpack-hmr', '/docs/_next/webpack-hmr?session=dev'])(
+        'uses the Next.js development origin for isolated same-origin HMR at %s',
+        (path) => {
+            const headers = ['hOsT', previewHost, 'oRiGiN', `https://${previewHost}`];
+            const text = serializeUpgradeRequest('GET', path, 30003, headers, Buffer.alloc(0), machineId).toString('utf-8');
+
+            expect(text).toContain(`GET ${path} HTTP/1.1\r\n`);
+            expect(text).toContain('hOsT: 127.0.0.1:30003\r\n');
+            expect(text).toContain('oRiGiN: http://localhost:30003\r\n');
+        },
+    );
+
+    it.each([
+        ['/_next/webpack-hmr', previewHost, 'https://other.example'],
+        ['/_next/webpack-hmr', previewHost, 'null'],
+        ['/_next/webpack-hmr', differentPortHost, `https://${differentPortHost}`],
+        ['/_next/webpack-hmr', differentMachineHost, `https://${differentMachineHost}`],
+        ['/_next/webpack-hmr', 'saycode.ai', 'https://saycode.ai'],
+        ['/_next/webpack-hmr-status', previewHost, `https://${previewHost}`],
+        ['/ws?next=/_next/webpack-hmr', previewHost, `https://${previewHost}`],
+    ])('keeps the loopback origin for %s from %s with Origin %s', (path, host, origin) => {
+        const headers = ['Host', host, 'Origin', origin];
+        const text = serializeUpgradeRequest('GET', path, 30003, headers, Buffer.alloc(0), machineId).toString('utf-8');
+
         expect(text).toContain('Origin: http://127.0.0.1:30003\r\n');
     });
 
