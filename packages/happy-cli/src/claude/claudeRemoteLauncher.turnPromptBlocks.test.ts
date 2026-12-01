@@ -5,6 +5,7 @@ import { claudeRemoteLauncher } from './claudeRemoteLauncher';
 import type { Session } from './session';
 import type { EnhancedMode } from './loop';
 import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
+import { AUTOMATION_DELIVERY_PROMPT } from '@/prompt/automationDeliveryPrompt';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
 
@@ -179,4 +180,31 @@ describe('client-turn prompt blocks across the turns of one Claude process', () 
         expect(appended(launches[1])).toContain(guide);
         expect(appended(launches[2])).not.toContain(guide);
     }, 30_000);
+
+    // Saycode specs/automation-result-channel-delivery R9: a scheduled turn whose result the app sends carries
+    // its guidance with the turn, like a client-turn block, so a provider kept running still gets it and the
+    // flag alone never restarts Claude. The system prompt never holds it.
+    it('carries the scheduled-result guidance with that turn only, on the running provider', async () => {
+        const scheduled: EnhancedMode = { ...started, saycodePromptBlocks: { automationDelivery: true } };
+        const { received, launches } = await run([{ mode: started }, { mode: scheduled }, { mode: started }]);
+
+        expect(received).toEqual([
+            { text: 'turn-0', generation: 1 },
+            { text: `${AUTOMATION_DELIVERY_PROMPT}\n\nturn-1`, generation: 1 },
+            { text: 'turn-2', generation: 1 },
+        ]);
+        expect(launches).toHaveLength(1);
+        expect(appended(launches[0])).not.toContain(AUTOMATION_DELIVERY_PROMPT);
+    }, 15_000);
+
+    it('carries it on the turn that starts the provider too, still outside the system prompt', async () => {
+        const scheduled: EnhancedMode = { ...started, saycodePromptBlocks: { automationDelivery: true } };
+        const { received, launches } = await run([{ mode: scheduled }, { mode: started }]);
+
+        expect(received).toEqual([
+            { text: `${AUTOMATION_DELIVERY_PROMPT}\n\nturn-0`, generation: 1 },
+            { text: 'turn-1', generation: 1 },
+        ]);
+        expect(appended(launches[0])).not.toContain(AUTOMATION_DELIVERY_PROMPT);
+    }, 15_000);
 });

@@ -11,7 +11,8 @@
  *   prefix so app-level API calls end up at the same dev server
  * - strips the prefix from `window.location.pathname` so SPA routers see
  *   clean paths
- * - stubs `WebSocket` for known HMR protocols (Vite / Next.js / Webpack)
+ * - forwards same-origin Next.js HMR on isolated previews and stubs other
+ *   known HMR sockets
  *
  * Auth is delivered via a per-preview HttpOnly cookie set by the relay on
  * the first response (see previewCookie.ts, Phase 9). The rewriter no
@@ -299,9 +300,14 @@ function buildInterceptorScript(prefix: string): string {
         `setTimeout(function(){if(self.onopen)self.onopen({type:'open'});self.dispatchEvent({type:'open'})},0)` +
         `}` +
         `NoopWS.CONNECTING=0;NoopWS.OPEN=1;NoopWS.CLOSING=2;NoopWS.CLOSED=3;` +
+        // The subdomain already routes WebSocket upgrades to the preview.
+        // The shared-origin mount still needs separate Next.js routing.
+        `var previewWsRoot=ORIGIN.replace(/^http/,'ws')+'/';` +
         `window.WebSocket=function(u,p){` +
+        `var socketUrl=typeof u==='string'?u.split('?')[0]:'';` +
+        `var isIsolatedNextHmr=P===''&&socketUrl.startsWith(previewWsRoot)&&socketUrl.endsWith('/_next/webpack-hmr');` +
         `if(p==='vite-hmr'||p==='vite-ping'||` +
-        `(u&&(u.indexOf('__vite')!==-1||u.indexOf('/_next/webpack')!==-1||u.indexOf('hot-update')!==-1)))return new NoopWS();` +
+        `(!isIsolatedNextHmr&&u&&(u.indexOf('__vite')!==-1||u.indexOf('/_next/webpack')!==-1||u.indexOf('hot-update')!==-1)))return new NoopWS();` +
         `u=rw(u);return p?new _WS(u,p):new _WS(u)};` +
         `window.WebSocket.prototype=_WS.prototype;` +
         `window.WebSocket.CONNECTING=0;window.WebSocket.OPEN=1;window.WebSocket.CLOSING=2;window.WebSocket.CLOSED=3;` +

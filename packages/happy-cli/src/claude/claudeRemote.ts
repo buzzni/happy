@@ -55,6 +55,7 @@ import { buildConnectorToolGuidance, listExpectedMcpServices } from '@/aplus/con
 import { buildClaudeSystemPromptOptions } from './claudePrompt';
 import { AGENT_ORCHESTRATION_SYSTEM_PROMPT } from '@/prompt/agentOrchestrationPrompt';
 import { NEXT_STEPS_PROMPT } from '@/prompt/nextStepsPrompt';
+import { AUTOMATION_DELIVERY_PROMPT } from '@/prompt/automationDeliveryPrompt';
 import { readAdditionalDirectoriesEnvironment } from '@/utils/additionalDirectoriesEnv';
 import type { CheckpointSessionComposition, CheckpointTurnPreparation } from '@/checkpoint/checkpointSessionComposition';
 import { CheckpointWriterProcessTree } from '@/checkpoint/checkpointWriterProcessTree';
@@ -74,6 +75,7 @@ import type { LessonDeliveryTicket, LessonTurnHost } from '@/memory/lessonTurnHo
 import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import { applyAppProfile, type ClaudeAppProfile } from './appProfile';
+import { AppWarmTurnError, type ClaudeAppWarmStart } from './appWarm';
 
 export type ClaudeActiveInputSender = (text: string) => Promise<boolean>;
 
@@ -273,6 +275,12 @@ export async function claudeRemote(opts: {
     outputFormat?: ClaudeOutputFormat,
     /** aplus-dev-studio specs/agent-app-api T5 — fixed at spawn; applied last, over every option and the message mode. */
     appProfile?: ClaudeAppProfile,
+    /**
+     * aplus-dev-studio specs/agent-app-session-prewarm P1-3 — a warm app session's provider (claude/appWarm.ts). It
+     * starts before any message, on `mode`, and the first message brings its content; of its mode only model and
+     * effort are switched in place, as between turns. Everything else stays what the profile fixed. Only with `appProfile`.
+     */
+    appWarm?: ClaudeAppWarmStart,
     /** Receives this query's launch options so an off-turn title runs with the same payer and sandbox. */
     offTurnTitle?: ClaudeTitleBridge,
     /** The live query's `/btw` side-question channel, then `null` once the query ends. */
@@ -417,8 +425,10 @@ async function runClaudeRemote(
             && event.delta.text.length > 0;
     };
 
-    // Get initial message
-    const initial = await opts.nextMessage();
+    // Get initial message. A warm app session starts its provider first and takes its message below.
+    const initial: Awaited<ReturnType<typeof opts.nextMessage>> = opts.appWarm
+        ? { message: '', mode: opts.appWarm.mode }
+        : await opts.nextMessage();
     if (!initial) { // No initial message - exit
         return 'not-started' as const;
     }
@@ -791,20 +801,27 @@ function readTurnText(content: unknown): string {
      */
     const withTurnPrompt = (raw: string | ContentBlockParam[], content: string | ContentBlockParam[], turnMode: EnhancedMode) => {
         if (isCommandInput(raw) || raw === CLAUDE_TRANSIENT_CONTINUE_PROMPT) return content;
-        const turnPrompt = clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added;
+        // A scheduled turn whose result the app sends (Saycode specs/automation-result-channel-delivery R9) carries
+        // its guidance the same way: a provider kept for background work never reads a new system prompt.
+        const turnPrompt = [
+            turnMode.saycodePromptBlocks?.automationDelivery === true ? AUTOMATION_DELIVERY_PROMPT : undefined,
+            clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added,
+        ].filter(Boolean).join('\n\n');
         if (!turnPrompt) return content;
         return typeof content === 'string' ? `${turnPrompt}\n\n${content}` : [{ type: 'text' as const, text: turnPrompt }, ...content];
     };
-    const initialContent = withTurnPrompt(initial.message, await withLessons(initial.message, preparation), initial.mode);
-    activateTurnLatency(initial.latency, preparation);
-    messages.push({
-        type: 'user',
-        parent_tool_use_id: null,
-        message: {
-            role: 'user',
-            content: initialContent,
-        },
-    });
+    if (!opts.appWarm) {
+        const initialContent = withTurnPrompt(initial.message, await withLessons(initial.message, preparation), initial.mode);
+        activateTurnLatency(initial.latency, preparation);
+        messages.push({
+            type: 'user',
+            parent_tool_use_id: null,
+            message: {
+                role: 'user',
+                content: initialContent,
+            },
+        });
+    }
 
     /*
      * 마지막 소비 경계.
@@ -847,7 +864,11 @@ function readTurnText(content: unknown): string {
     const mcpRecovery = new McpRuntimeRecovery(response, { onStatus: opts.onMcpStatus });
     opts.onMcpStatusReaderReady?.(mcpRecovery);
     const mcpConfigSynchronizer = opts.mcpConfig
-        ? new McpConfigSynchronizer(response, { ...opts.mcpConfig, onStatus: opts.onMcpStatus })
+        ? new McpConfigSynchronizer(response, {
+            ...opts.mcpConfig,
+            onStatus: opts.onMcpStatus,
+            ...(opts.appProfile ? { profileServers: opts.appProfile.mcpServers } : {}),
+        })
         : null;
 
     // Expose query control methods to permission handler
@@ -861,8 +882,9 @@ function readTurnText(content: unknown): string {
         });
     }
 
-    updateThinking(true);
-    let acceptsActiveInput = true;
+    // A warm provider waits for its message: nothing is running and nothing may be steered into it yet.
+    if (!opts.appWarm) updateThinking(true);
+    let acceptsActiveInput = !opts.appWarm;
     /** The next primary prompt is being prepared; a steer must not overtake it. */
     let preparingInput = false;
     const sendActiveInput: ClaudeActiveInputSender = async (text) => {
@@ -948,7 +970,48 @@ function readTurnText(content: unknown): string {
         ? observeClaudeQueryPlanTier(response)
         : null;
     if (aiPlanTierSource) opts.onAiPlanTierSourceReady?.(aiPlanTierSource);
+    /*
+     * The warm session's one turn, into the provider already running. Its content as the end user sent it: no
+     * client-turn block or lesson is put in front of it.
+     *
+     * Before it goes in, the session's caller grant becomes the turn's (the end user's, through the daemon) and the
+     * MCP config fetched with it replaces the spawn's, profile servers only (spec D7). Without either the turn does
+     * not run: its tools would answer the end user without knowing who they are.
+     */
+    const takeWarmTurn = async (warm: ClaudeAppWarmStart) => {
+        const first = await opts.nextMessage();
+        if (!first || queryClosed || opts.signal?.aborted) {
+            messages.end();
+            return;
+        }
+        const refusal = !await warm.takeTurnGrant() ? 'no turn grant'
+            : !await mcpConfigSynchronizer?.applyTurnIdentity() ? 'MCP config not applied' : null;
+        if (refusal) {
+            messages.end();
+            throw new AppWarmTurnError(refusal);
+        }
+        if (queryClosed || opts.signal?.aborted || first.commitInput?.() === false) {
+            messages.end();
+            return;
+        }
+        // As between turns: model and effort switch in place (a routed or clamped model), everything else the
+        // profile fixed when the provider started.
+        let { model, effort } = mode;
+        try {
+            if (first.mode.model !== model) { await response.setModel(first.mode.model); model = first.mode.model; }
+            if (first.mode.effort !== effort) { await response.applyFlagSettings({ effortLevel: first.mode.effort ?? null }); effort = first.mode.effort; }
+        } catch (error) {
+            logger.debug('[claudeRemote] In-place model/effort switch failed', error);
+        }
+        mode = { ...first.mode, model, effort };
+        currentTurnMessages = [readTurnText(first.message)];
+        activateTurnLatency(first.latency, preparationFor(first.latency));
+        messages.push({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: first.message } });
+        updateThinking(true);
+        acceptsActiveInput = true;
+    };
     try {
+        if (opts.appWarm) await takeWarmTurn(opts.appWarm);
         logger.debug(`[claudeRemote] Starting to iterate over response`);
 
         for await (const message of releasableMessages(response, () => backgroundWaitExpiry)) {

@@ -81,7 +81,7 @@ describe('sanitizeChildEnv', () => {
         expect(scrubbed).toEqual({ PATH: '/usr/bin' })
     })
 
-    it('keeps the session connector grant and MCP bearer inside the session and drops them at a session boundary', () => {
+    it('keeps the MCP bearer inside the session, the connector grant in the runner, and drops both at a session boundary', () => {
         const env = {
             HAPPY_APLUS_MCP_CONFIG_URL: 'https://studio.example/api/me/mcp-config',
             HAPPY_APLUS_STUDIO_ORIGIN: 'https://studio.example',
@@ -101,9 +101,9 @@ describe('sanitizeChildEnv', () => {
         }
         expect(sanitizeChildEnv(env)).toEqual(daemonConfig)
         // The agent's MCP tools and CML's native hook still read these; the runner's seeds stop.
+        // The caller grant stays in the runner: the agent's start environment is readable by its uid.
         expect(sanitizeChildEnv(env, { boundary: 'in-session' })).toEqual({
             ...daemonConfig,
-            HAPPY_APLUS_MCP_CALLER_GRANT: 'grant',
             HAPPY_BROWSER_VIEWER_KEY: 'viewer',
             CLAUDE_MEMORY_LESSON_OWNER: 'host',
             // Claude expands the bearer from its own env; the stdio bridge reads the socket and token.

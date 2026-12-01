@@ -157,6 +157,28 @@ async function waitForRoomMember(io: Server, room: string, maxMs: number, metric
     }
 }
 
+/**
+ * The socket to emit an `rpc-request` on, kept off the cluster bus when the
+ * daemon is connected to this replica.
+ *
+ * With connection state recovery on, `Socket#emit` goes through
+ * `adapter.broadcast`, and the streams adapter XADDs the whole packet — params
+ * included, often MBs of bash input — to a stream every replica reads and Redis
+ * retains. Only this replica can deliver to its own socket, and an acknowledged
+ * request has nothing to recover: its ack callback dies with the connection.
+ *
+ * `local` is the adapter's own "skip the bus" flag. `Socket` exposes it only
+ * through `flags`, which its typings mark private; the real-socket spec fails
+ * if a socket.io upgrade stops honoring it. `io.local.to(id)` is not an
+ * alternative: its ack waits for every replica to report and never completes.
+ */
+function relayTarget(io: Server, target: RoomSockets[number]): Socket | RoomSockets[number] {
+    const local = io.sockets?.sockets?.get(target.id);
+    if (!local) return target;
+    (local as unknown as { flags: { local?: boolean } }).flags.local = true;
+    return local;
+}
+
 export function rpcHandler(userId: string, socket: Socket, io: Server) {
     // Bounded per authenticated socket; diagnostic opt-in never gates the RPC itself.
     let diagnosticWindow = 0;
@@ -413,7 +435,7 @@ export function rpcHandler(userId: string, socket: Socket, io: Server) {
             // Requires 2 consecutive empty polls before declaring disconnect
             // to avoid false positives from transient Redis/adapter timeouts.
             const endRelay = trace?.begin('server-relay');
-            const ackPromise = target.timeout(timeoutMs)
+            const ackPromise = relayTarget(io, target).timeout(timeoutMs)
                 .emitWithAck('rpc-request', { method, params, ...(trace ? { rpcLatency: requestTrace } : {}) });
 
             let presenceAlive = true;

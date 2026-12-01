@@ -57,6 +57,8 @@ import { agentPlanCapabilityForPlatform, parseAgentPlanSpawnParam } from '@/daem
 import { parseResumeAuthRequirement, type ResumeAuthRequirement } from '@/daemon/resumeSetupTokenRebind';
 import { parseOutputFormat, STRUCTURED_OUTPUT_CAPABILITY } from '@/claude/structuredOutput';
 import { APP_PROFILE_CAPABILITY, parseAppProfile } from '@/claude/appProfile';
+import { APP_WARM_CAPABILITY, parseAppWarm } from '@/claude/appWarm';
+import { APP_WARM_TURN_METHOD, type AppWarmTurnDelivery } from '@/daemon/appWarmTurnGrants';
 import { WRITE_FILE_ATTEMPT_CAPABILITY } from '@/modules/common/writeFileAttempts';
 import { backoff } from '@/utils/time';
 import { applyManagedRpcRestrictions, registerManagedRpcHandlers, type ManagedRpcHandlers } from '@/daemon/managedRpcHandlers';
@@ -643,6 +645,8 @@ type MachineRpcHandlers = {
     agentDelegation?: AgentDelegationHost;
     ownedSpawn?: OwnedSpawnRpc;
     orgSubagent?: ReturnType<typeof createOrgSubagentRuntime>;
+    /** aplus-dev-studio specs/agent-app-session-prewarm D7 — a warm app session's turn grant. Absent = not advertised. */
+    appWarmTurn?: (params: unknown) => Promise<AppWarmTurnDelivery>;
     daemonSessionState?: (request: unknown) => Promise<DaemonSessionStateResponse>;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     /** The key a session reported when it started (persisted sessions), for `returnSessionKey`. Null when it never reported one. */
@@ -974,6 +978,7 @@ export class ApiMachineClient {
     private managedHandlers: ManagedRpcHandlers | null = null;
     private windowsStandaloneTrial = false;
     private daemonSessionStateRpcAvailable = false;
+    private appWarmTurnRpcAvailable = false;
     /** What the channel host child last said it can serve; undefined while it is not ready. */
     private channelHostAdvertisement: MachineMetadata['channelHost'] = undefined;
     private isolatedViewerStarts = new Map<string, Promise<IsolatedViewerStartResult>>();
@@ -1331,7 +1336,10 @@ export class ApiMachineClient {
         ownedSpawn,
         orgSubagent,
         agentDelegation,
+        appWarmTurn,
     }: MachineRpcHandlers) {
+        this.appWarmTurnRpcAvailable = !!appWarmTurn && !this.managedHandlers && !this.windowsStandaloneTrial;
+        if (appWarmTurn && this.appWarmTurnRpcAvailable) this.rpcHandlerManager.registerHandler(APP_WARM_TURN_METHOD, appWarmTurn);
         if (sessionRetention && !this.windowsStandaloneTrial) {
             this.rpcHandlerManager.registerHandler('session-retention-get-v1', sessionRetention.get, { customerBound: true });
             this.rpcHandlerManager.registerHandler('session-retention-set-v1', sessionRetention.set, { customerBound: true });
@@ -1546,6 +1554,7 @@ export class ApiMachineClient {
                 agentPlan,
                 outputFormat,
                 appProfile,
+                appWarm,
                 launchMcpServers,
                 returnSessionKey,
             } = params || {};
@@ -1587,6 +1596,15 @@ export class ApiMachineClient {
             if (validAppProfile && exitAfterFirstTurn !== true) {
                 throw new Error('An app profile is only for a run-once session');
             }
+            // aplus-dev-studio specs/agent-app-session-prewarm: refused, never dropped — the platform would wait for a
+            // session that never takes its turn.
+            const validAppWarm = parseAppWarm(appWarm);
+            if (validAppWarm && !validAppProfile) {
+                throw new Error('A warm session needs an app profile');
+            }
+            if (validAppWarm && initialPrompt !== undefined) {
+                throw new Error('A warm app session starts without an initial prompt');
+            }
             if (validOutputFormat && (agent ?? 'claude') !== 'claude') {
                 throw new Error('Structured output is only supported for Claude');
             }
@@ -1622,7 +1640,7 @@ export class ApiMachineClient {
             if (effort !== undefined && (typeof effort !== 'string' || !effort.trim())) {
                 throw new Error('Effort must be a non-empty string');
             }
-            if (exitAfterFirstTurn && initialPrompt === undefined) {
+            if (exitAfterFirstTurn && initialPrompt === undefined && !validAppWarm) {
                 throw new Error('Run-once session requires a non-empty initial prompt');
             }
             const runOnceAgent = agent ?? 'claude';
@@ -1685,6 +1703,7 @@ export class ApiMachineClient {
                 ...(validAgentPlan ? { agentPlan: validAgentPlan } : {}),
                 ...(validOutputFormat ? { outputFormat: validOutputFormat } : {}),
                 ...(validAppProfile ? { appProfile: validAppProfile } : {}),
+                ...(validAppWarm ? { appWarm: validAppWarm } : {}),
                 ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
             });
 
@@ -4813,6 +4832,9 @@ export class ApiMachineClient {
             const advertisedAppProfile = this.managedHandlers ? undefined : APP_PROFILE_CAPABILITY;
             const appProfileStale = JSON.stringify(this.machine.metadata?.appProfile)
                 !== JSON.stringify(advertisedAppProfile);
+            // Only with the turn grant RPC: a warm session nobody can hand its end-user grant would never run its turn.
+            const advertisedAppWarm = advertisedAppProfile && this.appWarmTurnRpcAvailable ? APP_WARM_CAPABILITY : undefined;
+            const appWarmStale = JSON.stringify(this.machine.metadata?.appWarm) !== JSON.stringify(advertisedAppWarm);
             // Managed runtimes do not serve `writeFile`, so nothing there would answer an attempt.
             const advertisedWriteFileAttempt = this.managedHandlers ? undefined : WRITE_FILE_ATTEMPT_CAPABILITY;
             const writeFileAttemptStale = JSON.stringify(this.machine.metadata?.writeFileAttempt)
@@ -4892,7 +4914,7 @@ export class ApiMachineClient {
             // Bounded: an acknowledgement that never comes must not block every later change.
             const awaitingServer = this.capabilityUpdateInFlight !== null
                 && Date.now() - this.capabilityUpdateInFlight.startedAt < CAPABILITY_UPDATE_WAIT_MS;
-            if (!awaitingServer && (cliAvailabilityChanged || resumeSupportChanged || cliVersionChanged || automationSupportChanged || autonomousQualityGateSupportChanged || automationServerKeyChanged || daemonSessionStateChanged || channelSupportStale || aiAuthSelectionStale || agentPlanStale || spawnSessionKeyStale || appProfileStale || structuredOutputStale || channelHostStale || rpcBindingStale || sealedSpawnEnvStale || worktreeOpsStale || projectPurgeStale || workspaceSyncStale || companyKeyReseedStale || terminalBindingStale || viewerChannelStale || agentDelegationStale || writeFileAttemptStale || listFilesPageStale || fixedReadRpcsStale || permissionGrantsStale)) {
+            if (!awaitingServer && (cliAvailabilityChanged || resumeSupportChanged || cliVersionChanged || automationSupportChanged || autonomousQualityGateSupportChanged || automationServerKeyChanged || daemonSessionStateChanged || channelSupportStale || aiAuthSelectionStale || agentPlanStale || spawnSessionKeyStale || appProfileStale || appWarmStale || structuredOutputStale || channelHostStale || rpcBindingStale || sealedSpawnEnvStale || worktreeOpsStale || projectPurgeStale || workspaceSyncStale || companyKeyReseedStale || terminalBindingStale || viewerChannelStale || agentDelegationStale || writeFileAttemptStale || listFilesPageStale || fixedReadRpcsStale || permissionGrantsStale)) {
                 this.lastKnownCLIAvailability = newAvailability;
                 this.lastKnownResumeSupport = newResumeSupport;
                 this.lastKnownCliVersion = newCliVersion;
@@ -4930,6 +4952,7 @@ export class ApiMachineClient {
                     agentPlan: advertisedAgentPlan,
                     spawnSessionKey: advertisedSpawnSessionKey,
                     appProfile: advertisedAppProfile,
+                    appWarm: advertisedAppWarm,
                     structuredOutput: advertisedStructuredOutput,
                     writeFileAttempt: advertisedWriteFileAttempt,
                     listFilesPage: advertisedListFilesPage,

@@ -3,6 +3,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { readDaemonControlPort } from './browserClient'
 import { readCredentials } from '@/persistence'
+import { readMcpCallerGrant } from '@/aplus/mcpCallerGrantPipe'
 
 /** Discovery is not caller authorization. Desktop verifies caller/session on every request. */
 export function attachLocalToolAgentRelayRoutes(app: FastifyInstance, now = Date.now) {
@@ -33,7 +34,7 @@ export async function localToolAgentContext(sessionId: string, machineId?: strin
     let url: URL
     try { url = new URL(configured) } catch { return null }
     if (url.pathname !== '/api/me/mcp-config' || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null
-    const callerGrant = process.env.HAPPY_APLUS_MCP_CALLER_GRANT
+    const callerGrant = readMcpCallerGrant()
     // Standalone uses the same authenticated local credentials as mcp-config; Cloud
     // requires a signed caller grant and never substitutes the machine owner token.
     const local = url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname)

@@ -36,6 +36,7 @@ import type { SetupTokenAccountSwitch } from './setupTokenAccountSwitch';
 import type { AutomationTurnResult } from '@/api/automationTurnTracker';
 import type { SessionRetention } from './sessionRetention';
 import { STUDIO_CAPACITY_OPERATIONS } from './studioMachineRoutes';
+import type { AppWarmTurnTake } from './appWarmTurnGrants';
 
 /**
  * The only control-server paths a managed runtime may serve, and even these
@@ -132,8 +133,14 @@ export function startDaemonControlServer({
   admitSubprocess,
   reserveLegacyDispatch,
   terminalWorkers,
+  takeAppWarmTurnGrant,
 }: {
   admitSubprocess?: (roots: readonly string[]) => Promise<void>;
+  /**
+   * aplus-dev-studio specs/agent-app-session-prewarm D7 — a warm app session's turn grant (appWarmTurnGrants.ts).
+   * Absent means no warm session can take one, and the route is not served.
+   */
+  takeAppWarmTurnGrant?: (sessionId: string, launchToken: string) => AppWarmTurnTake;
   /** aplus terminal-survive-runner-restart — terminal workers for the direct terminal route. */
   terminalWorkers?: TerminalWorkerHost;
   reserveLegacyDispatch?: TerminalOpenAdmissionInput['reserveLegacyDispatch'];
@@ -444,6 +451,26 @@ export function startDaemonControlServer({
       await onHappySessionWebhook(sessionId, metadata, encryptionData);
 
       return { status: 'ok' as const };
+    });
+
+    /*
+     * A warm app session's end-user MCP caller grant. The bearer alone does not take it — every session's tools on
+     * this host can read that one — so the request also carries the capability this daemon handed that launch.
+     */
+    if (takeAppWarmTurnGrant) typed.post('/app-warm-turn/grant', {
+      bodyLimit: 4096,
+      schema: {
+        body: z.object({
+          sessionId: z.string().min(1).max(200),
+          launchToken: z.string().min(1).max(200),
+        }).strict(),
+      },
+    }, async (request, reply) => {
+      const taken = takeAppWarmTurnGrant(request.body.sessionId, request.body.launchToken);
+      if (taken.status === 'refused') {
+        return reply.code(403).send({ error: 'app warm turn grant refused', code: 'APP_WARM_TURN_REFUSED' });
+      }
+      return taken;
     });
 
     typed.post('/session-automation-turn', {

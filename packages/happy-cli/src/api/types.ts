@@ -293,6 +293,12 @@ export const MachineMetadataSchema = z.object({
    */
   appProfile: z.object({ version: z.literal(1) }).optional(),
   /**
+   * aplus-dev-studio specs/agent-app-session-prewarm — `spawn-happy-session` accepts `appWarm` beside `appProfile`
+   * (a run-once app session started without a prompt) and the machine RPC `app-warm-turn` hands it its turn's
+   * end-user MCP caller grant. Absent on an older daemon, which would refuse the spawn.
+   */
+  appWarm: z.object({ version: z.literal(1) }).optional(),
+  /**
    * Saycode specs/claude-cli-benchmark-followups R2 — `spawn-happy-session` accepts `outputFormat`
    * for these agents. Absent on an older daemon, which would drop the field and run the session
    * without it, so a client must not send one. `agents` is a plain string array so a newer value
@@ -505,6 +511,10 @@ export const MessageMetaSchema = z.object({
   // this question). Claude gets those with the turn input, never in the system prompt, so they cannot force a
   // provider restart (Saycode specs/claude-turn-relaunch-latency). .catch(): a malformed list is "none marked".
   turnOnlyPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
+  // "the app sends this scheduled turn's result itself" (Saycode specs/automation-result-channel-delivery R9). Set by
+  // the daemon only, for this one turn. Top-level rather than in saycodePromptBlocks: a session process from before
+  // this key strips it and keeps the user's block overrides, where an emptied saycodePromptBlocks would reset them.
+  automationDelivery: z.boolean().optional().catch(undefined),
   // Per-block overrides for individually toggleable Saycode-owned blocks. Delegation
   // blocks default on; other missing entries inherit saycodeSystemPromptEnabled. The
   // chat title instruction is deliberately excluded because it is always on.

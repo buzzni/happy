@@ -28,6 +28,7 @@ export const PROMPT_BLOCK_PROVENANCE = {
   'claude:orchestrator': 'selected-feature',
   'claude:worker-delegation': 'saycode',
   'claude:connector-guidance': 'operational',
+  'claude:automation-delivery': 'operational',
   'claude:ax-base': 'saycode',
   'claude:ax-step-guide': 'selected-feature',
   'claude:ax-dynamic-context': 'selected-feature',
@@ -197,10 +198,15 @@ export type SaycodePromptBlockName =
  * `archiveRequest` is a client capability with no prompt block of its own: "the client sending
  * this turn archives the conversation when the agent asks" (Saycode specs/chat-agent-self-archive).
  * It rides here so it reaches the runners turn by turn exactly like `nextSteps`.
+ *
+ * `automationDelivery` says "the app sends this scheduled turn's result itself" (Saycode
+ * specs/automation-result-channel-delivery R9). The daemon sets it as the message's top-level
+ * `meta.automationDelivery`, on that one turn; it joins the turn's blocks here. Its block
+ * (`claude:automation-delivery`) is operational plumbing, not a preference a user turns off.
  */
-export type SaycodePromptBlockOverrides = Partial<Record<SaycodePromptBlockName, boolean>> & { archiveRequest?: boolean };
+export type SaycodePromptBlockOverrides = Partial<Record<SaycodePromptBlockName, boolean>> & { archiveRequest?: boolean; automationDelivery?: boolean };
 
-const TURN_SCOPED_KEYS = ['nextSteps', 'archiveRequest'] as const;
+const TURN_SCOPED_KEYS = ['nextSteps', 'archiveRequest', 'automationDelivery'] as const;
 
 /**
  * Ties each toggle to its entry in {@link PROMPT_BLOCK_PROVENANCE}. Without this link
@@ -254,11 +260,11 @@ export function isSaycodePromptBlockEnabled(
  */
 export function resolveMessagePromptBlocks(
   current: SaycodePromptBlockOverrides | undefined,
-  meta: { saycodePromptBlocks?: SaycodePromptBlockOverrides | null } | undefined,
+  meta: { saycodePromptBlocks?: SaycodePromptBlockOverrides | null; automationDelivery?: boolean } | undefined,
 ): { standing: SaycodePromptBlockOverrides | undefined; turn: SaycodePromptBlockOverrides | undefined } {
   const standing = standingPromptBlocks(current, meta);
-  const incoming = meta?.saycodePromptBlocks;
-  const turnScoped = TURN_SCOPED_KEYS.filter((key) => incoming?.[key] === true);
+  const incoming = { ...meta?.saycodePromptBlocks, automationDelivery: meta?.automationDelivery };
+  const turnScoped = TURN_SCOPED_KEYS.filter((key) => incoming[key] === true);
   if (turnScoped.length === 0) return { standing, turn: standing };
   return { standing, turn: { ...standing, ...Object.fromEntries(turnScoped.map((key) => [key, true])) } };
 }
@@ -276,11 +282,23 @@ function standingPromptBlocks(
   return withoutTurnScopedBlocks(incoming);
 }
 
+/**
+ * The blocks a provider is started with. `automationDelivery` is left out: its guidance rides the
+ * scheduled turn's input (claudeRemote), so a turn differing only by it needs no new provider.
+ */
+export function launchPromptBlocks(
+  blocks: SaycodePromptBlockOverrides | undefined,
+): SaycodePromptBlockOverrides | undefined {
+  if (!blocks || !('automationDelivery' in blocks)) return blocks;
+  const { automationDelivery: _delivery, ...rest } = blocks;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
 /** Drops the turn-scoped keys from a standing value (an initial env value or a pre-split cache). */
 export function withoutTurnScopedBlocks(
   blocks: SaycodePromptBlockOverrides | undefined,
 ): SaycodePromptBlockOverrides | undefined {
   if (!blocks || !TURN_SCOPED_KEYS.some((key) => key in blocks)) return blocks;
-  const { nextSteps: _card, archiveRequest: _archive, ...rest } = blocks;
+  const { nextSteps: _card, archiveRequest: _archive, automationDelivery: _delivery, ...rest } = blocks;
   return rest;
 }

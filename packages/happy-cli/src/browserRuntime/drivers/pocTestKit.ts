@@ -36,7 +36,7 @@ export interface LaunchedChrome {
 
 export const HOST_RULES = 'MAP *.poc-one.test 127.0.0.1, MAP *.poc-two.test 127.0.0.1, MAP *.poc-three.test 127.0.0.1'
 
-export async function launchChrome(): Promise<LaunchedChrome> {
+export async function launchChrome(startupTimeoutMs = 20_000): Promise<LaunchedChrome> {
     const binary = findChrome()
     if (!binary) throw new Error('no Chrome binary (set CHROME_PATH)')
     const userDataDir = mkdtempSync(join(tmpdir(), 'abp-driver-poc-'))
@@ -67,7 +67,7 @@ export async function launchChrome(): Promise<LaunchedChrome> {
     })
 
     const portFile = join(userDataDir, 'DevToolsActivePort')
-    const deadline = Date.now() + 20_000
+    const deadline = Date.now() + startupTimeoutMs
     let content = ''
     while (Date.now() < deadline) {
         if (failure) break
@@ -79,10 +79,11 @@ export async function launchChrome(): Promise<LaunchedChrome> {
     }
     const [port, path] = content.trim().split('\n')
     if (!port || !path || failure) {
+        const startupFailure = failure ?? `startup timeout after ${startupTimeoutMs}ms`
         child.kill('SIGKILL')
         await Promise.race([exited, delay(5_000)])
         rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-        throw new Error(`Chrome did not publish DevToolsActivePort (${failure ?? 'startup timeout'}): ${diagnostics.trim() || 'no stderr'}`)
+        throw new Error(`Chrome did not publish DevToolsActivePort (${startupFailure}): ${diagnostics.trim() || 'no stderr'}`)
     }
     const versionInfo = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json() as { Browser: string; webSocketDebuggerUrl: string }
 
