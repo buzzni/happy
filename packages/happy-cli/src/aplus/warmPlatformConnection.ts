@@ -57,6 +57,15 @@ export function warmPlatformConnectionApplies(env: NodeJS.ProcessEnv): boolean {
 
 export async function createWarmPlatformConnection(input: {
     configUrl: string;
+    /**
+     * Whether the warm path may still stand in for the global fetch (`warmPlatformConnectionApplies`). Asked again
+     * once undici has loaded and before every request: the global dispatcher can change in between.
+     */
+    applies: () => boolean;
+    /** Why the warm path is not, or no longer, used. Never thrown: the global path serves instead. */
+    log?: (message: string) => void;
+    /** How undici is loaded; a test replaces it. */
+    loadUndici?: () => Promise<typeof import('undici')>;
     intervalMs?: number;
     pingTimeoutMs?: number;
     onPingFailure?: (error: unknown) => void;
@@ -69,13 +78,37 @@ export async function createWarmPlatformConnection(input: {
     } catch {
         return null;
     }
-    const { Agent, fetch: undiciFetch } = await import('undici');
-    const agent = new Agent({ keepAliveTimeout: KEEP_ALIVE_MS, keepAliveMaxTimeout: KEEP_ALIVE_MS });
+    const undici = await (input.loadUndici ?? (() => import('undici')))();
+    const undiciFetch = undici.fetch;
+    const agent = new undici.Agent({ keepAliveTimeout: KEEP_ALIVE_MS, keepAliveMaxTimeout: KEEP_ALIVE_MS });
+    if (!input.applies()) {
+        await agent.destroy().catch(() => undefined);
+        input.log?.('[app-warm] Studio keep-alive not used: the global dispatcher changed while undici loaded');
+        return null;
+    }
 
     let waiting = true;
+    let released = false;
     let ping: AbortController | null = null;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const stopWaiting = () => {
+        waiting = false;
+        clearInterval(timer);
+        ping?.abort();
+        ping = null;
+    };
+    /** Gives the warm path up for good once the check no longer holds; the global path serves from then on. */
+    const stillWarm = () => {
+        if (released) return false;
+        if (input.applies()) return true;
+        released = true;
+        stopWaiting();
+        void agent.destroy().catch(() => undefined);
+        input.log?.('[app-warm] Studio keep-alive dropped: the global dispatcher changed, the global path serves');
+        return false;
+    };
     const sendPing = () => {
-        if (!waiting || ping) return;
+        if (!waiting || ping || !stillWarm()) return;
         const controller = new AbortController();
         ping = controller;
         undiciFetch(health, {
@@ -87,25 +120,20 @@ export async function createWarmPlatformConnection(input: {
             .catch((error: unknown) => { if (!controller.signal.aborted) input.onPingFailure?.(error); })
             .finally(() => { if (ping === controller) ping = null; });
     };
-    const stopWaiting = () => {
-        waiting = false;
-        clearInterval(timer);
-        ping?.abort();
-        ping = null;
-    };
     sendPing();
-    const timer = setInterval(sendPing, input.intervalMs ?? WARM_PLATFORM_PING_INTERVAL_MS);
+    timer = setInterval(sendPing, input.intervalMs ?? WARM_PLATFORM_PING_INTERVAL_MS);
     timer.unref();
 
     return {
         // Its requests carry credentials: redirects are followed only within the origin (originBoundFetch.ts).
         fetch: (url, init) => {
             stopWaiting();
+            if (!stillWarm()) return fetchWithinOrigin(fetch, url, init);
             return fetchWithinOrigin((target, request) => undiciFetch(target, { ...(request as object), dispatcher: agent }) as unknown as Promise<Response>, url, init);
         },
         close: async () => {
             stopWaiting();
-            await agent.destroy().catch(() => undefined);
+            if (!released) await agent.destroy().catch(() => undefined);
         },
     };
 }

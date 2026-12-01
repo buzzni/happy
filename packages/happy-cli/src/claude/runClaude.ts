@@ -2245,6 +2245,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         && warmPlatformConnectionApplies(process.env)
         ? await createWarmPlatformConnection({
             configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL,
+            applies: () => warmPlatformConnectionApplies(process.env),
+            log: (message) => logger.debug(message),
             onPingFailure: (error) => logger.debug(`[app-warm] Studio keep-alive ping failed: ${error instanceof Error ? error.message : 'unknown'}`),
         })
         : null;
