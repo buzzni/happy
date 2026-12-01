@@ -8,6 +8,7 @@ import { readLocalHappyAgentCredentials } from '@/resume/localHappyAgentAuth';
 import { configuration } from '@/configuration';
 import { decodeBase64, decryptLegacy, decryptWithDataKey } from '@/api/encryption';
 import { refreshMcpCallerGrantIfExpiring } from '@/aplus/refreshMcpCallerGrant';
+import { readMcpCallerGrant } from '@/aplus/mcpCallerGrantPipe';
 import { readCredentials } from '@/persistence';
 import { readMachineAutomationKey } from '@/daemon/automations/machineAutomationKey';
 import { judgePayload } from '@/daemon/automations/payloadTrust';
@@ -197,9 +198,9 @@ export async function runScheduledTaskTool(raw: unknown, session: { sessionId: s
   const url = new URL(configured);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/api/me/mcp-config') throw new Error('SCHEDULED_TASK_CHAT_REQUIRED');
   const projectId = url.searchParams.get('project_id');
-  if (!process.env.HAPPY_APLUS_MCP_CALLER_GRANT) throw new Error('SCHEDULED_TASK_CALLER_GRANT_REQUIRED');
+  if (!readMcpCallerGrant()) throw new Error('SCHEDULED_TASK_CALLER_GRANT_REQUIRED');
   await refreshMcpCallerGrantIfExpiring(token, machineId);
-  const callerGrant = process.env.HAPPY_APLUS_MCP_CALLER_GRANT;
+  const callerGrant = readMcpCallerGrant();
   if (!callerGrant) throw new Error('SCHEDULED_TASK_CALLER_GRANT_REQUIRED');
   let scope: string;
   try {
