@@ -26,6 +26,8 @@ export const AGENT_PLAN_CAPABILITY = {
         'deepseek/deepseek-v4.1-flash-eco',
         'moonshotai/kimi-k3.1-pro',
         'deepseek/deepseek-v4.1-flash-ultrafast',
+        'google/gemini-3.5-flash-lite',
+        'google/gemini-2.5-flash-lite',
     ],
     codexModels: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.2-astra'],
 }
@@ -54,6 +56,8 @@ const AGENT_PLAN_MODEL_CONTEXT = {
     'moonshotai/kimi-k3.1-pro': {contextWindow:200000,autoCompactTokenLimit:150000},
     'deepseek/deepseek-v4.1-flash-eco': { contextWindow: 200000, autoCompactTokenLimit: 150000 },
     'deepseek/deepseek-v4.1-flash-ultrafast': { contextWindow: 200000, autoCompactTokenLimit: 150000 },
+    'google/gemini-3.5-flash-lite': { contextWindow: 200000, autoCompactTokenLimit: 150000 },
+    'google/gemini-2.5-flash-lite': { contextWindow: 200000, autoCompactTokenLimit: 150000 },
     'gpt-6-luna': { contextWindow: 1050000, autoCompactTokenLimit: 900000 },
     'gpt-6.1-terra': { contextWindow: 1050000, autoCompactTokenLimit: 900000 },
     'gpt-6.1-sol': { contextWindow: 1050000, autoCompactTokenLimit: 900000 },
