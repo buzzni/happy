@@ -726,6 +726,8 @@ model AutomationRun {
     // The SCHEDULED-only unique slot is maintained by a partial index in the migration.
     @@index([automationId, generation, scheduledFor])
     @@index([automationId, status])
+    // Newest-first run history per automation; the list reads one bounded range per automation.
+    @@index([automationId, claimedAt, scheduledFor])
     @@index([machineAccountId, machineId, status])
     @@index([displaySessionId, createdAt])
 }

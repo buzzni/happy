@@ -298,15 +298,24 @@ export async function listAutomationRuns(
 ): Promise<AutomationServiceResult<AutomationRun[]>> {
     const access = await projectAccess(tx, actorId, projectId);
     if (!access) return { ok: false, error: 'not-found' };
-    const rows = await tx.automationRun.findMany({
-        where: {
-            automation: { projectId },
-            ...(input.automationId ? { automationId: input.automationId } : {}),
-        },
-        orderBy: [{ claimedAt: 'desc' }, { scheduledFor: 'desc' }],
-        take: input.limit,
-    });
-    return { ok: true, value: rows };
+    // One bounded index read per automation, in one statement: a project-wide join sorts every run
+    // the project ever had, and a round trip per automation grows with soft-deleted ones.
+    const page = await tx.$queryRaw<{ id: string }[]>`
+        SELECT r."id" FROM "Automation" a
+        CROSS JOIN LATERAL (
+            SELECT "id", "claimedAt", "scheduledFor" FROM "AutomationRun"
+            WHERE "automationId" = a."id"
+            ORDER BY "claimedAt" DESC, "scheduledFor" DESC
+            LIMIT ${input.limit}
+        ) r
+        WHERE a."projectId" = ${projectId}
+            AND (${input.automationId ?? null}::text IS NULL OR a."id" = ${input.automationId ?? null})
+        ORDER BY r."claimedAt" DESC, r."scheduledFor" DESC
+        LIMIT ${input.limit}`;
+    if (page.length === 0) return { ok: true, value: [] };
+    const rows = new Map((await tx.automationRun.findMany({ where: { id: { in: page.map(run => run.id) } } }))
+        .map(run => [run.id, run]));
+    return { ok: true, value: page.flatMap(run => rows.get(run.id) ?? []) };
 }
 
 export async function requestAutomationRun(
