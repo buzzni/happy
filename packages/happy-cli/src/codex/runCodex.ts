@@ -3101,6 +3101,7 @@ export async function runCodex(opts: {
                     lessonFrame.acceptingSteer = false;
                     if (lessonFrame.pendingSteer) preemptLessonReview();
                     if (latestCodexFailure && codexUpgradeRetryMessage !== message && codexUpgradeRequired(latestCodexFailure, await codexSelfUpdate.runningVersion)) {
+                        if (localSkillScope && owningForegroundSignal.aborted) continue;
                         codexUpgradeRetryMessage = message;
                         codexUpgradeRetrySkillScope = localSkillScope;
                         // Saycode Desktop's staging patch reads this tag as "self-update is built in" and leaves the bundle alone.

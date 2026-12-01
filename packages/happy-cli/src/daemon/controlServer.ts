@@ -274,8 +274,7 @@ export function startDaemonControlServer({
     });
 
     app.post('/codex-skills/local-v1', async (request, reply) => {
-      if (!localCodexSkills) return reply.code(404).send();
-      if (request.headers.origin !== undefined) return reply.code(403).send();
+      if (!localCodexSkills || request.headers.origin !== undefined) return reply.code(403).send();
       return localCodexSkills(request.body);
     });
 

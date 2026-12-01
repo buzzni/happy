@@ -42,10 +42,20 @@ vi.mock('@/daemon/controlClient', () => ({ notifyDaemonSessionStarted: vi.fn(asy
 vi.mock('@/daemon/run', () => ({ initialMachineMetadata: {} }));
 vi.mock('./codexSelfUpdate', async (importOriginal) => ({
     ...await importOriginal<typeof import('./codexSelfUpdate')>(),
-    createCodexSelfUpdater: () => ({ update: vi.fn(async () => {
-        if (stopDuringUpgrade) await rpc.get('abort')?.({});
-        return { text: '0.166.0' };
-    }), markRunning: vi.fn() }),
+    createCodexSelfUpdater: () => ({
+        get runningVersion() {
+            return (async () => {
+                if (stopDuringUpgrade === 'version') await rpc.get('abort')?.({});
+                return null;
+            })();
+        },
+        update: vi.fn(async () => {
+            codexUpdatesStarted++;
+            if (stopDuringUpgrade === 'install') await rpc.get('abort')?.({});
+            return { text: '0.166.0' };
+        }),
+        markRunning: vi.fn(),
+    }),
 }));
 vi.mock('@/memory/codexRecallHost', () => ({ prepareCodexRecallHost: vi.fn(async () => null) }));
 vi.mock('@/persistence', async (importOriginal) => ({
@@ -76,7 +86,8 @@ let onConnect: (() => Promise<void>) | null = null;
 let onListSkills: ((cwd: string) => Promise<unknown>) | null = null;
 let personalSkillLogin = true;
 let firstTurnNeedsUpgrade = false;
-let stopDuringUpgrade = false;
+let stopDuringUpgrade: 'version' | 'install' | null = null;
+let codexUpdatesStarted = 0;
 let turnsSent: { text: string; skillInputs?: unknown }[] = [];
 
 vi.mock('@/codex/codexAppServerClient', () => ({
@@ -187,7 +198,8 @@ describe('the real Codex consumer loop', () => {
         turnsSent = []; rpc.clear(); threadId = 'thread-before'; onConnect = null; onListSkills = null;
         personalSkillLogin = true;
         firstTurnNeedsUpgrade = false;
-        stopDuringUpgrade = false;
+        stopDuringUpgrade = null;
+        codexUpdatesStarted = 0;
         vi.mocked(consumeLocalCodexSkillPermit).mockReset().mockResolvedValue(false);
         sessionMetadata = { path: '/workspace/project', codexThreadId: 'thread-before' };
         vi.mocked(logger.warn).mockClear();
@@ -334,11 +346,12 @@ describe('the real Codex consumer loop', () => {
     }, 60_000);
 
     it.skipIf(process.platform !== 'darwin').each([
-        { permitted: true, losesLogin: false, upgrade: false, stop: false },
-        { permitted: false, losesLogin: false, upgrade: false, stop: false },
-        { permitted: true, losesLogin: true, upgrade: false, stop: false },
-        { permitted: true, losesLogin: false, upgrade: true, stop: false },
-        { permitted: true, losesLogin: false, upgrade: true, stop: true },
+        { permitted: true, losesLogin: false, upgrade: false, stop: null },
+        { permitted: false, losesLogin: false, upgrade: false, stop: null },
+        { permitted: true, losesLogin: true, upgrade: false, stop: null },
+        { permitted: true, losesLogin: false, upgrade: true, stop: null },
+        { permitted: true, losesLogin: false, upgrade: true, stop: 'install' as const },
+        { permitted: true, losesLogin: false, upgrade: true, stop: 'version' as const },
     ])('checks the local skill at dispatch (permit=$permitted, login lost=$losesLogin, upgrade=$upgrade, stop=$stop)', async ({ permitted, losesLogin, upgrade, stop }) => {
         const cwd = realpathSync(tmpdir());
         const skill = { name: 'local-skill', path: join(cwd, '.agents/skills/local/SKILL.md'), scope: 'user', enabled: true };
@@ -362,6 +375,7 @@ describe('the real Codex consumer loop', () => {
         if (!losesLogin) expect(consumeLocalCodexSkillPermit).toHaveBeenCalledWith({ machineId: 'machine-test', sessionId: 'sess-1', cwd, ref, permit,
             turnHash: createHash('sha256').update(text).digest('hex') });
         expect(turnsSent).toHaveLength(permitted && !losesLogin ? (upgrade && !stop ? 2 : 1) : 0);
+        expect(codexUpdatesStarted).toBe(upgrade && stop !== 'version' ? 1 : 0);
         for (const turn of turnsSent) expect(turn.skillInputs).toContainEqual({ type: 'skill', name: skill.name, path: skill.path });
     }, 60_000);
 

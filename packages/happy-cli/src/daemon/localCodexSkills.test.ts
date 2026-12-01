@@ -15,9 +15,9 @@ function controls() {
 }
 
 describe('local dedicated Codex skills', () => {
-    it('serves the catalog only over authenticated native loopback, including when a browser supplies an Origin', async () => {
+    it.each([true, false])('serves the catalog only over authenticated native loopback when enabled (%s)', async enabled => {
         const { local, list } = controls()
-        const control = await startDaemonControlServer({ localCodexSkills: local, getChildren: () => [],
+        const control = await startDaemonControlServer({ ...(enabled ? { localCodexSkills: local } : {}), getChildren: () => [],
             stopSession: () => ({ stopped: false, reason: 'not-found' }), spawnSession: async () => ({ type: 'error', errorMessage: 'unused' }),
             requestShutdown() {}, onHappySessionWebhook() {},
             portRegistry: { allocate: async () => ({ port: 30000, reused: false }), release: async () => false, readAll: async () => ({}) },
@@ -30,7 +30,10 @@ describe('local dedicated Codex skills', () => {
             expect((await request()).status).toBe(401)
             expect((await request(`Bearer ${control.controlSecret}`, 'http://127.0.0.1')).status).toBe(403)
             expect(list).not.toHaveBeenCalled()
-            expect(await (await request(`Bearer ${control.controlSecret}`)).json()).toEqual({ status: 'ready', skills: [{ ref }] })
+            const authorized = await request(`Bearer ${control.controlSecret}`)
+            expect(authorized.status).toBe(enabled ? 200 : 403)
+            if (enabled) expect(await authorized.json()).toEqual({ status: 'ready', skills: [{ ref }] })
+            else expect(list).not.toHaveBeenCalled()
         } finally { await control.stop() }
     })
 
