@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ClaudeAuthNotVerifiedError, CLAUDE_NOT_SIGNED_IN_NOTICE, isClaudeRevokedTokenFailure, isClaudeAuthenticationFailure, claudeNotSignedInNotice, describeClaudeLaunchFailure, isClaudeTokenRefreshFailure } from './launchFailureMessage';
+import { ClaudeAuthNotVerifiedError, SetupTokenStartUnavailableError, CLAUDE_NOT_SIGNED_IN_NOTICE, isClaudeRevokedTokenFailure, isClaudeAuthenticationFailure, claudeNotSignedInNotice, describeClaudeLaunchFailure, isClaudeTokenRefreshFailure } from './launchFailureMessage';
 import { pluginsFromArgs } from './pluginsFromArgs';
 
 // Desktop specs/headless-standalone-server R21: the user sees why Claude Code did not start, but
@@ -156,4 +156,9 @@ it('requires explicit provider token revocation before permanently excluding an 
 it('explains unavailable organization start admission without suggesting personal authentication', () => {
     expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_WAIT_EXHAUSTED'))).toContain('organization administrator');
     expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_UNAVAILABLE'))).toContain('organization');
+});
+
+it('ends an unavailable start with why it was unavailable, so an alert tells a slow PC from a refusal', () => {
+    expect(describeClaudeLaunchFailure(new SetupTokenStartUnavailableError('DAEMON_NO_ANSWER'))).toMatch(/send again\. \(START_DAEMON_NO_ANSWER\)$/);
+    expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_UNAVAILABLE'))).toMatch(/send again\.$/);
 });

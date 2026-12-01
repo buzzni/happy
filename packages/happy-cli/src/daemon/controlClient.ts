@@ -12,6 +12,7 @@ import type { SetupTokenUsageObservation } from './setupTokenAccountSwitch';
 import { configuration } from '@/configuration';
 import { randomUUID } from 'node:crypto';
 import { verifyDaemonIdentity } from './daemonIdentity';
+import { SetupTokenStartUnavailableError } from '@/claude/utils/launchFailureMessage';
 import {
     DaemonStopRefusedError,
     stopDaemonWithDrain,
@@ -619,7 +620,10 @@ export async function reportSetupTokenActivity(sessionId: string, binding: strin
 export async function requestSetupTokenStart(sessionId: string, binding: string, requestId: string, signal: AbortSignal): Promise<import('../claude/setupTokenStartBudget').StartDecision> {
   const result = await daemonPost('/setup-token/start', { sessionId, binding, requestId }, undefined, 15_000, signal);
   if (result?.reason === 'CAPACITY_ACTOR_REQUIRED') throw new Error('CAPACITY_ACTOR_REQUIRED');
-  if (result?.ok !== true) throw new Error(result?.reason === 'START_ACCOUNT_EXHAUSTED' ? 'SETUP_TOKEN_START_ACCOUNT_EXHAUSTED' : 'SETUP_TOKEN_START_UNAVAILABLE');
+  if (result?.reason === 'START_ACCOUNT_EXHAUSTED') throw new Error('SETUP_TOKEN_START_ACCOUNT_EXHAUSTED');
+  // daemonPost answers { error, status } when the daemon refused over HTTP and { error } when it never answered.
+  if (result?.ok !== true) throw new SetupTokenStartUnavailableError(typeof result?.reason === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(result.reason) ? result.reason
+    : Number.isSafeInteger(result?.status) ? `DAEMON_HTTP_${result.status}` : 'DAEMON_NO_ANSWER');
   const value = result.admission;
   if (value?.state === 'allowed' && Number.isSafeInteger(value.validForMs) && value.validForMs > 0 && value.validForMs <= 15_000) return value;
   if (value?.state === 'wait' && Number.isSafeInteger(value.retryAfterMs) && value.retryAfterMs > 0 && value.retryAfterMs <= 600_000 && Array.isArray(value.preferredAccountIds) && value.preferredAccountIds.every((id: unknown) => typeof id === 'string')) return value;

@@ -279,6 +279,19 @@ it('preserves start exhaustion through local control and sends a distinct rebind
  }finally{fetchSpy.mockRestore()}
 })
 
+it('names why an organization start was unavailable: the daemon reason, its HTTP status, or no answer', async () => {
+  const state = stateWithPid(process.pid); mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'NOT_BOUND' }))
+    .mockResolvedValueOnce(Response.json({ error: 'boom' }, { status: 500 }))
+    .mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+  try {
+    for (const reason of ['NOT_BOUND', 'DAEMON_HTTP_500', 'DAEMON_NO_ANSWER']) {
+      await expect(requestSetupTokenStart('s', 'binding', 'request', new AbortController().signal)).rejects.toMatchObject({ message: 'SETUP_TOKEN_START_UNAVAILABLE', reason })
+    }
+  } finally { fetchSpy.mockRestore() }
+})
+
 it('asks the daemon for the account the member chose', async () => {
   const state = stateWithPid(process.pid); mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
   const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ ok: true, environment: { TOKEN: 'synthetic' } }))
