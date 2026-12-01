@@ -41,6 +41,8 @@ import type { ManagedDaemonClaims } from "@/app/auth/managedDaemonToken";
 import { socketCorsOrigin } from "./cors";
 import { buildClientConnection, transportOnlyFromHandshake } from "@/app/api/socket/buildClientConnection";
 import { rejectedHandshakeLogLabel } from "@/app/monitoring/handshakeClientLabel";
+import { isIpAccessExemptSocket, ORGANIZATION_IP_NOT_ALLOWED_CODE, ORGANIZATION_IP_NOT_ALLOWED_EVENT } from "@/app/ipAccess/accountIpAccess";
+import { ipAccessDenial, requestClientIp, setIpAccessSocketServer } from "@/app/ipAccess/accountIpAccessRuntime";
 
 export function startSocket(app: Fastify, managedControl: ManagedControlRuntime | null = null) {
     // engine.io claims `/v1/updates` purely by path prefix, blind to Host —
@@ -196,6 +198,8 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
 
     // Initialize event router with Socket.IO server instance
     eventRouter.init(io);
+    // specs/org-ip-access-control — a pushed policy change drops this account's sockets cluster-wide.
+    setIpAccessSocketServer(io);
 
     // Preview WS frames whose browser socket is owned by a peer replica arrive
     // here via serverSideEmit. Registered once per process.
@@ -208,6 +212,24 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
     // event fires. Without this, the async verifyToken in the connection
     // callback creates a window where client events (rpc-register, rpc-call)
     // arrive before handlers are attached — and get silently dropped.
+    /*
+     * specs/org-ip-access-control — an organization's sync account is reachable only from the
+     * addresses it allows. Account bearers and browser credentials are refused here, before
+     * `connect`; device-bound daemon credentials never reach this check (R11). The reason travels
+     * in `data` so a client can show "access restricted" instead of retrying a login.
+     */
+    const ipAccessRefusal = async (socket: { handshake: { headers: Record<string, unknown>; address: string } }, accountId: string): Promise<Error | null> => {
+        let denial;
+        try {
+            denial = await ipAccessDenial(accountId, requestClientIp(socket.handshake.headers, socket.handshake.address));
+        } catch {
+            log({ module: 'websocket', level: 'warn' }, 'IP access lookup failed');
+            return new Error('Access policy unavailable');
+        }
+        if (!denial) return null;
+        return Object.assign(new Error(ORGANIZATION_IP_NOT_ALLOWED_CODE), { data: denial });
+    };
+
     io.use(async (socket, next) => {
         const token = socket.handshake.auth.token as string;
         const clientType = socket.handshake.auth.clientType as 'session-scoped' | 'user-scoped' | 'machine-scoped' | undefined;
@@ -335,6 +357,8 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             // Studio's server-lane RPC pool reaches a work machine with this
             // credential too; like its account-bearer socket, it only sends.
             if (transportOnlyFromHandshake(socket.handshake.auth)) socket.data.transportOnly = true;
+            const browserRefusal = await ipAccessRefusal(socket, browserSync.accountId);
+            if (browserRefusal) { next(browserRefusal); return; }
             next();
             return;
         }
@@ -380,6 +404,8 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
         socket.data.happyClient = socket.handshake.auth.happyClient as string
             || socket.handshake.headers['x-happy-client'] as string
             || undefined;
+        const bearerRefusal = await ipAccessRefusal(socket, verified.userId);
+        if (bearerRefusal) { next(bearerRefusal); return; }
         next();
     });
 
@@ -417,6 +443,16 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
         // 만료됐으면 여기서 끝난다.
         if (armBrowserSyncDeadline(socket as never, Date.now()) === 'expired') return;
         const userId = socket.data.userId as string;
+        // specs/org-ip-access-control — kept on `data` so a policy push can judge open sockets on any
+        // replica. A recovered socket skipped the middleware and may come from a new address.
+        socket.data.clientIp = requestClientIp(socket.handshake.headers, socket.handshake.address);
+        if (socket.recovered && !isIpAccessExemptSocket(socket.data)) {
+            void ipAccessDenial(userId, socket.data.clientIp).then((denial) => {
+                if (!denial) return;
+                socket.emit(ORGANIZATION_IP_NOT_ALLOWED_EVENT, denial);
+                socket.disconnect(true);
+            }, () => log({ module: 'websocket', level: 'warn' }, 'IP access lookup failed for a recovered socket'));
+        }
         const clientType = socket.data.clientType as 'session-scoped' | 'user-scoped' | 'machine-scoped' | undefined;
         const sessionId = socket.data.sessionId as string | undefined;
         const machineId = socket.data.machineId as string | undefined;

@@ -102,6 +102,15 @@ model AccountAuthRequest {
     updatedAt         DateTime @updatedAt
 }
 
+/// aplus-dev-studio-desktop specs/org-ip-access-control — the allowed addresses of an organization's
+/// sync account, pushed by the web server. No row means the account is not IP-controlled.
+model AccountIpAccessRule {
+    accountId String   @id
+    /// [IpAccessEntries]
+    entries   Json
+    updatedAt DateTime @updatedAt
+}
+
 model AccountPushToken {
     id        String   @id @default(cuid())
     accountId String

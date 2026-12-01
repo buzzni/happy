@@ -24,6 +24,7 @@ import { enableNoStoreApiResponses } from "./utils/enableNoStoreApiResponses";
 import { userRoutes } from "./routes/userRoutes";
 import { feedRoutes } from "./routes/feedRoutes";
 import { internalFeedRoutes } from "./routes/internalFeedRoutes";
+import { internalIpAccessRoutes } from "./routes/internalIpAccessRoutes";
 import { kvRoutes } from "./routes/kvRoutes";
 import { v3SessionRoutes } from "./routes/v3SessionRoutes";
 import { sessionRewrapRoutes } from "./routes/sessionRewrapRoutes";
@@ -200,6 +201,7 @@ export async function startApi(opts: StartApiOptions = {}) {
     userRoutes(typed);
     feedRoutes(typed);
     internalFeedRoutes(typed);
+    internalIpAccessRoutes(typed);
     kvRoutes(typed);
     v3SessionRoutes(typed);
     sessionRewrapRoutes(typed);
