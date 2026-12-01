@@ -52,17 +52,18 @@ describe('createWarmPlatformConnection', () => {
         const connection = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20 })!;
         await vi.waitFor(() => expect(platform.seen.length).toBeGreaterThanOrEqual(1));
         await connection.fetch(platform.configUrl, { method: 'GET', headers: {} });
+        // A ping already on the wire when it stopped may still land; a running pinger would add about ten here.
         const afterTurn = platform.seen.length;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        expect(platform.seen.length).toBe(afterTurn);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(platform.seen.length - afterTurn).toBeLessThanOrEqual(1);
         connection.close();
 
         const idle = createWarmPlatformConnection({ configUrl: platform.configUrl, intervalMs: 20 })!;
         await vi.waitFor(() => expect(platform.seen.length).toBeGreaterThan(afterTurn));
         idle.close();
         const afterClose = platform.seen.length;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        expect(platform.seen.length).toBe(afterClose);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(platform.seen.length - afterClose).toBeLessThanOrEqual(1);
     });
 
     it('reports a failed ping and leaves the turn fetch unaffected', async () => {
