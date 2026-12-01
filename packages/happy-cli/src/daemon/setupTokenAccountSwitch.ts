@@ -115,18 +115,16 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
   /**
    * The PC's disabled accounts, read with `cswap list` behind the credential queue. A start must answer within the
    * CLI's 15 s wait, so once a read has answered, a fresh one gets DISABLED_FRESH_WAIT_MS before the last read stands in.
+   * `fresh`: a claim commits the turn to its account, so it waits for the read. A failed read is never stood in for.
    */
   let disabledKnown: string[] | undefined
   let disabledReading: Promise<string[]> | undefined
-  async function disabledAccounts(): Promise<string[]> {
+  async function disabledAccounts(options?: { fresh: true }): Promise<string[]> {
     if (!deps.disabledSetupTokenAccounts) return []
     disabledReading ??= deps.disabledSetupTokenAccounts().then(ids => { disabledKnown = ids; return ids }).finally(() => { disabledReading = undefined })
-    if (!disabledKnown) return disabledReading
+    if (!disabledKnown || options?.fresh) return disabledReading
     const known = disabledKnown
-    const fresh = disabledReading.catch((error: unknown) => {
-      logger.debug(`[setup-token-switch] disabled accounts unreadable, using the last read: ${(error as Error)?.message ?? 'error'}`)
-      return known
-    })
+    const fresh = disabledReading
     let timer: NodeJS.Timeout | undefined
     const late = new Promise<string[]>(resolve => {
       timer = setTimeout(() => {
@@ -421,7 +419,7 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
           if (operation === 'observe') extra = { ...extra, managedAccountId: currentId, credentialGeneration: generation, startSource: parsed ? 'bound' : 'legacy' };
           // Observe re-checks a start permit that expires 15 s after issue; the disabled list (cswap, behind the
           // credential queue) only matters to claim and reserve, and waiting for it there let the permit lapse.
-          const disabled = operation === 'observe' ? [] : await disabledAccounts();
+          const disabled = operation === 'observe' ? [] : await disabledAccounts(operation === 'claim' ? { fresh: true } : undefined);
           if (operation === 'claim' && (extra?.managedAccountId !== currentId || extra?.credentialGeneration !== generation || disabled.includes(currentId))) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' };
           if (operation === 'reserve') extra = { ...extra, excludeManagedAccountIds: disabled };
         }

@@ -81,6 +81,30 @@ describe('setup-token account switch (specs/claude-setup-token-account-selection
       expect(disabledSetupTokenAccounts).toHaveBeenCalledTimes(2)
     } finally { vi.useRealTimers() }
   })
+  it('waits for a fresh disabled-account read before a claim, so an account disabled since the last read is refused', async () => {
+    vi.useFakeTimers()
+    try {
+      let answer: (ids: string[]) => void = () => {}
+      const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([]).mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+      const { switcher, deps } = setup({ disabledSetupTokenAccounts })
+      const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+      await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+      const claim = switcher.capacity('session-a', RUNNING_A, 'claim', actor, 'runtime', { managedAccountId: A, credentialGeneration: 1, epoch: 1 })
+      await vi.advanceTimersByTimeAsync(5000)
+      answer([A])
+      expect(await claim).toEqual({ ok: false, reason: 'CAPACITY_BINDING_FORBIDDEN' })
+      expect(deps.fetch).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+  it('never stands the last disabled-account read in for a failed one', async () => {
+    const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([]).mockRejectedValue(new Error('cswap list failed'))
+    const { switcher, deps } = setup({ disabledSetupTokenAccounts })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+    expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_UNAVAILABLE' })
+    expect(await switcher.capacity('session-a', RUNNING_A, 'claim', actor, 'runtime', { managedAccountId: A, credentialGeneration: 1, epoch: 1 })).toEqual({ ok: false, reason: 'CAPACITY_UNAVAILABLE' })
+    expect(deps.fetch).toHaveBeenCalledTimes(1)
+  })
   it('uses a fresh disabled-account read that answers in time, so a PC-side disable is not one turn late', async () => {
     const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([B]).mockResolvedValueOnce([C])
     const { switcher, requests } = setup({ disabledSetupTokenAccounts })
