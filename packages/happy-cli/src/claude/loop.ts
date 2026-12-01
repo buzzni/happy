@@ -25,6 +25,7 @@ import type { PermissionMode } from "@/api/types"
 import type { ClaudeTitleBridge } from './claudeOffTurnTitle'
 import type { ClaudeOutputFormat } from './structuredOutput'
 import type { ClaudeAppProfile } from './appProfile'
+import type { ClaudeAppWarmStart } from './appWarm'
 import type { ClaudeOrgRequirements, OrgModelRequest } from './claudeOrgRequirements'
 import { assertRemoteOnlyForOrgEndpoint } from './utils/orgEndpointLocalMode'
 
@@ -115,6 +116,8 @@ interface LoopOptions {
     outputFormat?: ClaudeOutputFormat
     /** aplus-dev-studio specs/agent-app-api T5 — the app profile from the spawn seed, fixed for the process. */
     appProfile?: ClaudeAppProfile
+    /** aplus-dev-studio specs/agent-app-session-prewarm — a warm app session's start; only with `appProfile`. */
+    appWarm?: ClaudeAppWarmStart
     getSaycodeSystemPromptEnabled: () => boolean | undefined
     getSaycodePromptBlocks: () => SaycodePromptBlockOverrides | undefined
     /** codexcli-approval-session-binding R10a — the run's turn attendance. */
@@ -160,6 +163,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
         exitAfterFirstTurn: opts.exitAfterFirstTurn,
         outputFormat: opts.outputFormat,
         appProfile: opts.appProfile,
+        appWarm: opts.appWarm,
         turnAttendance: opts.turnAttendance,
         orgRequirements: opts.orgRequirements,
         lessons: opts.lessons,
