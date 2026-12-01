@@ -3,86 +3,86 @@
  *
  * A warm session waits minutes for its one turn; by then the connection of its startup `/mcp-config` fetch is gone
  * (fetch's idle keep-alive is about 4s) and the turn's fetch paid DNS + TCP + TLS again — 0.1-0.3s on a Fly machine,
- * against a 35-50ms route. This keeps one kept-alive connection to the config URL's origin open while the session
- * waits, with a cheap `GET /healthz` every interval (well inside the 300s load balancer idle timeout), and serves the
- * turn's fetch over it. The first fetch ends the waiting; `close` ends everything.
+ * against a 35-50ms route. This keeps a connection to the config URL's origin open while the session waits and serves
+ * the turn's fetch over it.
  *
- * It never fails the session: a failed ping is reported and the next one tries again, and nothing here keeps the
- * process alive (the timer and idle sockets are unreferenced).
+ * It is the `undici` package's own `fetch` with its own `Agent`, so the turn fetch behaves as the global fetch does
+ * (status at headers, abort, redirects and their credential rules) with no mix of undici versions. While waiting, a
+ * `GET /healthz` every interval keeps the connection alive (well inside the 300s load balancer idle timeout): one at a
+ * time, each bounded, its body discarded. The first fetch ends the waiting and cancels a ping still out, so the turn
+ * never queues behind one; `close` ends everything. Nothing here fails the session or keeps the process alive.
  */
-import http from 'node:http';
-import https from 'node:https';
+import { Agent, fetch as undiciFetch } from 'undici';
 
-export type WarmPlatformFetch = (url: string, init: {
-    method: string;
-    headers: Record<string, string>;
-    signal?: AbortSignal;
-}) => Promise<Response>;
+export type WarmPlatformFetch = (url: string, init: NonNullable<Parameters<typeof fetch>[1]>) => Promise<Response>;
 
 /** Well inside the front load balancer's 300s idle timeout. */
 export const WARM_PLATFORM_PING_INTERVAL_MS = 60_000;
+export const WARM_PLATFORM_PING_TIMEOUT_MS = 5_000;
+/** Longer than a warm session waits (10 minutes); the server's own idle timeout still applies. */
+const KEEP_ALIVE_MS = 10 * 60 * 1000;
 
-const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+const PROXY_ENV = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NODE_USE_ENV_PROXY'];
+
+/**
+ * Whether the warm connection may stand in for the global fetch: only where that one goes straight to the origin
+ * too. With a proxy configured, or a global dispatcher someone installed, the global path is kept as it is.
+ */
+export function warmPlatformConnectionApplies(env: NodeJS.ProcessEnv, globalDispatcher: unknown): boolean {
+    if (PROXY_ENV.some((name) => env[name])) return false;
+    if (globalDispatcher === undefined) return true;
+    return (globalDispatcher as { constructor?: { name?: string } }).constructor?.name === 'Agent';
+}
 
 export function createWarmPlatformConnection(input: {
     configUrl: string;
     intervalMs?: number;
+    pingTimeoutMs?: number;
     onPingFailure?: (error: unknown) => void;
-}): { fetch: WarmPlatformFetch; close: () => void } | null {
-    let origin: URL;
+}): { fetch: WarmPlatformFetch; close: () => Promise<void> } | null {
+    let health: string;
     try {
-        origin = new URL(new URL(input.configUrl).origin);
+        const origin = new URL(new URL(input.configUrl).origin);
+        if (origin.protocol !== 'https:' && origin.protocol !== 'http:') return null;
+        health = new URL('/healthz', origin).toString();
     } catch {
         return null;
     }
-    const transport = origin.protocol === 'https:' ? https : origin.protocol === 'http:' ? http : null;
-    if (!transport) return null;
-    // One socket, kept: the ping and the turn share it. Idle sockets stay open until the server closes them.
-    const agent = new transport.Agent({ keepAlive: true, maxSockets: 1 });
+    const agent = new Agent({ keepAliveTimeout: KEEP_ALIVE_MS, keepAliveMaxTimeout: KEEP_ALIVE_MS });
 
-    const send: WarmPlatformFetch = (url, init) => new Promise<Response>((resolve, reject) => {
-        const request = transport.request(url, { method: init.method, headers: init.headers, agent, signal: init.signal }, (response) => {
-            const chunks: Buffer[] = [];
-            response.on('data', (chunk: Buffer) => chunks.push(chunk));
-            response.on('error', reject);
-            response.on('end', () => {
-                const status = response.statusCode ?? 0;
-                const headers = new Headers();
-                for (const [name, value] of Object.entries(response.headers)) {
-                    if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
-                }
-                try {
-                    resolve(new Response(NULL_BODY_STATUSES.has(status) ? null : Buffer.concat(chunks), { status, headers }));
-                } catch (error) {
-                    reject(error);
-                }
-            });
-        });
-        request.on('error', reject);
-        request.end();
-    });
-
-    let timer: ReturnType<typeof setInterval> | undefined;
+    let waiting = true;
+    let ping: AbortController | null = null;
+    const sendPing = () => {
+        if (!waiting || ping) return;
+        const controller = new AbortController();
+        ping = controller;
+        undiciFetch(health, {
+            dispatcher: agent,
+            redirect: 'manual',
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(input.pingTimeoutMs ?? WARM_PLATFORM_PING_TIMEOUT_MS)]),
+        })
+            .then((response) => response.body?.cancel())
+            .catch((error: unknown) => { if (!controller.signal.aborted) input.onPingFailure?.(error); })
+            .finally(() => { if (ping === controller) ping = null; });
+    };
     const stopWaiting = () => {
+        waiting = false;
         clearInterval(timer);
-        timer = undefined;
+        ping?.abort();
+        ping = null;
     };
-    const ping = () => {
-        send(new URL('/healthz', origin).toString(), { method: 'GET', headers: {} })
-            .catch((error: unknown) => input.onPingFailure?.(error));
-    };
-    ping();
-    timer = setInterval(ping, input.intervalMs ?? WARM_PLATFORM_PING_INTERVAL_MS);
+    sendPing();
+    const timer = setInterval(sendPing, input.intervalMs ?? WARM_PLATFORM_PING_INTERVAL_MS);
     timer.unref();
 
     return {
         fetch: (url, init) => {
             stopWaiting();
-            return send(url, init);
+            return undiciFetch(url, { ...(init as object), dispatcher: agent }) as unknown as Promise<Response>;
         },
-        close: () => {
+        close: async () => {
             stopWaiting();
-            agent.destroy();
+            await agent.destroy().catch(() => undefined);
         },
     };
 }
