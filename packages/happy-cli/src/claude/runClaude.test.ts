@@ -2334,6 +2334,8 @@ describe('runClaude remote JSONL scanner', () => {
                 const harness = await startRemoteRunClaudeHarness();
                 await vi.waitFor(() => expect(platform.requests).toContain('GET /healthz'));
                 const pingPort = platform.ports[platform.requests.indexOf('GET /healthz')];
+                // The turn cancels a ping still out, which costs that socket: let this one finish first.
+                await new Promise((resolve) => setTimeout(resolve, 250));
 
                 await harness.loopOptions.mcpConfig.fetchAplusServers();
 
