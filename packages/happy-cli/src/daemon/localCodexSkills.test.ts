@@ -8,10 +8,11 @@ const selection = { action: 'authorize', machineId: 'machine', sessionId: 'conve
 function controls() {
     let clock = 1_000
     const list = vi.fn(async () => ({ status: 'ready', skills: [{ ref }] }))
+    const verifySelection = vi.fn(async () => ({ status: 'ready', skills: [{ ref }] }))
     const directory = vi.fn(async (cwd: string | null) => cwd ? `/real${cwd}` : '/real/workspace')
     const permitsUse = vi.fn(async () => true)
-    const local = createLocalCodexSkillControl({ machineId: 'machine', list, directory, permitsUse, sessionActive: id => id === 'conversation', now: () => clock })
-    return { local, list, permitsUse, advance(ms: number) { clock += ms } }
+    const local = createLocalCodexSkillControl({ machineId: 'machine', list, verifySelection, directory, permitsUse, sessionActive: id => id === 'conversation', now: () => clock })
+    return { local, list, verifySelection, permitsUse, advance(ms: number) { clock += ms } }
 }
 
 describe('local dedicated Codex skills', () => {
@@ -45,6 +46,24 @@ describe('local dedicated Codex skills', () => {
         expect(list).toHaveBeenCalledWith({ cwd: null })
     })
 
+    it('authorizes the selection while catalog browsing is still in flight', async () => {
+        const { local, list, verifySelection } = controls()
+        const catalog = { status: 'ready', skills: [{ ref }] }
+        let finishList!: () => void
+        const browsing = new Promise<void>(resolve => { finishList = resolve })
+        list.mockImplementationOnce(async () => { await browsing; return catalog })
+        list.mockResolvedValueOnce({ status: 'failed', skills: [] })
+        const listing = local({ action: 'list', machineId: 'machine', cwd: null })
+        try {
+            await vi.waitFor(() => expect(list).toHaveBeenCalledOnce())
+            await expect(local(selection)).resolves.toMatchObject({ status: 'authorized' })
+            expect(verifySelection).toHaveBeenCalledWith({ cwd: '/real/workspace/project' })
+        } finally {
+            finishList()
+            await expect(listing).resolves.toEqual(catalog)
+        }
+    })
+
     it('issues an execution permit for the exact session, ref and canonical directory, and consumes it once', async () => {
         const { local } = controls()
         const authorized = await local(selection)
@@ -65,8 +84,8 @@ describe('local dedicated Codex skills', () => {
     })
 
     it('rejects a removed skill and an expired permit', async () => {
-        const { local, list, advance } = controls()
-        list.mockResolvedValueOnce({ status: 'ready', skills: [] })
+        const { local, verifySelection, advance } = controls()
+        verifySelection.mockResolvedValueOnce({ status: 'ready', skills: [] })
         await expect(local(selection)).resolves.toEqual({ status: 'changed' })
         const authorized = await local(selection)
         advance(60_001)

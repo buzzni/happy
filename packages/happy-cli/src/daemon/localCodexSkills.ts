@@ -20,6 +20,7 @@ export function createLocalCodexSkillControl(deps: {
     permitsUse: () => Promise<boolean>
     sessionActive: (sessionId: string) => boolean
     list: (input: { cwd: string | null }) => Promise<unknown>
+    verifySelection: (input: { cwd: string }) => Promise<unknown>
     directory: (cwd: string) => Promise<string | null>
     now?: () => number
 }) {
@@ -40,7 +41,7 @@ export function createLocalCodexSkillControl(deps: {
         }
         const canonical = await deps.directory(input.cwd)
         if (!canonical) return { status: 'unavailable' }
-        const reply = await deps.list({ cwd: canonical })
+        const reply = await deps.verifySelection({ cwd: canonical })
         const current = catalog.safeParse(reply)
         if (!current.success) return reply as Record<string, unknown>
         if (!current.data.skills.some(skill => skill.ref === input.ref)) return { status: 'changed' }

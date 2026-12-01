@@ -4761,12 +4761,16 @@ export async function startDaemon(): Promise<void> {
     const localControlRoot = resolveDaemonAllowedRoot(process.env, os.homedir());
     const localControlApprovedRoots = resolveDaemonApprovedRoots(process.env, configuration.happyHomeDir);
     const localSkillMachineType = createMachineTypeMarker({ home: configuration.happyHomeDir, machineId });
+    const newLocalSkillCatalog = () => createCodexSkillListHandler({ machineId, allowedRoot: localControlRoot,
+      approvedRoots: () => localControlApprovedRoots?.() ?? [], isOrganizationMachine: async () => false,
+      localLoginOnly: true, createClient: () => new CodexAppServerClient() });
     const localCodexSkills = process.platform === 'darwin' && !managedRuntimeActive ? createLocalCodexSkillControl({
       machineId,
       permitsUse: async () => launchReadiness.isReady() && await localSkillMachineType.read() !== 'shared' && (await readSettings()).machineType !== 'shared',
       sessionActive: id => getCurrentChildren().some(child => child.happySessionId === id && child.happySessionMetadataFromLocalWebhook?.flavor === 'codex'),
-      list: createCodexSkillListHandler({ machineId, allowedRoot: localControlRoot, approvedRoots: () => localControlApprovedRoots?.() ?? [],
-        isOrganizationMachine: async () => false, localLoginOnly: true, createClient: () => new CodexAppServerClient() }),
+      // A chooser in another window can load without rejecting a user's send.
+      list: newLocalSkillCatalog(),
+      verifySelection: newLocalSkillCatalog(),
       directory: cwd => approvedCodexSkillDirectory(cwd, localControlRoot, localControlApprovedRoots?.() ?? []).catch(() => null),
     }) : undefined;
     const { port: controlPort, stop: stopControlServer, controlSecret, adoptTerminals } = await startDaemonControlServer({
