@@ -2,7 +2,7 @@ import { onShutdown } from "@/utils/shutdown";
 import { Fastify } from "./types";
 import { buildMachineActivityEphemeral, ClientConnection, eventRouter } from "@/app/events/eventRouter";
 import { Server } from "socket.io";
-import { CLUSTER_BUS_READ_COUNT, createIsolatedRedisAdapter } from "./socket/createIsolatedRedisAdapter";
+import { CLUSTER_BUS_MAX_LEN, CLUSTER_BUS_READ_COUNT, createIsolatedRedisAdapter } from "./socket/createIsolatedRedisAdapter";
 import { createRedisClient, isRedisConfigured } from "@/storage/createRedisClient";
 import { log } from "@/utils/log";
 import { auth } from "@/app/auth/auth";
@@ -132,7 +132,7 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             }
         });
 
-        io.adapter(createIsolatedRedisAdapter(streamClient, createRedisClient(), { maxLen: 200000, readCount: CLUSTER_BUS_READ_COUNT },
+        io.adapter(createIsolatedRedisAdapter(streamClient, createRedisClient(), { maxLen: CLUSTER_BUS_MAX_LEN, readCount: CLUSTER_BUS_READ_COUNT },
             { onRead: (result) => {
                 readerFence.recordRead(result);
                 if (result === 'success') lastReadOkAt = Date.now();
@@ -394,7 +394,7 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             // Its own stream: managed traffic and legacy traffic must not share
             // a bus that either side can read.
             ? createIsolatedRedisAdapter(createRedisClient(), createRedisClient(), {
-                streamName: 'socket.io.managed', maxLen: 200000, readCount: CLUSTER_BUS_READ_COUNT,
+                streamName: 'socket.io.managed', maxLen: CLUSTER_BUS_MAX_LEN, readCount: CLUSTER_BUS_READ_COUNT,
             }) as never
             : undefined,
     });
