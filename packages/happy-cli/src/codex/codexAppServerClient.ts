@@ -403,7 +403,8 @@ export class CodexAppServerClient {
     private _threadId: string | null = null;
     private pendingProjectBinding: { threadId: string; cwd: string; projectRoot: string | undefined; epoch: number } | null = null;
     private _turnId: string | null = null;
-    private nativeThreadMetadata: { id: string; path: string } | null = null;
+    private nativeThreadMetadata: { id: string; path: string | null; modelProvider: string | undefined; epoch: number } | null = null;
+    private localSkillEndpoints: Map<string, boolean> | null = null;
     private readonly nativeCompletionObservations = new Set<NativeCompletionObservation>();
     private threadDefaults: {
         model?: string;
@@ -1430,6 +1431,7 @@ export class CodexAppServerClient {
         logger.debug(`[CodexAppServer] Spawning: ${command} ${args.join(' ')}`);
 
         const epoch = ++this.processEpoch;
+        this.localSkillEndpoints?.clear();
         // Approvals issued by a previous process can never be answered against this
         // one, and their responses are dropped by the epoch guard rather than
         // decrementing the count. Clear it here so the invariant holds for every
@@ -2129,10 +2131,11 @@ export class CodexAppServerClient {
             persistExtendedHistory: true,
         };
 
+        const localSkillEndpoint = this.localSkillEndpoints ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd()) : false;
         const result = await this.request('thread/start', params) as NewConversationResponse;
         this._threadId = result.thread.id;
         this.pointSubagentsAtMainThread();
-        this.rememberNativeThreadMetadata(result.thread);
+        this.rememberNativeThreadMetadata(result.thread, result.modelProvider, localSkillEndpoint);
         this.scheduleBackgroundRefresh();
         this._turnId = null;
         this.rememberThreadDefaults(opts);
@@ -2182,10 +2185,11 @@ export class CodexAppServerClient {
             excludeTurns: true,
         };
 
+        const localSkillEndpoint = this.localSkillEndpoints ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd(), threadId) : false;
         const result = await this.requestUnarchivingThread('thread/resume', params) as ResumeConversationResponse;
         this._threadId = result.thread.id;
         this.pointSubagentsAtMainThread();
-        this.rememberNativeThreadMetadata(result.thread);
+        this.rememberNativeThreadMetadata(result.thread, result.modelProvider, localSkillEndpoint);
         this.scheduleBackgroundRefresh();
         this._turnId = null;
         this.rememberThreadDefaults({
@@ -2248,10 +2252,11 @@ export class CodexAppServerClient {
             threadSource: null,
         };
 
+        const localSkillEndpoint = this.localSkillEndpoints ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd(), opts.threadId) : false;
         const result = await this.requestUnarchivingThread('thread/fork', params) as ForkConversationResponse;
         this._threadId = result.thread.id;
         this.pointSubagentsAtMainThread();
-        this.rememberNativeThreadMetadata(result.thread);
+        this.rememberNativeThreadMetadata(result.thread, result.modelProvider, localSkillEndpoint);
         this.scheduleBackgroundRefresh();
         this._turnId = null;
         this.rememberThreadDefaults({
@@ -2289,10 +2294,11 @@ export class CodexAppServerClient {
         this.subagentsMain = { threadId: this._threadId, epoch: this.processEpoch };
     }
 
-    private rememberNativeThreadMetadata(thread: Thread): void {
-        if (thread.path) this.rolloutUsagePaths.set(thread.id, thread.path);
-        this.nativeThreadMetadata = typeof thread.path === 'string' && thread.path.length > 0
-            ? { id: thread.id, path: thread.path } : null;
+    private rememberNativeThreadMetadata(thread: Thread, modelProvider: string | undefined, localSkillEndpoint: boolean): void {
+        const path = typeof thread.path === 'string' && thread.path.length > 0 ? thread.path : null;
+        if (path) this.rolloutUsagePaths.set(thread.id, path);
+        this.nativeThreadMetadata = { id: thread.id, path, modelProvider, epoch: this.processEpoch };
+        this.localSkillEndpoints?.set(thread.id, localSkillEndpoint);
     }
 
     private settleNativeCompletionObservation(observation: NativeCompletionObservation, successful: boolean): void {
@@ -2531,19 +2537,33 @@ export class CodexAppServerClient {
         };
     }
 
+    enableLocalSkillProviderCheck(): void {
+        this.localSkillEndpoints ??= new Map();
+    }
+
+    private async readLocalSkillEndpoint(cwd: string, retainedThreadId?: string): Promise<boolean> {
+        if (retainedThreadId) {
+            const retained = this.localSkillEndpoints?.get(retainedThreadId);
+            if (retained !== undefined) return retained;
+        }
+        const effective = await this.request('config/read', { cwd, includeLayers: false }, 3_000).catch(() => null) as {
+            config?: { model_provider?: string | null; openai_base_url?: string | null; chatgpt_base_url?: string | null; model_providers?: { openai?: unknown } };
+        } | null;
+        const config = effective?.config;
+        return !!config && (config.model_provider == null || config.model_provider === 'openai')
+            && config.openai_base_url == null && config.model_providers?.openai == null
+            && (config.chatgpt_base_url == null || /^https:\/\/chatgpt\.com\/backend-api\/?$/.test(config.chatgpt_base_url));
+    }
+
     async hasPersonalSkillLogin(cwd: string): Promise<boolean> {
         if (!this.connected || this.authRecoverySource !== 'cli-login') return false;
-        const currentProcess = this.process;
-        const [login, effective] = await Promise.all([
-            this.readLoginAccount(3_000),
-            this.request('config/read', { cwd, includeLayers: false }, 3_000) as Promise<{
-                config?: { model_provider?: string | null; openai_base_url?: string | null };
-            }>,
-        ]);
-        const config = effective?.config;
-        return this.connected && this.process === currentProcess && login?.requiresOpenaiAuth === true
-            && login.account?.type === 'chatgpt' && !!config && !config.openai_base_url
-            && (config.model_provider == null || config.model_provider === 'openai');
+        const currentProcess = this.process, threadId = this._threadId, thread = this.nativeThreadMetadata;
+        // config/read reports the directory's defaults. A loaded thread can retain a different provider or endpoint.
+        if (threadId && (thread?.id !== threadId || thread.epoch !== this.processEpoch || thread.modelProvider !== 'openai'
+            || this.localSkillEndpoints?.get(threadId) !== true)) return false;
+        const [login, defaultEndpoint] = await Promise.all([this.readLoginAccount(3_000), this.readLocalSkillEndpoint(cwd)]);
+        return this.connected && this.process === currentProcess && this._threadId === threadId && this.nativeThreadMetadata === thread
+            && login?.requiresOpenaiAuth === true && login.account?.type === 'chatgpt' && defaultEndpoint;
     }
 
     /**
@@ -3052,8 +3072,9 @@ export class CodexAppServerClient {
             const timeoutMs = opts?.turnTimeoutMs ?? CodexAppServerClient.TURN_TIMEOUT_MS;
             // Checkpoint completion quiesces the provider process. Its own rollout metadata
             // must be captured now; no constructed path or model/RPC argument can replace it.
-            const completedThread = this.nativeThreadMetadata?.id === this._threadId
-                ? { ...this.nativeThreadMetadata } : null;
+            const nativeThread = this.nativeThreadMetadata;
+            const completedThread = nativeThread?.id === this._threadId && nativeThread.path
+                ? { id: nativeThread.id, path: nativeThread.path } : null;
             const observation = opts?.onCompleted ? {
                 turnId: null as string | null, threadId: this._threadId, thread: completedThread,
                 successful: null as boolean | null, applied: false, timer: undefined as ReturnType<typeof setTimeout> | undefined,

@@ -119,6 +119,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     sideCommandAllowed = true;
     clearThreadState = vi.fn(() => { fixture.onClearThreadState?.(); });
     authRecoverySource = 'cli-login';
+    enableLocalSkillProviderCheck = vi.fn();
     authRecoveryBusy = false;
     reconnectForAuth = fixture.reconnect;
     threadId: string | null = null;

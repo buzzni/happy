@@ -86,7 +86,7 @@ let onConnect: (() => Promise<void>) | null = null;
 let onListSkills: ((cwd: string) => Promise<unknown>) | null = null;
 let personalSkillLogin = true;
 let firstTurnNeedsUpgrade = false;
-let stopDuringUpgrade: 'version' | 'install' | null = null;
+let stopDuringUpgrade: 'version' | 'install' | 'retry-queued' | null = null;
 let codexUpdatesStarted = 0;
 let turnsSent: { text: string; skillInputs?: unknown }[] = [];
 
@@ -98,6 +98,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         setApprovalHandler = vi.fn();
         setUserInputHandler = vi.fn();
         authRecoverySource = 'cli-login';
+        enableLocalSkillProviderCheck = vi.fn();
         hasPersonalSkillLogin = async () => personalSkillLogin;
         isConnected = true;
         supportsGoalActions = () => false;
@@ -150,7 +151,12 @@ function sessionStub() {
         sessionId: 'sess-1',
         runtimeId: 'runtime-test',
         awaitMessageAck: vi.fn(async () => ({ ok: true })),
-        sendSessionEvent: vi.fn((event: unknown) => { sessionEvents.push(event); }),
+        sendSessionEvent: vi.fn((event: unknown) => {
+            sessionEvents.push(event);
+            if (stopDuringUpgrade === 'retry-queued' && (event as { message?: string })?.message === 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.') {
+                void rpc.get('abort')?.({});
+            }
+        }),
         sendSessionProtocolMessage: vi.fn((envelope: unknown) => {
             protocolMessages.push(envelope);
             // `channel-ready` is raised at the dispatch boundary, not at accept time. Core answers
@@ -352,6 +358,7 @@ describe('the real Codex consumer loop', () => {
         { permitted: true, losesLogin: false, upgrade: true, stop: null },
         { permitted: true, losesLogin: false, upgrade: true, stop: 'install' as const },
         { permitted: true, losesLogin: false, upgrade: true, stop: 'version' as const },
+        { permitted: true, losesLogin: false, upgrade: true, stop: 'retry-queued' as const },
     ])('checks the local skill at dispatch (permit=$permitted, login lost=$losesLogin, upgrade=$upgrade, stop=$stop)', async ({ permitted, losesLogin, upgrade, stop }) => {
         const cwd = realpathSync(tmpdir());
         const skill = { name: 'local-skill', path: join(cwd, '.agents/skills/local/SKILL.md'), scope: 'user', enabled: true };
