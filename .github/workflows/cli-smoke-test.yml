@@ -84,6 +84,14 @@ jobs:
         src/daemon/sessionIdleReaper.test.ts
         src/daemon/residentModuleHost.test.ts
 
+    - name: Verify MCP caller grant and launch pipes
+      timeout-minutes: 5
+      run: >-
+        pnpm --filter @buzzni/happy-cli exec vitest run --project unit
+        src/aplus/mcpCallerGrantPipe.test.ts
+        src/daemon/appWarmTurnGrants.test.ts
+        src/utils/childEnv.test.ts
+
     - name: Verify Claude account switches preserve queued input
       if: matrix.node-version == 24
       timeout-minutes: 5

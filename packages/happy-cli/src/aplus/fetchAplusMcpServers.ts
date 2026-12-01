@@ -14,6 +14,7 @@ import { logger } from '@/ui/logger'
 import { OrgRequirementsStatusSchema, ORG_REQUIREMENTS_VERSION_HEADER, type McpRuntimeServerStatus } from '@slopus/happy-wire'
 import type { OrgRequirementsFetchOutcome } from '@/orgRequirements/snapshot'
 import { workMachineMcpHeaders, type WorkMachineMcpProof } from './workMachineMcpProof'
+import { readMcpCallerGrant } from './mcpCallerGrantPipe'
 
 type McpHttpServerEntry = {
     type: 'http'
@@ -249,7 +250,7 @@ async function fetchConfigSnapshot(
     } catch {
         return snapshot({ ok: false, reason: 'not-configured', error: 'mcp-config URL is invalid' })
     }
-    const callerGrant = context.callerGrant ?? process.env.HAPPY_APLUS_MCP_CALLER_GRANT
+    const callerGrant = context.callerGrant ?? readMcpCallerGrant()
     const expected = context.expectedConnectors ?? readExpectedConnectors()
     const sessionId = correlationValue(context.sessionId)
     const lifecycle = context.lifecycle

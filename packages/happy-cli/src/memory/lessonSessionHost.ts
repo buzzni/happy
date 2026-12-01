@@ -25,6 +25,7 @@ import { isAutomationExecutionSessionId, type SessionEnvelope } from '@slopus/ha
 
 import { logger } from '@/ui/logger';
 import { refreshMcpCallerGrantIfExpiring } from '@/aplus/refreshMcpCallerGrant';
+import { readMcpCallerGrant } from '@/aplus/mcpCallerGrantPipe';
 import { readLessonOwner } from './lessonOwnerMarker';
 import { readCheckpointSpawnContext } from '@/checkpoint/checkpointSpawnContext';
 
@@ -414,9 +415,9 @@ async function bootstrapLessonSessionHost(input: {
 
     // The daemon strips caller environment and forwards only the consumed grant.
     // The server still verifies its user/project/machine and actual session binding.
-    const sessionBound = Boolean(env.HAPPY_APLUS_MCP_CALLER_GRANT);
+    const sessionBound = Boolean(readMcpCallerGrant(env));
     const sessionAuthority = () => sessionBound
-        ? { sessionId: input.sessionId, callerGrant: env.HAPPY_APLUS_MCP_CALLER_GRANT ?? '' }
+        ? { sessionId: input.sessionId, callerGrant: readMcpCallerGrant(env) ?? '' }
         : undefined;
 
     let snapshotUnavailable = false;
