@@ -9,6 +9,15 @@
 
 import { readDaemonState } from '@/persistence'
 import { logger } from '@/ui/logger'
+import type { ChromeBasicAccess, ChromeBasicGrant } from './chromeBasicAccess'
+
+interface BrowserConnectionStatus {
+    profile: string
+    pairingId?: string
+    viewerKey?: string
+    connectionId?: string
+    chromeBasicAccess?: ChromeBasicAccess
+}
 
 export class BrowserClientError extends Error {
     constructor(public readonly code: string, message: string) {
@@ -19,7 +28,7 @@ export class BrowserClientError extends Error {
 
 const DEFAULT_TIMEOUT_MS = 35_000
 
-export async function requestBrowser({ port, controlSecret, method, params, timeoutMs, profile, viewerKey, expectedConnectionId, signal }: {
+export async function requestBrowser({ port, controlSecret, method, params, timeoutMs, profile, viewerKey, expectedConnectionId, signal, chromeBasicGrant }: {
     port: number
     /** ADR-061 — the control server rejects every request without this. */
     controlSecret: string
@@ -28,6 +37,7 @@ export async function requestBrowser({ port, controlSecret, method, params, time
     timeoutMs?: number
     profile?: string
     expectedConnectionId?: string
+    chromeBasicGrant?: ChromeBasicGrant
     signal?: AbortSignal
     viewerKey?: string
 }): Promise<unknown> {
@@ -36,7 +46,7 @@ export async function requestBrowser({ port, controlSecret, method, params, time
         response = await fetch(`http://127.0.0.1:${port}/browser/request`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${controlSecret}` },
-            body: JSON.stringify({ method, params: params ?? {}, timeoutMs, profile, viewerKey, expectedConnectionId }),
+            body: JSON.stringify({ method, params: params ?? {}, timeoutMs, profile, viewerKey, expectedConnectionId, chromeBasicGrant }),
             signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(timeoutMs ? timeoutMs + 5_000 : DEFAULT_TIMEOUT_MS)]),
         })
     } catch (e) {
@@ -64,7 +74,7 @@ export async function fetchBrowserStatus(
     /** ADR-061 — the control server rejects every request without this. */
     controlSecret: string,
     viewerKey?: string,
-): Promise<{ connections: Array<{ profile: string; pairingId?: string; viewerKey?: string; connectionId?: string }>; hasRecentAuthFailure: boolean } | null> {
+): Promise<{ connections: BrowserConnectionStatus[]; hasRecentAuthFailure: boolean } | null> {
     try {
         const query = viewerKey ? `?viewerKey=${encodeURIComponent(viewerKey)}` : ''
         const response = await fetch(`http://127.0.0.1:${port}/browser/status${query}`, {
@@ -72,7 +82,7 @@ export async function fetchBrowserStatus(
             signal: AbortSignal.timeout(2_000),
         })
         if (!response.ok) return null
-        const body = await response.json() as { connections?: Array<{ profile: string; pairingId?: string; viewerKey?: string; connectionId?: string }>; hasRecentAuthFailure?: boolean }
+        const body = await response.json() as { connections?: BrowserConnectionStatus[]; hasRecentAuthFailure?: boolean }
         return {
             connections: (body.connections ?? []).filter((connection) => connection.viewerKey === viewerKey),
             hasRecentAuthFailure: body.hasRecentAuthFailure ?? false,
@@ -86,6 +96,16 @@ export async function fetchBrowserStatus(
  * Resolve the running daemon's control port + auth secret, or null when no
  * daemon is up (or it predates ADR-061 and has no secret yet).
  */
+export async function rememberChromeBasicAccess(daemon: { port: number; controlSecret: string },
+    input: { viewerKey: string; connectionId: string; grant: ChromeBasicGrant }, signal: AbortSignal): Promise<void> {
+    const response = await fetch(`http://127.0.0.1:${daemon.port}/browser/local-setup/remember-basic`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.controlSecret}` },
+        body: JSON.stringify(input), signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+    })
+    const result = response.ok && await response.json().catch(() => null) as { remembered?: unknown } | null
+    if (!result || result.remembered !== true) throw new BrowserClientError('CHROME_BASIC_ACCESS_CHANGED', 'Could not save Chrome approval for the current pairing')
+}
+
 export async function readDaemonControlPort(): Promise<{ port: number; controlSecret: string } | null> {
     const state = await readDaemonState()
     if (!state?.httpPort || !state.controlSecret) {

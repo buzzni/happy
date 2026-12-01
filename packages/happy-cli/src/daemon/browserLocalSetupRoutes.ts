@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import type { BrowserLocalSetup } from './browserLocalSetup'
 import type { BrowserBridge } from './browserBridge'
+import { chromeBasicGrantSchema } from './chromeBasicAccess'
 
 /** All routes inherit the control server bearer and managed-runtime restrictions. */
 export function attachBrowserLocalSetupRoutes(app: FastifyInstance, setup: BrowserLocalSetup, bridge: BrowserBridge) {
@@ -19,6 +20,21 @@ export function attachBrowserLocalSetupRoutes(app: FastifyInstance, setup: Brows
         async request => setup.status(request.body.viewerKey))
     typed.post('/browser/local-setup/revoke', { preHandler, schema: { body: z.object({ viewerKey: scope }).strict() } },
         async request => setup.revoke(request.body.viewerKey))
+    typed.post('/browser/local-setup/remember-basic', { preHandler, schema: {
+        body: z.object({ viewerKey: scope, connectionId: z.string().uuid(), grant: chromeBasicGrantSchema }).strict(),
+    } }, async (request, reply) => {
+        const { viewerKey, connectionId, grant } = request.body
+        const cancelled = new AbortController()
+        const onClose = () => cancelled.abort()
+        reply.raw.once('close', onClose)
+        try {
+            if (await setup.rememberBasic(viewerKey, connectionId, grant, cancelled.signal)) return { remembered: true }
+        } catch { /* Fail closed if owner scope or persistence could not be verified. */ }
+        finally { reply.raw.removeListener('close', onClose) }
+        return reply.code(409).send({ remembered: false })
+    })
+    typed.post('/browser/local-setup/revoke-basic', { preHandler, schema: { body: z.object({ viewerKey: scope }).strict() } },
+        async (request, reply) => await setup.revokeBasic(request.body.viewerKey) ? { revoked: true } : reply.code(409).send({ revoked: false }))
     // Extension-started connection: the native host asks on the extension's behalf, the daemon resolves whose key.
     typed.post('/browser/local-setup/offer', { preHandler, schema: { body: z.object({}).strict() } },
         async (_request, reply) => {
