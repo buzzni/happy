@@ -10,6 +10,7 @@
  *  - 타임아웃 3 초 (사용자 부트 체감 지연 최소화).
  */
 
+import { fetchWithinOrigin } from './originBoundFetch'
 import { logger } from '@/ui/logger'
 import { OrgRequirementsStatusSchema, ORG_REQUIREMENTS_VERSION_HEADER, type McpRuntimeServerStatus } from '@slopus/happy-wire'
 import type { OrgRequirementsFetchOutcome } from '@/orgRequirements/snapshot'
@@ -264,7 +265,8 @@ async function fetchConfigSnapshot(
         const ctl = new AbortController()
         const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS)
         try {
-            const res = await fetch(configUrl, {
+            // Carries the account token, the caller grant and the machine id: redirects stay within Studio's origin.
+            const res = await fetchWithinOrigin(fetch, configUrl, {
                 method: 'GET',
                 ...(proof ? { redirect: 'error' } : {}),
                 headers: {

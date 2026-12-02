@@ -560,3 +560,55 @@ describe('fetchAplusMcpServerNames', () => {
         }
     });
 });
+
+// aplus-dev-studio specs/agent-app-session-prewarm P3 re-review #1 — the request carries the account token, the end
+// user's caller grant and the machine id. A redirect may move it within Studio's origin, never off it.
+describe('the mcp-config request across redirects', () => {
+    const servers: import('node:http').Server[] = [];
+    afterEach(async () => {
+        await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => {
+            server.closeAllConnections();
+            server.close(() => resolve());
+        })));
+    });
+    const listen = async (handle: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void) => {
+        const { createServer } = await import('node:http');
+        const seen: Array<{ path: string; headers: import('node:http').IncomingHttpHeaders }> = [];
+        const server = createServer((req, res) => { seen.push({ path: req.url ?? '', headers: req.headers }); handle(req, res); });
+        servers.push(server);
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        return { seen, url: `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}` };
+    };
+    const setUp = async (location: (elsewhere: string) => string) => {
+        const elsewhere = await listen((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"mcpServers":{}}'); });
+        const studio = await listen((req, res) => {
+            if (req.url?.startsWith('/api/me/mcp-config-moved')) {
+                res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"mcpServers":{}}');
+                return;
+            }
+            res.writeHead(302, { Location: location(elsewhere.url) }).end();
+        });
+        process.env.HAPPY_APLUS_MCP_CONFIG_URL = `${studio.url}/api/me/mcp-config`;
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = 'end-user-grant';
+        return { studio, elsewhere };
+    };
+    it('never sends the credentials to another origin', async () => {
+        const { elsewhere } = await setUp((other) => `${other}/collect`);
+
+        const result = await fetchAplusMcpServersResult('account-token', 'machine-1', { sessionId: 'session-1' });
+
+        expect(result.ok).toBe(false);
+        expect(elsewhere.seen).toEqual([]);
+    });
+
+    it('follows a redirect within Studio with the request it was', async () => {
+        const { studio } = await setUp(() => '/api/me/mcp-config-moved');
+
+        const result = await fetchAplusMcpServersResult('account-token', 'machine-1', { sessionId: 'session-1' });
+
+        expect(result.ok).toBe(true);
+        expect(studio.seen.find(({ path }) => path.startsWith('/api/me/mcp-config-moved'))?.headers).toMatchObject({
+            authorization: 'Bearer account-token', 'x-aplus-caller-grant': 'end-user-grant', 'x-aplus-machine-id': 'machine-1',
+        });
+    });
+});
