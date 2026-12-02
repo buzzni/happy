@@ -2264,6 +2264,10 @@ export async function runCodex(opts: {
         // Desktop extension servers are judged by their extension (org-integration-control R13).
         hostIntegrationAllowed: (source, raw) => hostMcpEntryAllowed(currentIntegrationRule(), launchMcpServers, source, raw),
         linkedPullRequestTools,
+        ...(accountToken !== null && accountToken !== null && configuration.machineControl === 'strict' ? { strictArtifact: {
+            cwd: () => process.cwd(),
+            saycodeServer: async () => (await fetchAplusMcpConfigSnapshot(accountToken, requireAccountMachineId(machineId), { sessionId: session.sessionId })).servers.saycode ?? null,
+        } } : {}),
         ...(agentPlanSession ? { webSearch: agentPlanSession.webSearch } : {}),
         browserClientApprover: () => permissionHandler,
         agentControl: accountToken !== null,
