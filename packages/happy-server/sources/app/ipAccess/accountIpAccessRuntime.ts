@@ -14,9 +14,9 @@ import {
 } from './accountIpAccess';
 
 export const accountIpAccess = createAccountIpAccess({
-    async read(accountId) {
-        const row = await db.accountIpAccessRule.findUnique({ where: { accountId } });
-        return row ? row.entries as IpAccessEntry[] : null;
+    async readAll() {
+        const rows = await db.accountIpAccessRule.findMany();
+        return new Map(rows.map((row) => [row.accountId, row.entries as IpAccessEntry[]]));
     },
     async write(accountId, entries) {
         if (entries === null) {
@@ -32,8 +32,8 @@ export function requestClientIp(headers: Record<string, unknown>, remoteAddress:
 }
 
 /** Null when the account may proceed; otherwise the 403 body every client shows as "access restricted". */
-export async function ipAccessDenial(accountId: string, clientIp: string): Promise<null | { code: string; error: string; clientIp: string }> {
-    if (await accountIpAccess.allowed(accountId, clientIp)) return null;
+export function ipAccessDenial(accountId: string, clientIp: string): null | { code: string; error: string; clientIp: string } {
+    if (accountIpAccess.allowed(accountId, clientIp)) return null;
     return { code: ORGANIZATION_IP_NOT_ALLOWED_CODE, error: ORGANIZATION_IP_NOT_ALLOWED_MESSAGE, clientIp };
 }
 
