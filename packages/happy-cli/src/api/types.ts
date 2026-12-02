@@ -476,6 +476,7 @@ export type Machine = {
  */
 export const MessageMetaSchema = z.object({
   codexSkillRef: z.unknown().optional(),
+  codexSkillLocalPermit: z.unknown().optional(),
   setupTokenCapacityActor: z.unknown().optional(),
   // Retain malformed/unknown versions for explicit rejection; never strip into ordinary input.
   hubPrompt: z.unknown().optional(),

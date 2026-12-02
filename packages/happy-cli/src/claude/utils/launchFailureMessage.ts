@@ -17,14 +17,6 @@ export class ClaudeAuthNotVerifiedError extends Error {
 }
 
 /**
- * An organization start the daemon did not admit. `reason` is the daemon's fixed refusal code, `DAEMON_HTTP_<status>`,
- * or `DAEMON_NO_ANSWER` (unreachable or past the wait): a slow PC and a refusal otherwise read the same.
- */
-export class SetupTokenStartUnavailableError extends Error {
-    constructor(readonly reason: string) { super('SETUP_TOKEN_START_UNAVAILABLE'); }
-}
-
-/**
  * What the user is told when Claude Code exits before its first SDK message (Desktop
  * specs/headless-standalone-server R21). The SDK's error already carries the child's stderr, but that
  * text can hold paths, env values or tokens, so only recognised failures get a specific sentence;
@@ -70,8 +62,10 @@ export function describeClaudeLaunchFailure(error: unknown): string {
     if (/^CAPACITY_STUDIO_(UNREACHABLE|TIMEOUT)$/.test(text)) return `이 PC에서 Saycode 서버에 연결하지 못해 실행을 멈췄습니다. 계정 문제가 아닙니다. 원래 입력과 첨부는 유지되니 네트워크 연결을 확인한 뒤 다시 보내 주세요.${capacityCode}`;
     if (text.startsWith('CAPACITY_')) return `조직 AI 계정의 사용 권한이나 실행 상태를 확인하지 못해 실행을 멈췄습니다. 원래 입력과 첨부는 유지됩니다. 계정 상태를 확인한 뒤 다시 요청해 주세요.${capacityCode}`;
     if (text === 'SETUP_TOKEN_START_WAIT_EXHAUSTED') return 'No organization Claude account became available after repeated checks. Ask your organization administrator to check the assigned accounts, then send again.';
-    if (text === 'SETUP_TOKEN_START_UNAVAILABLE') return 'The organization Claude account could not be authorized to start. Ask your organization administrator to check the assigned accounts, then send again.'
-        + (error instanceof SetupTokenStartUnavailableError ? ` (START_${error.reason})` : '');
+    if (text === 'SETUP_TOKEN_START_DAEMON_UNREACHABLE') return 'This PC\'s work runner did not answer, so the message was not started. This is not an organization account problem. Send it again in a moment.';
+    if (text === 'SETUP_TOKEN_START_EXPIRED') return 'The start check took too long, so the message was not started. This is not an organization account problem. Send it again in a moment.';
+    if (/^SETUP_TOKEN_START_STUDIO_(TIMEOUT|UNREACHABLE)$/.test(text)) return 'This PC could not get an answer from the Saycode server, so the message was not started. This is not an organization account problem. Check the network connection, then send again.';
+    if (text === 'SETUP_TOKEN_START_UNAVAILABLE') return 'The organization Claude account could not be authorized to start. Ask your organization administrator to check the assigned accounts, then send again.';
     if (text === ORGANIZATION_CLAUDE_AUTH_FAILURE) return 'Organization Claude stopped because the assigned account or policy could not be verified. Check this machine’s CLI and assigned account, then send again.';
     if (text === ORG_ENDPOINT_CLAUDE_AUTH_FAILURE) return 'The organization LLM endpoint could not be verified for this session (a settings file or policy on this machine may point Claude Code elsewhere), so the request was not sent. Check this machine\u2019s Claude settings, then send again.';
     if (text === PERSONAL_CLAUDE_AUTH_FAILURE) return 'Personal Claude stopped because the selected account or policy could not be verified. Check the account and send again.';

@@ -12,7 +12,6 @@ import type { SetupTokenUsageObservation } from './setupTokenAccountSwitch';
 import { configuration } from '@/configuration';
 import { randomUUID } from 'node:crypto';
 import { verifyDaemonIdentity } from './daemonIdentity';
-import { SetupTokenStartUnavailableError } from '@/claude/utils/launchFailureMessage';
 import {
     DaemonStopRefusedError,
     stopDaemonWithDrain,
@@ -229,6 +228,11 @@ export async function requestDaemonCallerBinding(report: { sessionId: string; ru
 export async function isDaemonCallerBindingCurrent(binding: { sessionId: string; callerBindingId: string }): Promise<boolean> {
   const result = await daemonPost('/caller-binding/current', { sessionId: binding.sessionId, callerBindingId: binding.callerBindingId });
   return result?.current === true;
+}
+
+export async function consumeLocalCodexSkillPermit(selection: { machineId: string; sessionId: string; cwd: string; ref: string; turnHash: string; permit: string }): Promise<boolean> {
+  const reply = await daemonPost('/codex-skills/local-v1', { action: 'consume', ...selection });
+  return reply?.status === 'consumed';
 }
 
 const SESSION_STARTED_RETRY_TIMEOUT_MS = 3000;
@@ -618,12 +622,14 @@ export async function reportSetupTokenActivity(sessionId: string, binding: strin
 
 /** Mandatory organization execution admission; an old/unreachable daemon cannot grant it. */
 export async function requestSetupTokenStart(sessionId: string, binding: string, requestId: string, signal: AbortSignal): Promise<import('../claude/setupTokenStartBudget').StartDecision> {
-  const result = await daemonPost('/setup-token/start', { sessionId, binding, requestId }, undefined, 15_000, signal);
+  // Outlasts the daemon's 15 s Studio timeout, which starts only once this request reaches it, so a silent Studio comes back as STUDIO_TIMEOUT.
+  const result = await daemonPost('/setup-token/start', { sessionId, binding, requestId }, undefined, 20_000, signal);
+  // daemonPost answers { error } without a status when the daemon was never reached or did not answer: not an account refusal.
+  if (result?.ok !== true && result?.error && !result.status) throw new Error('SETUP_TOKEN_START_DAEMON_UNREACHABLE');
   if (result?.reason === 'CAPACITY_ACTOR_REQUIRED') throw new Error('CAPACITY_ACTOR_REQUIRED');
-  if (result?.reason === 'START_ACCOUNT_EXHAUSTED') throw new Error('SETUP_TOKEN_START_ACCOUNT_EXHAUSTED');
-  // daemonPost answers { error, status } when the daemon refused over HTTP and { error } when it never answered.
-  if (result?.ok !== true) throw new SetupTokenStartUnavailableError(typeof result?.reason === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(result.reason) ? result.reason
-    : Number.isSafeInteger(result?.status) ? `DAEMON_HTTP_${result.status}` : 'DAEMON_NO_ANSWER');
+  // The daemon reached for Studio and got no answer: no account check ran either.
+  if (result?.reason === 'STUDIO_TIMEOUT' || result?.reason === 'STUDIO_UNREACHABLE') throw new Error(`SETUP_TOKEN_START_${result.reason}`);
+  if (result?.ok !== true) throw new Error(result?.reason === 'START_ACCOUNT_EXHAUSTED' ? 'SETUP_TOKEN_START_ACCOUNT_EXHAUSTED' : 'SETUP_TOKEN_START_UNAVAILABLE');
   const value = result.admission;
   if (value?.state === 'allowed' && Number.isSafeInteger(value.validForMs) && value.validForMs > 0 && value.validForMs <= 15_000) return value;
   if (value?.state === 'wait' && Number.isSafeInteger(value.retryAfterMs) && value.retryAfterMs > 0 && value.retryAfterMs <= 600_000 && Array.isArray(value.preferredAccountIds) && value.preferredAccountIds.every((id: unknown) => typeof id === 'string')) return value;

@@ -245,7 +245,10 @@ jobs:
         cache: 'pnpm'
 
     - name: Install dependencies
-      run: pnpm install --frozen-lockfile
+      # On some Windows runners fs.realpathSync.native answers a pnpm hardlink with the store's own link
+      # (D:\.pnpm-store\v10\files\...), so TypeScript resolves @types/node to an extensionless file (TS6231).
+      # A copy has one link and always resolves inside node_modules (checked on CI 2026-12-02).
+      run: pnpm install --frozen-lockfile --package-import-method=copy
 
     - name: Build package
       run: pnpm --filter @buzzni/happy-cli build

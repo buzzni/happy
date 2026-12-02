@@ -279,17 +279,39 @@ it('preserves start exhaustion through local control and sends a distinct rebind
  }finally{fetchSpy.mockRestore()}
 })
 
-it('names why an organization start was unavailable: the daemon reason, its HTTP status, or no answer', async () => {
-  const state = stateWithPid(process.pid); mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+it('names a start check nobody answered apart from one the daemon refused', async () => {
+  // ryan 2026-12-02: a busy PC's daemon missed the 15 s start check, and the notice blamed the organization account.
+  const start = () => requestSetupTokenStart('s', 'binding', 'request', new AbortController().signal)
+  mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state: null, raw: null })
+  await expect(start()).rejects.toThrow('SETUP_TOKEN_START_DAEMON_UNREACHABLE')
+  const state = stateWithPid(process.pid)
+  mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
   const fetchSpy = vi.spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'NOT_BOUND' }))
-    .mockResolvedValueOnce(Response.json({ error: 'boom' }, { status: 500 }))
     .mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'STUDIO_TIMEOUT' }))
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'STUDIO_UNREACHABLE' }))
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'REQUEST_FAILED' }))
   try {
-    for (const reason of ['NOT_BOUND', 'DAEMON_HTTP_500', 'DAEMON_NO_ANSWER']) {
-      await expect(requestSetupTokenStart('s', 'binding', 'request', new AbortController().signal)).rejects.toMatchObject({ message: 'SETUP_TOKEN_START_UNAVAILABLE', reason })
-    }
+    await expect(start()).rejects.toThrow('SETUP_TOKEN_START_DAEMON_UNREACHABLE')
+    await expect(start()).rejects.toThrow('SETUP_TOKEN_START_STUDIO_TIMEOUT')
+    await expect(start()).rejects.toThrow('SETUP_TOKEN_START_STUDIO_UNREACHABLE')
+    await expect(start()).rejects.toThrow('SETUP_TOKEN_START_UNAVAILABLE')
   } finally { fetchSpy.mockRestore() }
+})
+
+it('waits for the daemon to report a Studio that never answered the start check instead of calling the daemon unreachable', async () => {
+  const state = stateWithPid(process.pid)
+  mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+  // Both sides run on one clock, 100x faster: the daemon starts its 15 s Studio timer only once the session's request reached it.
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms / 100))
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => new Promise((resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+    AbortSignal.timeout(15000).addEventListener('abort', () => resolve(Response.json({ ok: false, reason: 'STUDIO_TIMEOUT' })))
+  }))
+  try {
+    await expect(requestSetupTokenStart('s', 'binding', 'request', new AbortController().signal)).rejects.toThrow('SETUP_TOKEN_START_STUDIO_TIMEOUT')
+  } finally { fetchSpy.mockRestore(); timeoutSpy.mockRestore() }
 })
 
 it('asks the daemon for the account the member chose', async () => {
