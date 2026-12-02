@@ -157,3 +157,18 @@ it('explains unavailable organization start admission without suggesting persona
     expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_WAIT_EXHAUSTED'))).toContain('organization administrator');
     expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_UNAVAILABLE'))).toContain('organization');
 });
+
+it('tells a start check nobody answered apart from an account problem', () => {
+    // ryan 2026-12-02: a busy PC's runner missed the start check, and the notice sent the member to their administrator.
+    expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_DAEMON_UNREACHABLE'))).toMatch(/work runner/);
+    for (const code of ['SETUP_TOKEN_START_STUDIO_TIMEOUT', 'SETUP_TOKEN_START_STUDIO_UNREACHABLE']) {
+        expect(describeClaudeLaunchFailure(new Error(code))).toMatch(/Saycode server/);
+    }
+    // A permit that arrives after its 15 s window is dropped as expired: the check was slow, not refused.
+    expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_EXPIRED'))).toMatch(/took too long/);
+    for (const code of ['SETUP_TOKEN_START_DAEMON_UNREACHABLE', 'SETUP_TOKEN_START_STUDIO_TIMEOUT', 'SETUP_TOKEN_START_STUDIO_UNREACHABLE', 'SETUP_TOKEN_START_EXPIRED']) {
+        const text = describeClaudeLaunchFailure(new Error(code));
+        expect(text).toMatch(/not an organization account problem/);
+        expect(text).not.toMatch(/administrator/);
+    }
+});
