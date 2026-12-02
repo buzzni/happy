@@ -4771,4 +4771,39 @@ describe('setupTokenAccounts fast lookup', () => {
     ])
     expect(execFile).toHaveBeenCalledTimes(3)
   })
+
+  it('does not cache a list read that was already queued when a mutation was called', async () => {
+    const b = '22222222-2222-4222-8222-222222222222'
+    let nowMs = 1_000_000
+    let disabledB = true
+    let releaseFirstList!: () => void
+    const firstListHeld = new Promise<void>(resolve => { releaseFirstList = resolve })
+    let listCalls = 0
+    const execFile = vi.fn(async (_cmd: string, args: string[]) => {
+      if (args[0] === 'list' && args[1] === '--json') {
+        const snapshot = disabledB
+        if (++listCalls === 1) await firstListHeld
+        return {
+          stdout: JSON.stringify({
+            schemaVersion: 1,
+            activeAccountNumber: 1,
+            accounts: [{ number: 1, email: `managed-${b}@setup-token.local`, managedAccountId: b, disabled: snapshot, usageStatus: 'ok' }],
+          }),
+          stderr: '',
+        }
+      }
+      return { stdout: '{}', stderr: '' }
+    })
+    const state = setup({ execFile, now: () => nowMs })
+    const inFlight = state.runtime.setupTokenAccounts()
+    await vi.waitFor(() => expect(listCalls).toBe(1))
+    const mutation = state.runtime.rotation({ action: 'stop' })
+    releaseFirstList()
+    await expect(inFlight).resolves.toEqual([{ managedAccountId: b, disabled: true }])
+    await mutation
+    disabledB = false
+    nowMs += 2_000
+    await expect(state.runtime.setupTokenAccounts()).resolves.toEqual([{ managedAccountId: b, disabled: false }])
+    expect(listCalls).toBe(2)
+  })
 })
