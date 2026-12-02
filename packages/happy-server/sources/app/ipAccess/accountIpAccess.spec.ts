@@ -6,6 +6,7 @@ import {
     isIpAccessExemptSocket,
     isInClusterServiceCall,
     applyAccountIpAccessUpdate,
+    dropSocketsOutsideRules,
     AccountIpAccessUpdateSchema,
 } from './accountIpAccess';
 
@@ -119,7 +120,7 @@ describe('createAccountIpAccess', () => {
         try {
             const rules = store();
             const access = createAccountIpAccess(rules);
-            const stop = await access.start(1000);
+            const stop = await access.start({ intervalMs: 1000 });
             expect(rules.readAll).toHaveBeenCalledTimes(1);
             rules.rows.set('acct-org', office);
             await vi.advanceTimersByTimeAsync(1000);
@@ -130,6 +131,69 @@ describe('createAccountIpAccess', () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+});
+
+describe('createAccountIpAccess start (R9 fail-closed)', () => {
+    it('refuses to start when the rules cannot be read, after retrying, instead of letting everyone in', async () => {
+        const rules = store();
+        rules.readAll.mockRejectedValue(new Error('db down'));
+        const access = createAccountIpAccess(rules);
+        await expect(access.start({ initialAttempts: 3, retryDelayMs: 0 })).rejects.toThrow('db down');
+        expect(rules.readAll).toHaveBeenCalledTimes(3);
+    });
+
+    it('starts once a retry reads the rules', async () => {
+        const rules = store({ 'acct-org': office });
+        rules.readAll.mockRejectedValueOnce(new Error('db blip'));
+        const access = createAccountIpAccess(rules);
+        const stop = await access.start({ initialAttempts: 3, retryDelayMs: 0 });
+        stop();
+        expect(access.allowed('acct-org', '198.51.100.9')).toBe(false);
+    });
+
+    it('does not let a reload that began before a push put the older list back', async () => {
+        const rules = store();
+        let finishRead: (value: Map<string, { cidr: string }[]>) => void = () => {};
+        rules.readAll.mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
+        const access = createAccountIpAccess(rules);
+        const reload = access.refresh();
+        await access.save('acct-org', office);
+        finishRead(new Map());
+        await reload;
+        expect(access.allowed('acct-org', '198.51.100.9')).toBe(false);
+    });
+
+    it('hands every reload to onRefreshed so open sockets are judged again', async () => {
+        vi.useFakeTimers();
+        try {
+            const rules = store();
+            const onRefreshed = vi.fn();
+            const stop = await createAccountIpAccess(rules).start({ intervalMs: 1000, onRefreshed });
+            rules.rows.set('acct-org', office);
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(onRefreshed).toHaveBeenLastCalledWith(new Map([['acct-org', office]]));
+            stop();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+describe('dropSocketsOutsideRules', () => {
+    it('drops this replica\'s sockets that a reload now shuts out, such as one that reconnected here before the push arrived', async () => {
+        const outside = { data: { clientType: 'user-scoped', clientIp: '198.51.100.9' }, disconnect: vi.fn() };
+        const inside = { data: { clientType: 'user-scoped', clientIp: '203.0.113.25' }, disconnect: vi.fn() };
+        const daemon = { data: { managedDaemon: {}, clientIp: '198.51.100.9' }, disconnect: vi.fn() };
+        const fetchLocalSockets = vi.fn(async () => [outside, inside, daemon]);
+
+        const dropped = await dropSocketsOutsideRules(new Map([['acct-org', office]]), fetchLocalSockets);
+
+        expect(fetchLocalSockets).toHaveBeenCalledWith('acct-org');
+        expect(outside.disconnect).toHaveBeenCalledWith(true);
+        expect(inside.disconnect).not.toHaveBeenCalled();
+        expect(daemon.disconnect).not.toHaveBeenCalled();
+        expect(dropped).toBe(1);
     });
 });
 
