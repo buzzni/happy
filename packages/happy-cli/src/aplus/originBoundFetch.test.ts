@@ -71,6 +71,45 @@ describe('fetchWithinOrigin', () => {
             .rejects.toThrow(/another origin/);
     });
 
+    // Final review P1: a different port is a different server. Only the same host's default ports (http 80 to https 443)
+    // or one identical explicit port make an upgrade.
+    it('refuses an https "upgrade" to another port without anything reaching it', async () => {
+        const { createServer: createTcpServer } = await import('node:net');
+        let connections = 0;
+        const other = createTcpServer((socket) => { connections += 1; socket.destroy(); });
+        await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve));
+        const otherPort = (other.address() as AddressInfo).port;
+        try {
+            const studio = await origin((_req, res) => {
+                res.writeHead(301, { Location: `https://127.0.0.1:${otherPort}/api/me/mcp-config` }).end();
+                return true;
+            });
+
+            await expect(fetchWithinOrigin(fetch, `${studio.url}/api/me/mcp-config`, { method: 'GET', headers: credentials }))
+                .rejects.toThrow(/another origin/);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            expect(connections).toBe(0);
+        } finally { await new Promise<void>((resolve) => other.close(() => resolve())); }
+    });
+
+    it.each([
+        ['http://studio.test/x', 'https://studio.test/x', true],
+        ['http://studio.test:8080/x', 'https://studio.test:8080/x', true],
+        ['http://studio.test/x', 'https://studio.test:8443/x', false],
+        ['http://studio.test:8080/x', 'https://studio.test/x', false],
+        ['http://studio.test:8080/x', 'https://studio.test:9443/x', false],
+    ])('treats %s to %s as within the origin: %s', async (from, to, allowed) => {
+        const send = vi.fn(async (url: string | URL) => String(url) === from
+            ? new Response(null, { status: 301, headers: { Location: to } })
+            : new Response('{}', { status: 200 }));
+
+        const outcome = fetchWithinOrigin(send as typeof fetch, from, { method: 'GET', headers: credentials });
+
+        if (allowed) await expect(outcome).resolves.toMatchObject({ status: 200 });
+        else await expect(outcome).rejects.toThrow(/another origin/);
+        expect(send).toHaveBeenCalledTimes(allowed ? 2 : 1);
+    });
+
     it('keeps redirect: error', async () => {
         const studio = await origin((req, res) => {
             if (req.url !== '/api/me/mcp-config') return false;
