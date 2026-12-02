@@ -87,7 +87,8 @@ export function createSetupTokenCapacityRuntime(deps: {
     active.set(entry.actor.requestId, entry); current = entry
     entry.started = providerAlive
     if (signal.aborted) { await finish(entry); signal.throwIfAborted() }
-    entry.phase = 'attempting'; await save(entry)
+    // `report` persists `phase: 'attempting'` alongside the incremented `seq` before sending, avoiding a redundant fsync.
+    entry.phase = 'attempting'
     if ((await report(entry, 'delivery', { deliveryState: 'attempting' })).state !== 'attempting') throw new Error('CAPACITY_DELIVERY_UNCONFIRMED')
     signal.throwIfAborted()
   }

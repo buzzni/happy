@@ -80,6 +80,7 @@ export class MessageQueue2<T> {
     private closed = false;
     private onMessageHandler: ((message: string, mode: T) => void) | null = null;
     modeHasher: (mode: T) => string;
+    private readonly canCoalesce: (mode: T) => boolean;
     private inputValidator: ((input: QueueInputEvidence) => boolean) | null = null;
 
     private inputAccepted: ((input: QueueInputEvidence) => void) | null = null;
@@ -94,7 +95,7 @@ export class MessageQueue2<T> {
         const items = batch.items.filter(item => this.valid(item));
         if (items.length === batch.items.length) return batch;
         if (!items.length) return null;
-        const queue = new MessageQueue2<T>(this.modeHasher);
+        const queue = new MessageQueue2<T>(this.modeHasher, null, { canCoalesce: this.canCoalesce });
         queue.queue = items;
         const rebuilt = queue.collectBatch()!;
         return { ...rebuilt, mode: batch.mode, hash: batch.hash };
@@ -102,10 +103,12 @@ export class MessageQueue2<T> {
 
     constructor(
         modeHasher: (mode: T) => string,
-        onMessageHandler: ((message: string, mode: T) => void) | null = null
+        onMessageHandler: ((message: string, mode: T) => void) | null = null,
+        options?: { canCoalesce?: (mode: T) => boolean }
     ) {
         this.modeHasher = modeHasher;
         this.onMessageHandler = onMessageHandler;
+        this.canCoalesce = options?.canCoalesce ?? (() => true);
         logger.debug(`[MessageQueue2] Initialized`);
     }
 
@@ -468,8 +471,8 @@ export class MessageQueue2<T> {
         let isolate = firstItem.isolate ?? false;
         const targetModeHash = firstItem.modeHash;
 
-        // If the first message requires isolation, only process it alone
-        if (firstItem.isolate) {
+        // If the first message requires isolation or must not be coalesced, process it alone
+        if (firstItem.isolate || !this.canCoalesce(firstItem.mode)) {
             const item = this.queue.shift()!;
             items.push(item);
             sameModeMessages.push(item.message);
@@ -478,12 +481,13 @@ export class MessageQueue2<T> {
             if (item.latencyTrace) latencyTraces.push(item.latencyTrace);
             if (item.attendance !== 'unattended') allUnattended = false;
             channelRequestId = item.channelRequestId;
-            logger.debug(`[MessageQueue2] Collected isolated message with mode hash: ${targetModeHash}`);
+            logger.debug(`[MessageQueue2] Collected single message with mode hash: ${targetModeHash}`);
         } else {
-            // Collect all messages with the same mode until we hit an isolated message
+            // Collect all messages with the same mode until we hit an isolated or non-coalescing message
             while (this.queue.length > 0 &&
                 this.queue[0].modeHash === targetModeHash &&
-                !this.queue[0].isolate) {
+                !this.queue[0].isolate &&
+                this.canCoalesce(this.queue[0].mode)) {
                 const item = this.queue.shift()!;
                 items.push(item);
                 sameModeMessages.push(item.message);
