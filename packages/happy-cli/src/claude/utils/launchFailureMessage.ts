@@ -63,6 +63,7 @@ export function describeClaudeLaunchFailure(error: unknown): string {
     if (text.startsWith('CAPACITY_')) return `조직 AI 계정의 사용 권한이나 실행 상태를 확인하지 못해 실행을 멈췄습니다. 원래 입력과 첨부는 유지됩니다. 계정 상태를 확인한 뒤 다시 요청해 주세요.${capacityCode}`;
     if (text === 'SETUP_TOKEN_START_WAIT_EXHAUSTED') return 'No organization Claude account became available after repeated checks. Ask your organization administrator to check the assigned accounts, then send again.';
     if (text === 'SETUP_TOKEN_START_DAEMON_UNREACHABLE') return 'This PC\'s work runner did not answer, so the message was not started. This is not an organization account problem. Send it again in a moment.';
+    if (text === 'SETUP_TOKEN_START_EXPIRED') return 'The start check took too long, so the message was not started. This is not an organization account problem. Send it again in a moment.';
     if (/^SETUP_TOKEN_START_STUDIO_(TIMEOUT|UNREACHABLE)$/.test(text)) return 'This PC could not get an answer from the Saycode server, so the message was not started. This is not an organization account problem. Check the network connection, then send again.';
     if (text === 'SETUP_TOKEN_START_UNAVAILABLE') return 'The organization Claude account could not be authorized to start. Ask your organization administrator to check the assigned accounts, then send again.';
     if (text === ORGANIZATION_CLAUDE_AUTH_FAILURE) return 'Organization Claude stopped because the assigned account or policy could not be verified. Check this machine’s CLI and assigned account, then send again.';

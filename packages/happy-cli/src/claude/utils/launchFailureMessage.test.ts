@@ -164,7 +164,9 @@ it('tells a start check nobody answered apart from an account problem', () => {
     for (const code of ['SETUP_TOKEN_START_STUDIO_TIMEOUT', 'SETUP_TOKEN_START_STUDIO_UNREACHABLE']) {
         expect(describeClaudeLaunchFailure(new Error(code))).toMatch(/Saycode server/);
     }
-    for (const code of ['SETUP_TOKEN_START_DAEMON_UNREACHABLE', 'SETUP_TOKEN_START_STUDIO_TIMEOUT', 'SETUP_TOKEN_START_STUDIO_UNREACHABLE']) {
+    // A permit that arrives after its 15 s window is dropped as expired: the check was slow, not refused.
+    expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_EXPIRED'))).toMatch(/took too long/);
+    for (const code of ['SETUP_TOKEN_START_DAEMON_UNREACHABLE', 'SETUP_TOKEN_START_STUDIO_TIMEOUT', 'SETUP_TOKEN_START_STUDIO_UNREACHABLE', 'SETUP_TOKEN_START_EXPIRED']) {
         const text = describeClaudeLaunchFailure(new Error(code));
         expect(text).toMatch(/not an organization account problem/);
         expect(text).not.toMatch(/administrator/);
