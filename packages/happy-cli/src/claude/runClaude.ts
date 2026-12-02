@@ -111,7 +111,7 @@ import { consumeAutomationRunOnce } from '@/utils/automationRunOnce';
 import { createManagedFollowUpHandler } from '@/managed/managedFollowUp';
 import { consumeOutputFormatSeed } from './structuredOutput';
 import { APP_PROFILE_ENV, consumeAppProfileSeed } from './appProfile';
-import { createWarmPlatformConnection, warmPlatformConnectionApplies } from '@/aplus/warmPlatformConnection';
+import { startStudioKeepAlive } from '@/aplus/studioKeepAlive';
 import { consumeAppWarmSeed, installAppWarmTurnGrant, takeAppWarmLaunchCapability } from './appWarm';
 import { claudeLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside, readClaudeMcpServerNames } from '@/aplus/launchMcpServers';
 import { consumePendingInitialAppendSystemPrompt, consumePendingInitialEffort, consumePendingInitialModel, consumePendingInitialSaycodePromptBlocks, consumePendingInitialSaycodeSystemPromptEnabled, defaultClaudeModelForRuntime, normalizeClaudeModelForRuntime, resolveClaudeModelForRuntime, resolveInitialPromptPermissionMode } from '@/utils/initialPrompt';
@@ -2238,19 +2238,16 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined,
             workMachineExecution,
         }));
-    // A warm app session keeps its Studio connection open while it waits, so its turn's config fetch does not pay for a
-    // new one (agent-app-session-prewarm P3 B2). Closed with the session; never fails it. Not where the global fetch
-    // would go through a proxy or a dispatcher someone installed: that path is kept as it is.
-    const warmPlatformConnection = appWarm && process.env.HAPPY_APLUS_MCP_CONFIG_URL
-        && warmPlatformConnectionApplies(process.env)
-        ? await createWarmPlatformConnection({
+    // A warm app session keeps the global fetch's Studio connection open while it waits, so its turn's config fetch
+    // reuses it instead of paying for a new one (agent-app-session-prewarm P3 B2). Stopped at the first message and
+    // with the session; never fails it.
+    const studioKeepAlive = appWarm && process.env.HAPPY_APLUS_MCP_CONFIG_URL
+        ? startStudioKeepAlive({
             configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL,
-            applies: () => warmPlatformConnectionApplies(process.env),
-            log: (message) => logger.debug(message),
             onPingFailure: (error) => logger.debug(`[app-warm] Studio keep-alive ping failed: ${error instanceof Error ? error.message : 'unknown'}`),
         })
         : null;
-    if (appWarm && !warmPlatformConnection) logger.debug('[app-warm] Studio keep-alive not used (no config URL, a proxy or a non-default global dispatcher); the turn fetch opens its own connection');
+    if (appWarm && !studioKeepAlive) logger.debug('[app-warm] Studio keep-alive not started: no usable MCP config URL');
     // 체인 상한(7일) 등으로 더는 교환할 수 없게 되면 한 번 알린다. 대화를 다시 시작하면 새 grant 를 받는다.
     const stopCallerGrantExpiryNotice = onMcpCallerGrantExpired(() => {
         session.sendSessionEvent({ type: 'message', message: CALLER_GRANT_EXPIRED_NOTICE });
@@ -2399,7 +2396,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 const account = requireAccountMachineId(machineId);
                 const refresh = () => refreshMcpCallerGrantIfExpiring(token, account, { sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined, workMachineExecution });
                 if (renewsCallerGrant) await (measure ? measure('mcp-grant', refresh) : refresh());
-                const fetchConfig = () => fetchAplusMcpServersResult(token, account, { sessionId: session.sessionId, lifecycle: 'turn', workMachineExecution, ...(orgGate ? { onRequirements: orgGate.onRequirements } : {}), ...(warmPlatformConnection ? { fetch: warmPlatformConnection.fetch } : {}) });
+                const fetchConfig = () => fetchAplusMcpServersResult(token, account, { sessionId: session.sessionId, lifecycle: 'turn', workMachineExecution, ...(orgGate ? { onRequirements: orgGate.onRequirements } : {}) });
                 const fetched = await (measure ? measure('mcp-fetch', fetchConfig) : fetchConfig());
                 return fetched.ok ? { ...fetched, servers: shadowSafe(fetched.servers) } : fetched;
             },
@@ -2421,11 +2418,15 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // The mode its provider starts on is the one the session has now, at spawn (specs/agent-app-session-prewarm).
         ...(appWarm ? { appWarm: {
             mode: currentEnhancedMode(),
-            takeTurnGrant: async () => (await installAppWarmTurnGrant({
+            takeTurnGrant: async () => {
+                // The turn is here: its config fetch is next, on the connection the pings kept.
+                studioKeepAlive?.stop();
+                return (await installAppWarmTurnGrant({
                 take: (budget) => takeDaemonAppWarmTurnGrant(session.sessionId, appWarmLaunchToken, budget),
                 // After any exchange of the spawn grant still in flight, which would otherwise land on top of it.
                 install: replaceMcpCallerGrant,
-            })).ok,
+                })).ok;
+            },
         } } : {}),
         ...(claudeOrgRequirements ? { orgRequirements: claudeOrgRequirements } : {}),
         getSaycodeSystemPromptEnabled: () => currentSaycodeSystemPromptEnabled,
@@ -2434,7 +2435,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     } finally {
         await planSession?.close();
         stopCallerGrantRefresh();
-        await warmPlatformConnection?.close();
+        studioKeepAlive?.stop();
         stopCallerGrantExpiryNotice();
         await scopeProcessSandbox?.close();
         process.removeListener('SIGTERM', closeLessonsOnSignal);

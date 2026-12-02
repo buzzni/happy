@@ -4,6 +4,7 @@ import { openSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { REFRESH_CHECK_INTERVAL_MS } from '@/aplus/refreshMcpCallerGrant';
+import { STUDIO_KEEP_ALIVE_INTERVAL_MS } from '@/aplus/studioKeepAlive';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -122,17 +123,6 @@ vi.mock('@/utils/serverConnectionErrors', () => ({
 
 vi.mock('@/claude/claudeLocal', () => ({
     claudeLocal: vi.fn(),
-}));
-
-/*
- * Whether the warm Studio connection may replace the global fetch depends on the process's dispatcher history, which
- * this worker does not start clean (warmPlatformConnection.test.ts checks that rule in fresh processes). Here only
- * the runner's use of the answer is under test.
- */
-const { mockWarmPlatformConnectionApplies } = vi.hoisted(() => ({ mockWarmPlatformConnectionApplies: vi.fn((_env: NodeJS.ProcessEnv) => true) }));
-vi.mock('@/aplus/warmPlatformConnection', async (importOriginal) => ({
-    ...await importOriginal<typeof import('@/aplus/warmPlatformConnection')>(),
-    warmPlatformConnectionApplies: mockWarmPlatformConnectionApplies,
 }));
 
 import { runClaude } from './runClaude';
@@ -2332,53 +2322,79 @@ describe('runClaude remote JSONL scanner', () => {
             return { requests, ports, close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }) };
         };
 
-        // B2: the warm wait keeps the Studio connection open, and the turn's config fetch runs over it.
-        it('keeps a warm app session connection to Studio open while it waits and fetches its turn config over it', async () => {
-            const platform = await studio();
+        // B2: a warm session keeps the global fetch's own Studio connection open while it waits (a GET /healthz every
+        // 3s, inside its ~4s keep-alive), so the turn's config fetch — the plain global fetch — reuses it.
+        const warmSession = async () => {
             process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
             process.env.HAPPY_INITIAL_APP_PROFILE = appProfile;
             process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1 });
             const pipeFile = join(await mkdtemp(join(tmpdir(), 'app-warm-launch-')), 'pipe');
             await writeFile(pipeFile, 'L'.repeat(43));
             process.env.HAPPY_APP_WARM_LAUNCH_FD = String(openSync(pipeFile, 'r'));
+        };
+        const keepAliveTimers = (intervals: { mock: { calls: unknown[][]; results: Array<{ value: unknown }> } }) => intervals.mock.results
+            .filter((_result, index) => intervals.mock.calls[index][1] === STUDIO_KEEP_ALIVE_INTERVAL_MS)
+            .map(({ value }) => value);
+
+        it('keeps a warm app session connection to Studio open while it waits, and its turn config fetch reuses it', async () => {
+            const platform = await studio();
+            const intervals = vi.spyOn(globalThis, 'setInterval');
+            await warmSession();
             try {
                 const harness = await startRemoteRunClaudeHarness();
                 await vi.waitFor(() => expect(platform.requests).toContain('GET /healthz'));
+                expect(keepAliveTimers(intervals)).toHaveLength(1);
                 const pingPort = platform.ports[platform.requests.indexOf('GET /healthz')];
-                // The turn cancels a ping still out, which costs that socket: let this one finish first.
                 await new Promise((resolve) => setTimeout(resolve, 250));
 
                 await harness.loopOptions.mcpConfig.fetchAplusServers();
 
                 expect(platform.requests.at(-1)).toBe('GET /api/me/mcp-config');
-                expect(platform.ports.at(-1)).toBe(pingPort);
+                // A connection the session already had open — the pings kept it — not a new one.
+                expect(platform.ports.slice(0, -1)).toContain(platform.ports.at(-1));
+                expect(platform.ports).toContain(pingPort);
                 await harness.finish();
-            } finally { await platform.close(); }
+            } finally { intervals.mockRestore(); await platform.close(); }
         });
 
-        it('keeps the global fetch path for a warm session where the global fetch is not the plain one (proxy, dispatcher)', async () => {
+        it('stops the pings at the first message', async () => {
             const platform = await studio();
-            process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
-            process.env.HAPPY_INITIAL_APP_PROFILE = appProfile;
-            process.env.HAPPY_INITIAL_APP_WARM = JSON.stringify({ version: 1 });
-            mockWarmPlatformConnectionApplies.mockReturnValueOnce(false);
-            const pipeFile = join(await mkdtemp(join(tmpdir(), 'app-warm-launch-')), 'pipe');
-            await writeFile(pipeFile, 'L'.repeat(43));
-            process.env.HAPPY_APP_WARM_LAUNCH_FD = String(openSync(pipeFile, 'r'));
+            const intervals = vi.spyOn(globalThis, 'setInterval');
+            const cleared = vi.spyOn(globalThis, 'clearInterval');
             try {
+                await warmSession();
                 const harness = await startRemoteRunClaudeHarness();
-                await harness.loopOptions.mcpConfig.fetchAplusServers();
-                await new Promise((resolve) => setTimeout(resolve, 50));
+                const [timer] = keepAliveTimers(intervals);
+                expect(timer).toBeDefined();
+                expect(cleared).not.toHaveBeenCalledWith(timer);
 
-                expect(platform.requests).not.toContain('GET /healthz');
-                expect(platform.requests.at(-1)).toBe('GET /api/me/mcp-config');
-                expect(mockWarmPlatformConnectionApplies).toHaveBeenCalledWith(process.env);
+                await harness.loopOptions.appWarm.takeTurnGrant().catch(() => undefined);
+
+                expect(cleared).toHaveBeenCalledWith(timer);
                 await harness.finish();
-            } finally { await platform.close(); }
+            } finally { intervals.mockRestore(); cleared.mockRestore(); await platform.close(); }
+        });
+
+        it('stops the pings when a session that never got its message ends', async () => {
+            const platform = await studio();
+            const intervals = vi.spyOn(globalThis, 'setInterval');
+            const cleared = vi.spyOn(globalThis, 'clearInterval');
+            try {
+                await warmSession();
+                const harness = await startRemoteRunClaudeHarness();
+                const [timer] = keepAliveTimers(intervals);
+                expect(timer).toBeDefined();
+                expect(cleared).not.toHaveBeenCalledWith(timer);
+
+                await harness.finish();
+
+                expect(cleared).toHaveBeenCalledWith(timer);
+            } finally { intervals.mockRestore(); cleared.mockRestore(); await platform.close(); }
         });
 
         it('keeps no such connection for an app session that is not warm', async () => {
             const platform = await studio();
+            const intervals = vi.spyOn(globalThis, 'setInterval');
             process.env.HAPPY_AUTOMATION_RUN_ONCE = '1';
             process.env.HAPPY_INITIAL_PROMPT = '운동화 추천해줘';
             process.env.HAPPY_INITIAL_APP_PROFILE = appProfile;
@@ -2388,8 +2404,9 @@ describe('runClaude remote JSONL scanner', () => {
                 await new Promise((resolve) => setTimeout(resolve, 50));
 
                 expect(platform.requests).not.toContain('GET /healthz');
+                expect(keepAliveTimers(intervals)).toEqual([]);
                 await harness.finish();
-            } finally { await platform.close(); }
+            } finally { intervals.mockRestore(); await platform.close(); }
         });
 
         it('fetches an app session turn config directly, with no renewal exchange before it or on a timer', async () => {

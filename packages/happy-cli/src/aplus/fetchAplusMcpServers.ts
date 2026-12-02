@@ -10,7 +10,6 @@
  *  - 타임아웃 3 초 (사용자 부트 체감 지연 최소화).
  */
 
-import type { WarmPlatformFetch } from './warmPlatformConnection'
 import { fetchWithinOrigin } from './originBoundFetch'
 import { logger } from '@/ui/logger'
 import { OrgRequirementsStatusSchema, ORG_REQUIREMENTS_VERSION_HEADER, type McpRuntimeServerStatus } from '@slopus/happy-wire'
@@ -120,8 +119,6 @@ export type McpFetchContext = {
      * gets one outcome per fetch — after the retry, whatever the MCP part of the answer was.
      */
     onRequirements?: (outcome: OrgRequirementsFetchOutcome) => void
-    /** A warm app session's kept-alive Studio connection (warmPlatformConnection.ts); the global fetch otherwise. */
-    fetch?: WarmPlatformFetch
 }
 
 function readExpectedNames(envName: string): string[] {
@@ -269,7 +266,7 @@ async function fetchConfigSnapshot(
         const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS)
         try {
             // Carries the account token, the caller grant and the machine id: redirects stay within Studio's origin.
-            const res = await fetchWithinOrigin(context.fetch ?? fetch, configUrl, {
+            const res = await fetchWithinOrigin(fetch, configUrl, {
                 method: 'GET',
                 ...(proof ? { redirect: 'error' } : {}),
                 headers: {
