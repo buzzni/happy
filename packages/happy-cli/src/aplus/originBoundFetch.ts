@@ -17,8 +17,10 @@ type RequestInit = NonNullable<Parameters<typeof fetch>[1]>;
 
 function staysWithin(from: URL, to: URL): boolean {
     if (to.origin === from.origin) return true;
-    // An upgrade of the same host to https: the credentials go to the same server, only better protected.
-    return from.protocol === 'http:' && to.protocol === 'https:' && to.hostname === from.hostname;
+    // An upgrade of the same server to https: the same host on its default ports (80 to 443) or on one identical
+    // explicit port. Any other port is another server, and the credentials do not go there.
+    if (from.protocol !== 'http:' || to.protocol !== 'https:' || to.hostname !== from.hostname) return false;
+    return from.port === to.port;
 }
 
 export async function fetchWithinOrigin(send: FetchLike, url: string, init: RequestInit): Promise<Response> {
