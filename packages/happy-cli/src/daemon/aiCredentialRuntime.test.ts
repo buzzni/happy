@@ -4714,3 +4714,61 @@ describe('per-binding OpenGateway runtime',()=>{
    await expect(ctx.runtime.sessionEnvironment('claude',{kind:'org-endpoint',bindingId:'a',snapshotId:a.snapshotId,endpointId:'endpoint',generation:1,candidates:['target']})).rejects.toThrow('ORG_LLM_ENDPOINT_MODEL_NOT_ALLOWED')
  })
 })
+
+describe('setupTokenAccounts fast lookup', () => {
+  it('reads only cswap list --json, caches briefly across reserve/claim, expires cleanly, and invalidates on mutations', async () => {
+    const a = '11111111-1111-4111-8111-111111111111'
+    const b = '22222222-2222-4222-8222-222222222222'
+    let nowMs = 1_000_000
+    let disabledB = true
+    const execFile = vi.fn(async (_cmd: string, args: string[]) => {
+      if (args[0] === 'list' && args[1] === '--json') {
+        return {
+          stdout: JSON.stringify({
+            schemaVersion: 1,
+            activeAccountNumber: 1,
+            accounts: [
+              { number: 1, email: `managed-${a}@setup-token.local`, managedAccountId: a, disabled: false, usageStatus: 'ok' },
+              { number: 2, email: `managed-${b}@setup-token.local`, managedAccountId: b, disabled: disabledB, usageStatus: 'ok' },
+            ],
+          }),
+          stderr: '',
+        }
+      }
+      return { stdout: '{}', stderr: '' }
+    })
+    const state = setup({ execFile, now: () => nowMs })
+    await expect(state.runtime.setupTokenAccounts()).resolves.toEqual([
+      { managedAccountId: a, disabled: false },
+      { managedAccountId: b, disabled: true },
+    ])
+    expect(execFile).toHaveBeenCalledTimes(1)
+    expect(execFile.mock.calls[0][1]).toEqual(['list', '--json'])
+
+    // Subsequent read within cache window skips cswap (no token-runtime calls either).
+    nowMs += 2_000
+    await expect(state.runtime.setupTokenAccounts()).resolves.toEqual([
+      { managedAccountId: a, disabled: false },
+      { managedAccountId: b, disabled: true },
+    ])
+    expect(execFile).toHaveBeenCalledTimes(1)
+
+    // Mutating rotation invalidates the cached account list immediately.
+    disabledB = false
+    await state.runtime.rotation({ action: 'stop' })
+    await expect(state.runtime.setupTokenAccounts()).resolves.toEqual([
+      { managedAccountId: a, disabled: false },
+      { managedAccountId: b, disabled: false },
+    ])
+    expect(execFile).toHaveBeenCalledTimes(2)
+
+    // Expiry after TTL also refreshes from cswap list --json.
+    disabledB = true
+    nowMs += 20_000
+    await expect(state.runtime.setupTokenAccounts()).resolves.toEqual([
+      { managedAccountId: a, disabled: false },
+      { managedAccountId: b, disabled: true },
+    ])
+    expect(execFile).toHaveBeenCalledTimes(3)
+  })
+})
