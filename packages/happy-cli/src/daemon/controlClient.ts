@@ -623,6 +623,8 @@ export async function reportSetupTokenActivity(sessionId: string, binding: strin
 /** Mandatory organization execution admission; an old/unreachable daemon cannot grant it. */
 export async function requestSetupTokenStart(sessionId: string, binding: string, requestId: string, signal: AbortSignal): Promise<import('../claude/setupTokenStartBudget').StartDecision> {
   const result = await daemonPost('/setup-token/start', { sessionId, binding, requestId }, undefined, 15_000, signal);
+  // daemonPost answers { error } without a status when the daemon was never reached or did not answer: not an account refusal.
+  if (result?.ok !== true && result?.error && !result.status) throw new Error('SETUP_TOKEN_START_DAEMON_UNREACHABLE');
   if (result?.reason === 'CAPACITY_ACTOR_REQUIRED') throw new Error('CAPACITY_ACTOR_REQUIRED');
   if (result?.ok !== true) throw new Error(result?.reason === 'START_ACCOUNT_EXHAUSTED' ? 'SETUP_TOKEN_START_ACCOUNT_EXHAUSTED' : 'SETUP_TOKEN_START_UNAVAILABLE');
   const value = result.admission;

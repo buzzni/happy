@@ -157,3 +157,11 @@ it('explains unavailable organization start admission without suggesting persona
     expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_WAIT_EXHAUSTED'))).toContain('organization administrator');
     expect(describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_UNAVAILABLE'))).toContain('organization');
 });
+
+it('tells a start check the daemon never answered apart from an account problem', () => {
+    // ryan 2026-12-02: a busy PC's runner missed the start check, and the notice sent the member to their administrator.
+    const text = describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_DAEMON_UNREACHABLE'));
+    expect(text).toMatch(/work runner/);
+    expect(text).toMatch(/not an organization account problem/);
+    expect(text).not.toMatch(/administrator/);
+});
