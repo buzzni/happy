@@ -72,7 +72,7 @@ export type SetupTokenAccountSwitchDeps = {
  * FORBIDDEN: Studio refuses this binding for good (PC reassigned, unknown binding); the session stops asking.
  * APPLY_REQUIRED: the account Studio would choose is not applied on this PC yet (specs/claude-setup-token-managed-sync R6).
  */
-export type SwitchFailure = 'NOT_BOUND' | 'STALE' | 'STUDIO_UNAVAILABLE' | 'NO_ACCOUNT' | 'APPLY_REQUIRED' | 'FORBIDDEN' | 'REQUEST_FAILED' | 'BINDING_REJECTED' | 'PERSISTENCE_FAILED' | 'PERSISTENCE_INDETERMINATE' | 'STUDIO_BUDGET' | 'UNSUPPORTED' | 'ROTATION_LIMIT' | 'START_ACCOUNT_EXHAUSTED' | 'CAPACITY_ACTOR_REQUIRED'
+export type SwitchFailure = 'NOT_BOUND' | 'STALE' | 'STUDIO_UNAVAILABLE' | 'NO_ACCOUNT' | 'APPLY_REQUIRED' | 'FORBIDDEN' | 'REQUEST_FAILED' | 'BINDING_REJECTED' | 'PERSISTENCE_FAILED' | 'PERSISTENCE_INDETERMINATE' | 'STUDIO_BUDGET' | 'UNSUPPORTED' | 'ROTATION_LIMIT' | 'START_ACCOUNT_EXHAUSTED' | 'CAPACITY_ACTOR_REQUIRED' | 'STUDIO_TIMEOUT' | 'STUDIO_UNREACHABLE'
 
 const REQUEST_TIMEOUT_MS = 15_000
 /** Studio asks for at most this many checks per switch (its MAX_PROBES_PER_SWITCH); a further ask is not followed. */
@@ -103,6 +103,8 @@ const failure = (reason: SwitchFailure, detail: string) => {
   return { ok: false as const, reason }
 }
 const refusal = (status: number) => status === 401 || status === 403 ? 'FORBIDDEN' as const : 'REQUEST_FAILED' as const
+/** A start request that left this PC and got no answer from Studio: no account check ran, so it is not a refusal. */
+const noAnswer = (error: unknown): SwitchFailure => (error as Error)?.name === 'TimeoutError' ? 'STUDIO_TIMEOUT' : 'STUDIO_UNREACHABLE'
 
 export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps) {
   const capacityTargets = new Map<string, { requestId: string; target: string }>();
@@ -339,13 +341,14 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
     let fenced = false;
     try { fenced = shared ? await deps.capacityFenced?.(shared.recorded) ?? false : false; }
     catch { return failure('CAPACITY_ACTOR_REQUIRED', 'capacity fence cannot be read'); }
-    const open = (detail: string) => {
+    const open = (detail: string, reason: SwitchFailure = 'REQUEST_FAILED') => {
       if (fenced) return failure('CAPACITY_ACTOR_REQUIRED', `fenced account requires a positive server decision: ${detail}`);
       if (shared) sharedStartPreferred.delete(shared.session)
-      return failure('REQUEST_FAILED', `shared start for ${sessionId} has no positive Studio decision: ${detail}`)
+      return failure(reason, `shared start for ${sessionId} has no positive Studio decision: ${detail}`)
     }
     if (!shared) return open('no shared account handed to this session')
     if (!deps.studioOrigin || !shared.sharedMachine.startProof) return open('Studio or account proof unavailable')
+    let stage: 'prepare' | 'request' | 'response' = 'prepare'
     try {
       signal?.throwIfAborted()
       const proof = await shared.sharedMachine.startProof(shared.managedAccountId)
@@ -357,8 +360,10 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
         }
         return open('account not held by this PC')
       }
+      stage = 'request'
       const response = await post('shared/start', { machineId: deps.machineId, companyId: proof.companyId, sessionId,
         managedAccountId: shared.managedAccountId, credentialGeneration: proof.credentialGeneration, requestId })
+      stage = 'response'
       if (!response.ok) {
         const refusal = await response.json().catch(() => null) as { error?: string } | null;
         if (refusal?.error?.includes('CAPACITY_')) return failure('CAPACITY_ACTOR_REQUIRED', 'An authenticated input actor is required');
@@ -372,7 +377,7 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
       return { ok: true as const, admission }
     } catch (error) {
       if (signal?.aborted) { sharedStartPreferred.delete(shared.session); return failure('REQUEST_FAILED', 'shared start cancelled') }
-      return open(`${(error as Error)?.name ?? 'error'}`)
+      return open(`${(error as Error)?.name ?? 'error'}`, stage === 'request' ? noAnswer(error) : 'REQUEST_FAILED')
     }
   }
 
@@ -440,15 +445,21 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
         try {
           const runtime = await deps.machineRuntime?.(parsed.binding.companyId)
           return runtime ? await runtime.requestStart(sessionId, running, requestId, signal) : failure('STUDIO_UNAVAILABLE', 'start runtime absent')
-        } catch (error) { return machineFailure(error) }
+        } catch (error) {
+          if (error instanceof MachineRotationError && error.unanswered !== undefined && !signal?.aborted) return failure(noAnswer(error.unanswered), 'machine start unanswered')
+          return machineFailure(error)
+        }
       }
       const bound = boundSession(deps, sessionId, running)
       if (!bound || !deps.studioOrigin || bound.state !== 'same') return failure('NOT_BOUND', 'start: current binding absent')
       const binding = parsed!.binding
+      let stage: 'prepare' | 'request' | 'response' = 'prepare'
       try {
         signal?.throwIfAborted()
         const disabled = await deps.disabledSetupTokenAccounts?.() ?? []
+        stage = 'request'
         const response = await post('start', { machineId: deps.machineId, sessionId, companyId: binding.companyId, bindingNonce: binding.nonce, requestId, ...(disabled.length ? { excludeManagedAccountIds: disabled } : {}) })
+        stage = 'response'
         if (!response.ok) {
           const body = await response.json().catch(() => null) as { error?: unknown } | null
           const code = typeof body?.error === 'string' && /^SETUP_TOKEN_DAEMON_[A-Z_]+$/.test(body.error) ? body.error : 'UNKNOWN'
@@ -456,7 +467,9 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
           return failure(response.status === 409 && code === 'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED' ? 'START_ACCOUNT_EXHAUSTED' : refusal(response.status), `start refused: HTTP ${response.status} ${code}`)
         }
         return { ok: true as const, admission: await response.json() }
-      } catch { return failure('REQUEST_FAILED', 'start unavailable') }
+      } catch (error) {
+        return stage === 'request' ? failure(noAnswer(error), `start unanswered: ${(error as Error)?.name ?? 'error'}`) : failure('REQUEST_FAILED', 'start unavailable')
+      }
     },
     async reportActivity(sessionId: string, running: string, activity: SetupTokenActivity, signal?: AbortSignal): Promise<{ ok: true } | { ok: false; reason: SwitchFailure }> {
       const parsed = parseBinding(running)

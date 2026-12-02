@@ -29,7 +29,8 @@ describe('machine-v2 pinned Studio and device boundary', () => {
   it('does not turn an outage into unsupported or trust a discovered replacement key', async () => {
     const { protocol } = setup(vi.fn(async () => { throw new Error('offline') }) as typeof fetch)
     const req = await protocol.request({ action: 'operation', operationId: 'query', launchId: 'launch', targetOperationId: 'original' })
-    await expect(protocol.post(req)).rejects.toMatchObject({ reason: 'REQUEST_FAILED' })
+    // The start check tells an unanswered request apart from a refusal; the reason stays the same for every action.
+    await expect(protocol.post(req)).rejects.toMatchObject({ reason: 'REQUEST_FAILED', unanswered: expect.any(Error) })
     await expect(setup(vi.fn(async () => Response.json({ version: 2, algorithm: 'Ed25519', studioOrigin, happyOrigin,
       publicKey: Buffer.alloc(32).toString('base64url'), keyId: await rotationSha256(new Uint8Array(32)) })) as typeof fetch).protocol.checkPublicKey()).rejects.toThrow('BINDING_REJECTED')
   })

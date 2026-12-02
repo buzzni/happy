@@ -13,7 +13,8 @@ import { studioMachineRouteUrl } from './studioMachineRoutes'
 import type { DeviceOrgPin } from './deviceOrgPinStore'
 
 export class MachineRotationError extends Error {
-  constructor(readonly reason: string, readonly retryAfterMs?: number) { super(`Machine setup-token rotation: ${reason}`) }
+  /** `unanswered`: the fetch error of a request Studio never answered. */
+  constructor(readonly reason: string, readonly retryAfterMs?: number, readonly unanswered?: unknown) { super(`Machine setup-token rotation: ${reason}`) }
 }
 export type MachineRotationConfig = { companyId: string; machineId: string; studioOrigin: string; happyOrigin: string; studioPublicKey: string }
 const resultSchema = z.object({ version: z.literal(2), operationId: z.string().min(1).max(128),
@@ -65,7 +66,7 @@ export function createMachineSetupTokenProtocol(deps: {
     let response: Response
     try { response = await fetcher(config.studioOrigin + body.path, { method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
       headers: { Authorization: `Bearer ${deps.bearer()}`, 'Content-Type': 'application/json' }, body: JSON.stringify(document) }) }
-    catch { throw new MachineRotationError('REQUEST_FAILED') }
+    catch (error) { throw new MachineRotationError('REQUEST_FAILED', undefined, error) }
     const raw = await boundedJson(response)
     if (!response.ok) {
       const code = (raw as { error?: unknown })?.error

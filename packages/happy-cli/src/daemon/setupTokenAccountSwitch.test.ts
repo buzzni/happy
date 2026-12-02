@@ -1,6 +1,7 @@
 import { logger } from '@/ui/logger'
 import { describe, expect, it, vi } from 'vitest'
 import { createSetupTokenAccountSwitch, type SetupTokenAccountSwitchDeps } from './setupTokenAccountSwitch'
+import { MachineRotationError } from './machineSetupTokenProtocol'
 import { formatSetupTokenBinding, SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_SHARED_ACCOUNT_ENV, sharedMachineSetupTokenAuthority, type AiAuthSelection, type SetupTokenBinding, type UserSetupTokenBinding } from './sessionEnv'
 import type { TrackedSession } from './types'
 
@@ -434,6 +435,16 @@ describe('machine-rotation bindings', () => {
     await expect(switcher.reportUsage('session-a', running, observation)).resolves.toMatchObject({ ok: false, reason: 'STUDIO_UNAVAILABLE' })
     await expect(switcher.rebind('session-a', running, observation)).resolves.toMatchObject({ ok: false, reason: 'STUDIO_UNAVAILABLE' })
   })
+
+  it('names a start Studio never answered apart from a refusal', async () => {
+    const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    const runtime = { requestStart: vi.fn()
+      .mockRejectedValueOnce(new MachineRotationError('REQUEST_FAILED', undefined, timeout))
+      .mockRejectedValueOnce(new MachineRotationError('REQUEST_FAILED')) }
+    const { switcher } = setup({ machineRuntime: async () => runtime as never })
+    await expect(switcher.requestStart('session-a', running, 'start-1')).resolves.toEqual({ ok: false, reason: 'STUDIO_TIMEOUT' })
+    await expect(switcher.requestStart('session-a', running, 'start-2')).resolves.toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+  })
 })
 
 describe('shared PC setup-token account switch (Saycode specs/shared-pc-session-account-continuation)', () => {
@@ -550,11 +561,21 @@ describe('shared PC start budget (Saycode specs/shared-pc-start-budget)', () => 
     ['an older Studio without the route', () => new Response('{}', { status: 404 })],
     ['a Studio failure', () => new Response('{}', { status: 503 })],
     ['a refusal', () => Response.json({ error: 'SETUP_TOKEN_DAEMON_GENERATION_CHANGED' }, { status: 409 })],
-    ['no answer', () => { throw new TypeError('fetch failed') }],
     ['an unreadable answer', () => new Response('not json')],
   ])('requires a positive server decision on %s', async (_name, answer) => {
     const { switcher } = startSetup(answer)
     expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+  })
+
+  it.each([
+    ['no answer', new TypeError('fetch failed'), 'STUDIO_UNREACHABLE'],
+    ['a timeout', new DOMException('The operation was aborted due to timeout', 'TimeoutError'), 'STUDIO_TIMEOUT'],
+  ])('names %s from Studio apart from a refusal, still without a start', async (_name, error, reason) => {
+    const { switcher } = startSetup(() => { throw error })
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason })
+    // A fenced account needs a positive server decision before anything else.
+    const fenced = startSetup(() => { throw error }, { capacityFenced: async () => true })
+    expect(await fenced.switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'CAPACITY_ACTOR_REQUIRED' })
   })
 
   it('moves a waiting shared-PC session onto an account Studio says has start budget left', async () => {
@@ -826,6 +847,13 @@ it('does not drop disabled-account exclusions when an older Studio rejects them'
 it.each([[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','START_ACCOUNT_EXHAUSTED'],[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_UNAVAILABLE','REQUEST_FAILED'],[403,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','FORBIDDEN']])('preserves only authenticated confirmed start exhaustion (%s, %s)',async(status,error,reason)=>{
  const {switcher}=setup({fetch:vi.fn(async()=>Response.json({error},{status})) as typeof fetch})
  expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason})
+})
+it.each([['a timeout',new DOMException('The operation was aborted due to timeout','TimeoutError'),'STUDIO_TIMEOUT'],['no answer',new TypeError('fetch failed'),'STUDIO_UNREACHABLE']])('names %s from Studio on start apart from a refusal',async(_name,error,reason)=>{
+ const {switcher}=setup({fetch:vi.fn(async()=>{throw error}) as typeof fetch})
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason})
+ // An answer that cannot be read did reach Studio: it stays a plain failure.
+ const unreadable=setup({fetch:vi.fn(async()=>new Response('not json')) as typeof fetch})
+ expect(await unreadable.switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'REQUEST_FAILED'})
 })
 it('passes start exhaustion as a distinct rebind reason',async()=>{
  const {switcher,requests}=setup()

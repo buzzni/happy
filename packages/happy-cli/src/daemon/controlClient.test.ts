@@ -279,7 +279,7 @@ it('preserves start exhaustion through local control and sends a distinct rebind
  }finally{fetchSpy.mockRestore()}
 })
 
-it('names a start request the daemon never answered apart from one the daemon refused', async () => {
+it('names a start check nobody answered apart from one the daemon refused', async () => {
   // ryan 2026-12-02: a busy PC's daemon missed the 15 s start check, and the notice blamed the organization account.
   const start = () => requestSetupTokenStart('s', 'binding', 'request', new AbortController().signal)
   mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state: null, raw: null })
@@ -288,9 +288,13 @@ it('names a start request the daemon never answered apart from one the daemon re
   mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
   const fetchSpy = vi.spyOn(globalThis, 'fetch')
     .mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'STUDIO_TIMEOUT' }))
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'STUDIO_UNREACHABLE' }))
     .mockResolvedValueOnce(Response.json({ ok: false, reason: 'REQUEST_FAILED' }))
   try {
     await expect(start()).rejects.toThrow('SETUP_TOKEN_START_DAEMON_UNREACHABLE')
+    await expect(start()).rejects.toThrow('SETUP_TOKEN_START_STUDIO_TIMEOUT')
+    await expect(start()).rejects.toThrow('SETUP_TOKEN_START_STUDIO_UNREACHABLE')
     await expect(start()).rejects.toThrow('SETUP_TOKEN_START_UNAVAILABLE')
   } finally { fetchSpy.mockRestore() }
 })
