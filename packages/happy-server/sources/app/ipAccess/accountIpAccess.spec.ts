@@ -63,7 +63,7 @@ function store(initial: Record<string, { cidr: string }[]> = {}) {
     const rows = new Map(Object.entries(initial));
     return {
         rows,
-        read: vi.fn(async (accountId: string) => rows.get(accountId) ?? null),
+        readAll: vi.fn(async () => new Map(rows)),
         write: vi.fn(async (accountId: string, entries: { cidr: string }[] | null) => {
             if (entries) rows.set(accountId, entries); else rows.delete(accountId);
         }),
@@ -71,27 +71,49 @@ function store(initial: Record<string, { cidr: string }[]> = {}) {
 }
 
 describe('createAccountIpAccess', () => {
-    it('allows accounts without a rule and decides accounts with one', async () => {
-        const access = createAccountIpAccess(store({ 'acct-org': office }));
-        await expect(access.allowed('acct-personal', '198.51.100.9')).resolves.toBe(true);
-        await expect(access.allowed('acct-org', '198.51.100.9')).resolves.toBe(false);
-        await expect(access.allowed('acct-org', '203.0.113.25')).resolves.toBe(true);
+    it('decides from a snapshot of every rule, so a request never waits on the database', async () => {
+        const rules = store({ 'acct-org': office });
+        const access = createAccountIpAccess(rules);
+        await access.refresh();
+        expect(access.allowed('acct-personal', '198.51.100.9')).toBe(true);
+        expect(access.allowed('acct-org', '198.51.100.9')).toBe(false);
+        expect(access.allowed('acct-org', '203.0.113.25')).toBe(true);
+        expect(rules.readAll).toHaveBeenCalledTimes(1);
     });
 
-    it('caches a rule for a while and forgets it when it is saved', async () => {
-        const rules = store({ 'acct-org': office });
-        let now = 0;
-        const access = createAccountIpAccess(rules, { now: () => now, ttlMs: 1000 });
-        await access.allowed('acct-org', '203.0.113.25');
-        await access.allowed('acct-org', '203.0.113.25');
-        expect(rules.read).toHaveBeenCalledTimes(1);
-
-        now = 1001;
-        await access.allowed('acct-org', '203.0.113.25');
-        expect(rules.read).toHaveBeenCalledTimes(2);
-
+    it('applies a pushed rule on this server at once', async () => {
+        const access = createAccountIpAccess(store());
+        await access.save('acct-org', office);
+        expect(access.allowed('acct-org', '198.51.100.9')).toBe(false);
         await access.save('acct-org', null);
-        await expect(access.allowed('acct-org', '198.51.100.9')).resolves.toBe(true);
+        expect(access.allowed('acct-org', '198.51.100.9')).toBe(true);
+    });
+
+    it('keeps the last snapshot when a refresh fails', async () => {
+        const rules = store({ 'acct-org': office });
+        const access = createAccountIpAccess(rules);
+        await access.refresh();
+        rules.readAll.mockRejectedValueOnce(new Error('db down'));
+        await expect(access.refresh()).rejects.toThrow('db down');
+        expect(access.allowed('acct-org', '198.51.100.9')).toBe(false);
+    });
+
+    it('refreshes on start and on every interval until stopped', async () => {
+        vi.useFakeTimers();
+        try {
+            const rules = store();
+            const access = createAccountIpAccess(rules);
+            const stop = await access.start(1000);
+            expect(rules.readAll).toHaveBeenCalledTimes(1);
+            rules.rows.set('acct-org', office);
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(access.allowed('acct-org', '198.51.100.9')).toBe(false);
+            stop();
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(rules.readAll).toHaveBeenCalledTimes(2);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 

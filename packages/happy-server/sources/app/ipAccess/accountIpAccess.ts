@@ -124,37 +124,43 @@ export function isIpAccessExemptSocket(data: Record<string, unknown> | undefined
 }
 
 export type AccountIpRuleStore = {
-    read(accountId: string): Promise<IpAccessEntry[] | null>;
+    readAll(): Promise<Map<string, IpAccessEntry[]>>;
     write(accountId: string, entries: IpAccessEntry[] | null): Promise<void>;
 };
 
-const DEFAULT_TTL_MS = 30_000;
+const DEFAULT_REFRESH_MS = 30_000;
 
 /**
- * Rules cached per process. Another replica follows a change within the TTL; sockets already open
- * there are dropped right away by the push (`applyAccountIpAccessUpdate`, cluster-wide).
+ * Every rule held in memory: the table holds only IP-controlled organization accounts, so a request
+ * is decided without touching the database and an unused feature costs nothing. Each replica reloads
+ * the snapshot on start and every interval; a push applies at once on the replica that received it,
+ * and sockets already open anywhere are dropped by the push itself (`applyAccountIpAccessUpdate`).
  */
-export function createAccountIpAccess(store: AccountIpRuleStore, opts: { now?: () => number; ttlMs?: number } = {}) {
-    const now = opts.now ?? Date.now;
-    const ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
-    const cache = new Map<string, { entries: IpAccessEntry[] | null; expiresAt: number }>();
+export function createAccountIpAccess(store: AccountIpRuleStore) {
+    let rules = new Map<string, IpAccessEntry[]>();
 
-    async function rule(accountId: string): Promise<IpAccessEntry[] | null> {
-        const cached = cache.get(accountId);
-        if (cached && cached.expiresAt > now()) return cached.entries;
-        const entries = await store.read(accountId);
-        cache.set(accountId, { entries, expiresAt: now() + ttlMs });
-        return entries;
+    async function refresh(): Promise<void> {
+        rules = await store.readAll();
     }
 
     return {
-        async allowed(accountId: string, ip: string): Promise<boolean> {
-            const entries = await rule(accountId);
-            return entries === null || isIpAllowed(ip, entries);
+        allowed(accountId: string, ip: string): boolean {
+            const entries = rules.get(accountId);
+            return entries === undefined || isIpAllowed(ip, entries);
         },
+        refresh,
         async save(accountId: string, entries: IpAccessEntry[] | null): Promise<void> {
             await store.write(accountId, entries);
-            cache.delete(accountId);
+            const next = new Map(rules);
+            if (entries) next.set(accountId, entries); else next.delete(accountId);
+            rules = next;
+        },
+        /** Loads once before serving, then keeps reloading; a failed reload keeps the last snapshot. */
+        async start(intervalMs = DEFAULT_REFRESH_MS, onError: (error: unknown) => void = () => {}): Promise<() => void> {
+            await refresh().catch(onError);
+            const timer = setInterval(() => { void refresh().catch(onError); }, intervalMs);
+            timer.unref?.();
+            return () => clearInterval(timer);
         },
     };
 }
