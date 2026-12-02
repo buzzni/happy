@@ -299,6 +299,16 @@ it('names a start check nobody answered apart from one the daemon refused', asyn
   } finally { fetchSpy.mockRestore() }
 })
 
+it('waits out the daemon\'s 15 s Studio timeout so a silent Studio is not blamed on the daemon', async () => {
+  const state = stateWithPid(process.pid); mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+  const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ ok: false, reason: 'STUDIO_TIMEOUT' }))
+  try {
+    await expect(requestSetupTokenStart('s', 'binding', 'request', new AbortController().signal)).rejects.toThrow('SETUP_TOKEN_START_STUDIO_TIMEOUT')
+    expect(timeoutSpy.mock.calls.at(-1)?.[0]).toBeGreaterThan(15_000)
+  } finally { fetchSpy.mockRestore(); timeoutSpy.mockRestore() }
+})
+
 it('asks the daemon for the account the member chose', async () => {
   const state = stateWithPid(process.pid); mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
   const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ ok: true, environment: { TOKEN: 'synthetic' } }))
