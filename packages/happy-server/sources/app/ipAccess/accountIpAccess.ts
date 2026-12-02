@@ -118,9 +118,19 @@ export function clientIpOf(headers: Record<string, unknown>, remoteAddress: stri
     return parseAddress(forwarded) ? forwarded : peer;
 }
 
-/** Device-bound daemon credentials stay out of IP control; account bearers and browser credentials do not. */
+/**
+ * A call from inside the network that no ingress forwarded is the cluster's own service — the web
+ * server using an organization's credential for itself (machine RPC pool, session stream, admin and
+ * merge calls). Every outside request passes the ingress, which writes `X-Forwarded-For`, so no client
+ * can arrive this way; the pod's address says nothing about the user, so the call stays out of IP control.
+ */
+export function isInClusterServiceCall(headers: Record<string, unknown>, remoteAddress: string | undefined): boolean {
+    return isIpAllowed(remoteAddress ?? '', INTERNAL_PEERS) && String(headers['x-forwarded-for'] ?? '').trim() === '';
+}
+
+/** Device-bound daemon credentials and the cluster's own sockets stay out of IP control; account bearers and browser credentials do not. */
 export function isIpAccessExemptSocket(data: Record<string, unknown> | undefined): boolean {
-    return Boolean(data?.workMachineExecution || data?.managedDaemon);
+    return Boolean(data?.workMachineExecution || data?.managedDaemon || data?.inClusterService);
 }
 
 export type AccountIpRuleStore = {

@@ -8,6 +8,7 @@ import type { Principal, SessionScopedTokenIssuer } from "@/app/auth/sessionScop
 import { authorizeManagedSessionRequest } from "@/app/managed/managedSessionAccess";
 import { resolveBrowserSyncRestPrincipal } from "./browserSyncRestAuth";
 import { ipAccessDenial, requestClientIp } from "@/app/ipAccess/accountIpAccessRuntime";
+import { isInClusterServiceCall } from "@/app/ipAccess/accountIpAccess";
 
 /**
  * specs/org-ip-access-control — an organization's sync account answers only from the addresses it
@@ -15,6 +16,7 @@ import { ipAccessDenial, requestClientIp } from "@/app/ipAccess/accountIpAccessR
  * credentials use their own decorators and never reach it. Decided from memory, never the database.
  */
 function refuseOutsideAllowedIps(request: FastifyRequest, reply: FastifyReply, accountId: string): boolean {
+    if (isInClusterServiceCall(request.headers, request.socket?.remoteAddress)) return false;
     const denial = ipAccessDenial(accountId, requestClientIp(request.headers, request.socket?.remoteAddress));
     if (!denial) return false;
     reply.code(403).send(denial);

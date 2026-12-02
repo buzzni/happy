@@ -4,6 +4,7 @@ import {
     createAccountIpAccess,
     isIpAllowed,
     isIpAccessExemptSocket,
+    isInClusterServiceCall,
     applyAccountIpAccessUpdate,
     AccountIpAccessUpdateSchema,
 } from './accountIpAccess';
@@ -50,10 +51,25 @@ describe('clientIpOf', () => {
     });
 });
 
+describe('isInClusterServiceCall', () => {
+    it('is a call from inside the network that no ingress forwarded, such as the web server for itself', () => {
+        expect(isInClusterServiceCall({}, '10.4.5.6')).toBe(true);
+        expect(isInClusterServiceCall({}, '::ffff:172.20.1.4')).toBe(true);
+    });
+
+    it('is not a relayed user request, a call from the internet, or a header that is not an address', () => {
+        expect(isInClusterServiceCall({ 'x-forwarded-for': '198.51.100.9' }, '10.4.5.6')).toBe(false);
+        expect(isInClusterServiceCall({ 'x-forwarded-for': 'unknown' }, '10.4.5.6')).toBe(false);
+        expect(isInClusterServiceCall({}, '198.51.100.7')).toBe(false);
+        expect(isInClusterServiceCall({}, undefined)).toBe(false);
+    });
+});
+
 describe('isIpAccessExemptSocket', () => {
-    it('exempts device-bound daemon credentials and nothing else', () => {
+    it('exempts device-bound daemon credentials and the cluster\'s own sockets, nothing else', () => {
         expect(isIpAccessExemptSocket({ workMachineExecution: {} })).toBe(true);
         expect(isIpAccessExemptSocket({ managedDaemon: {} })).toBe(true);
+        expect(isIpAccessExemptSocket({ inClusterService: true })).toBe(true);
         expect(isIpAccessExemptSocket({ clientType: 'machine-scoped' })).toBe(false);
         expect(isIpAccessExemptSocket({ clientType: 'user-scoped' })).toBe(false);
     });
