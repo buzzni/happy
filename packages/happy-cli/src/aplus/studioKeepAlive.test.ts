@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { STUDIO_KEEP_ALIVE_INTERVAL_MS, startStudioKeepAlive } from './studioKeepAlive';
+import { STUDIO_KEEP_ALIVE_INTERVAL_MS, STUDIO_KEEP_ALIVE_PING_TIMEOUT_MS, startStudioKeepAlive } from './studioKeepAlive';
 
 /*
  * aplus-dev-studio specs/agent-app-session-prewarm P3 (B2) — a warm session's turn MCP config fetch found the global
@@ -122,19 +122,43 @@ describe('startStudioKeepAlive', () => {
         expect(startStudioKeepAlive({ configUrl: 'file:///etc/passwd' })).toBeNull();
     });
 
-    it('never keeps a process alive by itself, even with a ping out', async () => {
-        const platform = await studio(stallHealth);
+    // Final review P2: a request still out holds its socket, and with it the process. stop() ends it at once; left
+    // alone, the process waits at most for the ping deadline (2s in production).
+    const exitTimes = async (configUrl: string, body: string) => {
         const script = `const { startStudioKeepAlive } = await import(${JSON.stringify(new URL('./studioKeepAlive.ts', import.meta.url).pathname)});
-            startStudioKeepAlive({ configUrl: ${JSON.stringify(platform.configUrl)}, intervalMs: 50, pingTimeoutMs: 300 });`;
+            const keepAlive = startStudioKeepAlive({ configUrl: ${JSON.stringify(configUrl)} });
+            ${body}`;
         const child = spawn(process.execPath, ['--import', 'tsx', '--no-warnings', '--input-type=module', '-e', script], {
-            stdio: 'ignore', cwd: new URL('../..', import.meta.url).pathname,
+            stdio: ['ignore', 'pipe', 'inherit'], cwd: new URL('../..', import.meta.url).pathname,
         });
+        let out = '';
+        child.stdout!.on('data', (chunk) => { out += chunk; });
         const code = await new Promise<number | null>((resolve) => {
-            const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(-1); }, 5_000);
+            const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(-1); }, 8_000);
             child.once('exit', (exitCode) => { clearTimeout(timer); resolve(exitCode); });
         });
+        return { code, exitedAt: Date.now(), marks: out.trim().split('\n').filter(Boolean).map(Number) };
+    };
+
+    it('lets the process exit at once when stopped with a ping out, at the production deadline', async () => {
+        const platform = await studio(stallHealth);
+
+        const { code, exitedAt, marks } = await exitTimes(platform.configUrl, `
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            console.log(Date.now());
+            keepAlive.stop();`);
 
         expect(code).toBe(0);
-        expect(pings(platform.seen).length).toBeGreaterThanOrEqual(1);
-    }, 10_000);
+        expect(pings(platform.seen)).toHaveLength(1);
+        expect(exitedAt - marks[0]).toBeLessThan(1_000);
+    }, 15_000);
+
+    it('lets a process that never stops it exit by the ping deadline at the latest', async () => {
+        const platform = await studio(stallHealth);
+
+        const { code, exitedAt, marks } = await exitTimes(platform.configUrl, `console.log(Date.now());`);
+
+        expect(code).toBe(0);
+        expect(exitedAt - marks[0]).toBeLessThan(STUDIO_KEEP_ALIVE_PING_TIMEOUT_MS + 1_000);
+    }, 15_000);
 });

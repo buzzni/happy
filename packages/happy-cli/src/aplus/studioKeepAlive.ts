@@ -8,8 +8,10 @@
  * it. Being the global fetch, it follows whatever proxy or dispatcher the process uses.
  *
  * A ping carries no credentials, runs one at a time with a short deadline, and its body is discarded. Nothing here
- * fails or holds up the session: a failed ping is reported and the next one tries again, a ping still out never
- * holds the turn's fetch (which takes another connection), and the timer does not keep the process alive.
+ * fails or holds up the session: a failed ping is reported and the next one tries again, and a ping still out never
+ * holds the turn's fetch (which takes another connection). The timer does not keep the process alive, but a ping
+ * still out holds its socket, and so the process: `stop()` aborts it at once, so the runner calls it before any other
+ * cleanup; a process that never calls it exits by the ping deadline (2s) at the latest.
  */
 
 /** Inside the global fetch's ~4s idle keep-alive. About 20 requests a minute per waiting warm session. */
