@@ -100,6 +100,17 @@ describe('organization account IP access', () => {
         expect((await profile(personalToken, '198.51.100.9')).statusCode).toBe(200);
     });
 
+    it('lets the web server call for itself from inside the network, but judges relayed and outside callers', async () => {
+        await push([{ cidr: '203.0.113.0/24' }]);
+        const direct = (remoteAddress: string, headers: Record<string, string> = {}) => app.inject({
+            method: 'GET', url: '/v1/account/profile', remoteAddress,
+            headers: { authorization: `Bearer ${orgToken}`, ...headers },
+        });
+        expect((await direct('10.4.5.6')).statusCode).toBe(200);
+        expect((await direct('10.4.5.6', { 'x-forwarded-for': '198.51.100.9' })).statusCode).toBe(403);
+        expect((await direct('198.51.100.7')).statusCode).toBe(403);
+    });
+
     it('lifts control when the web server pushes no list', async () => {
         await push([{ cidr: '203.0.113.0/24' }]);
         await push(null);
