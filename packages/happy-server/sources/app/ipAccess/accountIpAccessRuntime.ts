@@ -47,3 +47,8 @@ export function setIpAccessSocketServer(io: Server): void {
 export async function fetchAccountSockets(accountId: string) {
     return socketServer ? await socketServer.in(`user:${accountId}`).fetchSockets() as never[] : [];
 }
+
+/** This replica's own sockets of the account, for re-judging them after a reload. */
+export async function fetchLocalAccountSockets(accountId: string) {
+    return socketServer ? await socketServer.in(`user:${accountId}`).local.fetchSockets() as never[] : [];
+}

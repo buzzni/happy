@@ -25,7 +25,8 @@ import { userRoutes } from "./routes/userRoutes";
 import { feedRoutes } from "./routes/feedRoutes";
 import { internalFeedRoutes } from "./routes/internalFeedRoutes";
 import { internalIpAccessRoutes } from "./routes/internalIpAccessRoutes";
-import { accountIpAccess } from "@/app/ipAccess/accountIpAccessRuntime";
+import { accountIpAccess, fetchLocalAccountSockets } from "@/app/ipAccess/accountIpAccessRuntime";
+import { dropSocketsOutsideRules } from "@/app/ipAccess/accountIpAccess";
 import { kvRoutes } from "./routes/kvRoutes";
 import { v3SessionRoutes } from "./routes/v3SessionRoutes";
 import { sessionRewrapRoutes } from "./routes/sessionRewrapRoutes";
@@ -305,7 +306,10 @@ export async function startApi(opts: StartApiOptions = {}) {
 
     // Start Socket
     // specs/org-ip-access-control — organization IP rules are held in memory and reloaded; requests never wait on them.
-    await accountIpAccess.start(undefined, (error) => warn({ module: 'ip-access' }, `IP access rules reload failed: ${error instanceof Error ? error.message : String(error)}`));
+    await accountIpAccess.start({
+        onError: (error) => warn({ module: 'ip-access' }, `IP access rules reload failed: ${error instanceof Error ? error.message : String(error)}`),
+        onRefreshed: (rules) => dropSocketsOutsideRules(rules, fetchLocalAccountSockets),
+    });
     startSocket(typed, managedControl);
 
     // Preview WebSocket relay — must attach after startSocket so engine.io's

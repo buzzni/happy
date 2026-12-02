@@ -139,6 +139,10 @@ export type AccountIpRuleStore = {
 };
 
 const DEFAULT_REFRESH_MS = 30_000;
+const DEFAULT_INITIAL_ATTEMPTS = 5;
+const DEFAULT_RETRY_DELAY_MS = 2_000;
+
+type Rules = ReadonlyMap<string, IpAccessEntry[]>;
 
 /**
  * Every rule held in memory: the table holds only IP-controlled organization accounts, so a request
@@ -147,10 +151,15 @@ const DEFAULT_REFRESH_MS = 30_000;
  * and sockets already open anywhere are dropped by the push itself (`applyAccountIpAccessUpdate`).
  */
 export function createAccountIpAccess(store: AccountIpRuleStore) {
-    let rules = new Map<string, IpAccessEntry[]>();
+    let rules: Rules = new Map();
+    // Bumped by every push, so a reload that read the table before the push does not put the older list back.
+    let generation = 0;
 
-    async function refresh(): Promise<void> {
-        rules = await store.readAll();
+    async function refresh(): Promise<Rules> {
+        const startedAt = generation;
+        const next = await store.readAll();
+        if (startedAt === generation) rules = next;
+        return rules;
     }
 
     return {
@@ -161,14 +170,37 @@ export function createAccountIpAccess(store: AccountIpRuleStore) {
         refresh,
         async save(accountId: string, entries: IpAccessEntry[] | null): Promise<void> {
             await store.write(accountId, entries);
+            generation += 1;
             const next = new Map(rules);
             if (entries) next.set(accountId, entries); else next.delete(accountId);
             rules = next;
         },
-        /** Loads once before serving, then keeps reloading; a failed reload keeps the last snapshot. */
-        async start(intervalMs = DEFAULT_REFRESH_MS, onError: (error: unknown) => void = () => {}): Promise<() => void> {
-            await refresh().catch(onError);
-            const timer = setInterval(() => { void refresh().catch(onError); }, intervalMs);
+        /**
+         * Loads before serving, retrying a few times and otherwise failing the start: serving without
+         * the rules would let every controlled account in from anywhere (R9, fail-closed). Then keeps
+         * reloading — a failed reload keeps the last snapshot — and hands each reload to `onRefreshed`.
+         */
+        async start(options: {
+            intervalMs?: number;
+            initialAttempts?: number;
+            retryDelayMs?: number;
+            onError?: (error: unknown) => void;
+            onRefreshed?: (rules: Rules) => unknown;
+        } = {}): Promise<() => void> {
+            const { intervalMs = DEFAULT_REFRESH_MS, initialAttempts = DEFAULT_INITIAL_ATTEMPTS, retryDelayMs = DEFAULT_RETRY_DELAY_MS } = options;
+            const onError = options.onError ?? (() => {});
+            for (let attempt = 1; ; attempt += 1) {
+                try { await refresh(); break; } catch (error) {
+                    if (attempt >= initialAttempts) throw error;
+                    onError(error);
+                    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+                }
+            }
+            const reload = async () => {
+                const current = await refresh();
+                await options.onRefreshed?.(current);
+            };
+            const timer = setInterval(() => { void reload().catch(onError); }, intervalMs);
             timer.unref?.();
             return () => clearInterval(timer);
         },
@@ -187,6 +219,21 @@ type DroppableSocket = {
     disconnect(close?: boolean): unknown;
 };
 
+function dropOutside(sockets: DroppableSocket[], entries: IpAccessEntry[]): number {
+    let dropped = 0;
+    for (const socket of sockets) {
+        if (isIpAccessExemptSocket(socket.data)) continue;
+        const clientIp = typeof socket.data.clientIp === 'string' ? socket.data.clientIp : '';
+        if (isIpAllowed(clientIp, entries)) continue;
+        // No notice event here: a socket fetched across the cluster is driven through the adapter, and an
+        // emit there does not reliably arrive before the disconnect. The client learns why when it
+        // reconnects — the handshake refuses it with ORGANIZATION_IP_NOT_ALLOWED and the same `data`.
+        socket.disconnect(true);
+        dropped += 1;
+    }
+    return dropped;
+}
+
 /** Store the pushed rule, then drop the account's open sockets that the new rule shuts out (R7a). */
 export async function applyAccountIpAccessUpdate(
     input: z.infer<typeof AccountIpAccessUpdateSchema>,
@@ -194,16 +241,19 @@ export async function applyAccountIpAccessUpdate(
 ): Promise<{ ok: true; disconnected: number }> {
     await deps.access.save(input.accountId, input.entries);
     if (input.entries === null) return { ok: true, disconnected: 0 };
-    let disconnected = 0;
-    for (const socket of await deps.fetchAccountSockets(input.accountId)) {
-        if (isIpAccessExemptSocket(socket.data)) continue;
-        const clientIp = typeof socket.data.clientIp === 'string' ? socket.data.clientIp : '';
-        if (isIpAllowed(clientIp, input.entries)) continue;
-        // No notice event here: a socket fetched across the cluster is driven through the adapter, and an
-        // emit there does not reliably arrive before the disconnect. The client learns why when it
-        // reconnects — the handshake refuses it with ORGANIZATION_IP_NOT_ALLOWED and the same `data`.
-        socket.disconnect(true);
-        disconnected += 1;
-    }
-    return { ok: true, disconnected };
+    return { ok: true, disconnected: dropOutside(await deps.fetchAccountSockets(input.accountId), input.entries) };
+}
+
+/**
+ * After each reload, re-judge this replica's own open sockets of every controlled account. A socket
+ * dropped by a push may reconnect to a replica that still held the older list; this closes it within
+ * one reload interval.
+ */
+export async function dropSocketsOutsideRules(
+    rules: Rules,
+    fetchLocalSockets: (accountId: string) => Promise<DroppableSocket[]>,
+): Promise<number> {
+    let dropped = 0;
+    for (const [accountId, entries] of rules) dropped += dropOutside(await fetchLocalSockets(accountId), entries);
+    return dropped;
 }
