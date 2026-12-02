@@ -2238,16 +2238,6 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             sessionId: readLessonOwner() === 'host' ? session.sessionId : undefined,
             workMachineExecution,
         }));
-    // A warm app session keeps the global fetch's Studio connection open while it waits, so its turn's config fetch
-    // reuses it instead of paying for a new one (agent-app-session-prewarm P3 B2). Stopped at the first message and
-    // with the session; never fails it.
-    const studioKeepAlive = appWarm && process.env.HAPPY_APLUS_MCP_CONFIG_URL
-        ? startStudioKeepAlive({
-            configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL,
-            onPingFailure: (error) => logger.debug(`[app-warm] Studio keep-alive ping failed: ${error instanceof Error ? error.message : 'unknown'}`),
-        })
-        : null;
-    if (appWarm && !studioKeepAlive) logger.debug('[app-warm] Studio keep-alive not started: no usable MCP config URL');
     // 체인 상한(7일) 등으로 더는 교환할 수 없게 되면 한 번 알린다. 대화를 다시 시작하면 새 grant 를 받는다.
     const stopCallerGrantExpiryNotice = onMcpCallerGrantExpired(() => {
         session.sendSessionEvent({ type: 'message', message: CALLER_GRANT_EXPIRED_NOTICE });
@@ -2300,6 +2290,16 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const scopeProcessSandbox = scopeLaunch ? await prepareSessionWriteScopeClaude({
         path: workingDirectory, config: sandboxConfig, confirmation: scopeConfirmation,
     }) : undefined;
+    // A warm app session keeps the global fetch's Studio connection open while it waits, so its turn's config fetch
+    // reuses it instead of paying for a new one (agent-app-session-prewarm P3 B2). Stopped at the first message and
+    // with the session; never fails it. Started right before the loop, so every way out passes the `finally` below.
+    const studioKeepAlive = appWarm && process.env.HAPPY_APLUS_MCP_CONFIG_URL
+        ? startStudioKeepAlive({
+            configUrl: process.env.HAPPY_APLUS_MCP_CONFIG_URL,
+            onPingFailure: (error) => logger.debug(`[app-warm] Studio keep-alive ping failed: ${error instanceof Error ? error.message : 'unknown'}`),
+        })
+        : null;
+    if (appWarm && !studioKeepAlive) logger.debug('[app-warm] Studio keep-alive not started: no usable MCP config URL');
     let exitCode: number;
     try {
         exitCode = await loop({
@@ -2433,9 +2433,10 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         getSaycodePromptBlocks: () => currentSaycodePromptBlocks,
     });
     } finally {
+        // First, before any awaited cleanup: a ping still out would hold its socket, and the process, meanwhile.
+        studioKeepAlive?.stop();
         await planSession?.close();
         stopCallerGrantRefresh();
-        studioKeepAlive?.stop();
         stopCallerGrantExpiryNotice();
         await scopeProcessSandbox?.close();
         process.removeListener('SIGTERM', closeLessonsOnSignal);
