@@ -1151,6 +1151,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             };
 
             abortFuture = new Future<void>();
+            const launchModeHash = (value: EnhancedMode) => value.setupTokenCapacityActor !== undefined
+                ? session.queue.modeHasher({ ...value, setupTokenCapacityActor: undefined })
+                : session.queue.modeHasher(value);
             let modeHash: string | null = null;
             // The mode this provider started with: what its system prompt was built from.
             let launched: EnhancedMode | null = null;
@@ -1162,7 +1165,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             const warm = warmStart && { ...warmStart, mode: (pending as CollectedBatch<EnhancedMode> | null)?.mode ?? warmStart.mode };
             if (warm) {
                 launched = warm.mode;
-                modeHash = session.queue.modeHasher(warm.mode);
+                modeHash = launchModeHash(warm.mode);
             }
             providerRunning = false;
             // Capture authority before the first thinking callback, which can precede system/init.
@@ -1328,7 +1331,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             transientRetry.userTurnStarted();
                             // This message starts the new provider. Seed its comparison
                             // baseline too, or the next model/effort change is missed.
-                            modeHash = p.hash;
+                            modeHash = launchModeHash(p.mode);
                             launched = p.mode;
                             mode = p.mode;
                             permissionHandler.handleModeChange(p.mode.permissionMode);
@@ -1486,8 +1489,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             if (!launched) {
                                 providerOauthAccount = await readAmbientAccount();
                                 if (controller.signal.aborted || providerEnded) return null;
-                                launched = mode; modeHash = session.queue.modeHasher(mode);
-                            } else modeHash = due.mode.hash ?? modeHash;
+                                launched = mode; modeHash = launchModeHash(mode);
+                            } else modeHash = due.mode.mode ? launchModeHash(due.mode.mode) : (due.mode.hash ?? modeHash);
                             permissionHandler.handleModeChange(mode.permissionMode);
                             logger.debug(`[remote]: transient API failure retry ${due.attempt}`);
                             dispatchTurn();
@@ -1593,14 +1596,15 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                              * the standing context is the same, and no block it started with is gone.
                              * A block the client marked for one turn was never in the provider's prompt.
                              */
-                            const hashChanged = Boolean(modeHash) && msg.hash !== modeHash;
+                            const nextLaunchHash = launchModeHash(msg.mode);
+                            const hashChanged = Boolean(modeHash) && nextLaunchHash !== modeHash;
                             const promptChange = hashChanged ? clientTurnPromptChange(providerPromptOf(launched), providerPromptOf(msg.mode)) : null;
                             // Both sides as the organization gate rewrote them: the queue hashed this batch before that.
                             // A turn that starts like a command cannot carry a block in front of its text.
                             const turnBlocksOnly = promptChange !== null && !promptChange.restart && launched !== null
                                 && !(promptChange.added && isCommandText(msg.message))
-                                && session.queue.modeHasher({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens })
-                                    === session.queue.modeHasher(launched);
+                                && launchModeHash({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens })
+                                    === launchModeHash(launched);
                             // A warm provider's first message is alone by construction: nothing went in before it.
                             if ((hashChanged && !turnBlocksOnly) || engineModeChanged || (msg.isolate && !warm)) {
                                 /*
@@ -1660,7 +1664,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 // Only the message that starts the provider: a later one of the same hash may
                                 // mark its blocks differently, and the provider's prompt does not change with it.
                                 if (!modeHash) launched = msg.mode;
-                                modeHash = msg.hash;
+                                modeHash = nextLaunchHash;
                             }
                             mode = msg.mode;
                             // The batch about to run is what answers the request, so the handle is

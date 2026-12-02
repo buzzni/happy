@@ -168,12 +168,14 @@ function pinQuery(
         return value as LiveSettings;
     }
     async function verify() {
-        const { effective } = await settings('recheck');
+        const [{ effective }, info] = await Promise.all([
+            settings('recheck'),
+            control('recheck', () => response.reinitialize()),
+        ]);
         const env = effective.env;
         if (!spec.policyAllows(effective)) fail('recheck', 'policy');
         if (effective.apiKeyHelper !== '' || !object(env)
             || Object.entries(authEnv).some(([key, value]) => env[key] !== value)) fail('recheck', 'mismatch');
-        const info = await control('recheck', () => response.reinitialize());
         if (!spec.accountMatches(info.account as ObjectValue | undefined)) fail('recheck', 'mismatch');
         spec.onVerified?.();
     }

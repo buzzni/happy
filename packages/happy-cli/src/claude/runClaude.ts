@@ -1046,7 +1046,6 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
 
     // Import MessageQueue2 and create message queue
     const messageQueue = new MessageQueue2<EnhancedMode>(mode => hashObject({
-        setupTokenCapacityActor: mode.setupTokenCapacityActor,
         isPlan: mode.permissionMode === 'plan',
         model: mode.model,
         fallbackModel: mode.fallbackModel,
@@ -1059,7 +1058,10 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         effort: mode.effort,
         // Two batches that run the same runtime model may still differ in what they asked for (Z.AI aliases).
         ...(orgGate?.restrictsModels() ? { orgModel: mode.orgModel } : {}),
-    }));
+    }), null, {
+        // Keep per-message capacity proofs separate without hashing them into the provider launch mode.
+        canCoalesce: mode => !mode.setupTokenCapacityActor,
+    });
     session.configureInputQueue(messageQueue, options.startingMode === 'remote' ? 'remote' : 'local', inputEvidenceEnabled);
     if (launchControl || workspaceControl || automationExecution) {
         // Only the launch-bound local channel can drain this runtime; never a session RPC.
