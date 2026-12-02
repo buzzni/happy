@@ -328,4 +328,24 @@ describe('pinned organization LLM endpoint at the SDK request boundary', () => {
         expect(describeClaudeLaunchFailure(new Error(CODE))).toMatch(/organization LLM endpoint could not be verified/);
         expect(describeClaudeLaunchFailure(new Error(CODE))).not.toContain(CODE);
     });
+
+    it('runs settings and reinitialize concurrently during per-turn recheck', async () => {
+        const f = fixture();
+        let releaseGetSettings!: () => void;
+        let getSettingsCalls = 0;
+        const baseGetSettings = f.controls.getSettings.getMockImplementation()!;
+        f.controls.getSettings.mockImplementation(async () => {
+            getSettingsCalls++;
+            if (getSettingsCalls === 2) {
+                await new Promise<void>(resolve => { releaseGetSettings = resolve; });
+            }
+            return baseGetSettings();
+        });
+        const q = queryWithPinnedCredential(f.create as never, { prompt: 'hello', options }, TOKEN);
+        const pending = q.next();
+        await vi.waitFor(() => expect(getSettingsCalls).toBe(2));
+        await vi.waitFor(() => expect(f.controls.reinitialize).toHaveBeenCalledTimes(1));
+        releaseGetSettings();
+        await pending;
+    });
 });

@@ -779,4 +779,21 @@ describe('MessageQueue2 input attendance (codexcli-approval-session-binding R10a
         queue.unshiftIsolated('delegated', 'm', undefined, 'unattended');
         expect((await queue.waitForMessagesAndGetAsString())?.allUnattended).toBe(true);
     });
+
+    it('keeps uncoalesced messages separate without forcing an isolated restart', async () => {
+        const queue = new MessageQueue2<{ tag: string }>(() => 'same-launch-mode', null, {
+            canCoalesce: mode => mode.tag === 'coalesce',
+        });
+        queue.push('first', { tag: 'one' });
+        queue.push('second', { tag: 'two' });
+
+        const batch1 = await queue.waitForMessagesAndGetAsString();
+        const batch2 = await queue.waitForMessagesAndGetAsString();
+        expect(batch1?.message).toBe('first');
+        expect(batch1?.inputCount).toBe(1);
+        expect(batch1?.isolate).toBe(false);
+        expect(batch2?.message).toBe('second');
+        expect(batch2?.inputCount).toBe(1);
+        expect(batch2?.isolate).toBe(false);
+    });
 });

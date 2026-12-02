@@ -77,6 +77,8 @@ const CLAUDE_STATUS_TIMEOUT_MS = 120_000
 const SHARED_ACCOUNT_UNKNOWN_RESET_MS = 5 * 60 * 60_000
 /** How long a roster read proves shared accounts for start requests (one per turn). */
 const SHARED_START_ROSTER_MS = 60_000
+/** Short TTL for setup-token disabled/id reads on turn admission; invalidated immediately on any runtime mutation. */
+const SETUP_TOKEN_LIST_CACHE_MS = 10_000
 // Keep readable historical bundles separate from supported installed runtimes.
 // Bundles from supported runtimes are readable; parseCodexMultiAuthBundle still
 // requires the OAuth account v3 / settings v1 contract.
@@ -330,6 +332,13 @@ export function cswapCollectorCommandOptions(args: string[]): { timeoutMs: numbe
 
 export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies) {
   let operationTail: Promise<void> = Promise.resolve()
+  let setupTokenListCache: { accounts: Array<{ managedAccountId: string; disabled: boolean }>; at: number } | null = null
+  const invalidateSetupTokenListCache = () => { setupTokenListCache = null }
+  const cacheClaudeSetupTokenList = (claudeStatus: ReturnType<typeof parseClaudeList>) => {
+    const accounts = (claudeStatus.setupToken?.accounts ?? []).map(({ managedAccountId, disabled }) => ({ managedAccountId, disabled }))
+    setupTokenListCache = { accounts, at: deps.now() }
+    return accounts
+  }
 
   function serialize<T>(operation: () => Promise<T>): Promise<T> {
     const result = operationTail.then(operation)
@@ -499,6 +508,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
 
   async function capture(input: CaptureInput) {
     const selected = provider(input?.provider)
+    if (selected === 'claude') invalidateSetupTokenListCache()
     return serialize(() => withSafeErrors(`${selected.toUpperCase()}_CAPTURE_FAILED`, () => captureNow(selected, input)))
   }
 
@@ -656,6 +666,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
 
   async function refreshClaudeOwner(input: { provider: 'claude'; thresholdMs?: number }) {
+    invalidateSetupTokenListCache()
     return serialize(() => withSafeErrors('CLAUDE_OWNER_REFRESH_FAILED', async () => {
       if (input?.provider !== 'claude') throw new AiCredentialRuntimeError('INVALID_PROVIDER')
       const threshold = input.thresholdMs ?? 3_600_000
@@ -1965,7 +1976,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     /** Sent only by the org deployment: which company bundle this is. */
     provenance?: unknown
   }) {
-    if (input?.provider === 'claude') cancelPersonal()
+    if (input?.provider === 'claude') { cancelPersonal(); invalidateSetupTokenListCache() }
     const selected = provider(input?.provider)
     if (typeof input?.payload !== 'string') {
       throw new AiCredentialRuntimeError('INVALID_PAYLOAD')
@@ -2136,7 +2147,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     },
   })
   async function groupSync(input: CredentialGroupRequest) {
-    if (input?.provider === 'claude') cancelPersonal()
+    if (input?.provider === 'claude') { cancelPersonal(); invalidateSetupTokenListCache() }
     return serialize(() => withSafeErrors('AI_GROUP_SYNC_FAILED', async () => {
       if (input?.principalType === 'machine' && (!deps.machineId || input.machineId !== deps.machineId)) {
         throw new AiCredentialRuntimeError('AI_GROUP_MACHINE_MISMATCH')
@@ -2154,6 +2165,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
    */
   async function releaseSetupTokenAccounts(managedAccountIds: string[]) {
     if (managedAccountIds.length === 0 || ['1', 'true', 'on'].includes((deps.env.APLUS_SETUP_TOKEN_ASSIGNMENT_KILL_SWITCH ?? '').toLowerCase())) return false
+    invalidateSetupTokenListCache()
     return serialize(() => withSafeErrors('AI_GROUP_SYNC_FAILED', () => groups.reclaimDeferred('claude', managedAccountIds.map(setupTokenGroupIdentity))))
   }
 
@@ -2221,7 +2233,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
 
   async function purge(input: { provider: AiCredentialProvider; leaseId: string }) {
-    if (input?.provider === 'claude') cancelPersonal()
+    if (input?.provider === 'claude') { cancelPersonal(); invalidateSetupTokenListCache() }
     const selected = provider(input?.provider)
     if (typeof input?.leaseId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(input.leaseId)) {
       throw new AiCredentialRuntimeError('TRIAL_MARKER_INVALID')
@@ -2360,6 +2372,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
         timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
       })
       const claudeStatus = parseClaudeList(result.stdout)
+      cacheClaudeSetupTokenList(claudeStatus)
       const tokenRuntime = await readTokenRuntime({ invoke: async args => (await deps.execFile('cswap', args, {
         timeoutMs: 5000, maxOutputBytes: 65536, environment: deps.env,
       })).stdout })
@@ -2439,6 +2452,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     if (input?.action !== 'start' && input?.action !== 'stop') {
       throw new AiCredentialRuntimeError('UNSUPPORTED_ROTATION_ACTION')
     }
+    invalidateSetupTokenListCache()
     return serialize(() => withSafeErrors('ROTATION_UPDATE_FAILED', async () => {
       if (input.action === 'start') {
         await ensureClaudeSwap()
@@ -2736,6 +2750,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
    * The session applies the environment itself and restarts its provider on the same conversation.
    */
   async function sharedMachineRebind(managedAccountId: string, observation?: SetupTokenUsageObservation) {
+    invalidateSetupTokenListCache()
     if (observation) await sharedMachineUsage(managedAccountId, observation)
     // Asked to move: the account is used up even when the session has no reading of when it resets.
     if (!sharedAccountUsedUp(managedAccountId)) await sharedMachineUsage(managedAccountId, { observedAt: deps.now(), reason: 'rate-limited', retryAt: null, windows: [] })
@@ -3126,7 +3141,20 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     if (entries.length !== 1 || entries[0].pending) throw new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_ASSIGNMENT_UNRESOLVED')
     return entries[0].scope
   })
-  return { orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined)), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
+  async function setupTokenAccounts(): Promise<Array<{ managedAccountId: string; disabled: boolean }>> {
+    return serialize(async () => {
+      const age = setupTokenListCache ? deps.now() - setupTokenListCache.at : Number.POSITIVE_INFINITY
+      if (setupTokenListCache && age >= 0 && age < SETUP_TOKEN_LIST_CACHE_MS) {
+        return setupTokenListCache.accounts
+      }
+      const result = await deps.execFile('cswap', ['list', '--json'], {
+        maxOutputBytes: MAX_PAYLOAD_BYTES,
+        timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
+      })
+      return cacheClaudeSetupTokenList(parseClaudeList(result.stdout))
+    })
+  }
+  return { orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined)), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
     // One fresh runtime observation per RPC: launching cswap repeatedly can block a secured Windows host.
     let stdout = ''
     try { stdout = (await deps.execFile('cswap', ['token-runtime', 'capabilities'], { maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })).stdout } catch {}
