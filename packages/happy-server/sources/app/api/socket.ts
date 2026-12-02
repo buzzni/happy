@@ -42,7 +42,7 @@ import { socketCorsOrigin } from "./cors";
 import { buildClientConnection, transportOnlyFromHandshake } from "@/app/api/socket/buildClientConnection";
 import { rejectedHandshakeLogLabel } from "@/app/monitoring/handshakeClientLabel";
 import { isIpAccessExemptSocket, ORGANIZATION_IP_NOT_ALLOWED_CODE, ORGANIZATION_IP_NOT_ALLOWED_EVENT } from "@/app/ipAccess/accountIpAccess";
-import { ipAccessDenial, requestClientIp, setIpAccessSocketServer } from "@/app/ipAccess/accountIpAccessRuntime";
+import { ipAccessDenial, isInternalServiceCall, requestClientIp, setIpAccessSocketServer } from "@/app/ipAccess/accountIpAccessRuntime";
 
 export function startSocket(app: Fastify, managedControl: ManagedControlRuntime | null = null) {
     // engine.io claims `/v1/updates` purely by path prefix, blind to Host —
@@ -218,7 +218,9 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
      * `connect`; device-bound daemon credentials never reach this check (R11). The reason travels
      * in `data` so a client can show "access restricted" instead of retrying a login.
      */
-    const ipAccessRefusal = (socket: { handshake: { headers: Record<string, unknown>; address: string } }, accountId: string): Error | null => {
+    const ipAccessRefusal = (socket: { handshake: { headers: Record<string, unknown>; address: string }; data: Record<string, unknown> }, accountId: string): Error | null => {
+        // The web server's own sockets (RPC pool, session stream) come from its pod; a policy push keeps them too.
+        if (isInternalServiceCall(socket.handshake.headers)) { socket.data.internalService = true; return null; }
         const denial = ipAccessDenial(accountId, requestClientIp(socket.handshake.headers, socket.handshake.address));
         if (!denial) return null;
         return Object.assign(new Error(ORGANIZATION_IP_NOT_ALLOWED_CODE), { data: denial });

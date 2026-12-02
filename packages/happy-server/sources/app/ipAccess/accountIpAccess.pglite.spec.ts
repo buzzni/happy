@@ -100,6 +100,18 @@ describe('organization account IP access', () => {
         expect((await profile(personalToken, '198.51.100.9')).statusCode).toBe(200);
     });
 
+    it('lets the web server call for itself with the shared secret, but not an in-cluster caller without it', async () => {
+        await push([{ cidr: '203.0.113.0/24' }]);
+        // Studio's own server-side calls come from its pod address with no forwarded header.
+        const direct = (headers: Record<string, string>) => app.inject({
+            method: 'GET', url: '/v1/account/profile', remoteAddress: '10.4.5.6',
+            headers: { authorization: `Bearer ${orgToken}`, ...headers },
+        });
+        expect((await direct({ 'x-internal-token': 'internal-secret-for-test' })).statusCode).toBe(200);
+        expect((await direct({})).statusCode).toBe(403);
+        expect((await direct({ 'x-internal-token': 'wrong' })).statusCode).toBe(403);
+    });
+
     it('lifts control when the web server pushes no list', async () => {
         await push([{ cidr: '203.0.113.0/24' }]);
         await push(null);

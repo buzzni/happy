@@ -5,6 +5,7 @@
  */
 import type { Server } from 'socket.io';
 import { db } from '@/storage/db';
+import { verifyInternalToken } from '@/app/api/routes/internalFeedRoutes';
 import {
     clientIpOf,
     createAccountIpAccess,
@@ -29,6 +30,18 @@ export const accountIpAccess = createAccountIpAccess({
 
 export function requestClientIp(headers: Record<string, unknown>, remoteAddress: string | undefined): string {
     return clientIpOf(headers, remoteAddress);
+}
+
+/**
+ * The web server calling with an account's credential for itself (machine RPC pool, session stream,
+ * admin machine list, merge acceptance) connects from its pod with no forwarded header, so its address
+ * says nothing about the user. It proves itself with the internal shared secret, which its `/v1` proxy
+ * never adds to relayed browser requests; any other in-cluster caller is still judged by its address.
+ */
+export function isInternalServiceCall(headers: Record<string, unknown>): boolean {
+    const raw = headers['x-internal-token'];
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    return verifyInternalToken(typeof value === 'string' ? value : undefined, process.env.INTERNAL_FEED_TOKEN);
 }
 
 /** Null when the account may proceed; otherwise the 403 body every client shows as "access restricted". */

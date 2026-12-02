@@ -118,9 +118,12 @@ export function clientIpOf(headers: Record<string, unknown>, remoteAddress: stri
     return parseAddress(forwarded) ? forwarded : peer;
 }
 
-/** Device-bound daemon credentials stay out of IP control; account bearers and browser credentials do not. */
+/**
+ * Device-bound daemon credentials and the web server's own sockets (`internalService`, see
+ * `isInternalServiceCall`) stay out of IP control; account bearers and browser credentials do not.
+ */
 export function isIpAccessExemptSocket(data: Record<string, unknown> | undefined): boolean {
-    return Boolean(data?.workMachineExecution || data?.managedDaemon);
+    return Boolean(data?.workMachineExecution || data?.managedDaemon || data?.internalService);
 }
 
 export type AccountIpRuleStore = {

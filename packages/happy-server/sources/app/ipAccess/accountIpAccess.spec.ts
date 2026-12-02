@@ -54,6 +54,7 @@ describe('isIpAccessExemptSocket', () => {
     it('exempts device-bound daemon credentials and nothing else', () => {
         expect(isIpAccessExemptSocket({ workMachineExecution: {} })).toBe(true);
         expect(isIpAccessExemptSocket({ managedDaemon: {} })).toBe(true);
+        expect(isIpAccessExemptSocket({ internalService: true })).toBe(true);
         expect(isIpAccessExemptSocket({ clientType: 'machine-scoped' })).toBe(false);
         expect(isIpAccessExemptSocket({ clientType: 'user-scoped' })).toBe(false);
     });
