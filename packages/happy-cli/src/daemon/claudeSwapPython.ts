@@ -30,10 +30,13 @@ export async function findClaudeSwapPython(
   return deps.exists(python) && deps.exists(win32.join(sitePackages, 'claude_swap')) ? { python, sitePackages } : null
 }
 
+/** Windows Python defaults stdio to CP949/legacy codepages, which corrupts non-ASCII (e.g. Korean) JSON labels. */
+const PYTHON_UTF8_ENV = { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' } as const
+
 /** Runs `python -m claude_swap --version` once; only an interpreter that answers is used. */
 export function verifyClaudeSwapPython(target: ClaudeSwapPython): Promise<boolean> {
   return new Promise((resolve) => {
-    execFile(target.python, ['-P', '-m', 'claude_swap', '--version'], { env: { ...process.env, PYTHONPATH: target.sitePackages }, timeout: 30_000, windowsHide: true },
+    execFile(target.python, ['-P', '-m', 'claude_swap', '--version'], { env: { ...process.env, ...PYTHON_UTF8_ENV, PYTHONPATH: target.sitePackages }, timeout: 30_000, windowsHide: true },
       (error, stdout) => resolve(!error && /\d+\.\d+/.test(String(stdout))))
   })
 }
@@ -58,9 +61,10 @@ export function createClaudeSwapPythonResolver(deps: {
 }
 
 export function claudeSwapLaunch(command: string, args: string[], target: ClaudeSwapPython | null, env: Record<string, string | undefined>) {
-  return command === 'cswap' && target
-    ? { command: target.python, args: ['-P', '-m', 'claude_swap', ...args], env: { ...env, PYTHONPATH: target.sitePackages } }
-    : { command, args, env }
+  if (command !== 'cswap') return { command, args, env }
+  return target
+    ? { command: target.python, args: ['-P', '-m', 'claude_swap', ...args], env: { ...env, ...PYTHON_UTF8_ENV, PYTHONPATH: target.sitePackages } }
+    : { command, args, env: { ...env, ...PYTHON_UTF8_ENV } }
 }
 
 /** Routes `cswap` through the resolved Python; an `uv tool install` may replace the environment, so it is looked up again. */
@@ -72,9 +76,11 @@ export function routeClaudeSwapThroughPython<O extends { environment?: Record<st
     if (command === 'uv' && args[0] === 'tool' && args[1] === 'install') {
       try { return await run(command, args, options) } finally { resolver.forget() }
     }
-    const target = command === 'cswap' ? await resolver.get() : null
-    if (!target) return run(command, args, options)
+    if (command !== 'cswap') return run(command, args, options)
+    const target = await resolver.get()
     const base = (options ?? {}) as O
-    return run(target.python, ['-P', '-m', 'claude_swap', ...args], { ...base, environment: { ...(base.environment ?? process.env), PYTHONPATH: target.sitePackages } })
+    const envBase = base.environment ?? process.env
+    if (!target) return run(command, args, { ...base, environment: { ...envBase, ...PYTHON_UTF8_ENV } })
+    return run(target.python, ['-P', '-m', 'claude_swap', ...args], { ...base, environment: { ...envBase, ...PYTHON_UTF8_ENV, PYTHONPATH: target.sitePackages } })
   }
 }
