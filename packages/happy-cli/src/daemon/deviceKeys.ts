@@ -19,8 +19,8 @@ async function syncDirectory(directory: string): Promise<void> {
     const handle = await open(directory, constants.O_RDONLY);
     try { await handle.sync(); } finally { await handle.close(); }
 }
-async function readKeys(directory: string, machineId: string): Promise<DeviceKeys> {
-    await protectStandaloneObservationDirectory(directory);
+async function readKeys(directory: string, machineId: string, verifyAcl = true): Promise<DeviceKeys> {
+    if (verifyAcl) await protectStandaloneObservationDirectory(directory);
     const file = await open(join(directory, 'keys.json'), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     let bytes: Buffer | undefined;
     try {
@@ -53,7 +53,7 @@ export const deviceDirectory = (home: string, machineId: string) => join(home, '
 /** CLI ≤ 1.1.10-aplus.339 named it device-<64 hex>; migrateLegacyDeviceState renames it. */
 export const legacyDeviceDirectoryName = (machineId: string) => 'device-' + createHash('sha256').update(machineId).digest('hex');
 
-/** Far past any creator's lifetime: two Windows ACL steps of at most 15 s each plus a 30 s wait for keys.json. */
+/** Far past any creator's lifetime: two Windows ACL steps (up to 60 s each with timeout retry) plus a 30 s wait for keys.json. */
 const UNFINISHED_INITIALIZATION_AGE_MS = 5 * 60_000;
 /**
  * An initialization that stopped before publishing keys.json (a killed daemon, an ACL step that timed out on a slow PC)
@@ -108,6 +108,8 @@ export async function loadOrCreateDeviceKeys(home: string, machineId: string): P
             signing.secretKey.fill(0); recipient.secretKey.fill(0); serialized?.fill(0);
             await unlink(temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
         }
+        // Initialization already verified the directory and unpublished .keys.tmp immediately before rename.
+        return await readKeys(directory, machineId, false);
     }
     // A simultaneous creator may still be flushing. A crashed creator stays fail-closed;
     // timeout never grants permission to generate replacement keys.

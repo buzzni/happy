@@ -117,22 +117,44 @@ foreach ($file in $entries) {
 }
 `;
 const execFileAsync = promisify(execFile);
-async function protectDirectory(directory: string, initialize = false, archiveId = '') {
-  if (process.platform === 'win32') {
-    if (!/^[A-Za-z]:[\\/]/.test(directory)) throw new Error('Journal requires an absolute local path');
+export const WINDOWS_ACL_TIMEOUTS_MS = [15_000, 45_000] as const;
+type WindowsAclExec = (
+  file: string,
+  args: readonly string[],
+  options: { windowsHide: true; timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv },
+) => Promise<unknown>;
+
+export async function runWindowsAclCommand(
+  directory: string,
+  initialize = false,
+  archiveId = '',
+  exec: WindowsAclExec = execFileAsync,
+): Promise<void> {
+  if (!/^[A-Za-z]:[\\/]/.test(directory)) throw new Error('Journal requires an absolute local path');
+  const command = win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const args = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ACL_SCRIPT, 'utf16le').toString('base64')];
+  const env = { ...process.env, SAYCODE_ACL_PATH: Buffer.from(directory).toString('base64'), SAYCODE_ACL_INITIALIZE: initialize ? '1' : '0', SAYCODE_ACL_ARCHIVE_ID: archiveId };
+  for (let attempt = 0; attempt < WINDOWS_ACL_TIMEOUTS_MS.length; attempt++) {
+    const timeout = WINDOWS_ACL_TIMEOUTS_MS[attempt]!;
     const startedAt = Date.now();
     try {
-      await execFileAsync(win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ACL_SCRIPT, 'utf16le').toString('base64')], {
-          windowsHide: true, timeout: 15000, maxBuffer: 32768,
-          env: { ...process.env, SAYCODE_ACL_PATH: Buffer.from(directory).toString('base64'), SAYCODE_ACL_INITIALIZE: initialize ? '1' : '0', SAYCODE_ACL_ARCHIVE_ID: archiveId },
-        });
+      await exec(command, args, { windowsHide: true, timeout, maxBuffer: 32768, env });
+      return;
     } catch (error) {
       // Keep only what explains the refusal: the execFile error's own message and cmd carry the whole encoded script.
       const { code, killed, signal, stderr } = error as { code?: unknown; killed?: unknown; signal?: unknown; stderr?: unknown };
+      const timedOut = killed === true || code === 'ETIMEDOUT';
+      if (timedOut && attempt + 1 < WINDOWS_ACL_TIMEOUTS_MS.length) continue;
       throw new Error('Standalone journal ACL protection failed', { cause: { code, killed, signal, stderr: String(stderr ?? '').trim().slice(0, 2000) } });
+    } finally {
+      logger.debug(`[timing] windows-acl dir=${win32.basename(directory)} initialize=${initialize} timeout=${timeout}ms ${Date.now() - startedAt}ms`);
     }
-    finally { logger.debug(`[timing] windows-acl dir=${win32.basename(directory)} initialize=${initialize} ${Date.now() - startedAt}ms`); }
+  }
+}
+
+async function protectDirectory(directory: string, initialize = false, archiveId = '') {
+  if (process.platform === 'win32') {
+    await runWindowsAclCommand(directory, initialize, archiveId);
   } else {
     try { if (initialize) mkdirSync(directory, { mode: 0o700 }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }

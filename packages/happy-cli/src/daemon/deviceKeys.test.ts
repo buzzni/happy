@@ -142,6 +142,12 @@ it('does not write private material or recover with fresh keys after protection 
   await expect(loadOrCreateDeviceKeys(path, 'machine').then(() => true)).rejects.toThrow(/reapproval/i);
   expect(protect).not.toHaveBeenCalled();
 });
+it('verifies directory protection twice rather than spawning a duplicate check immediately after rename', async () => {
+  const path = await home();
+  const protect = vi.spyOn(protection, 'protectStandaloneObservationDirectory');
+  await loadOrCreateDeviceKeys(path, 'machine');
+  expect(protect).toHaveBeenCalledTimes(2);
+}, 20000);
 it.skipIf(process.platform === 'win32')('refuses a hard-linked private key file', async () => {
   const path = await home(); await loadOrCreateDeviceKeys(path, 'machine');
   const file = join(path, (await readdir(path))[0], 'keys.json');
