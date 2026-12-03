@@ -44,6 +44,7 @@ describe('script runtime failure classification', () => {
     expect(code(new Error('IMMUTABLE_IMAGE_REQUIRED'))).toBe('IMAGE_INVALID');
     expect(code(new Error('SCRIPT_STUDIO_AUTHORIZATION_REQUIRED'))).toBe('STUDIO_CONFIG_MISSING');
     expect(code(new Error('SCRIPT_STUDIO_HTTPS_REQUIRED'))).toBe('STUDIO_CONFIG_INVALID');
+    expect(code(new Error('SCRIPT_DOCKER_TIMEOUT'))).toBe('DOCKER_UNAVAILABLE');
     expect(code(new Error('SCRIPT_LINUX_RUNTIME_REQUIRED'))).toBe('ENGINE_UNSUPPORTED');
     expect(code(new Error('SCRIPT_RUNTIME_PREFLIGHT_FAILED'))).toBe('PROBE_FAILED');
   });
