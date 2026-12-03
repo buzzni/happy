@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -24,6 +24,12 @@ type FakeCli = {
     signal: () => void
 }
 
+function runWindowsCmd(commandLine: string, env: NodeJS.ProcessEnv): void {
+    const result = spawnSync('cmd.exe', ['/d', '/s', '/c', commandLine], { env, windowsVerbatimArguments: true, stdio: 'ignore' })
+    if (result.error) throw result.error
+    if (result.status !== 0) throw new Error(`cmd.exe exited with ${result.status}`)
+}
+
 function fakeCli(launch: ClaudeSetupTokenDeps['resolveClaude'] = () => ({ file: '/bin/claude', args: ['setup-token'] })): FakeCli {
     const dataListeners: ((data: string) => void)[] = []
     const exitListeners: ((event: { exitCode: number }) => void)[] = []
@@ -33,7 +39,10 @@ function fakeCli(launch: ClaudeSetupTokenDeps['resolveClaude'] = () => ({ file: 
         spawned: [],
         kill: vi.fn(),
         openBrowser: (url) => {
-            execFileSync(fake.spawned[0].options.env.BROWSER, [url], { stdio: 'ignore' })
+            const { BROWSER, ...helperEnv } = fake.spawned[0].options.env
+            const env = { ...process.env, ...helperEnv }
+            if (process.platform === 'win32') runWindowsCmd(`""${BROWSER}" "${url}""`, env)
+            else execFileSync(BROWSER, [url], { env, stdio: 'ignore' })
         },
         output: (data) => dataListeners.forEach((listener) => listener(data)),
         exit: (exitCode) => exitListeners.forEach((listener) => listener({ exitCode })),
@@ -103,7 +112,7 @@ describe('happy claude-setup-token', () => {
         expect(options.env.PATH).toBe('/usr/bin')
         expect(options.env.HAPPY_RECONNECT_SESSION_ID).toBeUndefined()
         const helperDir = dirname(options.env.BROWSER)
-        expect(statSync(helperDir).mode & 0o777).toBe(0o700)
+        if (process.platform !== 'win32') expect(statSync(helperDir).mode & 0o777).toBe(0o700)
 
         fake.signal()
         expect(await run).toBe(1)
@@ -236,17 +245,29 @@ describe('happy claude-setup-token', () => {
         expect(fake.kill).toHaveBeenCalled()
     })
 
-    it('writes a Windows helper that hands the URL, & and all, to a node capture script', async () => {
+    it('writes a pure-ASCII Windows helper that passes non-ASCII paths via env vars without cmd CP949 mangling', async () => {
         const fake = fakeCli()
-        const run = runClaudeSetupToken({ ...fastOptions, platform: 'win32', execPath: process.execPath }, fake.deps)
+        const koreanExecPath = process.platform === 'win32' ? process.execPath : 'C:\\Users\\한글유저\\AppData\\Local\\Programs\\Saycode\\Saycode.exe'
+        const run = runClaudeSetupToken({ ...fastOptions, platform: 'win32', execPath: koreanExecPath }, fake.deps)
         await until(() => fake.spawned.length === 1)
-        const helper = fake.spawned[0].options.env.BROWSER
+        const spawnedEnv = fake.spawned[0].options.env
+        const helper = spawnedEnv.BROWSER
         expect(helper.endsWith('.cmd')).toBe(true)
         const script = readFileSync(helper, 'utf8')
-        expect(script).toContain(`"${process.execPath}"`)
-        expect(script).toContain('%*')
-        // The cmd wrapper only runs on Windows; the capture script it calls is plain node.
-        execFileSync(process.execPath, [join(dirname(helper), 'capture-browser-url.cjs'), AUTHORIZE_URL], { stdio: 'ignore' })
+        expect(script).toContain('"%HAPPY_SETUP_TOKEN_EXEC%" "%HAPPY_SETUP_TOKEN_SCRIPT%" %*')
+        expect(script).not.toContain(koreanExecPath)
+        expect(spawnedEnv.HAPPY_SETUP_TOKEN_EXEC).toBe(koreanExecPath)
+        expect(spawnedEnv.HAPPY_SETUP_TOKEN_SCRIPT).toBe(join(dirname(helper), 'capture-browser-url.cjs'))
+        expect(spawnedEnv.HAPPY_SETUP_TOKEN_CAPTURE).toBe(join(dirname(helper), 'browser-url'))
+        // The capture script is plain node; on Windows also exercise cmd.exe under Korean CP949 (chcp 949).
+        if (process.platform === 'win32') {
+            runWindowsCmd(`"chcp 949 >nul & "${helper}" "${AUTHORIZE_URL}""`, { ...process.env, ...spawnedEnv })
+        } else {
+            execFileSync(process.execPath, [join(dirname(helper), 'capture-browser-url.cjs'), AUTHORIZE_URL], {
+                env: { ...process.env, ...spawnedEnv },
+                stdio: 'ignore',
+            })
+        }
         await until(() => fake.lines.length === 1)
         expect(events(fake)).toEqual([{ type: 'authorize-url', url: AUTHORIZE_URL }])
         fake.signal()
