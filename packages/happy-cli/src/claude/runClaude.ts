@@ -949,7 +949,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             approver: () => currentSession?.policyApprover ?? null,
             unattended: () => turnAttendance.policyUnattended(),
             terminalPrompt: () => currentSession?.mode === 'local',
-            ...(orgGate ? { orgRules: () => orgGate.toolRules(), orgAudit: (entry) => orgGate.auditToolRule(entry) } : {}),
+            ...(orgGate ? { orgRules: () => orgGate.toolRules(), orgAudit: (entry) => orgGate.auditToolRule(entry), chromeScope: () => orgGate.confirmedScope() } : {}),
             grantTtlMs: REMOTE_GRANT_TTL_MS,
             rpc: session.rpcHandlerManager,
         })

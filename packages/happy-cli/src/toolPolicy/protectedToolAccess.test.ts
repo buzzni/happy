@@ -94,7 +94,7 @@ describe('protected tool access review regressions', () => {
     it('rechecks policy after the user answers and does not grant changed policy', async () => {
         const grants = createPolicyGrantStore();
         let revision = 'before';
-        const access = createProtectedToolAccess({ grants, unattended: () => false, checkPolicy: () => revision,
+        const access = createProtectedToolAccess({ grants, unattended: () => false, checkPolicy: () => ({ revision }),
             approver: () => ({ requestPolicyApproval: async () => {
                 revision = 'after'; return { approved: true, hostToolConsentVersion: 1 as const, policyGrant: 'session' };
             } }),

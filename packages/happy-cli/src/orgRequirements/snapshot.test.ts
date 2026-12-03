@@ -74,6 +74,20 @@ describe('organization requirements snapshot', () => {
         expect(later.current()).toBeNull();
     });
 
+    it('distinguishes confirmed empty organization policies, personal scope, and unresolved scope', () => {
+        const snapshot = make();
+        expect(snapshot.confirmedScope()).toBeNull();
+        snapshot.ingest(ok(doc('c1', 4, {})));
+        expect(snapshot.current()).toBeNull();
+        expect(snapshot.confirmedScope()).toEqual({ companyId: 'c1', revision: 4 });
+        snapshot.ingest(ok(doc('c2', 4, {})));
+        expect(snapshot.confirmedScope()).toEqual({ companyId: 'c2', revision: 4 });
+        snapshot.ingest({ kind: 'failed' });
+        expect(snapshot.confirmedScope()).toBeNull();
+        snapshot.ingest({ kind: 'response', status: 'no-company', requirements: null });
+        expect(snapshot.confirmedScope()).toEqual({ companyId: null, revision: null });
+    });
+
     it('drops this scope from its organization on no-company without touching that organization document', () => {
         const first = make();
         first.ingest(ok(doc('c1', 3)));

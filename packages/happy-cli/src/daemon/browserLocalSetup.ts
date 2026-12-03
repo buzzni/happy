@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { BrowserBridge, deriveBrowserSetupPairingToken, type BrowserSetupPolicy } from './browserBridge'
 import { CHROME_WEB_STORE_EXTENSION_ID } from './browserNativeHostRegistration'
+import type { ChromeBasicGrant } from './chromeBasicAccess'
 
 const SCOPE = /^bv1_[A-Za-z0-9_-]{32}$/
 const TTL = 5 * 60 * 1000
@@ -14,6 +15,7 @@ export interface LocalBrowserSetupStatus {
     extensionVersion: string
     optionsUrl?: string
     storeExtensionId: string
+    chromeBasicAccess?: boolean
 }
 
 export function shouldEnableBrowserLocalSetup({ policy, host }: {
@@ -105,7 +107,7 @@ export class BrowserLocalSetup {
         const policy = this.options.bridge.getSetupPolicy()
         const grant = policy[viewerKey]
         if (!grant) return { state: Object.hasOwn(policy, viewerKey) ? 'revoked' : 'idle', ...metadata }
-        const base = { operationId: grant.pairingId, profile: grant.profile, ...metadata }
+        const base = { operationId: grant.pairingId, profile: grant.profile, chromeBasicAccess: !!grant.basicAccess?.policyRevision, ...metadata }
         const connection = this.options.bridge.connections(viewerKey).find(c => c.profile === grant.profile && c.pairingId === grant.pairingId)
         if (!connection) {
             const op = this.operations.get(viewerKey)
@@ -119,8 +121,34 @@ export class BrowserLocalSetup {
             const stillConnected = this.options.bridge.connections(viewerKey).some(c => c.profile === grant.profile && c.pairingId === grant.pairingId)
             if (!current || current.pairingId !== grant.pairingId || !stillConnected) return { state: 'revoked', ...metadata }
             if (!result || typeof result !== 'object' || !Array.isArray((result as { tabs?: unknown }).tabs)) throw new Error('INVALID_PROBE')
-            return { state: 'connected', ...base }
+            return { state: 'connected', ...base, chromeBasicAccess: !!current.basicAccess?.policyRevision }
         } catch { return { state: 'probe-failed', ...base } }
+    }
+    rememberBasic(viewerKey: string, connectionId: string, grant: ChromeBasicGrant, signal: AbortSignal): Promise<boolean> {
+        return this.exclusive(async () => {
+            this.scope(viewerKey)
+            if (signal.aborted || (await this.serverScope()).viewerKey !== viewerKey || signal.aborted) return false
+            const current = this.options.bridge.chromeBasicAccess(viewerKey, connectionId)
+            const policy = this.options.bridge.getSetupPolicy()
+            const pairing = policy[viewerKey]
+            if (!pairing || current?.generation !== grant.generation) return false
+            policy[viewerKey] = { ...pairing, basicAccess: grant }
+            await this.options.persistPolicy(policy)
+            this.options.bridge.setSetupPolicy(policy)
+            return true
+        })
+    }
+    revokeBasic(viewerKey: string): Promise<boolean> {
+        return this.exclusive(async () => {
+            this.scope(viewerKey)
+            const policy = this.options.bridge.getSetupPolicy()
+            const pairing = policy[viewerKey]
+            if (!pairing) return false
+            policy[viewerKey] = { ...pairing, basicAccess: { generation: randomBytes(24).toString('base64url') } }
+            this.options.bridge.setSetupPolicy(policy)
+            await this.options.persistPolicy(policy)
+            return true
+        })
     }
     revoke(viewerKey: string): Promise<LocalBrowserSetupStatus> {
         return this.exclusive(async () => {

@@ -16,6 +16,7 @@
  */
 
 import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto'
+import { isChromeBasicOperation, type ChromeBasicAccess, type ChromeBasicGrant } from './chromeBasicAccess'
 
 export interface BridgeSocket {
     send(data: string): void
@@ -42,6 +43,7 @@ interface PendingRequest {
     resolve: (result: unknown) => void
     reject: (error: BridgeRequestError) => void
     timer: NodeJS.Timeout
+    chromeBasicGrant?: ChromeBasicGrant
 }
 
 interface Connection {
@@ -53,7 +55,7 @@ interface Connection {
     pending: Map<number, PendingRequest>
 }
 
-export type BrowserSetupPolicy = Record<string, { pairingId: string; profile: string } | null>
+export type BrowserSetupPolicy = Record<string, { pairingId: string; profile: string; basicAccess?: ChromeBasicAccess } | null>
 
 const DEFAULT_PROFILE = 'default'
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
@@ -217,7 +219,15 @@ export class BrowserBridge {
         for (const connection of this.byTarget.values()) {
             if (!connection.viewerKey || !Object.hasOwn(policy, connection.viewerKey)) continue
             const allowed = policy[connection.viewerKey]
-            if (allowed?.pairingId === connection.pairingId && allowed?.profile === connection.profile) continue
+            if (allowed?.pairingId === connection.pairingId && allowed?.profile === connection.profile) {
+                for (const [id, entry] of connection.pending) {
+                    if (!entry.chromeBasicGrant || sameChromeBasicGrant(allowed.basicAccess, entry.chromeBasicGrant)) continue
+                    clearTimeout(entry.timer)
+                    connection.pending.delete(id)
+                    entry.reject(new BridgeRequestError('CHROME_BASIC_ACCESS_CHANGED', 'Chrome approval changed; ask again before continuing'))
+                }
+                continue
+            }
             this.byTarget.delete(connectionKey(connection.viewerKey, connection.profile))
             this.rejectAllPending(connection, new BridgeRequestError('PERMISSION_REVOKED', 'browser control permission revoked'))
             connection.socket.close(4403, 'browser control permission revoked')
@@ -225,6 +235,14 @@ export class BrowserBridge {
     }
 
     getSetupPolicy(): BrowserSetupPolicy { return structuredClone(this.setupPolicy) }
+
+    chromeBasicAccess(viewerKey: string, connectionId: string): ChromeBasicAccess | undefined {
+        const pairing = this.setupPolicy[viewerKey]
+        if (!pairing) return
+        const connection = this.byTarget.get(connectionKey(viewerKey, pairing.profile))
+        if (connection?.connectionId !== connectionId || connection.pairingId !== pairing.pairingId) return
+        return { ...(pairing.basicAccess ?? { generation: pairing.pairingId }) }
+    }
 
     /** Connected extensions (introspection / status endpoint). */
     connections(viewerKey?: string, includeIdentity = false): Array<{ profile: string; pairingId?: string; viewerKey?: string; connectionId?: string }> {
@@ -267,7 +285,7 @@ export class BrowserBridge {
     request(
         method: string,
         params: unknown,
-        opts: { timeoutMs?: number; profile?: string; viewerKey?: string; expectedConnectionId?: string } = {},
+        opts: { timeoutMs?: number; profile?: string; viewerKey?: string; expectedConnectionId?: string; chromeBasicGrant?: ChromeBasicGrant } = {},
     ): Promise<unknown> {
         const connections = Array.from(this.byTarget.values())
             .filter((connection) => connection.viewerKey === opts.viewerKey)
@@ -309,6 +327,13 @@ export class BrowserBridge {
         if (opts.expectedConnectionId !== undefined && connection.connectionId !== opts.expectedConnectionId) {
             return Promise.reject(new BridgeRequestError('BROWSER_CONNECTION_CHANGED', 'Chrome connection changed; request approval again for the current connection'))
         }
+        if (opts.chromeBasicGrant) {
+            const current = opts.viewerKey && this.chromeBasicAccess(opts.viewerKey, connection.connectionId)
+            if (!current || opts.expectedConnectionId !== connection.connectionId || !isChromeBasicOperation(method, params)
+                || !sameChromeBasicGrant(current, opts.chromeBasicGrant)) {
+                return Promise.reject(new BridgeRequestError('CHROME_BASIC_ACCESS_CHANGED', 'Chrome approval changed; ask again before continuing'))
+            }
+        }
         const id = this.nextRequestId++
         const timeoutMs = opts.timeoutMs ?? this.requestTimeoutMs
         if (connection.viewerKey) this.reportViewerActivity(connection.viewerKey)
@@ -317,7 +342,7 @@ export class BrowserBridge {
                 connection.pending.delete(id)
                 reject(new BridgeRequestError('TIMEOUT', `extension did not respond within ${timeoutMs}ms`))
             }, timeoutMs)
-            connection.pending.set(id, { resolve, reject, timer })
+            connection.pending.set(id, { resolve, reject, timer, chromeBasicGrant: opts.chromeBasicGrant })
             connection.socket.send(JSON.stringify({ id, method, params }))
         })
     }
@@ -377,4 +402,8 @@ export class BrowserBridge {
         }
         connection.pending.clear()
     }
+}
+
+function sameChromeBasicGrant(current: ChromeBasicAccess | undefined, grant: ChromeBasicGrant): boolean {
+    return current?.generation === grant.generation && current.policyRevision === grant.policyRevision
 }
