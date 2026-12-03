@@ -192,6 +192,15 @@ export function resolveStopSessionMode(context?: StopSessionContext): StopSessio
 }
 
 /**
+ * True when the idle reaper stopped a session for being idle. A trial budget
+ * stop also comes from the reaper, but it ends the session for good, so it must
+ * not count as an idle exit that a channel Chat may resume from.
+ */
+export function isIdleReaperIdleStop(context?: StopSessionContext): boolean {
+  return context?.source === 'session-idle-reaper' && resolveStopSessionMode(context) === 'if-idle';
+}
+
+/**
  * Hard blocks only: the session is stopped unless it is mid-turn. Absent runtime
  * state denies, because "no report yet" is not evidence that nothing is running.
  */

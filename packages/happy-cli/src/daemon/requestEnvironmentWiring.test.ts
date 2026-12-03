@@ -58,7 +58,7 @@ describe('request environment wiring', () => {
 
   it('only offers idle reaper exits to the channel host and excludes active scope changes', async () => {
     const source = await runSource()
-    expect(source).toContain("if (context?.source === 'session-idle-reaper' && session.happySessionMetadataFromLocalWebhook?.source === 'channel') {\n              idleStoppedChannelChildren.add(session);")
+    expect(source).toContain("if (isIdleReaperIdleStop(context) && session.happySessionMetadataFromLocalWebhook?.source === 'channel') {\n              idleStoppedChannelChildren.add(session);")
     const channelResume = source.slice(source.indexOf('chatResume: {'), source.indexOf('const channelHostDirs'))
     expect(channelResume).toContain('|| writeScopeRuntime?.isApplying(sessionId) === true,')
     expect(channelResume).toContain('&& idleStoppedChannelChildren.has(exited)')

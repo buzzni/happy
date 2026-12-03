@@ -233,6 +233,7 @@ import {
   readIdleStopGuardConfig,
   evaluateIdleStopGuard,
   evaluateBusyOnlyStopGuard,
+  isIdleReaperIdleStop,
   resolveStopSessionMode,
   restoreSessionStartTimes,
   readEmptySessionReaperMs,
@@ -4397,7 +4398,7 @@ export async function startDaemon(): Promise<void> {
 
           if (signalSent && session.happySessionId) {
             pidToStoppedSessionId.set(pid, session.happySessionId);
-            if (context?.source === 'session-idle-reaper' && session.happySessionMetadataFromLocalWebhook?.source === 'channel') {
+            if (isIdleReaperIdleStop(context) && session.happySessionMetadataFromLocalWebhook?.source === 'channel') {
               idleStoppedChannelChildren.add(session);
             }
           }
