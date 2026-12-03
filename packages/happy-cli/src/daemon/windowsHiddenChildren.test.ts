@@ -25,11 +25,19 @@ beforeEach(() => {
 });
 
 it('hides the docker engine probe that the script runtime repeats while ready', async () => {
-  mocks.execFile.mockImplementation((_file, _args, _options, callback) => callback(null, { stdout: 'linux\n', stderr: '' }));
+  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+  mocks.spawn.mockImplementation(() => {
+    setImmediate(() => {
+      child.stdout.end('linux\n');
+      child.emit('close', 0);
+    });
+    return child;
+  });
 
   await probeManagedScriptEngine();
 
-  expect(mocks.execFile).toHaveBeenCalledWith('docker', ['info', '--format', '{{.OSType}}'], expect.objectContaining({ windowsHide: true }), expect.any(Function));
+  expect(mocks.spawn).toHaveBeenCalledWith('docker', ['info', '--format', '{{.OSType}}'],
+    expect.objectContaining({ windowsHide: true, detached: process.platform !== 'win32' }));
 });
 
 it('hides the commands the preview proxy runs for runtime evidence', async () => {

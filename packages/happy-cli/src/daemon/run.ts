@@ -354,7 +354,7 @@ import {
   type AutomationMcpSpawnContext,
 } from './automations/automationMcpCallerGrant';
 import { preflightAutomationConnectors } from './automations/automationConnectorPreflight';
-import { resolveScriptRuntimeImage, scriptRuntimeReadiness, type ScriptRuntimeReadiness } from './automations/scriptRuntimeReadiness';
+import { resolveScriptRuntimeImage, scriptRuntimeReadiness } from './automations/scriptRuntimeReadiness';
 import { createScriptRuntimeSupervisor } from './automations/scriptRuntimeSupervisor';
 import { resolveDaemonAllowedRoot, resolveDaemonApprovedRoots } from '@/modules/common/resolveAllowedRoot';
 import { getProcessStartedAt } from '@/utils/processStartTime';
@@ -926,7 +926,9 @@ export async function startDaemon(): Promise<void> {
   let residentModules: ReturnType<typeof startResidentModuleHost> | undefined;
   let stopUsageRecovery: () => Promise<void> = async () => undefined;
   let stopWorkMachineCredential = () => {};
-  let stopScriptWorker: () => Promise<void> = async () => undefined;
+  let scriptRuntime: ReturnType<typeof createScriptRuntimeSupervisor> | undefined;
+  const stopScriptWorker = () => scriptRuntime?.stop().catch((error) =>
+    logger.debug('[script-automations] Shutdown report remains in outbox', error));
   let stopBrowserAttention: () => Promise<void> = async () => undefined;
   try {
     // npm 12 blocks install scripts it was not told to allow, so a plain
@@ -5540,20 +5542,15 @@ export async function startDaemon(): Promise<void> {
       });
     };
     let activeServerAutomationLeaseCount = 0;
-    let scriptRuntime: ReturnType<typeof createScriptRuntimeSupervisor> | null = null;
-    let scriptProtocolVersion: number = AUTOMATION_PROTOCOL_VERSION;
-    const publishScriptRuntime = (readiness: ScriptRuntimeReadiness, protocolVersion: number) => {
-      scriptProtocolVersion = protocolVersion;
-      apiMachine.updateScriptRuntime(readiness, protocolVersion);
-    };
     if (!standaloneWindows && shouldRunScriptAutomations({
         managedRuntimeActive: managedIdentity.status === 'active',
         enabled: process.env.HAPPY_SCRIPT_AUTOMATIONS_ENABLED,
     })) {
-      const request = async (method: string, path: string, body?: unknown, baseUrl = configuration.serverUrl): Promise<unknown> => {
+      const request = async (method: string, path: string, body?: unknown, signal?: AbortSignal,
+        baseUrl = configuration.serverUrl): Promise<unknown> => {
         try {
           const response = await axios.request({ method, url: new URL(path, baseUrl).href,
-            headers: { Authorization: `Bearer ${credentials.token}` }, data: body, timeout: 10000,
+            headers: { Authorization: `Bearer ${credentials.token}` }, data: body, timeout: 10000, signal,
             maxContentLength: 16 * 1024 * 1024, maxBodyLength: 12 * 1024 * 1024, proxy: false });
           return response.data;
         } catch (error) {
@@ -5567,7 +5564,7 @@ export async function startDaemon(): Promise<void> {
       // Shared by one preflight and the worker created after the first successful one.
       let runtime: { image: string; accountId: string; ownerId: string; directory: string; temporaryRoot: string; studioOrigin: string } | null = null;
       scriptRuntime = createScriptRuntimeSupervisor({
-        preflight: async () => {
+        preflight: async (signal) => {
           const resolved = resolveScriptRuntimeImage(process.env);
           if (!resolved.ok) throw new Error('IMMUTABLE_IMAGE_REQUIRED');
           const studioConfigUrl = process.env.HAPPY_APLUS_MCP_CONFIG_URL;
@@ -5576,23 +5573,23 @@ export async function startDaemon(): Promise<void> {
           if (studioUrl.protocol !== 'https:' && !(studioUrl.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(studioUrl.hostname))) throw new Error('SCRIPT_STUDIO_HTTPS_REQUIRED');
           const accountId = await scriptAutomationAccountId({
             workMachineAccountId: executionBinding?.accountId ?? null,
-            readProfile: () => request('GET', '/v1/account/profile'),
+            readProfile: () => request('GET', '/v1/account/profile', undefined, signal),
           });
           const ownerId = createHash('sha256').update(JSON.stringify([configuration.serverUrl, accountId, machineId])).digest('hex');
           const directory = join(configuration.happyHomeDir, 'script-automations', ownerId);
           const temporaryRoot = join(directory, 'work');
-          await prepareManagedScriptRuntime({ ownerId, directory: temporaryRoot, image: resolved.image });
-          await request('GET', `/v1/machines/${encodeURIComponent(machineId)}/script-automations`);
+          await prepareManagedScriptRuntime({ ownerId, directory: temporaryRoot, image: resolved.image }, signal);
+          await request('GET', `/v1/machines/${encodeURIComponent(machineId)}/script-automations`, undefined, signal);
           runtime = { image: resolved.image, accountId, ownerId, directory, temporaryRoot, studioOrigin: studioUrl.origin };
           return resolved;
         },
-        createWorker: async () => {
+        createWorker: async (signal) => {
           const ready = runtime;
           if (!ready) throw new Error('SCRIPT_RUNTIME_PREFLIGHT_FAILED');
           const { image, accountId, ownerId, directory, temporaryRoot, studioOrigin } = ready;
           const authorize = async (runId: string, claimToken: string, secretRefs?: { [name: string]: string }) => {
             const response = await request('POST', '/api/automation/script-execution', { machineId, runId, claimToken,
-              ...(secretRefs ? { secretRefs } : {}) }, studioOrigin);
+              ...(secretRefs ? { secretRefs } : {}) }, undefined, studioOrigin);
             return z.object({ executionProof: z.string().min(1), secrets: z.record(z.string(), z.string()),
               approvedPrivateOrigins: z.array(z.string()) }).parse(response);
           };
@@ -5600,7 +5597,7 @@ export async function startDaemon(): Promise<void> {
             machineSecretKey: machineAutomationKey.secretKey, trust: payloadTrust,
             onUnauthenticated: (what) => recordUnauthenticated(what),
             image, directory: join(directory, 'outbox'), request,
-            recoverContainers: () => recoverManagedScriptContainers({ ownerId, directory: temporaryRoot }),
+            recoverContainers: (signal) => recoverManagedScriptContainers({ ownerId, directory: temporaryRoot }, signal),
             execute: (input) => runManagedScript({ ...input, ownerId, temporaryRoot }),
             authorizeStart: async (_record, runId, token) => (await authorize(runId, token)).executionProof,
             resolveSecrets: async (_record, refs, runId, token) => {
@@ -5608,18 +5605,16 @@ export async function startDaemon(): Promise<void> {
               return { secrets, approvedPrivateOrigins };
             },
             log: (message) => logger.debug(`[script-automations] ${message}`) });
-          await worker.recover();
+          await worker.recover(signal);
           return worker;
         },
         probe: probeManagedScriptEngine,
-        publish: publishScriptRuntime,
+        publish: (readiness, version) => apiMachine.updateScriptRuntime(readiness, version),
         now: () => Date.now(),
         log: (message) => logger.debug(`[script-automations] ${message}`),
       });
-      stopScriptWorker = () => scriptRuntime!.stop();
-      await scriptRuntime.start();
     } else if (!standaloneWindows) {
-      publishScriptRuntime(scriptRuntimeReadiness({
+      apiMachine.updateScriptRuntime(scriptRuntimeReadiness({
         state: 'disabled',
         code: managedIdentity.status === 'active' ? 'MANAGED_RUNTIME' : 'DISABLED',
         now: Date.now(),
@@ -5636,7 +5631,7 @@ export async function startDaemon(): Promise<void> {
         machineAutomationKey,
         keyVersion,
       );
-    }, scriptProtocolVersion);
+    });
     /*
      * The lesson host. The studio origin is the daemon's own configured value
      * — the same one the MCP config uses — never anything from a request, and
@@ -6435,6 +6430,8 @@ export async function startDaemon(): Promise<void> {
       const handoffResult = await handoffToReplacedBundle({
         preflightReplacement: async () => true,
         teardownCurrentDaemon: async () => {
+          scriptAutomationTickRunner.pause();
+          const scriptWorkerStopped = stopScriptWorker();
           await drainWorktreeOperations();
           clearInterval(restartOnStaleVersionAndHeartbeat);
           stopWorkMachineCredential();
@@ -6447,6 +6444,7 @@ export async function startDaemon(): Promise<void> {
           // leaving nothing running once we also exit.
           stopPersonalProbes();
           claudeSwapSupervisor.shutdown();
+          await scriptWorkerStopped;
           // Before the replacement exists: it starts its own host, and two hosts must never
           // overlap. stop() returns only once the child has exited (SIGKILL after its grace).
           await channelHost?.stop();
@@ -6602,6 +6600,8 @@ export async function startDaemon(): Promise<void> {
       });
     }
     channelHost?.start();
+    // Script automation has its own readiness. Docker must not delay machine presence or RPC.
+    void scriptRuntime?.start();
 
     // Emit session-end events for dead sessions from previous daemon run
     if (deadSessionsToCleanup.length > 0) {
@@ -6868,6 +6868,8 @@ export async function startDaemon(): Promise<void> {
       startupShutdownFallback = undefined;
       // Closes bash admission now, before anything below is awaited; the wait is collected before the socket goes.
       const bashRpcsDrained = drainBashRpcs();
+      scriptAutomationTickRunner.pause();
+      const scriptWorkerStopped = stopScriptWorker();
       // A ready drain closes its terminals (socket still up, so each says why) and writes its outcome line.
       await restartDrainRuntime?.finalizeReady();
       restartDrainRuntime?.dispose();
@@ -6889,8 +6891,7 @@ export async function startDaemon(): Promise<void> {
       stopLogHousekeeping();
       stopPersonalProbes();
       claudeSwapSupervisor.shutdown();
-      scriptAutomationTickRunner.pause();
-      await stopScriptWorker();
+      await scriptWorkerStopped;
       // Closes every open project store. Flips its own closed flag first, so a
       // binding in flight stops resolving before the database goes away.
       await lessonHosts.close().catch((error) => logger.debug(
@@ -6994,7 +6995,7 @@ export async function startDaemon(): Promise<void> {
     await residentModules?.close().catch(() => {});
     stopLogHousekeeping();
     stopClaudeSwapSupervisor();
-    await stopScriptWorker().catch((shutdownError) => logger.debug('[script-automations] Shutdown report remains in outbox', shutdownError));
+    await stopScriptWorker();
     logger.debug('[DAEMON RUN][FATAL] Failed somewhere unexpectedly - exiting with code 1', error);
     await Promise.all([drainWorktreeOperations(), bashRpcsDrained]);
     process.exit(1);
