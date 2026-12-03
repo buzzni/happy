@@ -48,9 +48,20 @@ describe('request environment wiring', () => {
     const source = await runSource()
     // `spawnSessionAdmitted` = spawnSession behind the restart drain gate (codexcli-daemon-restart-drain).
     expect(source).toContain('spawnSession: requestEnvironments.rememberSpawn(spawnSessionAdmitted),')
-    expect(source).toContain('resumeSession: requestEnvironments.rememberResume(')
+    expect(source).toContain('const resumeRememberingEnvironment = requestEnvironments.rememberResume(\n      resumeSessionAdmitted,')
+    expect(source).toContain('resumeSession: resumeRememberingEnvironment,')
+    expect(source).toContain('return resumeRememberingEnvironment(sessionId, {\n              ...options,\n              channelHostChat: true,')
     expect(source).toContain('recoverSession: requestEnvironments.rememberResume(')
     expect(source).toContain('!resumeInFlight.has(sessionId)')
     expect(source.match(/spawnSession: requestEnvironments\.rememberSpawn\(spawnSessionAdmitted\),/g)).toHaveLength(2)
+  })
+
+  it('only offers idle reaper exits to the channel host and excludes active scope changes', async () => {
+    const source = await runSource()
+    expect(source).toContain("if (context?.source === 'session-idle-reaper' && session.happySessionMetadataFromLocalWebhook?.source === 'channel') {\n              idleStoppedChannelChildren.add(session);")
+    const channelResume = source.slice(source.indexOf('chatResume: {'), source.indexOf('const channelHostDirs'))
+    expect(channelResume).toContain('|| writeScopeRuntime?.isApplying(sessionId) === true,')
+    expect(channelResume).toContain('&& idleStoppedChannelChildren.has(exited)')
+    expect(channelResume).toContain('!readCheckpointSpawnContext(exited.agentEnvironment ?? {})')
   })
 })
