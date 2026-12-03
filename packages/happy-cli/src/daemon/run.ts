@@ -412,7 +412,7 @@ import {
   spawnChannelHostChild,
   type ChannelHostSupervisor,
 } from '@/channelHost/channelHostSupervisor';
-import { createChannelHostSessions } from '@/channelHost/channelHostSessions';
+import { channelChatProcessState, createChannelHostSessions, isChannelChatMetadata } from '@/channelHost/channelHostSessions';
 import {
   injectCheckpointSpawnContext,
   readCheckpointSpawnContext,
@@ -1533,6 +1533,7 @@ export async function startDaemon(): Promise<void> {
     // Retain session data after process exits so resume can still find it.
     // Pre-populate from disk so sessions survive daemon restarts.
     const sessionIdToFinishedSession = new Map<string, TrackedSession>();
+    const idleStoppedChannelChildren = new WeakSet<TrackedSession>();
     for (const [id, s] of Object.entries(persistedSessions)) {
       sessionIdToFinishedSession.set(id, {
         ...hydrateTrackedSessionFromPersisted(s),
@@ -3324,6 +3325,8 @@ export async function startDaemon(): Promise<void> {
       mcpCallerGrantEnvelope?: string;
       mcpConfigProjectId?: string;
       personalChatId?: string;
+      /** Private channel host request. The public machine RPC cannot set this field. */
+      channelHostChat?: true;
       /** Daemon-internal only: the grant a scheduled run exchanged for the conversation it delivers to. */
       trustedMcpContext?: AutomationMcpSpawnContext;
       expectedConnectors?: string[];
@@ -3453,7 +3456,7 @@ export async function startDaemon(): Promise<void> {
             errorMessage: `Cannot resume session ${happySessionId}: ${credentialDecision.reason}`,
           };
         }
-        if (options?.automation && !workMachine
+        if ((options?.automation || options?.channelHostChat) && !workMachine
             && !tokensShareIdentity(credentialDecision.token, credentials.token)) {
           return {
             type: 'error',
@@ -3483,6 +3486,10 @@ export async function startDaemon(): Promise<void> {
             code: 'SESSION_SERVER_UNAVAILABLE',
             errorMessage: `Cannot safely resume session ${happySessionId}: latest server metadata is unavailable. Retry when the server is reachable.`,
           };
+        }
+        if (options?.channelHostChat && (!options.personalChatId
+          || !isChannelChatMetadata(serverSnapshot.metadata, machineId, options.personalChatId))) {
+          return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'The channel Chat is no longer on this machine.' };
         }
         // The skip baseline is the last seq the previous child delivered to its
         // agent loop — NOT the server head: messages that arrived while the
@@ -4151,6 +4158,11 @@ export async function startDaemon(): Promise<void> {
       restartRefusal('launch') ?? admittedLaunches.track(() => spawnSession(options, trustedMcpContext));
     const resumeSessionAdmitted = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> =>
       restartRefusal('resume') ?? admittedLaunches.track(() => resumeSession(happySessionId, options));
+    const resumeRememberingEnvironment = requestEnvironments.rememberResume(
+      resumeSessionAdmitted,
+      sessionId => !resumeInFlight.has(sessionId)
+        && !hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
+    );
 
     const recoverSession = (
       happySessionId: string,
@@ -4383,7 +4395,12 @@ export async function startDaemon(): Promise<void> {
             }
           }
 
-          if (signalSent && session.happySessionId) pidToStoppedSessionId.set(pid, session.happySessionId);
+          if (signalSent && session.happySessionId) {
+            pidToStoppedSessionId.set(pid, session.happySessionId);
+            if (context?.source === 'session-idle-reaper' && session.happySessionMetadataFromLocalWebhook?.source === 'channel') {
+              idleStoppedChannelChildren.add(session);
+            }
+          }
           pidToTrackedSession.delete(pid);
           recoveredPendingSpawnStartedAt.delete(pid);
           sessionStartTimes.delete(pid);
@@ -6162,6 +6179,34 @@ export async function startDaemon(): Promise<void> {
         },
         createSession: (input) => api.getOrCreateSession({ ...input, state: { controlledByUser: false } }),
         spawnSession: (options) => spawnSessionAdmitted(options),
+        chatResume: {
+          state: (sessionId) => {
+            const exited = sessionIdToFinishedSession.get(sessionId);
+            const child = exited?.childProcess;
+            return channelChatProcessState({
+              machineId,
+              ready: launchReadiness.isReady() && launchReadiness.restartDeadline() === null,
+              launching: pendingMachineStarts.has(sessionId) || resumeInFlight.has(sessionId) || recoveryInFlight.has(sessionId)
+                || writeScopeRuntime?.isApplying(sessionId) === true,
+              live: hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
+              exited: exited?.encryption?.encryptionVariant === 'dataKey' && !readCheckpointSpawnContext(exited.agentEnvironment ?? {})
+                && exited.agentEnvironment?.[MANUAL_PERSONAL_ENV] === undefined
+                ? {
+                  idleExit: !!child && (child.exitCode !== null || child.signalCode !== null) && idleStoppedChannelChildren.has(exited),
+                  metadata: exited.happySessionMetadataFromLocalWebhook,
+                }
+                : undefined,
+            });
+          },
+          resume: (sessionId, options) => {
+            const binding = readSetupTokenResumeSelection(sessionIdToFinishedSession.get(sessionId)?.agentEnvironment)?.binding;
+            return resumeRememberingEnvironment(sessionId, {
+              ...options,
+              channelHostChat: true,
+              ...(binding ? { aiAuthRequirement: { version: 1, kind: 'organization', companyId: binding.companyId } } : {}),
+            });
+          },
+        },
         spawnWithSessionKey: async (options, dataKey) => {
           const runtime = await machineRotationFor(options);
           if (!runtime) return null;
@@ -6175,6 +6220,7 @@ export async function startDaemon(): Promise<void> {
         spawnChild: () => spawnChannelHostChild(channelHostEntry.entry, configuration.happyHomeDir),
         buildInit: () => ({
           v: 1,
+          chatResume: 1,
           dataDir: channelHostDirs.dataDir,
           extensionsDir: channelHostDirs.extensionsDir,
           machine: {
@@ -6295,11 +6341,7 @@ export async function startDaemon(): Promise<void> {
       difficultyRouting: difficultyRoutingHost,
       ...(channelHost ? { channelHostCall: channelHost.call } : {}),
       spawnSession: requestEnvironments.rememberSpawn(spawnSessionAdmitted),
-      resumeSession: requestEnvironments.rememberResume(
-        resumeSessionAdmitted,
-        sessionId => !resumeInFlight.has(sessionId)
-          && !hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
-      ),
+      resumeSession: resumeRememberingEnvironment,
       recoverSession: requestEnvironments.rememberResume(
         async (sessionId: string, options: Parameters<typeof recoverSession>[1]) => restartRefusal('resume') ?? admittedLaunches.track(() => recoverSession(sessionId, options)),
         sessionId => !recoveryInFlight.has(sessionId),
