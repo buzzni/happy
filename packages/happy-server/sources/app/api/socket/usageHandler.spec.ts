@@ -106,16 +106,29 @@ describe('provider-usage-report socket handler', () => {
         expect(events.emitEphemeral).not.toHaveBeenCalled();
     });
 
-    it('keeps the run login plan tier in the stored event it forwards (aplus specs/org-member-ai-plan-usage P1)', async () => {
+    it('keeps the run login email and plan tier in the stored event it forwards (aplus specs/org-member-ai-plan-usage P1)', async () => {
         const handlers = new Map<string, Function>();
         const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
         usageHandler('account-1', socket as never);
         const callback = vi.fn();
 
-        await handlers.get('provider-usage-report')!({ ...providerEvent, planTier: 'claude:max_20x' }, callback);
+        await handlers.get('provider-usage-report')!({ ...providerEvent, planTier: 'claude:max_20x', accountEmail: 'provider@example.test' }, callback);
 
         expect(storage.providerUsageEventUpsert.mock.calls[0]?.[0].create.data)
-            .toEqual({ ...providerEvent, planTier: 'claude:max_20x', happyAccountId: 'account-1' });
+            .toEqual({ ...providerEvent, planTier: 'claude:max_20x', accountEmail: 'provider@example.test', happyAccountId: 'account-1' });
+        expect(callback).toHaveBeenCalledWith({ success: true, eventId: 'event-1' });
+    });
+
+    it('preserves the rotation account identity and quota through the socket receiver', async () => {
+        const handlers = new Map<string, Function>();
+        const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
+        usageHandler('account-1', socket as never);
+        const callback = vi.fn();
+        const event = { ...providerEvent, provider: 'openai', agent: 'codex', accountIdentity: 'a'.repeat(64),
+            rateLimits: { fiveHour: { usedPercent: 29, resetsAt: null } } };
+        await handlers.get('provider-usage-report')!(event, callback);
+        expect(storage.providerUsageEventUpsert.mock.calls[0]?.[0].create.data)
+            .toEqual({ ...event, happyAccountId: 'account-1' });
         expect(callback).toHaveBeenCalledWith({ success: true, eventId: 'event-1' });
     });
 

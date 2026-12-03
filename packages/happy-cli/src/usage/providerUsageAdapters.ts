@@ -139,6 +139,9 @@ export function createCodexUsageEvent(input: {
     env?: UsageEventEnvironment;
     /** The app-server's reported login plan (`CodexAppServerClient.aiPlanTier`); omitted when unknown. */
     planTier?: string | null;
+    /** The executing login email from the same app-server process, when verified. */
+    accountEmail?: ProviderUsageEventV1['accountEmail'];
+    accountIdentity?: ProviderUsageEventV1['accountIdentity'];
     /** The app-server's reported windows (`CodexAppServerClient.aiRateLimits`); omitted when unknown. */
     rateLimits?: ProviderUsageEventV1['rateLimits'];
 }): ProviderUsageEventV1 {
@@ -169,6 +172,8 @@ export function createCodexUsageEvent(input: {
         quality: 'exact',
         aiAuth: aiAuthReport(input.env ?? process.env),
         ...(input.planTier ? { planTier: input.planTier } : {}),
+        ...(input.accountEmail ? { accountEmail: input.accountEmail } : {}),
+        ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
         ...(input.rateLimits ? { rateLimits: input.rateLimits } : {}),
     });
 }

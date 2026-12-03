@@ -15,9 +15,11 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 describe('observeClaudeQueryPlanTier (aplus specs/org-member-ai-plan-usage H2)', () => {
     it('reports nothing until the run login is known, then its plan — for Claude events only', async () => {
         let answer!: (account: AccountInfo) => void;
+        const rateLimits = { fiveHour: { usedPercent: 30, resetsAt: null } };
         const source = observeClaudeQueryPlanTier(
             { accountInfo: () => new Promise((resolve) => { answer = resolve; }) },
             { env: {}, readAuthStatus: async () => status, timeoutMs: 1_000 },
+            () => rateLimits,
         );
         expect(source.current('anthropic')).toBeNull();
 
@@ -27,6 +29,9 @@ describe('observeClaudeQueryPlanTier (aplus specs/org-member-ai-plan-usage H2)',
 
         expect(source.current('anthropic')).toBe('claude:max_20x');
         expect(source.current('openai')).toBeNull();
+        // P15 — 같은 로그인의 계정도 함께 관측된다.
+        expect(source.accountQuota?.('anthropic')).toEqual({ accountEmail: 'dev@example.com', rateLimits });
+        expect(source.accountQuota?.('openai')).toBeNull();
     });
 
     it('does not spawn the status read for a login that is not Max', async () => {
@@ -53,6 +58,7 @@ describe('observeClaudeQueryPlanTier (aplus specs/org-member-ai-plan-usage H2)',
         await settle();
         expect(failedStatus.current('anthropic')).toBe('claude:max');
         expect(failedAccount.current('anthropic')).toBeNull();
+        expect(failedAccount.accountQuota?.('anthropic')).toBeNull();
     });
 });
 
