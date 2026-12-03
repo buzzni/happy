@@ -102,6 +102,8 @@ const failure = (reason: SwitchFailure, detail: string) => {
   logger.debug(`[setup-token-switch] ${reason}: ${detail}`)
   return { ok: false as const, reason }
 }
+/** How long a start waits for a fresh disabled-account read once an earlier one has answered. */
+const DISABLED_FRESH_WAIT_MS = 2000
 const refusal = (status: number) => status === 401 || status === 403 ? 'FORBIDDEN' as const : 'REQUEST_FAILED' as const
 /** A start request that left this PC and got no answer from Studio: no account check ran, so it is not a refusal. */
 const noAnswer = (error: unknown): SwitchFailure => (error as Error)?.name === 'TimeoutError' ? 'STUDIO_TIMEOUT' : 'STUDIO_UNREACHABLE'
@@ -112,6 +114,29 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     headers: { Authorization: `Bearer ${deps.bearer()}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   })
+  /**
+   * The PC's disabled accounts, read with `cswap list` behind the credential queue. A start must answer within the
+   * CLI's 15 s wait, so once a read has answered, a fresh one gets DISABLED_FRESH_WAIT_MS before the last read stands in.
+   * `fresh`: a claim commits the turn to its account, so it waits for the read. A failed read is never stood in for.
+   */
+  let disabledKnown: string[] | undefined
+  let disabledReading: Promise<string[]> | undefined
+  async function disabledAccounts(options?: { fresh: true }): Promise<string[]> {
+    if (!deps.disabledSetupTokenAccounts) return []
+    disabledReading ??= deps.disabledSetupTokenAccounts().then(ids => { disabledKnown = ids; return ids }).finally(() => { disabledReading = undefined })
+    if (!disabledKnown || options?.fresh) return disabledReading
+    const known = disabledKnown
+    const fresh = disabledReading
+    let timer: NodeJS.Timeout | undefined
+    const late = new Promise<string[]>(resolve => {
+      timer = setTimeout(() => {
+        logger.debug('[setup-token-switch] disabled accounts still being read, using the last read')
+        resolve(known)
+      }, DISABLED_FRESH_WAIT_MS)
+      timer.unref()
+    })
+    return Promise.race([fresh, late]).finally(() => clearTimeout(timer))
+  }
   const inFlight = new Map<string, Promise<RebindResult>>()
   // Retain a consumed grant's verified result until saved; retrying storage must not mint more grants.
   // This is process-local recovery only. A crash between nonce consumption and publication needs
@@ -224,7 +249,7 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
     // Candidates checked in this switch; a switch to another account (not a return) offers to check.
     let measured: string[] | null = deps.measure && !confirmedOnly ? [] : null
     try {
-      const disabled = await deps.disabledSetupTokenAccounts?.() ?? []
+      const disabled = await disabledAccounts()
       let exclude = disabled
       if (target) {
         const held = await deps.setupTokenAccountIds!()
@@ -397,7 +422,9 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
           if (!authority || authority.companyId !== actor.companyId) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' };
           generation = authority.credentialGeneration;
           if (operation === 'observe') extra = { ...extra, managedAccountId: currentId, credentialGeneration: generation, startSource: parsed ? 'bound' : 'legacy' };
-          const disabled = await deps.disabledSetupTokenAccounts?.() ?? [];
+          // Observe re-checks a start permit that expires 15 s after issue; the disabled list (cswap, behind the
+          // credential queue) only matters to claim and reserve, and waiting for it there let the permit lapse.
+          const disabled = operation === 'observe' ? [] : await disabledAccounts(operation === 'claim' ? { fresh: true } : undefined);
           if (operation === 'claim' && (extra?.managedAccountId !== currentId || extra?.credentialGeneration !== generation || disabled.includes(currentId))) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' };
           if (operation === 'reserve') extra = { ...extra, excludeManagedAccountIds: disabled };
         }
@@ -456,7 +483,7 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
       let stage: 'prepare' | 'request' | 'response' = 'prepare'
       try {
         signal?.throwIfAborted()
-        const disabled = await deps.disabledSetupTokenAccounts?.() ?? []
+        const disabled = await disabledAccounts()
         stage = 'request'
         const response = await post('start', { machineId: deps.machineId, sessionId, companyId: binding.companyId, bindingNonce: binding.nonce, requestId, ...(disabled.length ? { excludeManagedAccountIds: disabled } : {}) })
         stage = 'response'

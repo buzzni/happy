@@ -60,6 +60,60 @@ describe('setup-token account switch (specs/claude-setup-token-account-selection
     expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', { ...actor, machineId: 'other' }, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_ACTOR_FORBIDDEN' })
     expect(deps.fetch).not.toHaveBeenCalled()
   })
+  it('observes an admitted start without reading the local disabled accounts, so a busy credential queue cannot outlast its permit', async () => {
+    const disabledSetupTokenAccounts = vi.fn(async (): Promise<string[]> => { throw new Error('cswap list still queued') })
+    const { switcher, requests } = setup({ disabledSetupTokenAccounts })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    expect(await switcher.capacity('session-a', RUNNING_A, 'observe', actor, 'runtime', { legacyRequestId: 'permit-r' })).toHaveProperty('ok', true)
+    expect(disabledSetupTokenAccounts).not.toHaveBeenCalled()
+    expect(requests[0]).toMatchObject({ url: 'https://studio.test/api/claude-setup-token/capacity/observe', body: { legacyRequestId: 'permit-r', managedAccountId: A, credentialGeneration: 1, startSource: 'bound' } })
+  })
+  it('answers from the last disabled-account read while a fresh read is stuck behind the credential queue, reading once at a time', async () => {
+    vi.useFakeTimers()
+    try {
+      const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([B]).mockReturnValue(new Promise(() => {}))
+      const { switcher, requests } = setup({ disabledSetupTokenAccounts })
+      const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+      await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+      const stuck = Promise.all([switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime'), switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')])
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(await stuck).toEqual([expect.objectContaining({ ok: true }), expect.objectContaining({ ok: true })])
+      expect(requests.map(request => request.body.excludeManagedAccountIds)).toEqual([[B], [B], [B]])
+      expect(disabledSetupTokenAccounts).toHaveBeenCalledTimes(2)
+    } finally { vi.useRealTimers() }
+  })
+  it('waits for a fresh disabled-account read before a claim, so an account disabled since the last read is refused', async () => {
+    vi.useFakeTimers()
+    try {
+      let answer: (ids: string[]) => void = () => {}
+      const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([]).mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+      const { switcher, deps } = setup({ disabledSetupTokenAccounts })
+      const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+      await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+      const claim = switcher.capacity('session-a', RUNNING_A, 'claim', actor, 'runtime', { managedAccountId: A, credentialGeneration: 1, epoch: 1 })
+      await vi.advanceTimersByTimeAsync(5000)
+      answer([A])
+      expect(await claim).toEqual({ ok: false, reason: 'CAPACITY_BINDING_FORBIDDEN' })
+      expect(deps.fetch).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+  it('never stands the last disabled-account read in for a failed one', async () => {
+    const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([]).mockRejectedValue(new Error('cswap list failed'))
+    const { switcher, deps } = setup({ disabledSetupTokenAccounts })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+    expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_UNAVAILABLE' })
+    expect(await switcher.capacity('session-a', RUNNING_A, 'claim', actor, 'runtime', { managedAccountId: A, credentialGeneration: 1, epoch: 1 })).toEqual({ ok: false, reason: 'CAPACITY_UNAVAILABLE' })
+    expect(deps.fetch).toHaveBeenCalledTimes(1)
+  })
+  it('uses a fresh disabled-account read that answers in time, so a PC-side disable is not one turn late', async () => {
+    const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([B]).mockResolvedValueOnce([C])
+    const { switcher, requests } = setup({ disabledSetupTokenAccounts })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+    await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+    expect(requests.map(request => request.body.excludeManagedAccountIds)).toEqual([[B], [C]])
+  })
   it('passes the capacity handler code through but names any other Studio refusal by its HTTP status', async () => {
     const { switcher, deps } = setup()
     const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
