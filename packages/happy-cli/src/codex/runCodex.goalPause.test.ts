@@ -56,6 +56,8 @@ let duringTurn: () => Promise<void> = async () => {};
 
 vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     threadId = 'thread-1';
+    enableUsageAccountObservation = vi.fn();
+    proxyUsageForResponse = () => null;
     setCuaShadow = () => {};
     setEventHandler = vi.fn((handler: (msg: unknown) => void) => { eventHandler = handler; });
     setApprovalHandler = vi.fn();

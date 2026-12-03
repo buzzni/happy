@@ -14,7 +14,8 @@
 import type { AccountInfo } from '@anthropic-ai/claude-agent-sdk';
 import { execFile } from 'node:child_process';
 import { isAbsolute } from 'node:path';
-import { claudePlanTier, type AiPlanTierSource } from '@/usage/aiPlanTier';
+import type { UsageRateLimitsV1 } from '@slopus/happy-wire';
+import { claudeAccountEmail, claudePlanTier, type AiPlanTierSource } from '@/usage/aiPlanTier';
 
 const STATUS_TTL_MS = 10 * 60_000;
 const DEFAULT_TIMEOUT_MS = 8_000;
@@ -64,16 +65,27 @@ export function observeClaudeQueryPlanTier(
         readAuthStatus: () => Promise<unknown>;
         timeoutMs: number;
     } = { env: { ...process.env }, readAuthStatus: () => processAuthStatus.read(), timeoutMs: DEFAULT_TIMEOUT_MS },
+    currentRateLimits?: () => UsageRateLimitsV1 | null,
 ): AiPlanTierSource {
     let tier: string | null = null;
+    let email: string | null = null;
     void (async () => {
         const account = await withDeadline(query.accountInfo(), deps.timeoutMs);
         tier = claudePlanTier({ account, env: deps.env });
+        // P15 — 같은 로그인 판단이라 계획과 함께 채운다. 계정을 모르면 이벤트는 계정 없이 나간다.
+        email = claudeAccountEmail({ account, env: deps.env });
         if (tier !== 'claude:max') return;
         const authStatus = await withDeadline(deps.readAuthStatus(), deps.timeoutMs);
         tier = claudePlanTier({ account, env: deps.env, authStatus });
     })().catch(() => {
         // Every failure reports no plan; the usage itself is unaffected.
     });
-    return { current: (provider) => (provider === 'anthropic' ? tier : null) };
+    return {
+        current: (provider) => (provider === 'anthropic' ? tier : null),
+        accountQuota: (provider) => {
+            if (provider !== 'anthropic' || !email) return null;
+            const rateLimits = currentRateLimits?.();
+            return rateLimits ? { accountEmail: email, rateLimits } : null;
+        },
+    };
 }

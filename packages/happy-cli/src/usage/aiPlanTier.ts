@@ -18,12 +18,15 @@
  * so every doubt reports nothing.
  */
 import type { AccountInfo } from '@anthropic-ai/claude-agent-sdk';
-import type { ProviderUsageEventV1 } from '@slopus/happy-wire';
+import type { ProviderUsageEventV1, UsageRateLimitsV1 } from '@slopus/happy-wire';
 import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from '@/claude/utils/claudeAuthOverrideEnv';
 
 /** What a session's usage events are stamped with, per provider. */
 export type AiPlanTierSource = {
     current(provider: ProviderUsageEventV1['provider']): string | null;
+    accountQuota?(provider: ProviderUsageEventV1['provider']): {
+        accountEmail: string; rateLimits: UsageRateLimitsV1;
+    } | null;
 };
 
 const TIER = /^[a-z0-9_]{1,40}$/;
@@ -45,6 +48,28 @@ function maxMultiplier(account: AccountInfo, status: unknown): 'max_5x' | 'max_2
 }
 
 /**
+ * Whether the run is spending the machine's stored claude.ai login — the one
+ * condition both the plan and the account email hang on. When the environment
+ * routes or authenticates Claude elsewhere, the stored login's identity says
+ * nothing about the run.
+ */
+function spendsStoredClaudeAiLogin(
+    account: AccountInfo | undefined,
+    env: Record<string, string | undefined> | undefined,
+): account is AccountInfo {
+    if (!account) return false;
+    // accountInfo() names the stored login even when the env sends requests elsewhere
+    // (src/claude/aiAuthObservation.ts) — that login is not what this run spends.
+    if (CLAUDE_AUTH_OVERRIDE_ENV_KEYS.some((key) => env?.[key])) return false;
+    if (account.apiProvider !== undefined && account.apiProvider !== 'firstParty') return false;
+    // Only a stored claude.ai login carries a subscription. A token from the environment
+    // (setup-token, pinned personal OAuth) or an API key does not say whose plan pays.
+    if (account.tokenSource !== undefined && account.tokenSource !== 'claude.ai') return false;
+    if (account.apiKeySource !== undefined && account.apiKeySource !== 'none') return false;
+    return true;
+}
+
+/**
  * `account` is the live run's `accountInfo()`; `authStatus` the parsed
  * `claude auth status --json`, when one was read; `env` the environment the
  * run's Claude child was spawned with.
@@ -55,19 +80,25 @@ export function claudePlanTier(input: {
     env?: Record<string, string | undefined>;
 }): string | null {
     const { account } = input;
-    if (!account) return null;
-    // accountInfo() names the stored login even when the env sends requests elsewhere
-    // (src/claude/aiAuthObservation.ts) — that login's plan is not what this run spends.
-    if (CLAUDE_AUTH_OVERRIDE_ENV_KEYS.some((key) => input.env?.[key])) return null;
-    if (account.apiProvider !== undefined && account.apiProvider !== 'firstParty') return null;
-    // Only a stored claude.ai login carries a subscription. A token from the environment
-    // (setup-token, pinned personal OAuth) or an API key does not say whose plan pays.
-    if (account.tokenSource !== undefined && account.tokenSource !== 'claude.ai') return null;
-    if (account.apiKeySource !== undefined && account.apiKeySource !== 'none') return null;
+    if (!spendsStoredClaudeAiLogin(account, input.env)) return null;
     const subscription = account.subscriptionType?.trim();
     if (!subscription || !TIER.test(subscription)) return null;
     if (subscription !== 'max') return `claude:${subscription}`;
     return `claude:${maxMultiplier(account, input.authStatus) ?? 'max'}`;
+}
+
+/**
+ * P15 — the sign-in email of the login the run spends, under exactly the same
+ * doubts as `claudePlanTier`. Reporting an email for a run that paid another
+ * way would post somebody else's address to the organization's admin screen.
+ */
+export function claudeAccountEmail(input: {
+    account: AccountInfo | undefined;
+    env?: Record<string, string | undefined>;
+}): string | null {
+    const { account } = input;
+    if (!spendsStoredClaudeAiLogin(account, input.env)) return null;
+    return loginEmail(account.email);
 }
 
 /** `account` from Codex app-server `account/read` (`Account` in its v2 protocol). */
@@ -76,4 +107,15 @@ export function codexPlanTier(account: unknown): string | null {
     const plan = typeof account.planType === 'string' ? account.planType.trim() : '';
     if (!plan || plan === 'unknown' || !TIER.test(plan)) return null;
     return `chatgpt:${plan}`;
+}
+
+/** Codex app-server's first-party ChatGPT login, not an API key or a proxy account. */
+export function codexAccountEmail(account: unknown): string | null {
+    return isObject(account) && account.type === 'chatgpt' ? loginEmail(account.email) : null;
+}
+
+function loginEmail(value: unknown): string | null {
+    const email = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return email.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+        && !email.endsWith('@token.local') && !email.endsWith('@setup-token.local') ? email : null;
 }

@@ -63,6 +63,7 @@ import { randomUUID } from 'node:crypto';
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources';
 import { managedSettingSources } from '@/managed/managedStartup';
 import { observeClaudeQueryAuth, type ClaudeAuthObservation } from './aiAuthObservation';
+import { claudeRateLimits } from '@/usage/aiRateLimits';
 import { observeClaudeQueryPlanTier } from './aiPlanTierObservation';
 import type { AiPlanTierSource } from '@/usage/aiPlanTier';
 import type { LessonReviewWorker } from '@/memory/lessonReviewWorker';
@@ -967,7 +968,7 @@ function readTurnText(content: unknown): string {
         : null;
     if (aiAuthObservation) opts.onAiAuthObservationReady?.(aiAuthObservation);
     const aiPlanTierSource = opts.onAiPlanTierSourceReady && opts.managedRun !== true
-        ? observeClaudeQueryPlanTier(response)
+        ? observeClaudeQueryPlanTier(response, undefined, () => claudeRateLimits(usageLimits?.current()))
         : null;
     if (aiPlanTierSource) opts.onAiPlanTierSourceReady?.(aiPlanTierSource);
     /*
@@ -1108,9 +1109,8 @@ function readTurnText(content: unknown): string {
             const outboundMessage = isCompactCommand && message.type === 'assistant'
                 ? { ...message, isCompactSummary: true } as SDKMessage
                 : message;
-            if (!released) opts.onMessage(outboundMessage);
-            // The account switcher reads the same event from `onMessage`; the collector only reads it.
             usageLimits?.observe(message);
+            if (!released) opts.onMessage(outboundMessage);
 
             if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
                 awaitedBackgroundTaskIds.clear();

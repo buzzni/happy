@@ -2573,11 +2573,15 @@ export class ApiSessionClient extends EventEmitter {
 
     sendProviderUsageEvent(event: ProviderUsageEventV1) {
         const planTier = event.planTier ?? this.aiPlanTierSource?.current(event.provider) ?? null;
-        // aplus specs/org-member-ai-plan-usage P10 — Claude's windows as the session already holds them; nothing is fetched.
-        const rateLimits = event.rateLimits ?? (event.provider === 'anthropic' ? claudeRateLimits(this.agentState?.usageLimits) : null);
+        // Account attribution uses the same query as the quota snapshot. The
+        // session's older rate-limit state may belong to a previous login.
+        const accountQuota = event.accountEmail || event.rateLimits ? null : this.aiPlanTierSource?.accountQuota?.(event.provider);
+        const rateLimits = event.rateLimits ?? accountQuota?.rateLimits
+            ?? (event.provider === 'anthropic' ? claudeRateLimits(this.agentState?.usageLimits) : null);
         const parsed = ProviderUsageEventV1Schema.parse({
             ...event,
             ...(planTier ? { planTier } : {}),
+            ...(accountQuota && { accountEmail: accountQuota.accountEmail }),
             ...(rateLimits ? { rateLimits } : {}),
         });
         this.providerUsageDelivery.send(parsed);
