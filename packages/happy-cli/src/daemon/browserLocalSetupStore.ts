@@ -4,6 +4,7 @@ import { dirname } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { resolveExtensionDir, resolveExtensionId } from '@/commands/browser'
 import type { BrowserSetupPolicy } from './browserBridge'
+import { chromeBasicGrantSchema } from './chromeBasicAccess'
 
 export async function readBrowserSetupPolicy(file: string): Promise<BrowserSetupPolicy> {
     let raw: string
@@ -17,6 +18,9 @@ export async function readBrowserSetupPolicy(file: string): Promise<BrowserSetup
         const row = grant as Record<string, unknown>
         if (typeof row?.pairingId !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(row.pairingId)
             || typeof row.profile !== 'string' || !row.profile.trim() || row.profile.length > 128) throw new Error('INVALID_BROWSER_SETUP_POLICY')
+        if (row.basicAccess !== undefined && !chromeBasicGrantSchema.partial({ policyRevision: true }).safeParse(row.basicAccess).success) {
+            throw new Error('INVALID_BROWSER_SETUP_POLICY')
+        }
     }
     return value.scopes
 }

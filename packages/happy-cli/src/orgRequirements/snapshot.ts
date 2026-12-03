@@ -34,9 +34,13 @@ export type OrgRequirementsFetchOutcome =
     /** `status` undefined: a Studio that does not serve requirements. */
     | { kind: 'response'; status: OrgRequirementsStatus | undefined; requirements: unknown };
 
+export type ConfirmedOrgScope = { companyId: string; revision: number } | { companyId: null; revision: null };
+
 export interface OrgRequirementsSnapshot {
     /** The document in force; null when there is nothing to enforce. */
     current(): OrgRequirementsDocument | null;
+    /** Latest verified scope, including an organization with an empty policy. */
+    confirmedScope(): ConfirmedOrgScope | null;
     /** agentState `orgRequirements` without `lastEnforcement`; null outside any organization. */
     publicState(): Pick<OrgRequirementsAgentState, 'state' | 'revision'> | null;
     ingest(outcome: OrgRequirementsFetchOutcome): void;
@@ -54,6 +58,7 @@ export function createOrgRequirementsSnapshot(options: {
 }): OrgRequirementsSnapshot {
     const now = options.now ?? Date.now;
     let document: OrgRequirementsDocument | null = null;
+    let confirmedScope: ConfirmedOrgScope | null = null;
     /** When `document` was last received from Studio (by this process or the one that stored it). */
     let receivedAt = 0;
     let unknown = false;
@@ -115,6 +120,7 @@ export function createOrgRequirementsSnapshot(options: {
             return;
         }
         const { document: next, issues } = parsed;
+        if (issues.length === 0) confirmedScope = { companyId: next.companyId, revision: next.revision };
         for (const issue of issues) audit(issue.key, issue.reason, 'document_issue', next.companyId, next.revision, true);
         unknown = false;
         if (Object.keys(next.items).length === 0) {
@@ -140,6 +146,7 @@ export function createOrgRequirementsSnapshot(options: {
 
     return {
         current: () => document,
+        confirmedScope: () => confirmedScope,
         publicState: () => {
             if (document) {
                 const stale = now() - receivedAt > ORG_STALE_AFTER_MS;
@@ -152,10 +159,12 @@ export function createOrgRequirementsSnapshot(options: {
             return unknown ? { state: 'unknown' } : null;
         },
         ingest: (outcome) => {
+            confirmedScope = null;
             if (outcome.kind === 'not-configured') return;
             lastLookupAt = now();
             if (outcome.kind === 'response' && outcome.status === 'ok') return accept(outcome.requirements);
             if (outcome.kind === 'response' && outcome.status === 'no-company') {
+                confirmedScope = { companyId: null, revision: null };
                 for (const scope of options.scopes()) options.store.deleteScope(scope);
                 scopesStored.clear();
                 unknown = false;
