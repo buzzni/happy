@@ -104,6 +104,8 @@ vi.mock('./codexSideQuestion', async (original) => {
     } };
 });
 vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
+    enableUsageAccountObservation = vi.fn();
+    proxyUsageForResponse = () => null;
     setCuaShadow = () => {};
     setTurnDispatchHandler = (handler: () => void) => { fixture.markDispatched = handler; };
     setOutputStorageGate = vi.fn();

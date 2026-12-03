@@ -101,6 +101,8 @@ const CODEX_TOO_OLD = {
 vi.mock('@/codex/codexAppServerClient', async (importOriginal) => {
     const { CodexAppServerClient: ActualClient } = await importOriginal<typeof import('@/codex/codexAppServerClient')>();
     return { CodexAppServerClient: class {
+        enableUsageAccountObservation = vi.fn();
+        proxyUsageForResponse = () => null;
         setCuaShadow = () => {};
         setEventHandler = vi.fn((handler: (msg: unknown) => void) => { eventHandler = handler; });
         setApprovalHandler = vi.fn();
