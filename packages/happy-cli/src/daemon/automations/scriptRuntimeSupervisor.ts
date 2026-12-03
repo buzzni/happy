@@ -25,11 +25,11 @@ type Worker = { tick(): Promise<void>; stop(): Promise<void> };
  */
 export function createScriptRuntimeSupervisor(deps: {
   /** Resolves the image, checks configuration, docker and the isolation probe. Throws on any failure. */
-  preflight(): Promise<{ image: string; source: ScriptRuntimeImageSource }>;
+  preflight(signal: AbortSignal): Promise<{ image: string; source: ScriptRuntimeImageSource }>;
   /** Called once, after the first successful preflight. */
-  createWorker(): Promise<Worker>;
+  createWorker(signal: AbortSignal): Promise<Worker>;
   /** Cheap liveness check of the engine while ready. */
-  probe(): Promise<void>;
+  probe(signal: AbortSignal): Promise<void>;
   publish(readiness: ScriptRuntimeReadiness, protocolVersion: 4 | 5): void;
   now(): number;
   log(message: string): void;
@@ -37,8 +37,11 @@ export function createScriptRuntimeSupervisor(deps: {
   let worker: Worker | null = null;
   let ready = false;
   let busy = false;
-  let stopped = false;
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
   let attempting: Promise<void> | null = null;
+  let checking: Promise<void> | null = null;
+  let stopping: Promise<void> | undefined;
   let retries = 0;
   let probeFailures = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -47,7 +50,7 @@ export function createScriptRuntimeSupervisor(deps: {
   const clearTimer = () => { if (timer) clearTimeout(timer); timer = null; };
   const schedule = (delay: number, run: () => void) => {
     clearTimer();
-    if (stopped) return;
+    if (signal.aborted) return;
     timer = setTimeout(run, delay);
     timer.unref?.();
   };
@@ -60,16 +63,19 @@ export function createScriptRuntimeSupervisor(deps: {
     schedule(RETRY_BACKOFF_MS[Math.min(retries, RETRY_BACKOFF_MS.length - 1)]!, () => { void attempt(); });
     retries += 1;
   };
-  const scheduleProbe = () => schedule(READY_PROBE_MS, () => { void check(); });
+  const scheduleProbe = () => schedule(READY_PROBE_MS, () => {
+    checking = check().finally(() => { checking = null; });
+  });
 
   async function check() {
-    if (stopped || !ready) return;
+    if (signal.aborted || !ready) return;
     if (busy) { scheduleProbe(); return; }
     try {
-      await deps.probe();
+      await deps.probe(signal);
       probeFailures = 0;
       scheduleProbe();
     } catch (error) {
+      if (signal.aborted) return;
       probeFailures += 1;
       if (probeFailures < PROBE_FAILURES_BEFORE_LOSS) { scheduleProbe(); return; }
       const code = classifyScriptRuntimeFailure(error);
@@ -82,19 +88,21 @@ export function createScriptRuntimeSupervisor(deps: {
   }
 
   function attempt(): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
     if (attempting) return attempting;
     attempting = (async () => {
       try {
-        lastImage = await deps.preflight();
-        worker ??= await deps.createWorker();
-        if (stopped) return;
+        lastImage = await deps.preflight(signal);
+        if (signal.aborted) return;
+        worker ??= await deps.createWorker(signal);
+        if (signal.aborted) return;
         ready = true;
         retries = 0;
         probeFailures = 0;
         deps.publish(scriptRuntimeReadiness({ state: 'ready', now: deps.now(), image: lastImage }), 5);
         scheduleProbe();
       } catch (error) {
-        if (stopped) return;
+        if (signal.aborted) return;
         const code = classifyScriptRuntimeFailure(error);
         deps.log(`Script runtime unavailable (${code}): ${error instanceof Error ? error.message : 'unknown error'}`);
         markUnavailable(code);
@@ -110,15 +118,17 @@ export function createScriptRuntimeSupervisor(deps: {
     start: attempt,
     /** Claims new runs only while ready; a tick already running is never interrupted. */
     async tick() {
-      if (!ready || !worker || busy) return;
+      if (signal.aborted || !ready || !worker || busy || checking) return;
       busy = true;
       try { await worker.tick(); } finally { busy = false; }
     },
-    async stop() {
-      stopped = true;
+    stop() {
+      if (stopping) return stopping;
+      lifetime.abort();
       clearTimer();
-      if (attempting) await attempting.catch(() => undefined);
-      await worker?.stop();
+      // Preflight may still be cleaning up resources it owns. Wait before handing off the daemon lock.
+      stopping = Promise.allSettled([attempting, checking]).then(() => worker?.stop());
+      return stopping;
     },
   };
 }

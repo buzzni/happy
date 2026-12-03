@@ -21,7 +21,7 @@ const journalSchema = z.object({ runId: z.string().regex(/^[\w-]+$/), token: z.s
   operation: z.enum(['fail', 'abandon', 'complete']), body: z.record(z.string(), z.unknown()) });
 type Record = z.infer<typeof recordSchema>;
 type Journal = z.infer<typeof journalSchema>;
-type Request = (method: string, path: string, body?: unknown) => Promise<unknown>;
+type Request = (method: string, path: string, body?: unknown, signal?: AbortSignal) => Promise<unknown>;
 const SCRIPT_VALUE_LIMIT = 4 * 1024 * 1024;
 
 export class ScriptRequestError extends Error {
@@ -46,7 +46,7 @@ export function createScriptAutomationWorker(options: {
   machineId: string; accountId: string; machineSecretKey: Uint8Array; image: string; directory: string;
   /** Whose settings and code this worker runs (aplus-dev-studio specs/e2ee-machine-control-boundary R13/R14). */
   trust: PayloadTrust; onUnauthenticated?: (what: string) => void;
-  request: Request; recoverContainers: () => Promise<void>; log: (message: string) => void;
+  request: Request; recoverContainers: (signal?: AbortSignal) => Promise<void>; log: (message: string) => void;
   execute?: (input: ManagedScriptInput) => Promise<ManagedScriptResult>;
   authorizeStart?: (record: Record, runId: string, token: string) => Promise<string>;
   resolveSecrets?: (record: Record, refs: { [name: string]: string }, runId: string, token: string) => Promise<{ secrets: { [name: string]: string }; approvedPrivateOrigins: string[] }>;
@@ -56,7 +56,9 @@ export function createScriptAutomationWorker(options: {
   let activeController: AbortController | null = null;
   const prefix = `/v1/machines/${encodeURIComponent(options.machineId)}`;
   const file = (id: string) => join(options.directory, `${id}.json`);
-  const post = (path: string, body: unknown) => options.request('POST', prefix + path, body);
+  const post = (path: string, body: unknown, signal?: AbortSignal) => signal
+    ? options.request('POST', prefix + path, body, signal)
+    : options.request('POST', prefix + path, body);
   async function writeJournal(journal: Journal) {
     await mkdir(options.directory, { recursive: true, mode: 0o700 });
     const temporary = `${file(journal.runId)}.tmp`;
@@ -66,10 +68,10 @@ export function createScriptAutomationWorker(options: {
     const directory = await open(options.directory, 'r');
     try { await directory.sync(); } finally { await directory.close(); }
   }
-  async function deliver(journal: Journal) {
+  async function deliver(journal: Journal, signal?: AbortSignal) {
     let response: unknown;
     try {
-      response = await post(`/script-runs/${encodeURIComponent(journal.runId)}/${journal.operation}`, { ...journal.body, token: journal.token });
+      response = await post(`/script-runs/${encodeURIComponent(journal.runId)}/${journal.operation}`, { ...journal.body, token: journal.token }, signal);
     } catch (error) {
       if (!(error instanceof ScriptRequestError) || error.status !== 404 || error.code !== 'NOT_FOUND') throw error;
       options.log(`Script run was deleted before its report could be recorded: ${journal.runId}`);
@@ -85,16 +87,18 @@ export function createScriptAutomationWorker(options: {
     }
     await rm(file(journal.runId));
   }
-  async function recover() {
+  async function recover(signal?: AbortSignal) {
+    signal?.throwIfAborted();
     await mkdir(options.directory, { recursive: true, mode: 0o700 });
     // A previous daemon may have disappeared while its Docker containers lived.
     // Never release that server slot until container cleanup has succeeded.
-    await options.recoverContainers();
+    await options.recoverContainers(signal);
     for (const name of (await readdir(options.directory)).sort()) {
       if (!name.endsWith('.json')) continue;
+      signal?.throwIfAborted();
       const journal = journalSchema.parse(JSON.parse(await readFile(join(options.directory, name), 'utf8')));
       if (name !== `${journal.runId}.json`) throw new Error('SCRIPT_JOURNAL_INVALID');
-      await deliver(journal);
+      await deliver(journal, signal);
     }
   }
   /**

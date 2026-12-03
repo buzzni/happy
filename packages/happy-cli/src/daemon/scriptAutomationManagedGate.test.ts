@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { shouldRunScriptAutomations } from './run';
@@ -25,4 +26,17 @@ describe('script automations in a managed runtime', () => {
         expect(shouldRunScriptAutomations({ managedRuntimeActive: false, enabled: '0' })).toBe(false);
         expect(shouldRunScriptAutomations({ managedRuntimeActive: false, enabled: 'true' })).toBe(false);
     });
+});
+
+it('starts the Docker preflight independently of daemon launch readiness and machine connection', () => {
+    // The behavior lives in the composition root, beyond the supervisor's own unit tests.
+    const source = readFileSync(new URL('./run.ts', import.meta.url), 'utf8');
+    const startup = source.slice(source.indexOf('let scriptRuntime:'), source.indexOf('// Emit session-end events'));
+    const ready = startup.indexOf('launchReadiness.markReady();');
+    const connect = startup.indexOf('apiMachine.connect();');
+
+    expect(ready).toBeGreaterThanOrEqual(0);
+    expect(connect).toBeGreaterThan(ready);
+    expect(startup.match(/[^\n]*scriptRuntime\??\.start\(\)[^\n]*/g)).toEqual(['    void scriptRuntime?.start();']);
+    expect(startup.indexOf('scriptRuntime?.start()')).toBeGreaterThan(connect);
 });
