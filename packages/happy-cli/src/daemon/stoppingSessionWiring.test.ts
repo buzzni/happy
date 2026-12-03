@@ -27,7 +27,7 @@ describe('stopping session wiring', () => {
         const stop = body(await runSource(), 'let signalSent = false;', 'pidToTrackedSession.delete(pid);')
         expect(stop).toContain("signalSent = session.childProcess.kill('SIGTERM');")
         expect(body(stop, "process.kill(pid, 'SIGTERM');", '} catch')).toContain('signalSent = true;')
-        expect(stop).toContain('if (signalSent && session.happySessionId) pidToStoppedSessionId.set(pid, session.happySessionId);')
+        expect(stop).toMatch(/if \(signalSent && session\.happySessionId\)\s*\{\s*pidToStoppedSessionId\.set\(pid, session\.happySessionId\);/)
     })
 
     it('forgets the marker once the process is gone', async () => {
