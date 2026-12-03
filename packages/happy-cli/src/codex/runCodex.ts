@@ -2224,6 +2224,10 @@ export async function runCodex(opts: {
         hostToolsAllowed: accountToken !== null,
         hostMcpServers: async () => accountToken !== null ? { ...launchMcpServers, ...await client.readHostMcpServers(process.cwd()) } : {},
         linkedPullRequestTools,
+        ...(accountToken !== null && accountToken !== null && configuration.machineControl === 'strict' ? { strictArtifact: {
+            cwd: () => process.cwd(),
+            saycodeServer: async () => (await fetchAplusMcpConfigSnapshot(accountToken, requireAccountMachineId(machineId), { sessionId: session.sessionId })).servers.saycode ?? null,
+        } } : {}),
         ...(agentPlanSession ? { webSearch: agentPlanSession.webSearch } : {}),
         browserClientApprover: () => permissionHandler,
         agentControl: accountToken !== null,
