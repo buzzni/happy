@@ -5,7 +5,7 @@ import type { ScriptRuntimeReadiness } from './scriptRuntimeReadiness';
 const IMAGE = { image: `node@sha256:${'b'.repeat(64)}`, source: 'release' as const };
 const dockerDown = () => Object.assign(new Error('Command failed: docker info'), { stderr: 'failed to connect to the docker API at unix:///x.sock' });
 
-function setup(overrides: { preflight?: () => Promise<typeof IMAGE>; probe?: () => Promise<void> } = {}) {
+function setup(overrides: { preflight?: (signal: AbortSignal) => Promise<typeof IMAGE>; probe?: (signal: AbortSignal) => Promise<void> } = {}) {
   const published: Array<{ readiness: ScriptRuntimeReadiness; protocol: number }> = [];
   const worker = { tick: vi.fn(async (): Promise<void> => undefined), stop: vi.fn(async (): Promise<void> => undefined) };
   const deps = {
@@ -140,6 +140,38 @@ describe('script runtime supervisor', () => {
 
     expect(deps.createWorker).not.toHaveBeenCalled();
     expect(published).toEqual([]);
+  });
+
+  it('cancels initial preflight without waiting for its Docker timeout', async () => {
+    const { supervisor, worker, published, deps } = setup({
+      preflight: signal => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }),
+    });
+    const starting = supervisor.start();
+    expect(deps.preflight).toHaveBeenCalledWith(expect.any(AbortSignal));
+    const stopping = supervisor.stop();
+    await Promise.all([starting, stopping]);
+    expect(worker.stop).not.toHaveBeenCalled();
+    expect(published).toEqual([]);
+  });
+
+  it('blocks claims during a health probe and cancels it during shutdown', async () => {
+    const { supervisor, worker, deps, published } = setup({
+      probe: signal => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }),
+    });
+    await supervisor.start();
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(deps.probe).toHaveBeenCalledOnce();
+    await supervisor.tick();
+    expect(worker.tick).not.toHaveBeenCalled();
+
+    await supervisor.stop();
+    expect(published).toHaveLength(1);
+    expect(worker.stop).toHaveBeenCalledOnce();
   });
 
   it('stops its timers and the worker on shutdown', async () => {
