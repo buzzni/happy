@@ -38,7 +38,7 @@ import {
     type OrgAiModelsItem,
     type OrgRequirementsDocument,
 } from './resolve';
-import { createOrgRequirementsSnapshot, type OrgRequirementsFetchOutcome } from './snapshot';
+import { createOrgRequirementsSnapshot, type ConfirmedOrgScope, type OrgRequirementsFetchOutcome } from './snapshot';
 import { createOrgRequirementsStore, type OrgScopeKey } from './store';
 
 export const ORG_REQUIREMENTS_ENV = 'HAPPY_ORG_REQUIREMENTS';
@@ -140,6 +140,7 @@ export interface OrgRequirementsGate {
     /** A route the daemon chose after the check: itself when allowed, else an allowed pair of its tier, else null. */
     allowedRoute(route: { model: string; effort: string | null }): { model: string; effort: string | null } | null;
     toolRules(): OrgToolRules | null;
+    confirmedScope(): ConfirmedOrgScope | null;
     /** Tool globs of `blocked` rules naming no target or action: blocked whatever the call says (R10.2, R10.3). */
     blockedTools(): string[];
     autopilotDisabled(): boolean;
@@ -389,6 +390,7 @@ export function createOrgRequirementsGate(options: {
             return allowed ? allowedSameTierRoute(agent, route, allowed) : null;
         },
         blockedTools: () => blanketBlocks().map((rule) => rule.tool),
+        confirmedScope: () => snapshot.confirmedScope(),
         toolRules: () => {
             const current = document();
             return current ? { companyId: current.companyId, revision: current.revision, rules: orgRules() } : null;

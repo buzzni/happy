@@ -6,6 +6,7 @@ import { attachRestartDrainRoutes, RESTART_DRAIN_HANDING_OFF, type RestartDrainC
 import { attachBrowserLocalSetupRoutes } from './browserLocalSetupRoutes';
 import { attachBrowserCookieImportRoutes } from './browserCookieImportRoutes';
 import type { BrowserLocalSetup } from './browserLocalSetup';
+import { chromeBasicGrantSchema } from './chromeBasicAccess';
 /**
  * HTTP control server for daemon management
  * Provides endpoints for listing sessions, stopping sessions, and daemon shutdown
@@ -1097,6 +1098,7 @@ export function startDaemonControlServer({
                 connectionId: z.string().optional(),
                 pairingId: z.string().optional(),
                 viewerKey: z.string().optional(),
+                chromeBasicAccess: chromeBasicGrantSchema.partial({ policyRevision: true }).optional(),
               })),
               hasRecentAuthFailure: z.boolean()
             })
@@ -1104,7 +1106,11 @@ export function startDaemonControlServer({
         }
       }, async (request) => {
         return {
-          connections: browserBridge.connections(request.query.viewerKey, true),
+          connections: browserBridge.connections(request.query.viewerKey, true).map(connection => ({
+            ...connection,
+            chromeBasicAccess: browserLocalSetup && request.query.viewerKey && connection.connectionId
+              ? browserBridge.chromeBasicAccess(request.query.viewerKey, connection.connectionId) : undefined,
+          })),
           hasRecentAuthFailure: browserBridge.hasRecentAuthFailure(request.query.viewerKey)
         };
       });
@@ -1117,6 +1123,7 @@ export function startDaemonControlServer({
             timeoutMs: z.number().int().positive().optional(),
             profile: z.string().optional(),
             expectedConnectionId: z.string().uuid().optional(),
+            chromeBasicGrant: chromeBasicGrantSchema.optional(),
             viewerKey: z.string().regex(/^bv1_[A-Za-z0-9_-]{32}$/).optional()
           }),
           response: {
@@ -1138,13 +1145,15 @@ export function startDaemonControlServer({
           }
         }
       }, async (request, reply) => {
-        const { method, params, timeoutMs, profile, viewerKey, expectedConnectionId } = request.body;
+        const { method, params, timeoutMs, profile, viewerKey, expectedConnectionId, chromeBasicGrant } = request.body;
         try {
+          if (chromeBasicGrant && !browserLocalSetup) throw new BridgeRequestError('CHROME_BASIC_ACCESS_CHANGED', 'Chrome approval is unavailable');
           const result = await browserBridge.request(method, params ?? {}, {
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             ...(profile !== undefined ? { profile } : {}),
             ...(expectedConnectionId !== undefined ? { expectedConnectionId } : {}),
-            ...(viewerKey !== undefined ? { viewerKey } : {})
+            ...(viewerKey !== undefined ? { viewerKey } : {}),
+            chromeBasicGrant,
           });
           logger.debug(`[CONTROL SERVER] browser/request ${method} -> ok`);
           return { result };
