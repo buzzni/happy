@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rmdir, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -53,6 +53,28 @@ export const deviceDirectory = (home: string, machineId: string) => join(home, '
 /** CLI ≤ 1.1.10-aplus.339 named it device-<64 hex>; migrateLegacyDeviceState renames it. */
 export const legacyDeviceDirectoryName = (machineId: string) => 'device-' + createHash('sha256').update(machineId).digest('hex');
 
+/** Far past any creator's lifetime: two Windows ACL steps of at most 15 s each plus a 30 s wait for keys.json. */
+const UNFINISHED_INITIALIZATION_AGE_MS = 5 * 60_000;
+/**
+ * An initialization that stopped before publishing keys.json (a killed daemon, an ACL step that timed out on a slow PC)
+ * leaves a directory holding nothing or only its unpublished .keys.tmp. No approval can refer to keys that were never
+ * published — pins and assignments are written beside a published keys.json — so, like the empty legacy directory
+ * migrateLegacyDeviceState removes, it is removed once no creator can still be running, and the next start initializes
+ * again instead of failing closed on every start (2026-12-03 Windows PC). Anything else stays for the reapproval path.
+ */
+async function removeUnfinishedInitialization(directory: string): Promise<void> {
+    try {
+        const info = await lstat(directory);
+        if (!info.isDirectory() || info.isSymbolicLink() || Date.now() - info.mtimeMs < UNFINISHED_INITIALIZATION_AGE_MS) return;
+        const entries = await readdir(directory);
+        if (entries.some(name => name !== '.keys.tmp')) return;
+        if (entries.length > 0) await unlink(join(directory, '.keys.tmp'));
+        await rmdir(directory);
+    } catch {
+        // Missing, raced or refused: the key load below decides, failing closed as before.
+    }
+}
+
 export async function loadOrCreateDeviceKeys(home: string, machineId: string): Promise<DeviceKeys> {
     if (!isAbsolute(home) || !machineId || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(machineId) || /[\u0000-\u001f\u007f-\u009f]/.test(machineId)) throw reapproval(new Error('invalid key home or machine id'));
     const root = await lstat(home);
@@ -61,6 +83,7 @@ export async function loadOrCreateDeviceKeys(home: string, machineId: string): P
     // Approved keys still under the legacy name (their rename failed or has not run): minting new ones would orphan them.
     const legacyKeys = await lstat(join(home, legacyDeviceDirectoryName(machineId), 'keys.json')).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT');
     if (legacyKeys && !await lstat(directory).then(() => true, () => false)) throw reapproval(new Error('legacy device key directory not migrated'));
+    await removeUnfinishedInitialization(directory);
     let created = false;
     try { await mkdir(directory, { mode: 0o700 }); created = true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
