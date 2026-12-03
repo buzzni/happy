@@ -426,6 +426,7 @@ flowchart TD
 2. It authenticates and registers the machine with the server.
 3. It starts a local **control server** for IPC.
 4. It keeps a map of tracked child sessions and updates daemon state on the server.
+5. Script automation checks Docker after the machine connection starts. The runtime supervisor publishes script readiness separately and retries unavailable Docker without interrupting the machine connection.
 
 ### Control server (local IPC)
 

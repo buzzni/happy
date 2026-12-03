@@ -86,6 +86,7 @@ export function createScriptRuntimeSupervisor(deps: {
     attempting = (async () => {
       try {
         lastImage = await deps.preflight();
+        if (stopped) return;
         worker ??= await deps.createWorker();
         if (stopped) return;
         ready = true;

@@ -357,7 +357,7 @@ import {
   type AutomationMcpSpawnContext,
 } from './automations/automationMcpCallerGrant';
 import { preflightAutomationConnectors } from './automations/automationConnectorPreflight';
-import { resolveScriptRuntimeImage, scriptRuntimeReadiness, type ScriptRuntimeReadiness } from './automations/scriptRuntimeReadiness';
+import { resolveScriptRuntimeImage, scriptRuntimeReadiness } from './automations/scriptRuntimeReadiness';
 import { createScriptRuntimeSupervisor } from './automations/scriptRuntimeSupervisor';
 import { resolveDaemonAllowedRoot, resolveDaemonApprovedRoots } from '@/modules/common/resolveAllowedRoot';
 import { getProcessStartedAt } from '@/utils/processStartTime';
@@ -5565,11 +5565,6 @@ export async function startDaemon(): Promise<void> {
     };
     let activeServerAutomationLeaseCount = 0;
     let scriptRuntime: ReturnType<typeof createScriptRuntimeSupervisor> | null = null;
-    let scriptProtocolVersion: number = AUTOMATION_PROTOCOL_VERSION;
-    const publishScriptRuntime = (readiness: ScriptRuntimeReadiness, protocolVersion: number) => {
-      scriptProtocolVersion = protocolVersion;
-      apiMachine.updateScriptRuntime(readiness, protocolVersion);
-    };
     if (!standaloneWindows && shouldRunScriptAutomations({
         managedRuntimeActive: managedIdentity.status === 'active',
         enabled: process.env.HAPPY_SCRIPT_AUTOMATIONS_ENABLED,
@@ -5636,14 +5631,13 @@ export async function startDaemon(): Promise<void> {
           return worker;
         },
         probe: probeManagedScriptEngine,
-        publish: publishScriptRuntime,
+        publish: (readiness, version) => apiMachine.updateScriptRuntime(readiness, version),
         now: () => Date.now(),
         log: (message) => logger.debug(`[script-automations] ${message}`),
       });
       stopScriptWorker = () => scriptRuntime!.stop();
-      await scriptRuntime.start();
     } else if (!standaloneWindows) {
-      publishScriptRuntime(scriptRuntimeReadiness({
+      apiMachine.updateScriptRuntime(scriptRuntimeReadiness({
         state: 'disabled',
         code: managedIdentity.status === 'active' ? 'MANAGED_RUNTIME' : 'DISABLED',
         now: Date.now(),
@@ -5660,7 +5654,7 @@ export async function startDaemon(): Promise<void> {
         machineAutomationKey,
         keyVersion,
       );
-    }, scriptProtocolVersion);
+    });
     /*
      * The lesson host. The studio origin is the daemon's own configured value
      * — the same one the MCP config uses — never anything from a request, and
@@ -6627,6 +6621,8 @@ export async function startDaemon(): Promise<void> {
       });
     }
     channelHost?.start();
+    // Script automation has its own readiness. Docker must not delay machine presence or RPC.
+    void scriptRuntime?.start();
 
     // Emit session-end events for dead sessions from previous daemon run
     if (deadSessionsToCleanup.length > 0) {

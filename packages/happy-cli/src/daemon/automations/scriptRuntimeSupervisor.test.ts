@@ -128,6 +128,20 @@ describe('script runtime supervisor', () => {
     await supervisor.stop();
   });
 
+  it('does not create a worker if shutdown begins during the first preflight', async () => {
+    let finishPreflight!: () => void;
+    const pending = new Promise<void>((resolve) => { finishPreflight = resolve; });
+    const { supervisor, deps, published } = setup({ preflight: async () => { await pending; return IMAGE; } });
+
+    const starting = supervisor.start();
+    const stopping = supervisor.stop();
+    finishPreflight();
+    await Promise.all([starting, stopping]);
+
+    expect(deps.createWorker).not.toHaveBeenCalled();
+    expect(published).toEqual([]);
+  });
+
   it('stops its timers and the worker on shutdown', async () => {
     const { supervisor, worker, deps } = setup();
     await supervisor.start();

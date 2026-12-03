@@ -1,11 +1,62 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
+import type { Readable } from 'node:stream';
 import { runManagedScript } from './managedScriptRunner';
-const exec = promisify(execFile);
-const docker = (args: string[]) => exec('docker', args, { timeout: 30000, maxBuffer: 1024 * 1024, windowsHide: true });
+
+const DOCKER_TIMEOUT_MS = 30_000;
+const DOCKER_MAX_OUTPUT_BYTES = 1024 * 1024;
+
+function docker(args: string[]): Promise<{ stdout: string }> {
+  return new Promise((resolve, reject) => {
+    // Docker CLI may wait on a plugin process that also inherits its output streams.
+    const useProcessGroup = process.platform !== 'win32';
+    const child = spawn('docker', args, {
+      stdio: ['ignore', 'pipe', 'pipe'], detached: useProcessGroup, windowsHide: true,
+    });
+    const timer = setTimeout(() => abort('SCRIPT_DOCKER_TIMEOUT'), DOCKER_TIMEOUT_MS);
+    timer.unref();
+
+    function abort(message: string) {
+      clearTimeout(timer);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      if (useProcessGroup && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      } else {
+        child.kill('SIGKILL');
+      }
+      reject(new Error(message));
+    }
+
+    function collect(stream: Readable): Buffer[] {
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      stream.on('data', (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (bytes > DOCKER_MAX_OUTPUT_BYTES) abort('SCRIPT_DOCKER_OUTPUT_LIMIT');
+        else chunks.push(chunk);
+      });
+      return chunks;
+    }
+
+    const stdout = collect(child.stdout);
+    const stderr = collect(child.stderr);
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ stdout: Buffer.concat(stdout).toString() });
+      else reject(Object.assign(new Error(`Docker command failed (${signal ?? code})`), {
+        stderr: Buffer.concat(stderr).toString(),
+      }));
+    });
+  });
+}
+
 type Owner = { ownerId: string; directory: string };
 
 export async function recoverManagedScriptContainers(input: Owner) {
