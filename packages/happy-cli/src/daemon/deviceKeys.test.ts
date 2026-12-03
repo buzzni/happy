@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as protection from './standaloneLaunchJournal';
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, chmod, unlink, writeFile, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, chmod, unlink, utimes, writeFile, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import nacl from 'tweetnacl';
 import { afterEach, expect, it, vi } from 'vitest';
-import { loadOrCreateDeviceKeys } from './deviceKeys';
+import { deviceDirectory, loadOrCreateDeviceKeys } from './deviceKeys';
 const homes: string[] = [];
 async function home() { const base = process.platform === 'win32' && process.env.SAYCODE_DEVICE_KEYS_TEST_ROOT || tmpdir(); const path = await mkdtemp(join(base, 'device-keys-')); homes.push(path); return path; }
 afterEach(async () => { vi.restoreAllMocks(); for (const path of homes.splice(0)) await rm(path, { recursive: true, force: true }); });
@@ -103,6 +103,35 @@ it('shares a single persisted identity across separate processes', async () => {
   expect(new Set(results.map(result => result.stdout.trim())).size).toBe(1);
   expect((await run()).stdout).toBe(results[0].stdout);
 }, 30000);
+// 2026-12-03 Windows PC: a first start stopped between creating the directory and publishing keys.json (slow ACL step),
+// and every later start failed with "reapproval required" although no approval could refer to those never-published keys.
+async function unfinishedDirectory(path: string, entries: Record<string, string> = {}) {
+  const directory = deviceDirectory(path, 'machine');
+  await mkdir(directory, { mode: 0o700 });
+  for (const [name, content] of Object.entries(entries)) await writeFile(join(directory, name), content, { mode: 0o600 });
+  const stopped = new Date(Date.now() - 10 * 60_000);
+  await utimes(directory, stopped, stopped);
+  return directory;
+}
+it('initializes again when an earlier initialization stopped long ago before publishing keys', async () => {
+  const path = await home();
+  const directory = await unfinishedDirectory(path);
+  const keys = await loadOrCreateDeviceKeys(path, 'machine');
+  expect(await readdir(directory)).toEqual(['keys.json']);
+  expect(await loadOrCreateDeviceKeys(path, 'machine')).toEqual(keys);
+});
+it('discards the unpublished key file of an initialization that stopped long ago', async () => {
+  const path = await home();
+  const directory = await unfinishedDirectory(path, { '.keys.tmp': 'partial' });
+  await loadOrCreateDeviceKeys(path, 'machine');
+  expect(await readdir(directory)).toEqual(['keys.json']);
+});
+it('still requires reapproval when an old directory without keys holds other device state', async () => {
+  const path = await home();
+  const directory = await unfinishedDirectory(path, { 'o-12345678.json': '{}' });
+  await expect(loadOrCreateDeviceKeys(path, 'machine').then(() => true)).rejects.toThrow(/reapproval/i);
+  expect(await readdir(directory)).toEqual(['o-12345678.json']);
+});
 it('does not write private material or recover with fresh keys after protection fails', async () => {
   const path = await home();
   const protect = vi.spyOn(protection, 'protectStandaloneObservationDirectory').mockRejectedValueOnce(new Error('ACL failed'));
@@ -113,6 +142,12 @@ it('does not write private material or recover with fresh keys after protection 
   await expect(loadOrCreateDeviceKeys(path, 'machine').then(() => true)).rejects.toThrow(/reapproval/i);
   expect(protect).not.toHaveBeenCalled();
 });
+it('verifies directory protection twice rather than spawning a duplicate check immediately after rename', async () => {
+  const path = await home();
+  const protect = vi.spyOn(protection, 'protectStandaloneObservationDirectory');
+  await loadOrCreateDeviceKeys(path, 'machine');
+  expect(protect).toHaveBeenCalledTimes(2);
+}, 20000);
 it.skipIf(process.platform === 'win32')('refuses a hard-linked private key file', async () => {
   const path = await home(); await loadOrCreateDeviceKeys(path, 'machine');
   const file = join(path, (await readdir(path))[0], 'keys.json');
