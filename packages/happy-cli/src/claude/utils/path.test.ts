@@ -168,4 +168,14 @@ describe('getProjectPath', () => {
             expect(result).toBe(join('/custom/claude/config/', 'projects', '-Users-steve-projects-my-app'));
         });
     });
+
+    it('names a long project folder the way Claude Code does: the first 200 characters and a hash of the path', () => {
+        // Claude Code (bundled SDK core): `${sanitized.slice(0, 200)}-${Math.abs(hash(path)).toString(36)}` once the name passes 200.
+        const workingDir = '/Users/alice/workspace/' + 'projects-'.repeat(25) + 'app';
+        expect(getProjectPath(workingDir, '/claude'))
+            .toBe('/claude/projects/' + workingDir.replace(/[^a-zA-Z0-9-]/g, '-').slice(0, 200) + '-1h993n');
+        // Up to 200 characters the name is unchanged.
+        const short = '/' + 'a'.repeat(199);
+        expect(getProjectPath(short, '/claude')).toBe('/claude/projects/-' + 'a'.repeat(199));
+    });
 });

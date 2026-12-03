@@ -42,6 +42,7 @@
  * No claim is made that every record shape is validated - only that no record
  * this code does not understand passes unexamined.
  */
+import { claudeProjectFolderName } from '@/claude/utils/path';
 import { posix } from 'node:path';
 
 /** One parsed line of a `.jsonl` transcript. Shape is checked, not assumed. */
@@ -238,7 +239,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * `root-not-absolute`.
  */
 function projectSlug(canonicalCwd: string): string {
-    return canonicalCwd.replace(/[^a-zA-Z0-9-]/g, '-');
+    return claudeProjectFolderName(canonicalCwd);
 }
 
 function contentBlocks(record: ClaudeTranscriptRecord): Record<string, unknown>[] {
