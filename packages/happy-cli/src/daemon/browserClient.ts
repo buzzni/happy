@@ -10,6 +10,7 @@
 import { readDaemonState } from '@/persistence'
 import { logger } from '@/ui/logger'
 import type { ChromeBasicAccess, ChromeBasicGrant } from './chromeBasicAccess'
+import type { ChromeProjectCaller } from './browserExtensionScope'
 
 interface BrowserConnectionStatus {
     profile: string
@@ -92,20 +93,30 @@ export async function fetchBrowserStatus(
     }
 }
 
-/**
- * Resolve the running daemon's control port + auth secret, or null when no
- * daemon is up (or it predates ADR-061 and has no secret yet).
- */
 export async function rememberChromeBasicAccess(daemon: { port: number; controlSecret: string },
-    input: { viewerKey: string; connectionId: string; grant: ChromeBasicGrant }, signal: AbortSignal): Promise<void> {
+    input: { viewerKey: string; connectionId: string; grant: ChromeBasicGrant; projectCaller?: ChromeProjectCaller }, signal: AbortSignal): Promise<void> {
     const response = await fetch(`http://127.0.0.1:${daemon.port}/browser/local-setup/remember-basic`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.controlSecret}` },
         body: JSON.stringify(input), signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
     })
-    const result = response.ok && await response.json().catch(() => null) as { remembered?: unknown } | null
-    if (!result || result.remembered !== true) throw new BrowserClientError('CHROME_BASIC_ACCESS_CHANGED', 'Could not save Chrome approval for the current pairing')
+    const result = await response.json().catch(() => null) as { remembered?: unknown; code?: unknown; error?: unknown } | null
+    if (response.ok && result?.remembered === true) return
+    const code = result?.code ?? result?.error
+    switch (code) {
+        case 'CHROME_BASIC_ACCESS_OWNER_UNVERIFIED':
+            throw new BrowserClientError(code, 'Saycode could not verify this computer’s owner. Try again later or use Allow once for the current request.')
+        case 'CHROME_BASIC_ACCESS_OWNER_MISMATCH':
+            throw new BrowserClientError(code, 'Always allow requires Chrome to be paired to the Saycode account that owns this computer. Check the account and Chrome connection in Saycode settings.')
+        case 'CHROME_BASIC_ACCESS_SAVE_FAILED':
+            throw new BrowserClientError(code, 'This computer could not write the Chrome approval. Use Allow once for the current request and contact support if saving keeps failing.')
+        case 'BRIDGE_PORT_IN_USE':
+            throw new BrowserClientError('BRIDGE_PORT_IN_USE', 'Another process holds the Chrome bridge port')
+        default:
+            throw new BrowserClientError('CHROME_BASIC_ACCESS_CHANGED', 'Could not save Chrome approval for the current pairing. Request approval again for the current Chrome connection.')
+    }
 }
 
+/** Resolve the running daemon’s authenticated control endpoint. */
 export async function readDaemonControlPort(): Promise<{ port: number; controlSecret: string } | null> {
     const state = await readDaemonState()
     if (!state?.httpPort || !state.controlSecret) {

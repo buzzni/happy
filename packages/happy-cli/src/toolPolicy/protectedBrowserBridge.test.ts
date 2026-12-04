@@ -8,6 +8,7 @@ import { BrowserLocalSetup } from '@/daemon/browserLocalSetup'
 import { readBrowserSetupPolicy, writeBrowserSetupPolicy } from '@/daemon/browserLocalSetupStore'
 import { startDaemonControlServer } from '@/daemon/controlServer'
 import { readDaemonControlPort } from '@/daemon/browserClient'
+import { fetchBrowserExtensionScope, type ChromeProjectCaller } from '@/daemon/browserExtensionScope'
 import { createPolicyGrantStore } from './grants'
 import { createProtectedToolAccess } from './protectedToolAccess'
 import { protectedBrowserRequest } from './protectedBrowserBridge'
@@ -28,6 +29,10 @@ it('remembers basic Chrome access for the authenticated pairing and revokes it w
     const setupFile = join(testHome, 'browser-local-setup.v1.json')
     let policyRevision = 'a'.repeat(64)
     let mayRememberChrome = true
+    const extensionScope = vi.fn<(_signal?: AbortSignal, _projectCaller?: ChromeProjectCaller) => Promise<{ viewerKey: string; account: string }>>(
+        async () => ({ viewerKey, account: 'Fixture' }),
+    )
+    const persistPolicy = vi.fn(writeBrowserSetupPolicy)
     const approve = vi.fn<PolicyApprover['requestPolicyApproval']>(async request => ({
         approved: true, policyGrant: 'once', hostToolConsentVersion: 1,
         ...(request.args.chromeBasicAccessVersion === 1 ? { chromeBasicAccessConsent: 1 as const } : {}),
@@ -44,8 +49,8 @@ it('remembers basic Chrome access for the authenticated pairing and revokes it w
     const makeSetup = () => new BrowserLocalSetup({
         bridge, port: 41777, readToken: async () => authToken,
         extension: () => ({ directory: '/fixture', id: 'emaponnolfbhnoaabgiebjmbdlmoifke', version: '0.3.1' }),
-        persistPolicy: policy => writeBrowserSetupPolicy(setupFile, policy),
-        extensionScope: async () => ({ viewerKey, account: 'Fixture' }),
+        persistPolicy: policy => persistPolicy(setupFile, policy),
+        extensionScope,
     })
     const start = async () => {
         const control = await startDaemonControlServer({ browserBridge: bridge, browserLocalSetup: makeSetup(),
@@ -128,12 +133,61 @@ it('remembers basic Chrome access for the authenticated pairing and revokes it w
         mayRememberChrome = true
 
         await makeSetup().revoke(viewerKey)
-        connect(await makeSetup().connect('Work Chrome'))
+        const currentConfig = await makeSetup().connect('Work Chrome')
+        connect(currentConfig)
         await nextSession()('snapshot', { tabId: 2 })
         expect(approve).toHaveBeenCalledTimes(9)
 
+        expect((await post('local-setup/revoke-basic', { viewerKey })).ok).toBe(true)
+        delivered.mockClear()
+        extensionScope.mockRejectedValueOnce(new Error('SCOPE_UNAVAILABLE'))
+        await expect(nextSession()('tabs_list', {})).rejects.toMatchObject({ code: 'CHROME_BASIC_ACCESS_OWNER_UNVERIFIED' })
+        extensionScope.mockResolvedValueOnce({ viewerKey: 'bv1_abcdefghijklmnopqrstuvwxyz012346', account: 'Other' })
+        await expect(nextSession()('tabs_list', {})).rejects.toMatchObject({ code: 'CHROME_BASIC_ACCESS_OWNER_MISMATCH' })
+        persistPolicy.mockRejectedValueOnce(new Error('EACCES'))
+        await expect(nextSession()('tabs_list', {})).rejects.toMatchObject({ code: 'CHROME_BASIC_ACCESS_SAVE_FAILED' })
+        expect(delivered).not.toHaveBeenCalled()
+        expect((await readBrowserSetupPolicy(setupFile))[viewerKey]?.basicAccess).not.toHaveProperty('policyRevision')
+
+        approve.mockResolvedValueOnce({ approved: true, policyGrant: 'once', hostToolConsentVersion: 1 })
+        await nextSession()('tabs_list', {})
+        expect(delivered).toHaveBeenCalledExactlyOnceWith('tabs_list')
+        expect((await readBrowserSetupPolicy(setupFile))[viewerKey]?.basicAccess).not.toHaveProperty('policyRevision')
+        await nextSession()('tabs_list', {})
+        expect((await readBrowserSetupPolicy(setupFile))[viewerKey]?.basicAccess).toHaveProperty('policyRevision', policyRevision)
+
+        expect((await post('local-setup/revoke-basic', { viewerKey })).ok).toBe(true)
+        const studio = vi.fn(async (_url: string, init: RequestInit) => {
+            const headers = new Headers(init.headers)
+            if (headers.get('Authorization') !== 'Bearer company-credential'
+                || headers.get('X-Aplus-Caller-Grant') !== 'encoded.signature'
+                || headers.get('X-Aplus-Project-Id') !== 'project-1') return new Response(null, { status: 401 })
+            return Response.json({ viewerKey, account: { label: 'Fixture' } })
+        })
+        const checkStudio = (signal?: AbortSignal, projectCaller?: ChromeProjectCaller) =>
+            fetchBrowserExtensionScope({ origin: 'https://studio.test', machineId: 'machine-1', token: 'company-credential',
+                fetch: studio, signal, projectCaller })
+        extensionScope.mockImplementationOnce(() => checkStudio())
+        await expect(nextSession()('tabs_list', {})).rejects.toMatchObject({ code: 'CHROME_BASIC_ACCESS_OWNER_MISMATCH' })
+        extensionScope.mockImplementationOnce(checkStudio)
+        vi.stubEnv('HAPPY_APLUS_MCP_CALLER_GRANT', 'encoded.signature')
+        vi.stubEnv('HAPPY_APLUS_MCP_CONFIG_URL', 'https://studio.test/api/me/mcp-config?project_id=project-1')
+        await nextSession()('tabs_list', {})
+        expect(studio).toHaveBeenCalledTimes(2)
+        expect((await readBrowserSetupPolicy(setupFile))[viewerKey]?.basicAccess).toHaveProperty('policyRevision', policyRevision)
+        const approvals = approve.mock.calls.length
+        await nextSession()('scroll', { tabId: 2, deltaY: 100 })
+        access.dispose(); access = createAccess()
+        await control.stop()
+        bridge = new BrowserBridge({ authToken, setupPolicy: await readBrowserSetupPolicy(setupFile) })
+        connect(currentConfig)
+        control = await start()
+        await nextSession()('snapshot', { tabId: 2 })
+        expect(studio).toHaveBeenCalledTimes(2)
+        expect(approve).toHaveBeenCalledTimes(approvals)
+
         vi.stubEnv('HAPPY_BROWSER_VIEWER_KEY', 'bv1_abcdefghijklmnopqrstuvwxyz012346')
         await expect(nextSession()('snapshot', { tabId: 2 })).rejects.toMatchObject({ code: 'NO_EXTENSION_CONNECTED' })
-        expect(approve).toHaveBeenCalledTimes(9)
+        expect(approve).toHaveBeenCalledTimes(approvals)
     } finally { access.dispose(); await control.stop(); await rm(testHome, { recursive: true, force: true }) }
 })

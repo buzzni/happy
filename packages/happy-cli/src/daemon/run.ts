@@ -4681,7 +4681,9 @@ export async function startDaemon(): Promise<void> {
         bridge: browserBridge, readToken: async () => nativeMessaging.token,
         port: DEFAULT_BROWSER_BRIDGE_PORT, extension: localBrowserExtensionMetadata,
         persistPolicy: policy => writeBrowserSetupPolicy(browserSetupPolicyFile, policy),
-        extensionScope: () => fetchBrowserExtensionScope({ origin: readTrustedStudioOrigin(process.env), machineId, token: credentials.token }),
+        extensionScope: (signal, projectCaller) => fetchBrowserExtensionScope({
+          origin: readTrustedStudioOrigin(process.env), machineId, token: credentials.token, signal, projectCaller,
+        }),
       }) : undefined;
     let stopBrowserBridge: () => Promise<void> = async () => {};
     // Chrome's native host finds this daemon through this record when its home is not a documented one.
