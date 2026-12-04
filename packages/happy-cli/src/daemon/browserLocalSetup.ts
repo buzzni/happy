@@ -133,8 +133,8 @@ export class BrowserLocalSetup {
             try { owner = await this.serverScope(signal, projectCaller) }
             catch (error) {
                 if (signal.aborted) return 'CHROME_BASIC_ACCESS_CHANGED'
-                return error instanceof Error && error.message === 'MACHINE_NOT_ELIGIBLE'
-                    ? 'CHROME_BASIC_ACCESS_OWNER_MISMATCH' : 'CHROME_BASIC_ACCESS_OWNER_UNVERIFIED'
+                if (!(error instanceof Error) || error.message !== 'MACHINE_NOT_ELIGIBLE') return 'CHROME_BASIC_ACCESS_OWNER_UNVERIFIED'
+                return projectCaller ? 'CHROME_BASIC_ACCESS_PROJECT_UNVERIFIED' : 'CHROME_BASIC_ACCESS_OWNER_MISMATCH'
             }
             if (signal.aborted) return 'CHROME_BASIC_ACCESS_CHANGED'
             if (owner.viewerKey !== viewerKey) return 'CHROME_BASIC_ACCESS_OWNER_MISMATCH'

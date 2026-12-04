@@ -105,6 +105,8 @@ export async function rememberChromeBasicAccess(daemon: { port: number; controlS
     switch (code) {
         case 'CHROME_BASIC_ACCESS_OWNER_UNVERIFIED':
             throw new BrowserClientError(code, 'Saycode could not verify this computer’s owner. Try again later or use Allow once for the current request.')
+        case 'CHROME_BASIC_ACCESS_PROJECT_UNVERIFIED':
+            throw new BrowserClientError(code, 'Saycode could not verify the current Project caller for this computer. Reopen the Project conversation to refresh its authorization and check your Project and machine access.')
         case 'CHROME_BASIC_ACCESS_OWNER_MISMATCH':
             throw new BrowserClientError(code, 'Always allow requires Chrome to be paired to the Saycode account that owns this computer. Check the account and Chrome connection in Saycode settings.')
         case 'CHROME_BASIC_ACCESS_SAVE_FAILED':

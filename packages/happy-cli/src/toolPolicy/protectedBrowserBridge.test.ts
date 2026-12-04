@@ -170,10 +170,28 @@ it('remembers basic Chrome access for the authenticated pairing and revokes it w
         extensionScope.mockImplementationOnce(() => checkStudio())
         await expect(nextSession()('tabs_list', {})).rejects.toMatchObject({ code: 'CHROME_BASIC_ACCESS_OWNER_MISMATCH' })
         extensionScope.mockImplementationOnce(checkStudio)
-        vi.stubEnv('HAPPY_APLUS_MCP_CALLER_GRANT', 'encoded.signature')
+        vi.stubEnv('HAPPY_APLUS_MCP_CALLER_GRANT', 'expired.signature')
         vi.stubEnv('HAPPY_APLUS_MCP_CONFIG_URL', 'https://studio.test/api/me/mcp-config?project_id=project-1')
+        const dispatchedBeforeRefusal = delivered.mock.calls.length
+        await expect(nextSession()('tabs_list', {})).rejects.toMatchObject({
+            code: 'CHROME_BASIC_ACCESS_PROJECT_UNVERIFIED',
+            message: expect.stringContaining('Reopen the Project conversation'),
+        })
+        expect(delivered).toHaveBeenCalledTimes(dispatchedBeforeRefusal)
+        expect((await readBrowserSetupPolicy(setupFile))[viewerKey]?.basicAccess).not.toHaveProperty('policyRevision')
+
+        extensionScope.mockImplementationOnce(checkStudio)
+        vi.stubEnv('HAPPY_APLUS_MCP_CALLER_GRANT', 'encoded.signature')
+        studio.mockResolvedValueOnce(Response.json({
+            viewerKey: 'bv1_abcdefghijklmnopqrstuvwxyz012346', account: { label: 'Other' },
+        }))
+        await expect(nextSession()('tabs_list', {})).rejects.toMatchObject({ code: 'CHROME_BASIC_ACCESS_OWNER_MISMATCH' })
+        expect(delivered).toHaveBeenCalledTimes(dispatchedBeforeRefusal)
+        expect((await readBrowserSetupPolicy(setupFile))[viewerKey]?.basicAccess).not.toHaveProperty('policyRevision')
+
+        extensionScope.mockImplementationOnce(checkStudio)
         await nextSession()('tabs_list', {})
-        expect(studio).toHaveBeenCalledTimes(2)
+        expect(studio).toHaveBeenCalledTimes(4)
         expect((await readBrowserSetupPolicy(setupFile))[viewerKey]?.basicAccess).toHaveProperty('policyRevision', policyRevision)
         const approvals = approve.mock.calls.length
         await nextSession()('scroll', { tabId: 2, deltaY: 100 })
@@ -183,7 +201,7 @@ it('remembers basic Chrome access for the authenticated pairing and revokes it w
         connect(currentConfig)
         control = await start()
         await nextSession()('snapshot', { tabId: 2 })
-        expect(studio).toHaveBeenCalledTimes(2)
+        expect(studio).toHaveBeenCalledTimes(4)
         expect(approve).toHaveBeenCalledTimes(approvals)
 
         vi.stubEnv('HAPPY_BROWSER_VIEWER_KEY', 'bv1_abcdefghijklmnopqrstuvwxyz012346')
