@@ -21,17 +21,22 @@ export function attachBrowserLocalSetupRoutes(app: FastifyInstance, setup: Brows
     typed.post('/browser/local-setup/revoke', { preHandler, schema: { body: z.object({ viewerKey: scope }).strict() } },
         async request => setup.revoke(request.body.viewerKey))
     typed.post('/browser/local-setup/remember-basic', { preHandler, schema: {
-        body: z.object({ viewerKey: scope, connectionId: z.string().uuid(), grant: chromeBasicGrantSchema }).strict(),
+        body: z.object({
+            viewerKey: scope, connectionId: z.string().uuid(), grant: chromeBasicGrantSchema,
+            projectCaller: z.object({
+                callerGrant: z.string().max(16_384).regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/),
+                projectId: z.string().regex(/^[A-Za-z0-9._:-]{1,256}$/),
+            }).strict().optional(),
+        }).strict(),
     } }, async (request, reply) => {
-        const { viewerKey, connectionId, grant } = request.body
+        const { viewerKey, connectionId, grant, projectCaller } = request.body
         const cancelled = new AbortController()
         const onClose = () => cancelled.abort()
         reply.raw.once('close', onClose)
         try {
-            if (await setup.rememberBasic(viewerKey, connectionId, grant, cancelled.signal)) return { remembered: true }
-        } catch { /* Fail closed if owner scope or persistence could not be verified. */ }
-        finally { reply.raw.removeListener('close', onClose) }
-        return reply.code(409).send({ remembered: false })
+            const code = await setup.rememberBasic(viewerKey, connectionId, grant, cancelled.signal, projectCaller)
+            return code ? reply.code(409).send({ remembered: false, code }) : { remembered: true }
+        } finally { reply.raw.removeListener('close', onClose) }
     })
     typed.post('/browser/local-setup/revoke-basic', { preHandler, schema: { body: z.object({ viewerKey: scope }).strict() } },
         async (request, reply) => await setup.revokeBasic(request.body.viewerKey) ? { revoked: true } : reply.code(409).send({ revoked: false }))

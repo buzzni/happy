@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { BrowserBridge, deriveBrowserSetupPairingToken, type BrowserSetupPolicy } from './browserBridge'
 import { CHROME_WEB_STORE_EXTENSION_ID } from './browserNativeHostRegistration'
 import type { ChromeBasicGrant } from './chromeBasicAccess'
+import type { ChromeProjectCaller } from './browserExtensionScope'
 
 const SCOPE = /^bv1_[A-Za-z0-9_-]{32}$/
 const TTL = 5 * 60 * 1000
@@ -37,7 +38,7 @@ export class BrowserLocalSetup {
         persistPolicy(policy: BrowserSetupPolicy): Promise<void>
         now?: () => number
         /** This daemon's own server lookup of its owner's key; the extension never supplies one. */
-        extensionScope?(): Promise<{ viewerKey: string; account: string }>
+        extensionScope?(signal?: AbortSignal, projectCaller?: ChromeProjectCaller): Promise<{ viewerKey: string; account: string }>
     }) {}
 
     private scope(key: string) { if (!SCOPE.test(key)) throw new Error('INVALID_SCOPE') }
@@ -90,11 +91,11 @@ export class BrowserLocalSetup {
         const { viewerKey } = await this.serverScope()
         return this.consume((await this.begin(viewerKey, profile)).operationId)
     }
-    private async serverScope(): Promise<{ viewerKey: string; account: string }> {
+    private async serverScope(signal?: AbortSignal, projectCaller?: ChromeProjectCaller): Promise<{ viewerKey: string; account: string }> {
         let scope: { viewerKey: string; account: string }
         try {
             if (!this.options.extensionScope) throw new Error('SCOPE_UNAVAILABLE')
-            scope = await this.options.extensionScope()
+            scope = await this.options.extensionScope(signal, projectCaller)
         } catch (error) {
             throw new Error(error instanceof Error && error.message === 'MACHINE_NOT_ELIGIBLE' ? 'MACHINE_NOT_ELIGIBLE' : 'SCOPE_UNAVAILABLE')
         }
@@ -124,18 +125,28 @@ export class BrowserLocalSetup {
             return { state: 'connected', ...base, chromeBasicAccess: !!current.basicAccess?.policyRevision }
         } catch { return { state: 'probe-failed', ...base } }
     }
-    rememberBasic(viewerKey: string, connectionId: string, grant: ChromeBasicGrant, signal: AbortSignal): Promise<boolean> {
+    rememberBasic(viewerKey: string, connectionId: string, grant: ChromeBasicGrant, signal: AbortSignal, projectCaller?: ChromeProjectCaller) {
         return this.exclusive(async () => {
             this.scope(viewerKey)
-            if (signal.aborted || (await this.serverScope()).viewerKey !== viewerKey || signal.aborted) return false
+            if (signal.aborted) return 'CHROME_BASIC_ACCESS_CHANGED'
+            let owner
+            try { owner = await this.serverScope(signal, projectCaller) }
+            catch (error) {
+                if (signal.aborted) return 'CHROME_BASIC_ACCESS_CHANGED'
+                return error instanceof Error && error.message === 'MACHINE_NOT_ELIGIBLE'
+                    ? 'CHROME_BASIC_ACCESS_OWNER_MISMATCH' : 'CHROME_BASIC_ACCESS_OWNER_UNVERIFIED'
+            }
+            if (signal.aborted) return 'CHROME_BASIC_ACCESS_CHANGED'
+            if (owner.viewerKey !== viewerKey) return 'CHROME_BASIC_ACCESS_OWNER_MISMATCH'
             const current = this.options.bridge.chromeBasicAccess(viewerKey, connectionId)
             const policy = this.options.bridge.getSetupPolicy()
             const pairing = policy[viewerKey]
-            if (!pairing || current?.generation !== grant.generation) return false
+            if (!pairing || current?.generation !== grant.generation) return 'CHROME_BASIC_ACCESS_CHANGED'
             policy[viewerKey] = { ...pairing, basicAccess: grant }
-            await this.options.persistPolicy(policy)
+            try { await this.options.persistPolicy(policy) }
+            catch { return 'CHROME_BASIC_ACCESS_SAVE_FAILED' }
             this.options.bridge.setSetupPolicy(policy)
-            return true
+            return null
         })
     }
     revokeBasic(viewerKey: string): Promise<boolean> {
