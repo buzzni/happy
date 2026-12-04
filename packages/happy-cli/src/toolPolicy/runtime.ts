@@ -69,9 +69,13 @@ export function createToolPolicyRuntime(input: {
             const verdict = evaluateToolCall({ toolName: scope.toolName, args: scope.args ?? {}, platform: process.platform }, machine,
                 { hasGrant: () => false, recentlyDenied: () => false }, undefined, Date.now(), org);
             if (verdict.decision === 'blocked') throw new Error('TOOL_ACCESS_POLICY_DENIED');
-            const policy = chrome ? [machine, org, chromeScope, verdict.policyVersion] : [machine, org];
+            const hash = (policy: unknown) => createHash('sha256').update(JSON.stringify(policy)).digest('hex');
+            // Desktop's own process identities affect CUA classification, not Chrome policy.
+            const chromePolicy = [org, chromeScope, verdict.policyVersion];
+            const { status, rules, askWriteTools } = machine;
             return {
-                revision: createHash('sha256').update(JSON.stringify(policy)).digest('hex'),
+                revision: hash(chrome ? [{ status, rules, askWriteTools }, ...chromePolicy] : [machine, org]),
+                ...(chrome ? { previousChromeRevision: hash([machine, ...chromePolicy]) } : {}),
                 mayRememberChrome: chromeScope !== null && verdict.decision === 'allow',
             };
         },

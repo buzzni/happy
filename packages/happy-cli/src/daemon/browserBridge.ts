@@ -16,7 +16,7 @@
  */
 
 import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto'
-import { isChromeBasicOperation, type ChromeBasicAccess, type ChromeBasicGrant } from './chromeBasicAccess'
+import { isChromeBasicOperation, SETTINGS_CHROME_APPROVAL, type ChromeBasicAccess, type ChromeBasicGrant } from './chromeBasicAccess'
 
 export interface BridgeSocket {
     send(data: string): void
@@ -55,7 +55,14 @@ interface Connection {
     pending: Map<number, PendingRequest>
 }
 
-export type BrowserSetupPolicy = Record<string, { pairingId: string; profile: string; basicAccess?: ChromeBasicAccess } | null>
+type BrowserSetupPairing = { pairingId: string; profile: string; basicAccess?: ChromeBasicAccess; settingsApprovalGeneration?: string }
+export type BrowserSetupPolicy = Record<string, BrowserSetupPairing | null>
+
+export function getPairingBasicAccess(pairing: BrowserSetupPairing): ChromeBasicAccess {
+    const current = pairing.basicAccess ?? { generation: pairing.pairingId }
+    return pairing.basicAccess && current.generation === pairing.settingsApprovalGeneration
+        ? { generation: current.generation, policyRevision: SETTINGS_CHROME_APPROVAL } : current
+}
 
 const DEFAULT_PROFILE = 'default'
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
@@ -221,7 +228,7 @@ export class BrowserBridge {
             const allowed = policy[connection.viewerKey]
             if (allowed?.pairingId === connection.pairingId && allowed?.profile === connection.profile) {
                 for (const [id, entry] of connection.pending) {
-                    if (!entry.chromeBasicGrant || sameChromeBasicGrant(allowed.basicAccess, entry.chromeBasicGrant)) continue
+                    if (!entry.chromeBasicGrant || sameChromeBasicGrant(getPairingBasicAccess(allowed), entry.chromeBasicGrant)) continue
                     clearTimeout(entry.timer)
                     connection.pending.delete(id)
                     entry.reject(new BridgeRequestError('CHROME_BASIC_ACCESS_CHANGED', 'Chrome approval changed; ask again before continuing'))
@@ -241,7 +248,7 @@ export class BrowserBridge {
         if (!pairing) return
         const connection = this.byTarget.get(connectionKey(viewerKey, pairing.profile))
         if (connection?.connectionId !== connectionId || connection.pairingId !== pairing.pairingId) return
-        return { ...(pairing.basicAccess ?? { generation: pairing.pairingId }) }
+        return { ...getPairingBasicAccess(pairing) }
     }
 
     /** Connected extensions (introspection / status endpoint). */
