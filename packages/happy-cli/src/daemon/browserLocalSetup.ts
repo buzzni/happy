@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
-import { BrowserBridge, deriveBrowserSetupPairingToken, type BrowserSetupPolicy } from './browserBridge'
+import { BrowserBridge, deriveBrowserSetupPairingToken, getPairingBasicAccess, type BrowserSetupPolicy } from './browserBridge'
 import { CHROME_WEB_STORE_EXTENSION_ID } from './browserNativeHostRegistration'
-import type { ChromeBasicGrant } from './chromeBasicAccess'
+import { SETTINGS_CHROME_APPROVAL, type ChromeBasicGrant } from './chromeBasicAccess'
 import type { ChromeProjectCaller } from './browserExtensionScope'
 
 const SCOPE = /^bv1_[A-Za-z0-9_-]{32}$/
@@ -17,6 +17,9 @@ export interface LocalBrowserSetupStatus {
     optionsUrl?: string
     storeExtensionId: string
     chromeBasicAccess?: boolean
+    settingsAlwaysAllow?: boolean
+    chromeBasicAccessFromSettings?: boolean
+    basicAccessGeneration?: string
 }
 
 export function shouldEnableBrowserLocalSetup({ policy, host }: {
@@ -39,6 +42,7 @@ export class BrowserLocalSetup {
         now?: () => number
         /** This daemon's own server lookup of its owner's key; the extension never supplies one. */
         extensionScope?(signal?: AbortSignal, projectCaller?: ChromeProjectCaller): Promise<{ viewerKey: string; account: string }>
+        settingsScope?(token: string, studioOrigin: string, signal: AbortSignal): Promise<string>
     }) {}
 
     private scope(key: string) { if (!SCOPE.test(key)) throw new Error('INVALID_SCOPE') }
@@ -108,7 +112,8 @@ export class BrowserLocalSetup {
         const policy = this.options.bridge.getSetupPolicy()
         const grant = policy[viewerKey]
         if (!grant) return { state: Object.hasOwn(policy, viewerKey) ? 'revoked' : 'idle', ...metadata }
-        const base = { operationId: grant.pairingId, profile: grant.profile, chromeBasicAccess: !!grant.basicAccess?.policyRevision, ...metadata }
+        const base = { operationId: grant.pairingId, profile: grant.profile, chromeBasicAccess: !!getPairingBasicAccess(grant).policyRevision,
+            settingsAlwaysAllow: !!this.options.settingsScope, ...metadata }
         const connection = this.options.bridge.connections(viewerKey).find(c => c.profile === grant.profile && c.pairingId === grant.pairingId)
         if (!connection) {
             const op = this.operations.get(viewerKey)
@@ -122,13 +127,15 @@ export class BrowserLocalSetup {
             const stillConnected = this.options.bridge.connections(viewerKey).some(c => c.profile === grant.profile && c.pairingId === grant.pairingId)
             if (!current || current.pairingId !== grant.pairingId || !stillConnected) return { state: 'revoked', ...metadata }
             if (!result || typeof result !== 'object' || !Array.isArray((result as { tabs?: unknown }).tabs)) throw new Error('INVALID_PROBE')
-            return { state: 'connected', ...base, chromeBasicAccess: !!current.basicAccess?.policyRevision }
+            const basicAccess = getPairingBasicAccess(current)
+            return { state: 'connected', ...base, chromeBasicAccess: !!basicAccess.policyRevision,
+                basicAccessGeneration: basicAccess.generation, chromeBasicAccessFromSettings: basicAccess.policyRevision === SETTINGS_CHROME_APPROVAL }
         } catch { return { state: 'probe-failed', ...base } }
     }
     rememberBasic(viewerKey: string, connectionId: string, grant: ChromeBasicGrant, signal: AbortSignal, projectCaller?: ChromeProjectCaller) {
         return this.exclusive(async () => {
             this.scope(viewerKey)
-            if (signal.aborted) return 'CHROME_BASIC_ACCESS_CHANGED'
+            if (signal.aborted || grant.policyRevision === SETTINGS_CHROME_APPROVAL) return 'CHROME_BASIC_ACCESS_CHANGED'
             let owner
             try { owner = await this.serverScope(signal, projectCaller) }
             catch (error) {
@@ -141,12 +148,31 @@ export class BrowserLocalSetup {
             const current = this.options.bridge.chromeBasicAccess(viewerKey, connectionId)
             const policy = this.options.bridge.getSetupPolicy()
             const pairing = policy[viewerKey]
-            if (!pairing || current?.generation !== grant.generation) return 'CHROME_BASIC_ACCESS_CHANGED'
+            if (!pairing || current?.generation !== grant.generation || current.policyRevision === SETTINGS_CHROME_APPROVAL) return 'CHROME_BASIC_ACCESS_CHANGED'
             policy[viewerKey] = { ...pairing, basicAccess: grant }
             try { await this.options.persistPolicy(policy) }
             catch { return 'CHROME_BASIC_ACCESS_SAVE_FAILED' }
             this.options.bridge.setSetupPolicy(policy)
             return null
+        })
+    }
+    allowBasicFromSettings(input: { viewerKey: string; operationId: string; basicAccessGeneration: string; studioOrigin: string; studioToken: string }, signal: AbortSignal): Promise<boolean> {
+        return this.exclusive(async () => {
+            const { viewerKey, operationId, basicAccessGeneration, studioOrigin, studioToken } = input
+            this.scope(viewerKey)
+            const owner = await this.options.settingsScope?.(studioToken, studioOrigin, signal).catch(() => null)
+            if (owner !== viewerKey || signal.aborted) return false
+            const policy = this.options.bridge.getSetupPolicy()
+            const pairing = policy[viewerKey]
+            if (pairing?.pairingId !== operationId || getPairingBasicAccess(pairing).generation !== basicAccessGeneration || !this.options.bridge.connections(viewerKey).some(
+                connection => connection.pairingId === operationId && connection.profile === pairing.profile,
+            )) return false
+            if (getPairingBasicAccess(pairing).policyRevision === SETTINGS_CHROME_APPROVAL) return true
+            const generation = randomBytes(24).toString('base64url')
+            policy[viewerKey] = { ...pairing, basicAccess: { generation }, settingsApprovalGeneration: generation }
+            await this.options.persistPolicy(policy)
+            this.options.bridge.setSetupPolicy(policy)
+            return true
         })
     }
     revokeBasic(viewerKey: string): Promise<boolean> {
@@ -155,7 +181,7 @@ export class BrowserLocalSetup {
             const policy = this.options.bridge.getSetupPolicy()
             const pairing = policy[viewerKey]
             if (!pairing) return false
-            policy[viewerKey] = { ...pairing, basicAccess: { generation: randomBytes(24).toString('base64url') } }
+            policy[viewerKey] = { pairingId: pairing.pairingId, profile: pairing.profile, basicAccess: { generation: randomBytes(24).toString('base64url') } }
             this.options.bridge.setSetupPolicy(policy)
             await this.options.persistPolicy(policy)
             return true

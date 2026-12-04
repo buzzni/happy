@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { PolicyGrantStore } from './grants';
 import { APPROVAL_TIMEOUT_MS, type PolicyApprover } from './policyGate';
-import { chromePolicyRevision, type ChromeBasicAccess, type ChromeBasicGrant } from '@/daemon/chromeBasicAccess';
+import { chromePolicyRevision, SETTINGS_CHROME_APPROVAL, type ChromeBasicAccess, type ChromeBasicGrant } from '@/daemon/chromeBasicAccess';
 
 /** Host-owned identity and displayed scope, never a model-supplied claim of authority. */
 export interface ProtectedToolScope {
@@ -19,6 +19,7 @@ interface ChromeContinuingAccess {
 interface ProtectedToolPolicy {
     revision: string;
     mayRememberChrome?: boolean;
+    previousChromeRevision?: string;
 }
 const DEFAULT_POLICY: ProtectedToolPolicy = { revision: 'default' };
 
@@ -48,7 +49,11 @@ export function createProtectedToolAccess(deps: {
         if (deps.unattended() || !approver) throw new Error('TOOL_ACCESS_APPROVER_REQUIRED');
         const chromeBasicGrant = chrome && policy.mayRememberChrome && chromePolicyRevision.safeParse(policyRevision).success
             ? { generation: chrome.current.generation, policyRevision } : undefined;
-        if (chromeBasicGrant && chrome?.current.policyRevision === policyRevision) return { key: null, chromeBasicGrant };
+        const savedRevision = chrome?.current.policyRevision;
+        if (chromeBasicGrant && savedRevision && (savedRevision === policyRevision
+            || savedRevision === SETTINGS_CHROME_APPROVAL || savedRevision === policy.previousChromeRevision)) {
+            return { key: null, chromeBasicGrant: { ...chromeBasicGrant, policyRevision: savedRevision } };
+        }
         const revision = deps.grants.revision();
         const controller = new AbortController();
         pending.add(controller);

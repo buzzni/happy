@@ -51,6 +51,8 @@ it('remembers basic Chrome access for the authenticated pairing and revokes it w
         extension: () => ({ directory: '/fixture', id: 'emaponnolfbhnoaabgiebjmbdlmoifke', version: '0.3.1' }),
         persistPolicy: policy => persistPolicy(setupFile, policy),
         extensionScope,
+        settingsScope: async (token, origin) => token === `aps_${'a'.repeat(43)}` && origin === 'https://studio.test'
+            ? viewerKey : 'bv1_abcdefghijklmnopqrstuvwxyz012346',
     })
     const start = async () => {
         const control = await startDaemonControlServer({ browserBridge: bridge, browserLocalSetup: makeSetup(),
@@ -204,8 +206,32 @@ it('remembers basic Chrome access for the authenticated pairing and revokes it w
         expect(studio).toHaveBeenCalledTimes(4)
         expect(approve).toHaveBeenCalledTimes(approvals)
 
+        const { basicAccessGeneration } = await (await post('local-setup/status', { viewerKey })).json() as { basicAccessGeneration: string }
+        const enable = { viewerKey, operationId: currentConfig.pairingId, basicAccessGeneration, studioOrigin: 'https://studio.test', studioToken: `aps_${'a'.repeat(43)}` }
+        expect((await post('local-setup/allow-basic', { ...enable, studioToken: 'daemon-account-token' })).status).toBe(400)
+        expect((await post('local-setup/allow-basic', { ...enable, studioOrigin: 'https://other.test' })).status).toBe(409)
+        expect((await post('local-setup/allow-basic', { ...enable, studioToken: `aps_${'b'.repeat(43)}` })).status).toBe(409)
+        expect((await post('local-setup/allow-basic', { ...enable, operationId: config.pairingId })).status).toBe(409)
+        expect(await (await post('local-setup/allow-basic', enable)).json()).toEqual({ allowed: true })
+        expect((await post('local-setup/allow-basic', enable)).status).toBe(409)
+        expect((await readBrowserSetupPolicy(setupFile))[viewerKey]?.basicAccess).not.toHaveProperty('policyRevision')
+        await control.stop()
+        bridge = new BrowserBridge({ authToken, setupPolicy: await readBrowserSetupPolicy(setupFile) })
+        connect(currentConfig)
+        control = await start()
+        policyRevision = 'c'.repeat(64)
+        await nextSession()('snapshot', { tabId: 3 })
+        expect(approve).toHaveBeenCalledTimes(approvals)
+        await nextSession()('click', { tabId: 3, ref: '@e1' })
+        expect(approve).toHaveBeenCalledTimes(approvals + 1)
+        mayRememberChrome = false
+        await nextSession()('snapshot', { tabId: 3 })
+        expect(approve).toHaveBeenCalledTimes(approvals + 2)
+        mayRememberChrome = true
+        expect((await post('local-setup/revoke-basic', { viewerKey })).ok).toBe(true)
+
         vi.stubEnv('HAPPY_BROWSER_VIEWER_KEY', 'bv1_abcdefghijklmnopqrstuvwxyz012346')
         await expect(nextSession()('snapshot', { tabId: 2 })).rejects.toMatchObject({ code: 'NO_EXTENSION_CONNECTED' })
-        expect(approve).toHaveBeenCalledTimes(approvals)
+        expect(approve).toHaveBeenCalledTimes(approvals + 2)
     } finally { access.dispose(); await control.stop(); await rm(testHome, { recursive: true, force: true }) }
 })
