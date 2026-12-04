@@ -38,6 +38,14 @@ export function readMcpCallerGrant(env: NodeJS.ProcessEnv = process.env): string
     return pipedGrant ?? env[MCP_CALLER_GRANT_ENV]
 }
 
+/**
+ * How the session's grant arrived. The Desktop login vault (specs/browser-login-vault R8) accepts only a piped grant:
+ * an environment grant is readable by other same-uid processes. The relay adapter sends this, never a tool argument.
+ */
+export function mcpCallerGrantTransport(env: NodeJS.ProcessEnv = process.env): 'pipe' | 'env' | undefined {
+    return pipedGrant !== undefined ? 'pipe' : env[MCP_CALLER_GRANT_ENV] ? 'env' : undefined
+}
+
 /** Keeps a renewed grant where the current one is, so a piped grant never lands in `process.env`. */
 export function writeMcpCallerGrant(next: string): void {
     if (pipedGrant === undefined) process.env[MCP_CALLER_GRANT_ENV] = next
