@@ -50,6 +50,11 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/do not end your turn/i)
     })
 
+    it('says when to use it and what to check before requesting (policy 4.1)', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/instead of asking for or typing/i)
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/still control/i)
+    })
+
     it('is offered only on macOS with a grant from the launch pipe', () => {
         expect(browserLoginAvailable(context, 'darwin')).toBe(true)
         expect(browserLoginAvailable({ ...context, grantTransport: 'env' }, 'darwin')).toBe(false)
