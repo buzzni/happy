@@ -90,3 +90,35 @@ it.each(['SETUP_TOKEN_START_UNAVAILABLE','SETUP_TOKEN_START_ACCOUNT_EXHAUSTED'])
  await expect(waitForSetupTokenStart({request:async()=>{throw new Error(message)},moveFromExhausted,notify:vi.fn(),signal:new AbortController().signal})).rejects.toThrow(message)
  expect(moveFromExhausted).toHaveBeenCalledTimes(message.endsWith('ACCOUNT_EXHAUSTED')?1:0)
 })
+
+// Saycode #saycode-chat-issue 2026-12-04: Studio issued the permit, but a slow PC's runner answered after the CLI gave up,
+// and the turn failed. Studio replays an issued permit for the same request, so asking again spends no second start.
+it('asks again with the same request identity when nobody answered the start check', async () => {
+  const request = vi.fn().mockRejectedValueOnce(new Error('SETUP_TOKEN_START_STUDIO_TIMEOUT')).mockResolvedValue(allowed)
+  expect(await waitForSetupTokenStart({ request, notify: vi.fn(), signal: new AbortController().signal })).toBe(true)
+  expect(request).toHaveBeenCalledTimes(2)
+  expect(request.mock.calls[1][0]).toBe(request.mock.calls[0][0])
+})
+it('asks again for a permit that expired in transit', async () => {
+  const request = vi.fn().mockResolvedValueOnce({ ...allowed, validForMs: 0 }).mockResolvedValue(allowed)
+  expect(await waitForSetupTokenStart({ request, notify: vi.fn(), signal: new AbortController().signal })).toBe(true)
+  expect(request).toHaveBeenCalledTimes(2)
+})
+it('stops asking again after a bounded number of unanswered start checks', async () => {
+  for (const code of ['SETUP_TOKEN_START_DAEMON_UNREACHABLE', 'SETUP_TOKEN_START_STUDIO_TIMEOUT', 'SETUP_TOKEN_START_STUDIO_UNREACHABLE', 'SETUP_TOKEN_START_STUDIO_FAILED']) {
+    const request = vi.fn().mockRejectedValue(new Error(code))
+    await expect(waitForSetupTokenStart({ request, notify: vi.fn(), signal: new AbortController().signal })).rejects.toThrow(code)
+    expect(request).toHaveBeenCalledTimes(3)
+  }
+})
+it('does not ask again after an answered refusal', async () => {
+  const request = vi.fn().mockRejectedValue(new Error('SETUP_TOKEN_START_UNAVAILABLE'))
+  await expect(waitForSetupTokenStart({ request, notify: vi.fn(), signal: new AbortController().signal })).rejects.toThrow('SETUP_TOKEN_START_UNAVAILABLE')
+  expect(request).toHaveBeenCalledTimes(1)
+})
+it('does not ask again once the turn is cancelled during the pause', async () => {
+  const controller = new AbortController()
+  const request = vi.fn(async () => { setTimeout(() => controller.abort(), 0); throw new Error('SETUP_TOKEN_START_STUDIO_TIMEOUT') })
+  expect(await waitForSetupTokenStart({ request, notify: vi.fn(), signal: controller.signal })).toBe(false)
+  expect(request).toHaveBeenCalledTimes(1)
+})
