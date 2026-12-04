@@ -1,9 +1,9 @@
 export type ChromeProjectCaller = { callerGrant: string; projectId: string }
 
 /**
- * The daemon's own lookup of its owner's browser key, so a Chrome extension can
- * connect itself. The server applies the same local personal machine checks as
- * Desktop setup; only the daemon token decides whose key this is.
+ * Look up the owner’s browser key for extension setup or approval storage.
+ * Studio verifies the daemon, and uses the signed Project caller when supplied
+ * to identify the user before applying the local machine ownership checks.
  */
 export async function fetchBrowserExtensionScope({ origin, machineId, token, signal, projectCaller, fetch = globalThis.fetch }: {
     origin: string | null
