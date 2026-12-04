@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { browserLoginAvailable, browserLoginInput, invokeBrowserLogin } from './browserLoginTool'
+import { BROWSER_LOGIN_DESCRIPTION, browserLoginAvailable, browserLoginInput, invokeBrowserLogin } from './browserLoginTool'
 
 const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller', grantTransport: 'pipe' as const }
 const text = (result: Awaited<ReturnType<typeof invokeBrowserLogin>>) => JSON.parse((result.content[0] as { text: string }).text)
@@ -42,6 +42,12 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
         expect((result.content[0] as { text: string }).text).toMatch(/^INVALID_INPUT/)
         expect((await invokeBrowserLogin({ op: 'cancel' }, undefined, { context: async () => context, request })).isError).toBe(true)
         expect(request).not.toHaveBeenCalled()
+    })
+
+    // Live check (2026-12-04): told only to "poll until not pending", the agent polled three times and ended its turn.
+    it('tells the agent to keep polling within the turn while the user decides', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/up to 2 minutes/)
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/do not end your turn/i)
     })
 
     it('is offered only on macOS with a grant from the launch pipe', () => {

@@ -23,7 +23,7 @@ type BrowserLoginInput = z.infer<typeof browserLoginInput>
 
 export const BROWSER_LOGIN_DESCRIPTION = 'Sign in on an Ego Lite page with a login the user saved in Saycode Desktop\'s login vault. You never see, send or type the username or password, and must not ask for them in chat. '
     + 'op=list returns saved entries (entryId, name, login origins). op=request with entryId, the Ego Lite task space id (spaceId) and tab label (page, e.g. p1) of the login page you have open: '
-    + 'Desktop checks the page, then asks the user to approve on Desktop, types and submits. It returns status pending with requestId; poll op=status every few seconds until it is not pending (op=cancel withdraws it). '
+    + 'Desktop checks the page, then asks the user to approve on Desktop, types and submits. It returns status pending with requestId. The user has up to 2 minutes to answer: keep calling op=status about every 5 seconds in this same turn until it is no longer pending, and do not end your turn or ask the user to report back while it is pending (op=cancel withdraws it). '
     + 'not-applicable: the vault cannot fill this page, so hand the sign-in to the user. unsupported: the vault is off or unavailable here. browserUnresponsive=true: ask the user to restart Ego Lite. '
     + 'outcome-unknown: do not retry automatically; check the page. Two-factor codes, CAPTCHAs and extra confirmation screens stay with the user.'
 
