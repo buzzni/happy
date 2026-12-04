@@ -1163,8 +1163,6 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             // generation held back for its different mode is this one's first, so this one starts on its mode.
             // Cast: `pending` is set in callbacks, which the narrowing from its `null` start does not see.
             const warm = warmStart && { ...warmStart, mode: (pending as CollectedBatch<EnhancedMode> | null)?.mode ?? warmStart.mode };
-            // The warm mode was taken before any turn boundary; its first message is compared as the queue hashed it.
-            let warmFirstMessage = Boolean(warm);
             if (warm) {
                 launched = warm.mode;
                 modeHash = launchModeHash(warm.mode);
@@ -1334,7 +1332,6 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             // This message starts the new provider. Seed its comparison
                             // baseline too, or the next model/effort change is missed.
                             modeHash = launchModeHash(p.mode);
-                            warmFirstMessage = false;
                             launched = p.mode;
                             mode = p.mode;
                             permissionHandler.handleModeChange(p.mode.permissionMode);
@@ -1601,17 +1598,17 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                              */
                             const nextLaunchHash = launchModeHash(msg.mode);
                             /*
-                             * A warm provider's first message: the organization gate and the routed model and effort
-                             * rewrote it after it was queued, never the warm mode it is compared with. Compared after
-                             * them, every warm session's first turn tore its provider down (1.1.10-aplus.447–452, +1.3–1.7s).
-                             * The queue's hash leaves out the capacity proof, as the launch hash does.
+                             * A warm provider's first message (no mode applied yet): the organization gate and the routed
+                             * model and effort rewrote it after it was queued, never the warm mode, taken at spawn.
+                             * Compared only after them, every warm session's first turn tore its provider down
+                             * (1.1.10-aplus.447–452, +1.3–1.7s). It changed only when neither the queue's hash (without
+                             * the capacity proof, as the launch hash) nor the rewritten one matches the warm mode.
                              */
-                            const comparedHash = warmFirstMessage && msg.hash ? msg.hash : nextLaunchHash;
-                            if (warmFirstMessage && comparedHash !== nextLaunchHash) {
+                            const warmFirst = Boolean(warm) && mode === null;
+                            const hashChanged = Boolean(modeHash) && nextLaunchHash !== modeHash && !(warmFirst && msg.hash === modeHash);
+                            if (warmFirst && !hashChanged && nextLaunchHash !== modeHash) {
                                 logger.debug('[remote]: warm provider kept for its first message; the turn boundary rewrote its launch settings');
                             }
-                            warmFirstMessage = false;
-                            const hashChanged = Boolean(modeHash) && comparedHash !== modeHash;
                             const promptChange = hashChanged ? clientTurnPromptChange(providerPromptOf(launched), providerPromptOf(msg.mode)) : null;
                             // Both sides as the organization gate rewrote them: the queue hashed this batch before that.
                             // A turn that starts like a command cannot carry a block in front of its text.

@@ -55,9 +55,9 @@ function warmSession(queue: MessageQueue2<EnhancedMode>, takeTurnGrant: () => Pr
 
 /** Starts the session, waits for its provider to be up with no input, then sends the turn. */
 async function run(send: (queue: MessageQueue2<EnhancedMode>) => void, takeTurnGrant = async () => true, options: {
-    hash?: (mode: EnhancedMode) => string; resolved?: () => Resolved; warm?: EnhancedMode;
+    resolved?: () => Resolved; warm?: EnhancedMode;
 } = {}) {
-    const queue = new MessageQueue2<EnhancedMode>(options.hash ?? modeHash);
+    const queue = new MessageQueue2<EnhancedMode>(modeHash);
     const launches: Options[] = [];
     const received: Array<{ text: string; generation: number }> = [];
     vi.mocked(query).mockImplementation(({ prompt, options }) => {
@@ -94,13 +94,9 @@ describe('a warm app session in the launcher', () => {
      * (+1.3–1.7s on the app machines). The warm provider's first message is compared as the queue hashed it.
      */
     it('keeps the provider when only the turn boundary rewrote the first message after it was queued', async () => {
-        const launchHash = (mode: EnhancedMode) => hashObject({
-            isPlan: mode.permissionMode === 'plan', model: mode.model, appendSystemPrompt: mode.appendSystemPrompt,
-            allowedTools: mode.allowedTools, disallowedTools: mode.disallowedTools, effort: mode.effort,
-        });
         const warmWithEffort: EnhancedMode = { ...warmMode, effort: 'medium' };
         const { launches, received } = await run((queue) => queue.push('운동화 추천해줘', warmWithEffort), async () => true, {
-            hash: launchHash, resolved: () => ({ model: warmMode.model!, effort: null }), warm: warmWithEffort,
+            resolved: () => ({ model: warmMode.model!, effort: null }), warm: warmWithEffort,
         });
 
         expect(launches).toHaveLength(1);
