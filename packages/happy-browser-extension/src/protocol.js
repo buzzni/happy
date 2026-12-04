@@ -231,6 +231,12 @@ const handlers = {
             // image that isn't what was asked for, with nothing saying so.
             return captureFullPage(chrome, tab.id)
         }
+        // captureVisibleTab shoots whatever tab is in front of the window, not
+        // tab.id — a background tab would come back as another page, past the
+        // approval and the allowlist both.
+        const notInFront = () => new CommandError('TAB_NOT_ACTIVE',
+            `Tab ${tab.id} is not the front tab of its window; bring it to the front before a screenshot`)
+        if (!tab.active) throw notInFront()
         let dataUrl
         try {
             dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' })
@@ -243,6 +249,9 @@ const handlers = {
             if (!(await isDebuggerTierEnabled(chrome))) throw e
             return captureViewport(chrome, tab.id)
         }
+        // The front tab can change while the shot is taken; such a shot is of another page.
+        const [front] = await chrome.tabs.query({ active: true, windowId: tab.windowId })
+        if (front?.id !== tab.id) throw notInFront()
         const [, dataB64] = dataUrl.split(',')
         return { mimeType: 'image/png', dataB64 }
     },
