@@ -392,7 +392,8 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
       if (!response.ok) {
         const refusal = await response.json().catch(() => null) as { error?: string } | null;
         if (refusal?.error?.includes('CAPACITY_')) return failure('CAPACITY_ACTOR_REQUIRED', 'An authenticated input actor is required');
-        return open(`Studio answered ${response.status}`);
+        // A 5xx is Studio failing to process the check, not refusing the account.
+        return open(`Studio answered ${response.status}`, response.status >= 500 ? 'STUDIO_FAILED' : 'REQUEST_FAILED');
       }
       const admission = await response.json() as { state?: unknown; preferredAccountIds?: unknown }
       const preferred = admission?.state === 'wait' && Array.isArray(admission.preferredAccountIds)

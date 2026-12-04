@@ -612,13 +612,14 @@ describe('shared PC start budget (Saycode specs/shared-pc-start-budget)', () => 
   })
 
   it.each([
-    ['an older Studio without the route', () => new Response('{}', { status: 404 })],
-    ['a Studio failure', () => new Response('{}', { status: 503 })],
-    ['a refusal', () => Response.json({ error: 'SETUP_TOKEN_DAEMON_GENERATION_CHANGED' }, { status: 409 })],
-    ['an unreadable answer', () => new Response('not json')],
-  ])('requires a positive server decision on %s', async (_name, answer) => {
+    ['an older Studio without the route', () => new Response('{}', { status: 404 }), 'REQUEST_FAILED'],
+    // A 5xx is Studio failing to process the check, not refusing the account.
+    ['a Studio failure', () => new Response('{}', { status: 503 }), 'STUDIO_FAILED'],
+    ['a refusal', () => Response.json({ error: 'SETUP_TOKEN_DAEMON_GENERATION_CHANGED' }, { status: 409 }), 'REQUEST_FAILED'],
+    ['an unreadable answer', () => new Response('not json'), 'REQUEST_FAILED'],
+  ])('requires a positive server decision on %s', async (_name, answer, reason) => {
     const { switcher } = startSetup(answer)
-    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason })
   })
 
   it.each([

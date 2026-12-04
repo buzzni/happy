@@ -82,7 +82,8 @@ export function createMachineSetupTokenProtocol(deps: {
       if (code === 'SETUP_TOKEN_DAEMON_APPLY_REQUIRED') throw new MachineRotationError('APPLY_REQUIRED')
       if (typeof code === 'string' && code.includes('CAPACITY_')) throw new MachineRotationError('CAPACITY_ACTOR_REQUIRED')
       if (code === 'SETUP_TOKEN_DAEMON_UNSUPPORTED') throw new MachineRotationError('UNSUPPORTED')
-      throw new MachineRotationError(response.status === 401 || response.status === 403 ? 'FORBIDDEN' : 'REQUEST_FAILED')
+      // A 5xx on start is Studio failing to process the check, not refusing the account.
+      throw new MachineRotationError(response.status === 401 || response.status === 403 ? 'FORBIDDEN' : body.action === 'start' && response.status >= 500 ? 'STUDIO_FAILED' : 'REQUEST_FAILED')
     }
     let result: MachineRotationResult
     try { result = resultSchema.parse(raw) } catch { throw new MachineRotationError('REQUEST_FAILED') }
