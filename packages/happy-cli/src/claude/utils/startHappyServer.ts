@@ -13,6 +13,7 @@ import { createAgentRelationAuthority, readAgentRelationHost } from '@/daemon/ag
 import type { DelegatedAttendance } from '@/api/turnAttendance';
 import { registerSessionWriteScopeTools } from '@/daemon/sessionWriteScopeAgentTools';
 import { localToolAgentContext, requestLocalToolAgent } from '@/daemon/localToolAgentRelay';
+import { BROWSER_LOGIN_DESCRIPTION, BROWSER_LOGIN_TOOL_NAME, browserLoginAvailable, browserLoginInput, invokeBrowserLogin } from './browserLoginTool';
 /**
  * Happy MCP server
  * Provides Happy CLI specific tools including chat session title management
@@ -70,6 +71,8 @@ export interface HappyServerHandlers {
     hostedTools?: ReturnType<typeof createHostedTools>;
     chromeAvailable?: boolean;
     localToolAvailable?: boolean;
+    /** Desktop login vault requests (browserLoginTool.ts); fixed at startup like localToolAvailable. */
+    browserLoginAvailable?: boolean;
     checkpointReader?: CheckpointAgentReader;
     admitTool?: <T>(work: () => Promise<T>) => Promise<T>;
     changeTitle: (title: string, branchSlug?: string) => Promise<{ success: boolean; error?: string }>;
@@ -425,6 +428,11 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
             inputSchema: z.object({ action: z.enum(['run', 'cancel']), extensionId: z.string().regex(/^[a-z][a-z0-9.-]{1,127}$/), operation: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/).optional(), parameters: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional() }).strict(),
         }, (input, extra) => invoke({ ...input, ...(input.action === 'run' ? { parameters: input.parameters ?? {} } : {}) }, extra.signal));
     }
+    if (handlers.browserLoginAvailable) mcp.registerTool(BROWSER_LOGIN_TOOL_NAME, {
+        title: 'Sign in with the Desktop login vault', description: BROWSER_LOGIN_DESCRIPTION, inputSchema: browserLoginInput,
+    }, (input, extra) => invokeBrowserLogin(input, extra.signal, {
+        context: () => localToolAgentContext(handlers.client.sessionId, handlers.client.getMetadata()?.machineId), request: requestLocalToolAgent,
+    }));
     return mcp;
 }
 
@@ -726,6 +734,10 @@ export async function startHappyServer(
         } catch { return false; }
     };
     const initialComputerAvailable = await computerAvailable();
+    // No Desktop round trip: a missing or refusing Desktop answers each call with `unsupported` (specs/browser-login-vault R10).
+    // Organization-mandated sandbox sessions keep their reviewed tool surface.
+    const initialBrowserLoginAvailable = !managedBrowserHost && !options.mandatorySandbox && process.env.HAPPY_SANDBOX_POLICY_MODE !== 'mandatory'
+        && browserLoginAvailable(await localToolAgentContext(client.sessionId, client.getMetadata?.()?.machineId).catch(() => null));
     const changeTitle = createChangeTitleHandler(client);
     const linkedPullRequestTools = options.linkedPullRequestTools === true && !options.mandatorySandbox
         && process.env.HAPPY_WRITE_SCOPE_SESSION !== '1';
@@ -782,6 +794,7 @@ export async function startHappyServer(
             // Keep the advertised tools and stateless request registration in sync.
             // Invocation still resolves the caller and enforces current grants.
             localToolAvailable: initialComputerAvailable,
+            browserLoginAvailable: initialBrowserLoginAvailable,
             protectedToolAccess: options.protectedToolAccess, hostedTools, chromeAvailable,
             changeTitle,
             checkpointReader: options.checkpointReader,
@@ -878,7 +891,7 @@ export async function startHappyServer(
         socketPath,
         mcpConfig,
         bridgeEnv,
-        toolNames: [...(hostedTools ? ['host_tool'] : []), ...(chromeAvailable ? BROWSER_TOOL_NAMES : []), ...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(linkedPullRequestTools ? LINKED_PULL_REQUEST_TOOL_NAMES : []), ...(options.webSearch && !options.mandatorySandbox ? ['web_search'] : []), ...(initialComputerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
+        toolNames: [...(hostedTools ? ['host_tool'] : []), ...(chromeAvailable ? BROWSER_TOOL_NAMES : []), ...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(linkedPullRequestTools ? LINKED_PULL_REQUEST_TOOL_NAMES : []), ...(options.webSearch && !options.mandatorySandbox ? ['web_search'] : []), ...(initialComputerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(initialBrowserLoginAvailable ? [BROWSER_LOGIN_TOOL_NAME] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
             ? ['change_title', ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])]
             : [...(options.proposeLesson ? ['propose_lesson'] : []), 'change_title', ...(process.env.HAPPY_WRITE_SCOPE_SESSION === '1' ? [] : ['bash_stream', 'script_automations', 'scheduled_tasks']), ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])])],
         stop: () => {

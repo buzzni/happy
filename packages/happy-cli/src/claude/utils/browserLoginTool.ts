@@ -1,0 +1,54 @@
+/**
+ * `browser_login`: the AI's side of Saycode Desktop's login vault (buzzni/aplus-dev-studio-desktop specs/browser-login-vault).
+ *
+ * The AI names a saved entry and an Ego Lite tab; Desktop checks the page, asks the user on an approval card, and types and
+ * submits the login itself. The AI only ever sees entry ids, names, login origins and result codes. Calls go through the
+ * existing Desktop local tool relay, whose fixed context (session, caller grant, grant transport) wins over any argument;
+ * the input schema is strict, so a password, session or grant field is rejected before anything is sent.
+ */
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import { z } from 'zod'
+import type { LocalToolAgentContext } from '@/daemon/localToolAgentRelay'
+
+export const BROWSER_LOGIN_TOOL_NAME = 'browser_login'
+
+export const browserLoginInput = z.object({
+    op: z.enum(['list', 'request', 'status', 'cancel']),
+    entryId: z.string().regex(/^e_[A-Za-z0-9_-]{8,64}$/).optional(),
+    spaceId: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    page: z.string().regex(/^p\d{1,3}$/).optional(),
+    requestId: z.string().regex(/^r_[A-Za-z0-9_-]{1,64}$/).optional(),
+}).strict()
+type BrowserLoginInput = z.infer<typeof browserLoginInput>
+
+export const BROWSER_LOGIN_DESCRIPTION = 'Sign in on an Ego Lite page with a login the user saved in Saycode Desktop\'s login vault. You never see, send or type the username or password, and must not ask for them in chat. '
+    + 'op=list returns saved entries (entryId, name, login origins). op=request with entryId, the Ego Lite task space id (spaceId) and tab label (page, e.g. p1) of the login page you have open: '
+    + 'Desktop checks the page, then asks the user to approve on Desktop, types and submits. It returns status pending with requestId; poll op=status every few seconds until it is not pending (op=cancel withdraws it). '
+    + 'not-applicable: the vault cannot fill this page, so hand the sign-in to the user. unsupported: the vault is off or unavailable here. browserUnresponsive=true: ask the user to restart Ego Lite. '
+    + 'outcome-unknown: do not retry automatically; check the page. Two-factor codes, CAPTCHAs and extra confirmation screens stay with the user.'
+
+/** Offered only where Desktop can accept it: macOS, and a caller grant that arrived on the launch pipe. */
+export function browserLoginAvailable(context: LocalToolAgentContext | null, platform: NodeJS.Platform = process.platform): boolean {
+    return platform === 'darwin' && context?.grantTransport === 'pipe'
+}
+
+const OP_FIELDS = { list: [], request: ['entryId', 'spaceId', 'page'], status: ['requestId'], cancel: ['requestId'] } as const
+
+export async function invokeBrowserLogin(input: BrowserLoginInput, signal: AbortSignal | undefined, dependencies: {
+    context: () => Promise<LocalToolAgentContext | null>
+    request: (context: LocalToolAgentContext, operation: Record<string, unknown>, signal?: AbortSignal) => Promise<Record<string, unknown>>
+}): Promise<CallToolResult> {
+    const fields = OP_FIELDS[input.op]
+    const missing = fields.filter(field => input[field] === undefined)
+    if (missing.length) return { isError: true, content: [{ type: 'text', text: `INVALID_INPUT: op=${input.op} needs ${missing.join(', ')}` }] }
+    const parameters = Object.fromEntries([['op', input.op], ...fields.map(field => [field, input[field]])])
+    let value: Record<string, unknown>
+    try {
+        const context = await dependencies.context()
+        // Relay refusals (no Desktop, caller check failed) all read as unsupported; the user, not a retry, changes them.
+        value = context ? await dependencies.request(context, { action: 'browser-login', parameters }, signal) : { version: 1, op: input.op, status: 'unsupported' }
+    } catch {
+        value = { version: 1, op: input.op, status: 'unsupported' }
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(value) }] }
+}

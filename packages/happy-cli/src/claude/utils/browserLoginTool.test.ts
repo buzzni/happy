@@ -1,0 +1,54 @@
+import { describe, expect, it, vi } from 'vitest'
+import { browserLoginAvailable, browserLoginInput, invokeBrowserLogin } from './browserLoginTool'
+
+const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller', grantTransport: 'pipe' as const }
+const text = (result: Awaited<ReturnType<typeof invokeBrowserLogin>>) => JSON.parse((result.content[0] as { text: string }).text)
+
+describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18)', () => {
+    it('accepts only op, entryId, spaceId, page and requestId — no caller, session or value fields', () => {
+        const schema = browserLoginInput
+        expect(schema.safeParse({ op: 'request', entryId: 'e_aaaaaaaa', spaceId: 3, page: 'p1' }).success).toBe(true)
+        for (const extra of [{ password: 'x' }, { username: 'me' }, { sessionId: 'S-other' }, { callerGrant: 'forged' }, { grantTransport: 'pipe' }])
+            expect(schema.safeParse({ op: 'list', ...extra }).success).toBe(false)
+        expect(schema.safeParse({ op: 'request', entryId: 'e_aaaaaaaa', spaceId: -1, page: 'p1' }).success).toBe(false)
+        expect(schema.safeParse({ op: 'request', entryId: 'e_aaaaaaaa', spaceId: 3, page: 'https://a.example' }).success).toBe(false)
+    })
+
+    it('sends only the fields of the chosen op as a browser-login relay request', async () => {
+        const request = vi.fn(async () => ({ version: 1, op: 'request', status: 'pending', requestId: 'r_1', deadlineAt: 1 }))
+        const result = await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa', spaceId: 3, page: 'p1', requestId: 'r_ignored' }, undefined, { context: async () => context, request })
+        expect(request).toHaveBeenCalledWith(context, { action: 'browser-login', parameters: { op: 'request', entryId: 'e_aaaaaaaa', spaceId: 3, page: 'p1' } }, undefined)
+        expect(text(result)).toEqual({ version: 1, op: 'request', status: 'pending', requestId: 'r_1', deadlineAt: 1 })
+        await invokeBrowserLogin({ op: 'status', requestId: 'r_1', entryId: 'e_aaaaaaaa' }, undefined, { context: async () => context, request })
+        expect(request).toHaveBeenLastCalledWith(context, { action: 'browser-login', parameters: { op: 'status', requestId: 'r_1' } }, undefined)
+    })
+
+    it('answers unsupported once, without retrying, when there is no caller or the relay refuses', async () => {
+        const refused = vi.fn(async () => { throw new Error('CALLER_REQUIRED') })
+        expect(text(await invokeBrowserLogin({ op: 'list' }, undefined, { context: async () => context, request: refused }))).toEqual({ version: 1, op: 'list', status: 'unsupported' })
+        expect(refused).toHaveBeenCalledTimes(1)
+        const noDesktop = vi.fn(async () => { throw new Error('DESKTOP_REQUIRED') })
+        expect(text(await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa', spaceId: 3, page: 'p1' }, undefined, { context: async () => context, request: noDesktop })))
+            .toEqual({ version: 1, op: 'request', status: 'unsupported' })
+        const unused = vi.fn()
+        expect(text(await invokeBrowserLogin({ op: 'list' }, undefined, { context: async () => null, request: unused }))).toEqual({ version: 1, op: 'list', status: 'unsupported' })
+        expect(unused).not.toHaveBeenCalled()
+    })
+
+    it('reports missing fields for the chosen op without calling Desktop', async () => {
+        const request = vi.fn()
+        const result = await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa' }, undefined, { context: async () => context, request })
+        expect(result.isError).toBe(true)
+        expect((result.content[0] as { text: string }).text).toMatch(/^INVALID_INPUT/)
+        expect((await invokeBrowserLogin({ op: 'cancel' }, undefined, { context: async () => context, request })).isError).toBe(true)
+        expect(request).not.toHaveBeenCalled()
+    })
+
+    it('is offered only on macOS with a grant from the launch pipe', () => {
+        expect(browserLoginAvailable(context, 'darwin')).toBe(true)
+        expect(browserLoginAvailable({ ...context, grantTransport: 'env' }, 'darwin')).toBe(false)
+        expect(browserLoginAvailable({ ...context, callerGrant: undefined, grantTransport: undefined, callerToken: 'standalone' }, 'darwin')).toBe(false)
+        expect(browserLoginAvailable(context, 'linux')).toBe(false)
+        expect(browserLoginAvailable(null, 'darwin')).toBe(false)
+    })
+})
