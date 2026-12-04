@@ -971,9 +971,9 @@ describe('approved Desktop computer tools in the session MCP', () => {
         vi.mocked(localToolAgentContext).mockResolvedValue(context);
         vi.mocked(requestLocalToolAgent).mockImplementation(async (_context, request) =>
             request.action === 'browser-login' ? { version: 1, op: 'list', entries: [] } : { version: 1, tools: [] });
-        const server = await startHappyServer(client);
+        const server = await onDarwin(() => startHappyServer(client));
         try {
-            const offered = process.platform === 'darwin' && grantTransport === 'pipe';
+            const offered = grantTransport === 'pipe';
             const names = (await listTools(server)).map(tool => tool.name);
             expect(names.includes('browser_login')).toBe(offered);
             expect(server.toolNames.includes('browser_login')).toBe(offered);
@@ -991,13 +991,32 @@ describe('approved Desktop computer tools in the session MCP', () => {
         }
     });
 
+    it('refuses browser_login through the session admission gate before calling Desktop', async () => {
+        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller', grantTransport: 'pipe' as const };
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue(context);
+        vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: [] });
+        const admitTool = vi.fn(async () => { throw new Error('closed'); });
+        const server = await onDarwin(() => startHappyServer(client, { admitTool }));
+        try {
+            const result = await callTool(server, 1, 'browser_login', { op: 'list' });
+            expect(result.result?.content[0].text).toBe('Tool unavailable during session shutdown');
+            expect(vi.mocked(requestLocalToolAgent).mock.calls.some(([, request]) => request.action === 'browser-login')).toBe(false);
+        } finally {
+            server.stop();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+
     it('keeps browser_login out of organization-mandated sandbox sessions', async () => {
         const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller', grantTransport: 'pipe' as const };
         const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
         vi.mocked(localToolAgentContext).mockResolvedValue(context);
         vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: [] });
         vi.stubEnv('HAPPY_SANDBOX_POLICY_MODE', 'mandatory');
-        const server = await startHappyServer(client);
+        const server = await onDarwin(() => startHappyServer(client));
         try {
             expect((await listTools(server)).map(tool => tool.name)).not.toContain('browser_login');
             expect(server.toolNames).not.toContain('browser_login');
@@ -1009,6 +1028,12 @@ describe('approved Desktop computer tools in the session MCP', () => {
             vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
         }
     });
+
+    async function onDarwin<T>(work: () => Promise<T>): Promise<T> {
+        const original = Object.getOwnPropertyDescriptor(process, 'platform')!
+        Object.defineProperty(process, 'platform', { ...original, value: 'darwin' })
+        try { return await work() } finally { Object.defineProperty(process, 'platform', original) }
+    }
 
     async function listTools(server: McpServerHandle): Promise<Array<{ name: string; description?: string }>> {
         const response = await mcpFetch(server)(server.url, {

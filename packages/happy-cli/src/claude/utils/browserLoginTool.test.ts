@@ -35,6 +35,13 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
         expect(unused).not.toHaveBeenCalled()
     })
 
+    it('does not call a pending request unsupported when the relay fails on status or cancel (review)', async () => {
+        const failing = vi.fn(async () => { throw new Error('DESKTOP_REQUIRED') })
+        for (const op of ['status', 'cancel'] as const)
+            expect(text(await invokeBrowserLogin({ op, requestId: 'r_1' }, undefined, { context: async () => context, request: failing })))
+                .toEqual({ version: 1, op, requestId: 'r_1', status: 'outcome-unknown', browserUnresponsive: false })
+    })
+
     it('reports missing fields for the chosen op without calling Desktop', async () => {
         const request = vi.fn()
         const result = await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa' }, undefined, { context: async () => context, request })

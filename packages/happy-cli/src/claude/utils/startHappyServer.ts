@@ -430,9 +430,9 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
     }
     if (handlers.browserLoginAvailable) mcp.registerTool(BROWSER_LOGIN_TOOL_NAME, {
         title: 'Sign in with the Desktop login vault', description: BROWSER_LOGIN_DESCRIPTION, inputSchema: browserLoginInput,
-    }, (input, extra) => invokeBrowserLogin(input, extra.signal, {
+    }, (input, extra) => runTool(() => invokeBrowserLogin(input, extra.signal, {
         context: () => localToolAgentContext(handlers.client.sessionId, handlers.client.getMetadata()?.machineId), request: requestLocalToolAgent,
-    }));
+    })));
     return mcp;
 }
 
