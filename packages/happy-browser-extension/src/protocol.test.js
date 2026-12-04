@@ -292,6 +292,26 @@ describe('handleCommand', () => {
             expect(response.result).toEqual({ mimeType: 'image/png', dataB64: 'VIEWPORT' })
         })
 
+        // CDP attaches to tab.id itself, so a background tab is safe to shoot
+        // that way — and on a headless box nobody can bring it to the front.
+        it('shoots a background tab over CDP when the debugger tier is on', async () => {
+            let captured = false
+            let attachedTo
+            const chrome = fakeChrome({
+                tabs: [ACTIVE_TAB, { id: 8, windowId: 1, index: 1, url: 'https://b.com', title: 'B', active: false }],
+                debuggerGranted: true,
+                captureVisibleTab: async () => { captured = true; return 'data:image/png;base64,FRONT' },
+                sendCommand: async (target, method) => {
+                    if (method === 'Page.captureScreenshot') attachedTo = target
+                    return { data: 'TAB8' }
+                },
+            })
+            const response = await handleCommand({ id: 16, method: 'screenshot', params: { tabId: 8 } }, chrome)
+            expect(response.result).toEqual({ mimeType: 'image/png', dataB64: 'TAB8' })
+            expect(attachedTo).toEqual({ tabId: 8 })
+            expect(captured).toBe(false)
+        })
+
         it('surfaces the original capture failure when the debugger tier is off', async () => {
             const chrome = fakeChrome({
                 tabs: [ACTIVE_TAB],

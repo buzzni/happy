@@ -236,7 +236,12 @@ const handlers = {
         // approval and the allowlist both.
         const notInFront = () => new CommandError('TAB_NOT_ACTIVE',
             `Tab ${tab.id} is not the front tab of its window; bring it to the front before a screenshot`)
-        if (!tab.active) throw notInFront()
+        if (!tab.active) {
+            // CDP attaches to tab.id, so it shoots the right page — and on a
+            // headless box it is the only way, since nobody can bring the tab forward.
+            if (await isDebuggerTierEnabled(chrome)) return captureViewport(chrome, tab.id)
+            throw notInFront()
+        }
         let dataUrl
         try {
             dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' })
