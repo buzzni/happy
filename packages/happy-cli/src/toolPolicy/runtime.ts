@@ -69,9 +69,10 @@ export function createToolPolicyRuntime(input: {
             const verdict = evaluateToolCall({ toolName: scope.toolName, args: scope.args ?? {}, platform: process.platform }, machine,
                 { hasGrant: () => false, recentlyDenied: () => false }, undefined, Date.now(), org);
             if (verdict.decision === 'blocked') throw new Error('TOOL_ACCESS_POLICY_DENIED');
-            const policy = chrome ? [machine, org, chromeScope, verdict.policyVersion] : [machine, org];
+            // Session grants stay bound to [machine, org] only: a failed org refresh clears chromeScope and must not void them.
             return {
-                revision: createHash('sha256').update(JSON.stringify(policy)).digest('hex'),
+                revision: createHash('sha256').update(JSON.stringify([machine, org])).digest('hex'),
+                ...(chrome ? { chromeRevision: createHash('sha256').update(JSON.stringify([machine, org, chromeScope, verdict.policyVersion])).digest('hex') } : {}),
                 mayRememberChrome: chromeScope !== null && verdict.decision === 'allow',
             };
         },
