@@ -909,7 +909,7 @@ it('does not drop disabled-account exclusions when an older Studio rejects them'
  expect(f.deps.recordAgentEnvironment).not.toHaveBeenCalled()
 })
 
-it.each([[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','START_ACCOUNT_EXHAUSTED'],[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_UNAVAILABLE','REQUEST_FAILED'],[403,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','FORBIDDEN']])('preserves only authenticated confirmed start exhaustion (%s, %s)',async(status,error,reason)=>{
+it.each([[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','START_ACCOUNT_EXHAUSTED'],[409,'SETUP_TOKEN_DAEMON_START_EXPIRED','START_EXPIRED'],[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_UNAVAILABLE','REQUEST_FAILED'],[403,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','FORBIDDEN']])('preserves only authenticated confirmed start exhaustion (%s, %s)',async(status,error,reason)=>{
  const {switcher}=setup({fetch:vi.fn(async()=>Response.json({error},{status})) as typeof fetch})
  expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason})
 })

@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 export type StartDecision = { state: 'allowed'; validForMs: number } | { state: 'wait'; retryAfterMs: number; preferredAccountIds: string[] }
 /** No answer reached this turn: Studio replays a permit it already issued for the same request, so asking again spends no second start. */
 const UNANSWERED_START = new Set(['SETUP_TOKEN_START_DAEMON_UNREACHABLE', 'SETUP_TOKEN_START_STUDIO_TIMEOUT', 'SETUP_TOKEN_START_STUDIO_UNREACHABLE', 'SETUP_TOKEN_START_STUDIO_FAILED', 'SETUP_TOKEN_START_EXPIRED'])
-/** Within Studio's 60 s replay of an issued permit: three 20 s asks. */
+/** Studio replays an issued permit for only 15 s: a later ask answers REPLAY_EXPIRED, which ends the asks with the unanswered error. */
 const UNANSWERED_START_ATTEMPTS = 3
 const UNANSWERED_START_PAUSE_MS = 500
 /** A turn retains its request identity through polling/response loss. Cancellation never authorizes execution. */
@@ -20,6 +20,7 @@ export async function waitForSetupTokenStart(deps: {
     let notified = false;
     let waits = 0;
     let unanswered = 0;
+    let lastUnanswered: Error | undefined;
     try {
         while (!deps.signal.aborted) {
             const sentAt = performance.now();
@@ -32,9 +33,14 @@ export async function waitForSetupTokenStart(deps: {
                 if (deps.signal.aborted) return false;
                 if (error instanceof Error && error.message === 'SETUP_TOKEN_START_ACCOUNT_EXHAUSTED'
                     && deps.moveFromExhausted && await deps.moveFromExhausted()) return false;
-                if (error instanceof Error && UNANSWERED_START.has(error.message) && ++unanswered < UNANSWERED_START_ATTEMPTS) {
-                    await delay(UNANSWERED_START_PAUSE_MS, undefined, { signal: deps.signal });
-                    continue;
+                // Asking again cannot bring the permit back; what failed this turn is the earlier unanswered ask.
+                if (error instanceof Error && error.message === 'SETUP_TOKEN_START_REPLAY_EXPIRED') throw lastUnanswered ?? new Error('SETUP_TOKEN_START_EXPIRED');
+                if (error instanceof Error && UNANSWERED_START.has(error.message)) {
+                    lastUnanswered = error;
+                    if (++unanswered < UNANSWERED_START_ATTEMPTS) {
+                        await delay(UNANSWERED_START_PAUSE_MS, undefined, { signal: deps.signal });
+                        continue;
+                    }
                 }
                 throw error;
             }

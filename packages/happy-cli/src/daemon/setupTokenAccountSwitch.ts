@@ -72,7 +72,7 @@ export type SetupTokenAccountSwitchDeps = {
  * FORBIDDEN: Studio refuses this binding for good (PC reassigned, unknown binding); the session stops asking.
  * APPLY_REQUIRED: the account Studio would choose is not applied on this PC yet (specs/claude-setup-token-managed-sync R6).
  */
-export type SwitchFailure = 'NOT_BOUND' | 'STALE' | 'STUDIO_UNAVAILABLE' | 'NO_ACCOUNT' | 'APPLY_REQUIRED' | 'FORBIDDEN' | 'REQUEST_FAILED' | 'BINDING_REJECTED' | 'PERSISTENCE_FAILED' | 'PERSISTENCE_INDETERMINATE' | 'STUDIO_BUDGET' | 'UNSUPPORTED' | 'ROTATION_LIMIT' | 'START_ACCOUNT_EXHAUSTED' | 'CAPACITY_ACTOR_REQUIRED' | 'STUDIO_TIMEOUT' | 'STUDIO_UNREACHABLE' | 'STUDIO_FAILED'
+export type SwitchFailure = 'NOT_BOUND' | 'STALE' | 'STUDIO_UNAVAILABLE' | 'NO_ACCOUNT' | 'APPLY_REQUIRED' | 'FORBIDDEN' | 'REQUEST_FAILED' | 'BINDING_REJECTED' | 'PERSISTENCE_FAILED' | 'PERSISTENCE_INDETERMINATE' | 'STUDIO_BUDGET' | 'UNSUPPORTED' | 'ROTATION_LIMIT' | 'START_ACCOUNT_EXHAUSTED' | 'CAPACITY_ACTOR_REQUIRED' | 'STUDIO_TIMEOUT' | 'STUDIO_UNREACHABLE' | 'STUDIO_FAILED' | 'START_EXPIRED'
 
 const REQUEST_TIMEOUT_MS = 15_000
 /** Studio asks for at most this many checks per switch (its MAX_PROBES_PER_SWITCH); a further ask is not followed. */
@@ -492,7 +492,10 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
           const code = typeof body?.error === 'string' && /^SETUP_TOKEN_DAEMON_[A-Z_]+$/.test(body.error) ? body.error : 'UNKNOWN'
           if (code.includes('CAPACITY_')) return failure('CAPACITY_ACTOR_REQUIRED', 'An authenticated input actor is required');
           // A 5xx is Studio failing to process the check, not refusing the account.
-          return failure(response.status === 409 && code === 'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED' ? 'START_ACCOUNT_EXHAUSTED' : response.status >= 500 ? 'STUDIO_FAILED' : refusal(response.status), `start refused: HTTP ${response.status} ${code}`)
+          // START_EXPIRED: Studio no longer replays the permit it issued for this request (15 s), also not a refusal.
+          return failure(response.status === 409 && code === 'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED' ? 'START_ACCOUNT_EXHAUSTED'
+            : response.status === 409 && code === 'SETUP_TOKEN_DAEMON_START_EXPIRED' ? 'START_EXPIRED'
+            : response.status >= 500 ? 'STUDIO_FAILED' : refusal(response.status), `start refused: HTTP ${response.status} ${code}`)
         }
         return { ok: true as const, admission: await response.json() }
       } catch (error) {
