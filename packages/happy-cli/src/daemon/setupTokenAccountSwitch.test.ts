@@ -846,6 +846,17 @@ it('refuses an ordinary rebind over a pending explicit organization return', asy
  expect(f.deps.fetch).toHaveBeenCalledTimes(1); expect(f.deps.recordAgentEnvironment).toHaveBeenCalledTimes(1)
 })
 
+it('names a start Studio failed to process apart from a refusal', async () => {
+ // Saycode #saycode-chat-issue 2026-12-04: a 5xx start answer reached the member as an account-assignment notice.
+ const {switcher,deps}=setup()
+ vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({error:'SETUP_TOKEN_DAEMON_REQUEST_FAILED'},{status:503}))
+   .mockResolvedValueOnce(Response.json({error:'SETUP_TOKEN_DAEMON_SESSION_FORBIDDEN'},{status:403}))
+   .mockResolvedValueOnce(Response.json({error:'SETUP_TOKEN_DAEMON_START_CONFLICT'},{status:409}))
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'STUDIO_FAILED'})
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'FORBIDDEN'})
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'REQUEST_FAILED'})
+})
+
 it('requests start admission using only the current authenticated binding', async () => {
  const {switcher,deps,requests}=setup()
  vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({version:1,state:'allowed',validForMs:15000}))
