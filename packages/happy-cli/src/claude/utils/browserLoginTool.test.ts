@@ -42,6 +42,15 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
                 .toEqual({ version: 1, op, requestId: 'r_1', status: 'outcome-unknown', browserUnresponsive: false })
     })
 
+    it('lets request omit entryId for a site not in the vault, so the user can save it on the Desktop card (card-save R27)', async () => {
+        const request = vi.fn(async () => ({ version: 1, op: 'request', status: 'pending', requestId: 'r_2', deadlineAt: 1 }))
+        await invokeBrowserLogin({ op: 'request', spaceId: 3, page: 'p1' }, undefined, { context: async () => context, request })
+        expect(request).toHaveBeenLastCalledWith(context, { action: 'browser-login', parameters: { op: 'request', spaceId: 3, page: 'p1' } }, undefined)
+        const missing = await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa' }, undefined, { context: async () => context, request })
+        expect((missing.content[0] as { text: string }).text).toBe('INVALID_INPUT: op=request needs spaceId, page')
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/omit entryId/)
+    })
+
     it('reports missing fields for the chosen op without calling Desktop', async () => {
         const request = vi.fn()
         const result = await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa' }, undefined, { context: async () => context, request })
