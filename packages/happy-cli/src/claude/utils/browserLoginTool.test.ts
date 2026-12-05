@@ -54,6 +54,12 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/usually omit entryId/i)
     })
 
+    // #1414 review (low): the opening sentence limited the tool to sites op=list already has, contradicting the card save.
+    it('is for any login page, not only sites already in the vault', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).not.toMatch(/op=list has an entry for that site/)
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/even if op=list has no entry for the site/)
+    })
+
     // Desktop builds without card-save R27 (Desktop main 16b6fae348, 2026-12-05) answer an entry-less request `unsupported`.
     // Read as "vault off", that stops sign-ins that worked with an entryId, so the agent retries once with one.
     it('has the agent retry with an entryId when a request without one is unsupported (Desktop before R27)', () => {
