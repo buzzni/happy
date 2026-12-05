@@ -86,6 +86,16 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/up to 3 minutes when the user saves a new login on the card/)
     })
 
+    // Live check (2026-12-05): with no browser named, the agent drove the Agent Browser, never opened Ego Lite and asked for
+    // the password in chat. The vault only types into Ego Lite, so the agent has to move the sign-in there.
+    it('moves a sign-in from another browser to Ego Lite, and hands it to the user when Ego Lite is missing', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/If the login page is open in another browser \(the Agent Browser, or Chrome through the Saycode Browser Extension\) or not open yet, open the same URL in an Ego Lite task space with ego-browser and request there; if Ego Lite is not available, hand the sign-in to the user\./)
+    })
+
+    it('never asks for a password in chat and does not type one the user writes there (policy 4.1)', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/Never ask for a password in chat, and if the user writes one there, do not type it: tell them to save it on the Desktop card instead\./)
+    })
+
     it('says when to use it and what to check before requesting (policy 4.1)', () => {
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/instead of asking for or typing/i)
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/still control/i)
