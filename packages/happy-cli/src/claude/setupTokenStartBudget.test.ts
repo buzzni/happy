@@ -111,6 +111,15 @@ it('stops asking again after a bounded number of unanswered start checks', async
     expect(request).toHaveBeenCalledTimes(3)
   }
 })
+it('reports the unanswered start, not a refusal, when Studio no longer replays the permit', async () => {
+  // Studio replays an issued permit for 15 s; a re-ask after a 20 s unanswered daemon call comes back expired.
+  const request = vi.fn().mockRejectedValueOnce(new Error('SETUP_TOKEN_START_DAEMON_UNREACHABLE')).mockRejectedValue(new Error('SETUP_TOKEN_START_REPLAY_EXPIRED'))
+  await expect(waitForSetupTokenStart({ request, notify: vi.fn(), signal: new AbortController().signal })).rejects.toThrow('SETUP_TOKEN_START_DAEMON_UNREACHABLE')
+  expect(request).toHaveBeenCalledTimes(2)
+  const alone = vi.fn().mockRejectedValue(new Error('SETUP_TOKEN_START_REPLAY_EXPIRED'))
+  await expect(waitForSetupTokenStart({ request: alone, notify: vi.fn(), signal: new AbortController().signal })).rejects.toThrow('SETUP_TOKEN_START_EXPIRED')
+  expect(alone).toHaveBeenCalledTimes(1)
+})
 it('does not ask again after an answered refusal', async () => {
   const request = vi.fn().mockRejectedValue(new Error('SETUP_TOKEN_START_UNAVAILABLE'))
   await expect(waitForSetupTokenStart({ request, notify: vi.fn(), signal: new AbortController().signal })).rejects.toThrow('SETUP_TOKEN_START_UNAVAILABLE')
