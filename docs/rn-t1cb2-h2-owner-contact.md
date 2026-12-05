@@ -5,10 +5,12 @@
 Core의 기존 인증·세션 제어 경계이며 계약과 wire는 변경하지 않았다. 원격 Desktop main(D1),
 A+ 서버(A1), owned child contact handoff(H3)는 범위 밖이며 그 경계는 fake/주입 port로 검증한다.
 
-## 스위치 — 기본 OFF
+## 스위치 — 기본 ON(2026-12-05 배포 0단계), `=0`이면 OFF
 
-`HAPPY_OWNER_CONTACT_V1=1`을 daemon과 host 프로세스가 각각 읽는다. 스위치는 경로를 여는 것뿐이며
-source·owner·scope·depth의 근거가 아니다. OFF이면:
+`HAPPY_OWNER_CONTACT_V1`을 daemon과 host 프로세스가 각각 읽는다(`ownerContactSwitchOn`: `0`이 아니면 켜짐).
+처음에는 기본 OFF였으나 환경 변수로만 켜는 방식이 수동·업데이트 재시작 때마다 빠져(실기 2026-12-05) 기본 ON으로
+바꿨다. 스위치는 경로를 여는 것뿐이며 source·owner·scope·depth의 근거가 아니다. daemon이 준비하지 않은 host(launch
+capability 없음)는 스위치와 관계없이 꺼진 경로를 탄다. OFF이면:
 
 - host(`startHostOwnerContact`)는 키 생성·daemon 보고·lookup·소켓·env 변경 없이 기존과 같은
   `startSessionAgentBroker(..., undefined)`만 호출한다. managed 세션도 같다.

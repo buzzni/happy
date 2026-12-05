@@ -13,9 +13,9 @@ H2까지는 owned child에 binding이 두 개 생길 수 있었다. owned start�
 (요청에 agent grant가 있으면) `caller-lineage-unknown`이라서 owned child가 자기 depth를 가질 수 없었고,
 depth 0 H2 host를 부모로 둔 owned child는 부모 조회(daemon registry만 봄)에서 실패했다.
 
-## 스위치 — 기본 OFF, OFF는 기존과 같다
+## 스위치 — 기본 ON(`HAPPY_OWNER_CONTACT_V1=0`이면 OFF), OFF는 기존과 같다
 
-host custody는 `HAPPY_OWNER_CONTACT_V1=1`이고 daemon trust(H2 `readOwnerContactTrust`)가 있으며 Windows
+host custody는 `HAPPY_OWNER_CONTACT_V1`이 `0`이 아니고 daemon trust(H2 `readOwnerContactTrust`)가 있으며 Windows
 trial launch가 아닐 때(`agentCallerLaunches.available()` + run.ts의 `!standaloneWindows`)만 켜진다.
 꺼져 있으면:
 
