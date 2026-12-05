@@ -252,7 +252,7 @@ describe('host owner-contact wiring (startHappyServer)', () => {
         expect(w.startBroker).toHaveBeenCalledWith(undefined);
         await started.close();
     });
-    it('serves the contact by default when the daemon sets no switch', async () => {
+    it.skipIf(process.platform === 'win32')('serves the contact by default when the daemon sets no switch (Windows stays opt-in)', async () => {
         const h = harness(), w = wiring(h, { switchAbsent: true, broker: true });
         const started = await w.start();
         expect(h.issued).toHaveLength(1);

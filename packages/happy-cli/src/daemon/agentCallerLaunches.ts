@@ -24,11 +24,16 @@ const reportSchema = z.object({ sessionId: ownershipId, runtimeId: ownershipId, 
     callerPublicKey: key32, capability: key32 }).strict();
 /** Names the inherited pipe that carries the launch capability; the value is only a descriptor number. */
 export const OWNER_CONTACT_FD = 'HAPPY_OWNER_CONTACT_FD';
-/** Rollout switch of the daemon and host. Default ON since rollout stage 0; '0' turns it off. It never supplies source, owner or scope. */
+/** Rollout switch of the daemon and host. Default ON since rollout stage 0 (Windows: opt-in); '0' turns it off. It never supplies source, owner or scope. */
 export const OWNER_CONTACT_SWITCH = 'HAPPY_OWNER_CONTACT_V1';
 /** On unless this machine opted out: the daemon only vouches for its own launches and grants no authority by itself,
- * while an env-only opt-in was lost on every manual or update restart (2026-12-05 real-device test). */
-export function ownerContactSwitchOn(env: NodeJS.ProcessEnv): boolean { return env[OWNER_CONTACT_SWITCH] !== '0'; }
+ * while an env-only opt-in was lost on every manual or update restart (2026-12-05 real-device test). Windows stays opt-in
+ * ('1') until the extra capability pipe is verified there, like the MCP caller-grant pipe. '0' is env-only, so it holds
+ * only while the daemon is started from an environment that sets it. */
+export function ownerContactSwitchOn(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): boolean {
+    const value = env[OWNER_CONTACT_SWITCH];
+    return value === '1' || value !== '0' && platform !== 'win32';
+}
 
 /** The daemon's existing ownership trust (as ownedSpawnRuntime verifies proofs) and its trusted Studio origin. */
 export function readOwnerContactTrust(env: Record<string, string | undefined>, happyOrigin: string): OwnerContactTrust | null {

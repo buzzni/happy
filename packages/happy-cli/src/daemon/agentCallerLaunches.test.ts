@@ -339,8 +339,12 @@ describe('owner-contact trust configuration', () => {
 
 describe('owner contact rollout switch', () => {
     it('is on unless the environment turns it off with 0', () => {
-        expect(ownerContactSwitchOn({})).toBe(true);
-        expect(ownerContactSwitchOn({ HAPPY_OWNER_CONTACT_V1: '1' })).toBe(true);
-        expect(ownerContactSwitchOn({ HAPPY_OWNER_CONTACT_V1: '0' })).toBe(false);
+        expect(ownerContactSwitchOn({}, 'linux')).toBe(true);
+        expect(ownerContactSwitchOn({ HAPPY_OWNER_CONTACT_V1: '1' }, 'darwin')).toBe(true);
+        expect(ownerContactSwitchOn({ HAPPY_OWNER_CONTACT_V1: '0' }, 'linux')).toBe(false);
+    });
+    it('stays off by default on Windows, where the extra capability pipe is unverified, until opted in', () => {
+        expect(ownerContactSwitchOn({}, 'win32')).toBe(false);
+        expect(ownerContactSwitchOn({ HAPPY_OWNER_CONTACT_V1: '1' }, 'win32')).toBe(true);
     });
 });
