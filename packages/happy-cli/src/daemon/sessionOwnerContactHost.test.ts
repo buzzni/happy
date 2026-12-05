@@ -216,8 +216,9 @@ describe('host owner-contact bootstrap', () => {
     });
 });
 describe('host owner-contact wiring (startHappyServer)', () => {
-    const wiring = (h: ReturnType<typeof harness>, options: { switchOn?: boolean; managed?: boolean; broker?: boolean } = {}) => {
-        const env: NodeJS.ProcessEnv = options.switchOn === false ? {} : { HAPPY_OWNER_CONTACT_V1: '1' };
+    // Default ON (rollout stage 0): an absent switch serves the contact; only '0' turns it off.
+    const wiring = (h: ReturnType<typeof harness>, options: { switchOn?: boolean; switchAbsent?: boolean; managed?: boolean; broker?: boolean } = {}) => {
+        const env: NodeJS.ProcessEnv = options.switchAbsent ? {} : options.switchOn === false ? { HAPPY_OWNER_CONTACT_V1: '0' } : { HAPPY_OWNER_CONTACT_V1: '1' };
         const startBroker = vi.fn(async (contact: unknown) => options.broker ? { contact } : null);
         const session = { ...h.session, getManagedOrigin: () => options.managed ? 'https://managed.example' : null };
         const capability = vi.fn(async () => launchCapability(h.launches, h.pid()));
@@ -249,6 +250,13 @@ describe('host owner-contact wiring (startHappyServer)', () => {
         expect(w.env.SAYCODE_OWNER_CONTACT_SOCKET).toBeUndefined();
         expect(seen).toEqual([undefined]);
         expect(w.startBroker).toHaveBeenCalledWith(undefined);
+        await started.close();
+    });
+    it.skipIf(process.platform === 'win32')('serves the contact by default when the daemon sets no switch (Windows stays opt-in)', async () => {
+        const h = harness(), w = wiring(h, { switchAbsent: true, broker: true });
+        const started = await w.start();
+        expect(h.issued).toHaveLength(1);
+        expect((w.startBroker.mock.calls[0] as unknown[])[0]).toBeDefined();
         await started.close();
     });
     it.skipIf(process.platform === 'win32')('hands the contact to the broker and opens a socket for the provider\'s chat only [D2pre-C]', async () => {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import nacl from 'tweetnacl';
-import { createAgentCallerLaunches, readOwnerContactTrust } from './agentCallerLaunches';
+import { createAgentCallerLaunches, ownerContactSwitchOn, readOwnerContactTrust } from './agentCallerLaunches';
 import { createOwnedContactIdentity } from './ownedSpawnRuntime';
 import type { TrackedSession } from './types';
 import { buildSpawnRequestEnvironment, buildResumedSessionSpawnEnvironment, captureSaycodeAgentEnvironment } from './sessionEnv';
@@ -334,5 +334,17 @@ describe('owner-contact trust configuration', () => {
         ['an untrusted lookup origin', { HAPPY_APLUS_STUDIO_ORIGIN: 'http://studio.example' }],
     ])('is unavailable with %s', (_name, override) => {
         expect(readOwnerContactTrust({ ...env, ...override }, 'https://happy.example')).toBeNull();
+    });
+});
+
+describe('owner contact rollout switch', () => {
+    it('is on unless the environment turns it off with 0', () => {
+        expect(ownerContactSwitchOn({}, 'linux')).toBe(true);
+        expect(ownerContactSwitchOn({ HAPPY_OWNER_CONTACT_V1: '1' }, 'darwin')).toBe(true);
+        expect(ownerContactSwitchOn({ HAPPY_OWNER_CONTACT_V1: '0' }, 'linux')).toBe(false);
+    });
+    it('stays off by default on Windows, where the extra capability pipe is unverified, until opted in', () => {
+        expect(ownerContactSwitchOn({}, 'win32')).toBe(false);
+        expect(ownerContactSwitchOn({ HAPPY_OWNER_CONTACT_V1: '1' }, 'win32')).toBe(true);
     });
 });

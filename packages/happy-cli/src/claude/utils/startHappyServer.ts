@@ -859,7 +859,7 @@ export async function startHappyServer(
         if (privateDir) rmSync(privateDir, { recursive: true, force: true });
         throw error;
     });
-    // T1c-b2 H2 owner contact, default OFF (HAPPY_OWNER_CONTACT_V1): off starts exactly the existing broker.
+    // T1c-b2 H2 owner contact, on unless HAPPY_OWNER_CONTACT_V1=0: off starts exactly the existing broker.
     const ownerContact = await startHostOwnerContact({ env: process.env, session: client,
         capability: () => takeOwnerContactCapability(process.env), issue: requestDaemonCallerBinding, current: isDaemonCallerBindingCurrent,
         token: async () => (await readCredentials())?.token ?? null,

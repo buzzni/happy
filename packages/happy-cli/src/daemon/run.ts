@@ -9,7 +9,7 @@ import { createBrowserNativeDeviceProof, type BrowserNativeDeviceSigner } from '
 import { createManualPersonalSpawn, MANUAL_PERSONAL_ENV } from './manualPersonalClaude';
 import { createOwnedContactIdentity, createOwnedSpawnRuntime, createOwnedStartGuard, ownedSessionAuthorship } from './ownedSpawnRuntime';
 import { ownershipHappyOrigin, ownershipTrustEnv } from './sessionOwnershipTrust';
-import { createAgentCallerLaunches, OWNER_CONTACT_SWITCH, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
+import { createAgentCallerLaunches, ownerContactSwitchOn, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
 import { drainWorktreeOperations } from './worktreeOps';
 import { drainBashRpcs } from '@/modules/common/bashRpcScheduler';
 import { createMachineSetupTokenProtocol, MachineRotationError } from './machineSetupTokenProtocol';
@@ -3043,7 +3043,7 @@ export async function startDaemon(): Promise<void> {
       try { standardWorkspace = !JSON.parse(env.HAPPY_PROJECT_SANDBOX_CONFIG ?? '{}').checkpointProtection; } catch { /* Existing startup validates malformed config. */ }
       const workspaceControlId = workspaceReservation?.acquired && !prepared && !scopeReports && (args[0] === 'codex' || args[0] === 'claude') && standardWorkspace
         ? randomUUID() : null;
-      // Owner contact (default OFF): a one-time capability on one more private pipe; null leaves the launch unchanged.
+      // Owner contact (ownerContactSwitchOn): a one-time capability on one more private pipe; null leaves the launch unchanged.
       const ownedSessionId = resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID;
       const owned = prepared || !ownedSessionId || !ownedLaunchLineage ? null
         : await ownedLaunchLineage(ownedSessionId).catch(() => 'unknown' as const);
@@ -6267,10 +6267,10 @@ export async function startDaemon(): Promise<void> {
       return { machineId, credentials: currentCredentials, epoch: String(process.pid) };
     };
     const liveLaunch = (tracked: TrackedSession) => tracked.pid > 0 && isPidAlive(tracked.pid);
-    // Default OFF: the route refuses and agent-caller-binding answers only owned-journal sources.
+    // HAPPY_OWNER_CONTACT_V1=0: the route refuses and agent-caller-binding answers only owned-journal sources.
     // D5: a released daemon verifies A+ ownership documents with the pinned public trust unless the environment names its own.
     const ownershipOrigin = ownershipHappyOrigin(configuration.serverUrl), ownershipEnv = ownershipTrustEnv(process.env, ownershipOrigin);
-    callerLaunches = createAgentCallerLaunches({ enabled: process.env[OWNER_CONTACT_SWITCH] === '1',
+    callerLaunches = createAgentCallerLaunches({ enabled: ownerContactSwitchOn(process.env),
       identity: createOwnedContactIdentity(ownershipOrigin, ownedRegistration),
       trust: () => readOwnerContactTrust({ HAPPY_APLUS_STUDIO_ORIGIN: process.env.HAPPY_APLUS_STUDIO_ORIGIN, ...ownershipEnv }, ownershipOrigin), trackedByPid: pid => pidToTrackedSession.get(pid), live: liveLaunch });
     const ownedSpawn = createOwnedSpawnRuntime({ home: configuration.happyHomeDir, happyOrigin: ownershipOrigin, env: ownershipEnv,
@@ -6313,7 +6313,7 @@ export async function startDaemon(): Promise<void> {
       });
     }
     // Switch off: no lookup, so every launch is exactly the existing one.
-    if (process.env[OWNER_CONTACT_SWITCH] === '1') ownedLaunchLineage = sessionId => ownedSpawn.launchLineage(sessionId);
+    if (ownerContactSwitchOn(process.env)) ownedLaunchLineage = sessionId => ownedSpawn.launchLineage(sessionId);
     ownedPipeOnlyLaunch = options => ownedSpawn.pipeOnlyLaunch(options);
     const prepareBrowserSessionReconnect = createBrowserSessionReconnect();
     // Set RPC handlers
