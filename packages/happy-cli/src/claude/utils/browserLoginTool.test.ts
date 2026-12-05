@@ -49,6 +49,9 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
         const missing = await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa' }, undefined, { context: async () => context, request })
         expect((missing.content[0] as { text: string }).text).toBe('INVALID_INPUT: op=request needs spaceId, page')
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/omit entryId/)
+        // Live check (2026-12-05): list shows origins only, so the agent picked a same-origin entry for a different login path and got
+        // not-applicable. Desktop matches the page itself when entryId is omitted, so that is the default.
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/usually omit entryId/i)
     })
 
     it('reports missing fields for the chosen op without calling Desktop', async () => {
