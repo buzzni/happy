@@ -7,12 +7,30 @@ import { readReconnectSessionEnvironment } from '@/daemon/reconnectSessionEnv';
 import type { SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
 
 import { ChannelHostRequestError } from './channelHostSupervisor';
-import { createChannelHostSessions } from './channelHostSessions';
+import { channelChatProcessState, createChannelHostSessions, isChannelChatMetadata } from './channelHostSessions';
 
 const machine = {
     machineId: 'm-1', host: 'box', os: 'darwin', homeDir: '/home/u',
     happyHomeDir: '/home/u/.happy', happyLibDir: '/lib/happy', happyToolsDir: '/lib/happy/tools/unpacked', version: '1.0.0',
 };
+
+it('uses a verified exit from this daemon, never a hydrated record or a pending launch, to confirm a missing Chat', () => {
+    const exited = { idleExit: true, metadata: { source: 'channel', machineId: 'm-1' } };
+    const state = { machineId: 'm-1', ready: true, launching: false, live: false, exited };
+    expect(channelChatProcessState(state)).toBe('missing');
+    expect(channelChatProcessState({ ...state, launching: true })).toBe('unknown');
+    expect(channelChatProcessState({ ...state, live: true })).toBe('present');
+    expect(channelChatProcessState({ ...state, exited: { ...exited, idleExit: false } })).toBe('unknown');
+    expect(channelChatProcessState({ ...state, exited: { ...exited, metadata: { ...exited.metadata, source: 'user' } } })).toBe('unknown');
+    expect(channelChatProcessState({ ...state, ready: false })).toBe('unknown');
+});
+
+it('matches the server Chat path on this machine and keeps project paths out', () => {
+    const metadata = { source: 'channel' as const, machineId: 'm-1', path: '/work/owner/chats/chat-1' };
+    expect(isChannelChatMetadata(metadata, 'm-1', 'chat-1')).toBe(true);
+    expect(isChannelChatMetadata(metadata, 'm-2', 'chat-1')).toBe(false);
+    expect(isChannelChatMetadata({ ...metadata, path: '/work/projects/chat-1' }, 'm-1', 'chat-1')).toBe(false);
+});
 
 /** Opens an envelope the way an account holder does (ephemeral box to the content key). */
 function openEnvelope(envelope: Uint8Array, secretKey: Uint8Array): Uint8Array | null {
@@ -21,7 +39,7 @@ function openEnvelope(envelope: Uint8Array, secretKey: Uint8Array): Uint8Array |
     return opened ? new Uint8Array(opened) : null;
 }
 
-function setup(options: { legacy?: boolean; spawnedId?: string; prepared?: 'allow' | 'deny' } = {}) {
+function setup(options: { legacy?: boolean; spawnedId?: string; prepared?: 'allow' | 'deny'; chatResume?: Parameters<typeof createChannelHostSessions>[0]['chatResume'] } = {}) {
     const account = tweetnacl.box.keyPair();
     const created: Array<{ tag: string; metadata: Metadata; dataKey: { key: Uint8Array; wrapped: Uint8Array } }> = [];
     const spawned: SpawnSessionOptions[] = [];
@@ -43,6 +61,7 @@ function setup(options: { legacy?: boolean; spawnedId?: string; prepared?: 'allo
         machine,
         createSession,
         spawnSession,
+        chatResume: options.chatResume,
         ...(options.prepared ? { spawnWithSessionKey: async (_options, dataKey) => {
             if (options.prepared === 'deny') return { type: 'error' as const, errorMessage: 'FORBIDDEN' };
             expect(dataKey.key).toHaveLength(32);
@@ -60,6 +79,23 @@ const spawnParams = {
     createdByAccountId: 'acct-7',
     personalChatId: 'chat-1',
 };
+
+it('passes only Chat resume fields and declines unknown state or a different returned session', async () => {
+    const state = vi.fn<() => 'missing' | 'unknown'>().mockReturnValue('missing');
+    const resume = vi.fn(async (sessionId: string) => ({ type: 'success' as const, sessionId }));
+    const { sessions } = setup({ chatResume: { state, resume } });
+    const params = { sessionId: 'session-1', personalChatId: 'chat-1', environmentVariables: {
+        FOO: 'bar', HAPPY_PROJECT_SANDBOX_CONFIG: 'other-scope', HAPPY_RECONNECT_SESSION_ID: 'other-session',
+    }, permissionMode: 'bypassPermissions' };
+    await expect(sessions.handle('resume-chat', params)).resolves.toBe('session-1');
+    expect(resume).toHaveBeenCalledExactlyOnceWith('session-1', { personalChatId: 'chat-1', environmentVariables: { FOO: 'bar' }, mcpCallerGrantEnvelope: undefined });
+    state.mockReturnValueOnce('unknown');
+    await expect(sessions.handle('resume-chat', params)).rejects.toMatchObject({ code: 'SESSION_NOT_STOPPED' });
+    expect(resume).toHaveBeenCalledTimes(1);
+    resume.mockResolvedValueOnce({ type: 'success', sessionId: 'session-2' });
+    await expect(sessions.handle('resume-chat', params)).rejects.toMatchObject({ code: 'RESUME_FAILED' });
+    await expect(setup().sessions.handle('resume-chat', params)).rejects.toMatchObject({ code: 'METHOD_UNKNOWN' });
+});
 
 describe('createChannelHostSessions — spawn', () => {
     it('uses the trusted v2 prepare hook and returns its exact key without an unbound precreate', async () => {
