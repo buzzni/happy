@@ -54,6 +54,12 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/usually omit entryId/i)
     })
 
+    // Desktop builds without card-save R27 (Desktop main 16b6fae348, 2026-12-05) answer an entry-less request `unsupported`.
+    // Read as "vault off", that stops sign-ins that worked with an entryId, so the agent retries once with one.
+    it('has the agent retry with an entryId when a request without one is unsupported (Desktop before R27)', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/If op=request without entryId returns unsupported, call op=list and retry once with the entryId for this site/)
+    })
+
     it('reports missing fields for the chosen op without calling Desktop', async () => {
         const request = vi.fn()
         const result = await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa' }, undefined, { context: async () => context, request })
