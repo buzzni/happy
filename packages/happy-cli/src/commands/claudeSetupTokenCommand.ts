@@ -122,26 +122,30 @@ const quoteSh = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
 const WINDOWS_CAPTURE_SCRIPT = [
     "const fs = require('fs')",
     "const path = require('path')",
-    `const target = path.join(__dirname, ${JSON.stringify(CAPTURE_FILE)})`,
+    `const target = process.env.HAPPY_SETUP_TOKEN_CAPTURE || path.join(__dirname, ${JSON.stringify(CAPTURE_FILE)})`,
     "fs.writeFileSync(target + '.tmp', String(process.argv[2] || ''), { mode: 0o600 })",
     "fs.renameSync(target + '.tmp', target)",
     '',
 ].join('\n')
 
 /**
- * A private dir holding the `BROWSER` helper. POSIX: a sh script writing "$1". Windows (unverified): a
- * `.cmd` that hands `%*` (Claude Code's quoted URL) to the current node running a capture script.
+ * A private dir holding the `BROWSER` helper. POSIX: a sh script writing "$1". Windows: a pure-ASCII
+ * `.cmd` that expands UTF-16 env vars instead of embedding localized paths literal bytes that CP949 cmd.exe mangles.
  */
 function createBrowserHelper(platform: NodeJS.Platform, execPath: string) {
     const dir = mkdtempSync(join(tmpdir(), 'happy-claude-setup-token-'))
     chmodSync(dir, 0o700)
     const capturePath = join(dir, CAPTURE_FILE)
     let browser: string
+    const env: Record<string, string> = {}
     if (platform === 'win32') {
         const script = join(dir, 'capture-browser-url.cjs')
         writeFileSync(script, WINDOWS_CAPTURE_SCRIPT, { mode: 0o600 })
         browser = join(dir, 'open-browser.cmd')
-        writeFileSync(browser, ['@echo off', 'setlocal', 'set ELECTRON_RUN_AS_NODE=1', `"${execPath}" "${script}" %*`, ''].join('\r\n'), { mode: 0o700 })
+        writeFileSync(browser, ['@echo off', 'setlocal', 'set ELECTRON_RUN_AS_NODE=1', '"%HAPPY_SETUP_TOKEN_EXEC%" "%HAPPY_SETUP_TOKEN_SCRIPT%" %*', ''].join('\r\n'), { mode: 0o700 })
+        env.HAPPY_SETUP_TOKEN_EXEC = execPath
+        env.HAPPY_SETUP_TOKEN_SCRIPT = script
+        env.HAPPY_SETUP_TOKEN_CAPTURE = capturePath
     } else {
         const temp = `${capturePath}.tmp`
         browser = join(dir, 'open-browser.sh')
@@ -149,6 +153,7 @@ function createBrowserHelper(platform: NodeJS.Platform, execPath: string) {
     }
     return {
         browser,
+        env,
         readUrl: (): string | null => {
             try { return readFileSync(capturePath, 'utf8').trim() || null } catch { return null }
         },
@@ -211,7 +216,7 @@ export async function runClaudeSetupToken(options: ClaudeSetupTokenOptions, deps
                     cols: PTY_COLS,
                     rows: PTY_ROWS,
                     cwd: homedir(),
-                    env: { ...sanitizeChildEnv(options.env ?? process.env), BROWSER: helper.browser, DISABLE_AUTOUPDATER: '1' },
+                    env: { ...sanitizeChildEnv(options.env ?? process.env), ...helper.env, BROWSER: helper.browser, DISABLE_AUTOUPDATER: '1' },
                 })
             } catch {
                 finish({ type: 'error', code: 'cli-exited' }, 1)

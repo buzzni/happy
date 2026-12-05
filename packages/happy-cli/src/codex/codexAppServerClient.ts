@@ -81,7 +81,7 @@ import packageJson from '../../package.json';
 import { resolveCodexSandboxPolicy } from './executionPolicy';
 import { CodexAuthRecoveryError, type CodexAuthCheck, type CodexAuthSource } from './codexAuthRecovery';
 import { sanitizeChildEnv } from '@/utils/childEnv';
-import { codexPlanTier } from '@/usage/aiPlanTier';
+import { codexAccountEmail, codexPlanTier } from '@/usage/aiPlanTier';
 import { codexRateLimits } from '@/usage/aiRateLimits';
 import type { UsageRateLimitsV1 } from '@slopus/happy-wire';
 
@@ -89,6 +89,7 @@ type PendingRequest = {
     resolve: (result: unknown) => void;
     reject: (error: Error) => void;
     method: string;
+    optionalObservation?: boolean;
     epoch: number;
 };
 
@@ -303,6 +304,11 @@ export class CodexAppServerClient {
     private reportedPlanTier: string | null = null;
     /** P10 — the five-hour and weekly windows this app-server last reported. */
     private reportedRateLimits: UsageRateLimitsV1 | null = null;
+    private localSkillProviderCheckEnabled = false;
+    private usageAccountObservationEnabled = false;
+    private loginReadRevision = 0;
+    private requestedLoginRevision = -1;
+    private reportedAccountEmail: string | null = null;
     private reconnecting = 0;
     private shutdownObservationFinished = false;
     private disconnectOperation: { key: string; promise: Promise<void> } | null = null;
@@ -1322,6 +1328,8 @@ export class CodexAppServerClient {
         // A new app-server may run another login; nothing it has not reported yet is known.
         this.reportedPlanTier = null;
         this.reportedRateLimits = null;
+        this.reportedAccountEmail = null;
+        this.loginReadRevision++;
 
         if (this.multiAuthProxy || this.multiAuthProxyCleanup) {
             await this.cleanupMultiAuthProxy();
@@ -1579,6 +1587,7 @@ export class CodexAppServerClient {
                 }
             }
             await confirmSessionWriteScope(scopeConfirmation, this.sandboxEnabled, this.sandboxConfig ?? undefined);
+            this.observeUsageAccountEmail();
             logger.debug('[CodexAppServer] Connected and initialized');
         } catch (error) {
             await this.disconnectInternal();
@@ -1661,7 +1670,7 @@ export class CodexAppServerClient {
         return this.connected && !!proc && !!threadId && !this._turnId && !this.pendingTurnCompletion
             && !this.deferredRawTurnCompletion && this.openCommandExecutionTurns.size === 0
             && this.outstandingServerRequests === 0 && this.userInputRequests.size === 0 && this.serverRequestTasks.size === 0
-            && this.pending.size === 0 && this.workspaceTurnOperations === 0;
+            && ![...this.pending.values()].some(request => !request.optionalObservation) && this.workspaceTurnOperations === 0;
     }
 
     /** Read-only preflight; the root must recheck its own input/writer gate before freezing. */
@@ -2131,11 +2140,11 @@ export class CodexAppServerClient {
             persistExtendedHistory: true,
         };
 
-        const localSkillEndpoint = this.localSkillEndpoints ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd()) : false;
+        const localSkillEndpoint = this.localSkillProviderCheckEnabled ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd()) : undefined;
         const result = await this.request('thread/start', params) as NewConversationResponse;
         this._threadId = result.thread.id;
         this.pointSubagentsAtMainThread();
-        this.rememberNativeThreadMetadata(result.thread, result.modelProvider, localSkillEndpoint);
+        this.rememberNativeThreadMetadata(result.thread, result.modelProvider, params.cwd ?? process.cwd(), localSkillEndpoint);
         this.scheduleBackgroundRefresh();
         this._turnId = null;
         this.rememberThreadDefaults(opts);
@@ -2185,11 +2194,11 @@ export class CodexAppServerClient {
             excludeTurns: true,
         };
 
-        const localSkillEndpoint = this.localSkillEndpoints ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd(), threadId) : false;
+        const localSkillEndpoint = this.localSkillProviderCheckEnabled ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd(), threadId) : undefined;
         const result = await this.requestUnarchivingThread('thread/resume', params) as ResumeConversationResponse;
         this._threadId = result.thread.id;
         this.pointSubagentsAtMainThread();
-        this.rememberNativeThreadMetadata(result.thread, result.modelProvider, localSkillEndpoint);
+        this.rememberNativeThreadMetadata(result.thread, result.modelProvider, params.cwd ?? process.cwd(), localSkillEndpoint);
         this.scheduleBackgroundRefresh();
         this._turnId = null;
         this.rememberThreadDefaults({
@@ -2252,11 +2261,11 @@ export class CodexAppServerClient {
             threadSource: null,
         };
 
-        const localSkillEndpoint = this.localSkillEndpoints ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd(), opts.threadId) : false;
+        const localSkillEndpoint = this.localSkillProviderCheckEnabled ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd(), opts.threadId) : undefined;
         const result = await this.requestUnarchivingThread('thread/fork', params) as ForkConversationResponse;
         this._threadId = result.thread.id;
         this.pointSubagentsAtMainThread();
-        this.rememberNativeThreadMetadata(result.thread, result.modelProvider, localSkillEndpoint);
+        this.rememberNativeThreadMetadata(result.thread, result.modelProvider, params.cwd ?? process.cwd(), localSkillEndpoint);
         this.scheduleBackgroundRefresh();
         this._turnId = null;
         this.rememberThreadDefaults({
@@ -2294,11 +2303,20 @@ export class CodexAppServerClient {
         this.subagentsMain = { threadId: this._threadId, epoch: this.processEpoch };
     }
 
-    private rememberNativeThreadMetadata(thread: Thread, modelProvider: string | undefined, localSkillEndpoint: boolean): void {
+    private rememberNativeThreadMetadata(thread: Thread, modelProvider: string | undefined, cwd: string, localSkillEndpoint?: boolean): void {
         const path = typeof thread.path === 'string' && thread.path.length > 0 ? thread.path : null;
         if (path) this.rolloutUsagePaths.set(thread.id, path);
-        this.nativeThreadMetadata = { id: thread.id, path, modelProvider, epoch: this.processEpoch };
-        this.localSkillEndpoints?.set(thread.id, localSkillEndpoint);
+        const metadata = { id: thread.id, path, modelProvider, epoch: this.processEpoch };
+        this.nativeThreadMetadata = metadata;
+        if (localSkillEndpoint !== undefined) {
+            this.localSkillEndpoints?.set(thread.id, localSkillEndpoint);
+        } else if (this.usageAccountObservationEnabled && this.reportsOwnLogin() && modelProvider === 'openai') {
+            void this.readLocalSkillEndpoint(cwd, thread.id, true).then(endpoint => {
+                if (this.connected && this.processEpoch === metadata.epoch && this.nativeThreadMetadata === metadata) {
+                    this.localSkillEndpoints?.set(thread.id, endpoint);
+                }
+            });
+        }
     }
 
     private settleNativeCompletionObservation(observation: NativeCompletionObservation, successful: boolean): void {
@@ -2531,22 +2549,23 @@ export class CodexAppServerClient {
         return process.env.CODEX_HOME ? 'custom-home' : 'cli-login';
     }
 
-    private async readLoginAccount(timeoutMs: number) {
-        return await this.request('account/read', { refreshToken: false }, timeoutMs) as {
-            account?: { type?: string } | null; requiresOpenaiAuth?: boolean;
+    private async readLoginAccount(timeoutMs: number, optionalObservation = false) {
+        return await this.request('account/read', { refreshToken: false }, timeoutMs, { optionalObservation }) as {
+            account?: { type?: string; email?: string } | null; requiresOpenaiAuth?: boolean;
         };
     }
 
     enableLocalSkillProviderCheck(): void {
+        this.localSkillProviderCheckEnabled = true;
         this.localSkillEndpoints ??= new Map();
     }
 
-    private async readLocalSkillEndpoint(cwd: string, retainedThreadId?: string): Promise<boolean> {
+    private async readLocalSkillEndpoint(cwd: string, retainedThreadId?: string, optionalObservation = false): Promise<boolean> {
         if (retainedThreadId) {
             const retained = this.localSkillEndpoints?.get(retainedThreadId);
             if (retained !== undefined) return retained;
         }
-        const effective = await this.request('config/read', { cwd, includeLayers: false }, 3_000).catch(() => null) as {
+        const effective = await this.request('config/read', { cwd, includeLayers: false }, 3_000, { optionalObservation }).catch(() => null) as {
             config?: { model_provider?: string | null; openai_base_url?: string | null; chatgpt_base_url?: string | null; model_providers?: { openai?: unknown } };
         } | null;
         const config = effective?.config;
@@ -2580,6 +2599,38 @@ export class CodexAppServerClient {
         return this.reportsOwnLogin() ? this.reportedRateLimits : null;
     }
 
+    enableUsageAccountObservation(): void {
+        this.usageAccountObservationEnabled = true;
+        this.localSkillEndpoints ??= new Map();
+        this.observeUsageAccountEmail();
+    }
+
+    proxyUsageForResponse(id: string) {
+        return this.multiAuthProxy?.usageForResponse?.(id) ?? null;
+    }
+
+    get aiAccountEmail(): string | null {
+        const thread = this.nativeThreadMetadata;
+        return this.connected && this.reportsOwnLogin() && thread && thread.id === this._threadId
+            && thread.epoch === this.processEpoch && thread.modelProvider === 'openai'
+            && this.localSkillEndpoints?.get(thread.id) === true ? this.reportedAccountEmail : null;
+    }
+
+    private observeUsageAccountEmail(): void {
+        if (!this.usageAccountObservationEnabled || !this.connected || !this.reportsOwnLogin()) return;
+        const revision = this.loginReadRevision;
+        if (this.requestedLoginRevision === revision) return;
+        this.requestedLoginRevision = revision;
+        const child = this.process;
+        void this.readLoginAccount(3000, true).then(result => {
+            if (!this.connected || this.process !== child || this.loginReadRevision !== revision) return;
+            this.reportedAccountEmail = result?.requiresOpenaiAuth === true ? codexAccountEmail(result.account) : null;
+        }).catch(() => {
+            // A later observation can retry a transient failure on the same login.
+            if (this.loginReadRevision === revision) this.requestedLoginRevision = -1;
+        });
+    }
+
     private reportsOwnLogin(): boolean {
         const source = this.authRecoverySource;
         return source === 'cli-login' || source === 'custom-home';
@@ -2587,6 +2638,10 @@ export class CodexAppServerClient {
 
     private observeAccountPlan(method: string, params: any): void {
         if (method === 'account/updated') {
+            this.loginReadRevision++;
+            this.reportedAccountEmail = null;
+            this.reportedRateLimits = null;
+            if (params?.authMode === 'chatgpt') this.observeUsageAccountEmail();
             this.reportedPlanTier = params?.authMode === 'chatgpt'
                 ? codexPlanTier({ type: 'chatgpt', planType: params?.planType })
                 : null;
@@ -2594,13 +2649,14 @@ export class CodexAppServerClient {
             // A snapshot without a plan (API-key usage) leaves the login's plan as last reported.
             this.reportedPlanTier = codexPlanTier({ type: 'chatgpt', planType: params?.rateLimits?.planType }) ?? this.reportedPlanTier;
             this.reportedRateLimits = codexRateLimits(params?.rateLimits) ?? this.reportedRateLimits;
+            this.observeUsageAccountEmail();
         }
     }
 
     get authRecoveryBusy(): boolean {
         // Display-only project RPCs can be abandoned when explicit recovery replaces the process.
         const pendingControl = [...this.pending.values()].some(request =>
-            request.method !== 'project/list' && request.method !== 'thread/metadata/update');
+            !request.optionalObservation && request.method !== 'project/list' && request.method !== 'thread/metadata/update');
         return !!this.pendingTurnCompletion || !!this.pendingInterrupt || this.outstandingServerRequests > 0 || pendingControl;
     }
 
@@ -3239,7 +3295,7 @@ export class CodexAppServerClient {
     private static readonly REQUEST_TIMEOUT_MS = 30_000;
 
     private request(method: string, params?: unknown, timeoutMs?: number,
-        dispatch?: { beforeDispatch?: () => void; onDispatched?: () => void }): Promise<unknown> {
+        dispatch?: { beforeDispatch?: () => void; onDispatched?: () => void; optionalObservation?: boolean }): Promise<unknown> {
         if (this.automationInputClosed && !['thread/backgroundTerminals/list', 'turn/interrupt'].includes(method)) {
             return Promise.reject(new Error('AUTOMATION_CONTEXT_INPUT_CLOSED'));
         }
@@ -3268,6 +3324,7 @@ export class CodexAppServerClient {
                 resolve: (result) => { clearTimeout(timer); resolve(result); },
                 reject: (err) => { clearTimeout(timer); reject(err); },
                 method,
+                optionalObservation: dispatch?.optionalObservation,
                 epoch: this.processEpoch,
             });
 

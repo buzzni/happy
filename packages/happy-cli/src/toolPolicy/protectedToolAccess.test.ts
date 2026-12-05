@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ChromeBasicAccess, ChromeBasicGrant } from '@/daemon/chromeBasicAccess';
 import { createPolicyGrantStore } from './grants';
 import type { PolicyApprover } from './policyGate';
 import { createProtectedToolAccess } from './protectedToolAccess';
+import { createToolPolicyRuntime } from './runtime';
 
 function fixture() {
     const grants = createPolicyGrantStore();
@@ -64,6 +69,46 @@ describe('protected tool access', () => {
 
 
 describe('protected tool access review regressions', () => {
+    it('keeps a Chrome approval when Desktop only refreshes its process identities', async () => {
+        const home = mkdtempSync(join(tmpdir(), 'happy-chrome-policy-'));
+        let now = 10_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const approve = vi.fn<PolicyApprover['requestPolicyApproval']>(async () => ({
+            approved: true, hostToolConsentVersion: 1, chromeBasicAccessConsent: 1, policyGrant: 'once',
+        }));
+        const runtime = createToolPolicyRuntime({
+            happyHomeDir: home, sessionId: () => 'chrome-session', publishRecent: () => {},
+            approver: () => ({ requestPolicyApproval: approve }), unattended: () => false, terminalPrompt: () => false,
+            chromeScope: () => ({ companyId: null, revision: null }), grantTtlMs: null, rpc: { registerHandler: () => {} },
+        });
+        const scope = { toolName: 'mcp__happy__browser_snapshot', binding: 'chrome-connection',
+            target: { browser: 'Chrome', profile: 'Default', tabId: 7 }, args: { tabId: 7 } };
+        let saved: ChromeBasicAccess = { generation: 'a'.repeat(32) };
+        const remember = vi.fn(async (grant: ChromeBasicGrant) => { saved = grant; });
+        const execute = () => runtime.protectedAccess.run(scope, new AbortController().signal,
+            async (_scope, assertCurrent, _signal, grant) => { assertCurrent(); return grant; }, { current: saved, remember });
+        const write = (revision: number, rules: unknown[] = []) => {
+            writeFileSync(runtime.policyFile, JSON.stringify({ version: 1, revision, selfIdentity: { pids: [100 + revision] }, rules }));
+            now += 3000;
+        };
+        try {
+            write(1);
+            const grant = await execute();
+            expect(grant).toEqual(saved);
+            write(2);
+            expect(await execute()).toEqual(grant);
+            expect(approve).toHaveBeenCalledTimes(1);
+            write(3, [{ id: 'ask-chrome-read', tool: scope.toolName, decision: 'ask' }]);
+            expect(await execute()).toBeUndefined();
+            expect(approve).toHaveBeenCalledTimes(2);
+            expect(remember).toHaveBeenCalledTimes(1);
+        } finally {
+            runtime.dispose();
+            clock.mockRestore();
+            rmSync(home, { recursive: true, force: true });
+        }
+    });
+
     it('does not reuse consent when operation arguments change', async () => {
         const { access, scope, requestPolicyApproval } = fixture();
         const signal = new AbortController().signal;

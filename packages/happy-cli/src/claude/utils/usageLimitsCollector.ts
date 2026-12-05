@@ -37,6 +37,7 @@ export function createUsageLimitsCollector(deps: {
     const now = deps.now ?? Date.now;
     let pendingWindows = new Map<string, UsageLimitWindow>();
     let pendingUnbound: UnboundRateLimit | undefined;
+    let pendingObservedAt: number | undefined;
     let seeded = false;
     /** What this query's published patches add up to; a patch that leaves it unchanged is not sent. */
     let published: UsageLimits | null = null;
@@ -62,13 +63,14 @@ export function createUsageLimitsCollector(deps: {
         }
     };
 
-    const flush = async (windows: Map<string, UsageLimitWindow>, unbound: UnboundRateLimit | undefined) => {
+    const flush = async (windows: Map<string, UsageLimitWindow>, unbound: UnboundRateLimit | undefined, observedAt: number | undefined) => {
         let replace = false;
         if (!seeded) {
             seeded = true;
             const seededWindows = await seed();
             // A full answer replaces the stored windows even when it lists none: they were the previous account's.
             replace = seededWindows !== null;
+            if (replace) observedAt ??= now();
             for (const window of seededWindows ?? []) {
                 const event = windows.get(window.id);
                 // The turn's event is fresher, but an allowed one carries no percent and some no reset: take the seed's.
@@ -76,7 +78,7 @@ export function createUsageLimitsCollector(deps: {
             }
         }
         if (windows.size === 0 && !unbound && !replace) return;
-        const patch: UsageLimitsPatch = { capturedAt: now(), windows: [...windows.values()], ...(unbound ? { unbound } : {}), ...(replace ? { replace } : {}) };
+        const patch: UsageLimitsPatch = { capturedAt: observedAt ?? now(), windows: [...windows.values()], ...(unbound ? { unbound } : {}), ...(replace ? { replace } : {}) };
         const next = mergeUsageLimits(published, patch);
         if (published && signature(next) === signature(published)) return;
         deps.publish(patch);
@@ -84,22 +86,28 @@ export function createUsageLimitsCollector(deps: {
     };
 
     return {
+        current(): UsageLimits | null {
+            if (pendingObservedAt === undefined) return published;
+            return mergeUsageLimits(published, { capturedAt: pendingObservedAt, windows: [...pendingWindows.values()], unbound: pendingUnbound });
+        },
         observe(message: unknown): void {
             const event = message as { type?: unknown; rate_limit_info?: RateLimitEventInfo } | null;
             if (event?.type !== 'rate_limit_event' || !event.rate_limit_info) return;
             const reading = fromRateLimitEvent(event.rate_limit_info);
             if (reading.window) pendingWindows.set(reading.window.id, reading.window);
             if (reading.unbound) pendingUnbound = reading.unbound;
+            if (reading.window || reading.unbound) pendingObservedAt = now();
         },
         /**
          * Takes this turn's events now — later ones belong to the next turn — and publishes after any
          * earlier turn's, so a pending seed cannot reorder or mix two turns' patches.
          */
         turnEnded(): Promise<void> {
-            const windows = pendingWindows, unbound = pendingUnbound;
+            const windows = pendingWindows, unbound = pendingUnbound, observedAt = pendingObservedAt;
             pendingWindows = new Map();
             pendingUnbound = undefined;
-            chain = chain.then(() => flush(windows, unbound)).catch((error) => {
+            pendingObservedAt = undefined;
+            chain = chain.then(() => flush(windows, unbound, observedAt)).catch((error) => {
                 logger.debug('[usageLimits] publish failed (ignored)', error);
             });
             return chain;

@@ -1557,6 +1557,7 @@ export async function runCodex(opts: {
         workspaceControl !== undefined,
     );
     if (localSkillInput) client.enableLocalSkillProviderCheck();
+    client.enableUsageAccountObservation();
 
     let ingestThreadMetadata: { threadId: string; path: Promise<string | null> } | null = null;
     let memoryIngestOrdinal = 0;
@@ -2027,14 +2028,18 @@ export async function runCodex(opts: {
         }
         if (msg.type === 'codex_usage') {
             try {
+                const responseId = String(msg.response_id ?? '');
+                const quota = client.proxyUsageForResponse(responseId);
                 session.sendProviderUsageEvent(createCodexUsageEvent({
                     sessionId: session.sessionId,
-                    responseId: String(msg.response_id ?? ''),
+                    responseId,
                     occurredAt: Date.now(),
                     model: currentModel,
                     usage: msg.usage as Parameters<typeof createCodexUsageEvent>[0]['usage'],
                     planTier: client.aiPlanTier,
-                    rateLimits: client.aiRateLimits,
+                    accountEmail: msg.thread_id === client.threadId ? client.aiAccountEmail : null,
+                    accountIdentity: quota?.accountIdentity,
+                    rateLimits: quota?.rateLimits ?? client.aiRateLimits,
                 }));
             } catch (error) {
                 logger.warn('[Codex] Failed to normalize provider usage data:', error);

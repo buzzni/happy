@@ -290,11 +290,15 @@ it('names a start check nobody answered apart from one the daemon refused', asyn
     .mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
     .mockResolvedValueOnce(Response.json({ ok: false, reason: 'STUDIO_TIMEOUT' }))
     .mockResolvedValueOnce(Response.json({ ok: false, reason: 'STUDIO_UNREACHABLE' }))
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'STUDIO_FAILED' }))
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'START_EXPIRED' }))
     .mockResolvedValueOnce(Response.json({ ok: false, reason: 'REQUEST_FAILED' }))
   try {
     await expect(start()).rejects.toThrow('SETUP_TOKEN_START_DAEMON_UNREACHABLE')
     await expect(start()).rejects.toThrow('SETUP_TOKEN_START_STUDIO_TIMEOUT')
     await expect(start()).rejects.toThrow('SETUP_TOKEN_START_STUDIO_UNREACHABLE')
+    await expect(start()).rejects.toThrow('SETUP_TOKEN_START_STUDIO_FAILED')
+    await expect(start()).rejects.toThrow('SETUP_TOKEN_START_REPLAY_EXPIRED')
     await expect(start()).rejects.toThrow('SETUP_TOKEN_START_UNAVAILABLE')
   } finally { fetchSpy.mockRestore() }
 })

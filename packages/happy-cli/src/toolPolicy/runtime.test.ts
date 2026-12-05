@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SETTINGS_CHROME_APPROVAL } from '@/daemon/chromeBasicAccess';
 import type { ConfirmedOrgScope } from '@/orgRequirements/snapshot';
 import type { PolicyApprover } from './policyGate';
 import { createToolPolicyRuntime, type ToolPolicyRuntime } from './runtime';
@@ -33,6 +34,21 @@ describe('tool policy runtime protected browser access', () => {
         await run(assertCurrent => { chromeScope = { companyId: 'c1', revision: 3 }; assertCurrent(); });
         await run();
         expect(approve).toHaveBeenCalledTimes(1);
+    });
+
+    it('honors a settings approval and checks Chrome policy during the call', async () => {
+        const chrome = {
+            current: { generation: 'g'.repeat(32), policyRevision: SETTINGS_CHROME_APPROVAL },
+            remember: vi.fn(),
+        };
+        const snapshot = { ...scope, toolName: 'mcp__happy__browser_snapshot', args: { tabId: 1 } };
+        await expect(runtime.protectedAccess.run(snapshot, new AbortController().signal, async (_scope, assertCurrent) => {
+            assertCurrent();
+            chromeScope = { companyId: 'c1', revision: 4 };
+            assertCurrent();
+        }, chrome)).rejects.toThrow('TOOL_ACCESS_CHANGED');
+        expect(approve).not.toHaveBeenCalled();
+        expect(chrome.remember).not.toHaveBeenCalled();
     });
 
     it('still binds the remembered Chrome grant to the confirmed scope', async () => {

@@ -111,6 +111,23 @@ describe('next_steps tool', () => {
             expect(text).toMatch(/^Shown/);
             expect(text).toContain('Do not repeat your answer or the recap');
             expect(text).not.toContain('say it now in a short closing message');
+            expect(text).not.toContain('otherwise end the turn');
+            expect(text).toContain('End the turn with one short sentence: something new if anything is left to say, otherwise a brief close that points to the recap.');
+        } finally { server.stop(); }
+    });
+
+    // Claude Code answers an empty final reply with "[Your previous response had no visible output...]",
+    // and the model then wrote its whole answer again under the card.
+    it('asks for one short closing sentence, not an empty reply, after a card with a question', async () => {
+        const client = fakeClient();
+        const server = await startHappyServer(client, { turnCards: drawnTurn('claude') });
+        try {
+            const reply = await callTool(server, 'next_steps', { summary: 'The fix is in.', question: 'Commit it now?', actions: [{ kind: 'commit' }] });
+            const text = reply.result.content[0].text as string;
+            expect(text).toMatch(/^Shown/);
+            expect(text).not.toContain('Write nothing more');
+            expect(text).toContain('Do not repeat your answer or the recap.');
+            expect(text).toContain('End the turn with one short sentence that points the user to the card;');
         } finally { server.stop(); }
     });
 

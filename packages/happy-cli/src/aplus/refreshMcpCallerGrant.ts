@@ -43,7 +43,7 @@ export function grantExpiresWithin(grant: string, withinMs: number, now: number)
     return exp - now <= withinMs
 }
 
-function readConfigProjectId(configUrl: string): string | undefined {
+export function readConfigProjectId(configUrl: string): string | undefined {
     try {
         return new URL(configUrl).searchParams.get('project_id')?.trim() || undefined
     } catch {

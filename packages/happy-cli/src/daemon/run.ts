@@ -9,7 +9,7 @@ import { createBrowserNativeDeviceProof, type BrowserNativeDeviceSigner } from '
 import { createManualPersonalSpawn, MANUAL_PERSONAL_ENV } from './manualPersonalClaude';
 import { createOwnedContactIdentity, createOwnedSpawnRuntime, createOwnedStartGuard, ownedSessionAuthorship } from './ownedSpawnRuntime';
 import { ownershipHappyOrigin, ownershipTrustEnv } from './sessionOwnershipTrust';
-import { createAgentCallerLaunches, OWNER_CONTACT_SWITCH, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
+import { createAgentCallerLaunches, ownerContactSwitchOn, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
 import { drainWorktreeOperations } from './worktreeOps';
 import { drainBashRpcs } from '@/modules/common/bashRpcScheduler';
 import { createMachineSetupTokenProtocol, MachineRotationError } from './machineSetupTokenProtocol';
@@ -233,6 +233,7 @@ import {
   readIdleStopGuardConfig,
   evaluateIdleStopGuard,
   evaluateBusyOnlyStopGuard,
+  isIdleReaperIdleStop,
   resolveStopSessionMode,
   restoreSessionStartTimes,
   readEmptySessionReaperMs,
@@ -357,7 +358,7 @@ import {
   type AutomationMcpSpawnContext,
 } from './automations/automationMcpCallerGrant';
 import { preflightAutomationConnectors } from './automations/automationConnectorPreflight';
-import { resolveScriptRuntimeImage, scriptRuntimeReadiness, type ScriptRuntimeReadiness } from './automations/scriptRuntimeReadiness';
+import { resolveScriptRuntimeImage, scriptRuntimeReadiness } from './automations/scriptRuntimeReadiness';
 import { createScriptRuntimeSupervisor } from './automations/scriptRuntimeSupervisor';
 import { resolveDaemonAllowedRoot, resolveDaemonApprovedRoots } from '@/modules/common/resolveAllowedRoot';
 import { getProcessStartedAt } from '@/utils/processStartTime';
@@ -412,7 +413,7 @@ import {
   spawnChannelHostChild,
   type ChannelHostSupervisor,
 } from '@/channelHost/channelHostSupervisor';
-import { createChannelHostSessions } from '@/channelHost/channelHostSessions';
+import { channelChatProcessState, createChannelHostSessions, isChannelChatMetadata } from '@/channelHost/channelHostSessions';
 import {
   injectCheckpointSpawnContext,
   readCheckpointSpawnContext,
@@ -929,7 +930,9 @@ export async function startDaemon(): Promise<void> {
   let residentModules: ReturnType<typeof startResidentModuleHost> | undefined;
   let stopUsageRecovery: () => Promise<void> = async () => undefined;
   let stopWorkMachineCredential = () => {};
-  let stopScriptWorker: () => Promise<void> = async () => undefined;
+  let scriptRuntime: ReturnType<typeof createScriptRuntimeSupervisor> | undefined;
+  const stopScriptWorker = () => scriptRuntime?.stop().catch((error) =>
+    logger.debug('[script-automations] Shutdown report remains in outbox', error));
   let stopBrowserAttention: () => Promise<void> = async () => undefined;
   try {
     // npm 12 blocks install scripts it was not told to allow, so a plain
@@ -1531,6 +1534,7 @@ export async function startDaemon(): Promise<void> {
     // Retain session data after process exits so resume can still find it.
     // Pre-populate from disk so sessions survive daemon restarts.
     const sessionIdToFinishedSession = new Map<string, TrackedSession>();
+    const idleStoppedChannelChildren = new WeakSet<TrackedSession>();
     for (const [id, s] of Object.entries(persistedSessions)) {
       sessionIdToFinishedSession.set(id, {
         ...hydrateTrackedSessionFromPersisted(s),
@@ -3039,7 +3043,7 @@ export async function startDaemon(): Promise<void> {
       try { standardWorkspace = !JSON.parse(env.HAPPY_PROJECT_SANDBOX_CONFIG ?? '{}').checkpointProtection; } catch { /* Existing startup validates malformed config. */ }
       const workspaceControlId = workspaceReservation?.acquired && !prepared && !scopeReports && (args[0] === 'codex' || args[0] === 'claude') && standardWorkspace
         ? randomUUID() : null;
-      // Owner contact (default OFF): a one-time capability on one more private pipe; null leaves the launch unchanged.
+      // Owner contact (ownerContactSwitchOn): a one-time capability on one more private pipe; null leaves the launch unchanged.
       const ownedSessionId = resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID;
       const owned = prepared || !ownedSessionId || !ownedLaunchLineage ? null
         : await ownedLaunchLineage(ownedSessionId).catch(() => 'unknown' as const);
@@ -3322,6 +3326,8 @@ export async function startDaemon(): Promise<void> {
       mcpCallerGrantEnvelope?: string;
       mcpConfigProjectId?: string;
       personalChatId?: string;
+      /** Private channel host request. The public machine RPC cannot set this field. */
+      channelHostChat?: true;
       /** Daemon-internal only: the grant a scheduled run exchanged for the conversation it delivers to. */
       trustedMcpContext?: AutomationMcpSpawnContext;
       expectedConnectors?: string[];
@@ -3451,7 +3457,7 @@ export async function startDaemon(): Promise<void> {
             errorMessage: `Cannot resume session ${happySessionId}: ${credentialDecision.reason}`,
           };
         }
-        if (options?.automation && !workMachine
+        if ((options?.automation || options?.channelHostChat) && !workMachine
             && !tokensShareIdentity(credentialDecision.token, credentials.token)) {
           return {
             type: 'error',
@@ -3481,6 +3487,10 @@ export async function startDaemon(): Promise<void> {
             code: 'SESSION_SERVER_UNAVAILABLE',
             errorMessage: `Cannot safely resume session ${happySessionId}: latest server metadata is unavailable. Retry when the server is reachable.`,
           };
+        }
+        if (options?.channelHostChat && (!options.personalChatId
+          || !isChannelChatMetadata(serverSnapshot.metadata, machineId, options.personalChatId))) {
+          return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'The channel Chat is no longer on this machine.' };
         }
         // The skip baseline is the last seq the previous child delivered to its
         // agent loop — NOT the server head: messages that arrived while the
@@ -4149,6 +4159,11 @@ export async function startDaemon(): Promise<void> {
       restartRefusal('launch') ?? admittedLaunches.track(() => spawnSession(options, trustedMcpContext));
     const resumeSessionAdmitted = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> =>
       restartRefusal('resume') ?? admittedLaunches.track(() => resumeSession(happySessionId, options));
+    const resumeRememberingEnvironment = requestEnvironments.rememberResume(
+      resumeSessionAdmitted,
+      sessionId => !resumeInFlight.has(sessionId)
+        && !hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
+    );
 
     const recoverSession = (
       happySessionId: string,
@@ -4381,7 +4396,12 @@ export async function startDaemon(): Promise<void> {
             }
           }
 
-          if (signalSent && session.happySessionId) pidToStoppedSessionId.set(pid, session.happySessionId);
+          if (signalSent && session.happySessionId) {
+            pidToStoppedSessionId.set(pid, session.happySessionId);
+            if (isIdleReaperIdleStop(context) && session.happySessionMetadataFromLocalWebhook?.source === 'channel') {
+              idleStoppedChannelChildren.add(session);
+            }
+          }
           pidToTrackedSession.delete(pid);
           recoveredPendingSpawnStartedAt.delete(pid);
           sessionStartTimes.delete(pid);
@@ -4679,7 +4699,14 @@ export async function startDaemon(): Promise<void> {
         bridge: browserBridge, readToken: async () => nativeMessaging.token,
         port: DEFAULT_BROWSER_BRIDGE_PORT, extension: localBrowserExtensionMetadata,
         persistPolicy: policy => writeBrowserSetupPolicy(browserSetupPolicyFile, policy),
-        extensionScope: () => fetchBrowserExtensionScope({ origin: readTrustedStudioOrigin(process.env), machineId, token: credentials.token }),
+        extensionScope: (signal, projectCaller) => fetchBrowserExtensionScope({
+          origin: readTrustedStudioOrigin(process.env), machineId, token: credentials.token, signal, projectCaller,
+        }),
+        settingsScope: async (token, studioOrigin, signal) => {
+          const origin = readTrustedStudioOrigin(process.env);
+          if (studioOrigin !== origin) throw new Error('SCOPE_UNAVAILABLE');
+          return (await fetchBrowserExtensionScope({ origin, machineId, token, signal })).viewerKey;
+        },
       }) : undefined;
     let stopBrowserBridge: () => Promise<void> = async () => {};
     // Chrome's native host finds this daemon through this record when its home is not a documented one.
@@ -5564,20 +5591,15 @@ export async function startDaemon(): Promise<void> {
       });
     };
     let activeServerAutomationLeaseCount = 0;
-    let scriptRuntime: ReturnType<typeof createScriptRuntimeSupervisor> | null = null;
-    let scriptProtocolVersion: number = AUTOMATION_PROTOCOL_VERSION;
-    const publishScriptRuntime = (readiness: ScriptRuntimeReadiness, protocolVersion: number) => {
-      scriptProtocolVersion = protocolVersion;
-      apiMachine.updateScriptRuntime(readiness, protocolVersion);
-    };
     if (!standaloneWindows && shouldRunScriptAutomations({
         managedRuntimeActive: managedIdentity.status === 'active',
         enabled: process.env.HAPPY_SCRIPT_AUTOMATIONS_ENABLED,
     })) {
-      const request = async (method: string, path: string, body?: unknown, baseUrl = configuration.serverUrl): Promise<unknown> => {
+      const request = async (method: string, path: string, body?: unknown, signal?: AbortSignal,
+        baseUrl = configuration.serverUrl): Promise<unknown> => {
         try {
           const response = await axios.request({ method, url: new URL(path, baseUrl).href,
-            headers: { Authorization: `Bearer ${credentials.token}` }, data: body, timeout: 10000,
+            headers: { Authorization: `Bearer ${credentials.token}` }, data: body, timeout: 10000, signal,
             maxContentLength: 16 * 1024 * 1024, maxBodyLength: 12 * 1024 * 1024, proxy: false });
           return response.data;
         } catch (error) {
@@ -5591,7 +5613,7 @@ export async function startDaemon(): Promise<void> {
       // Shared by one preflight and the worker created after the first successful one.
       let runtime: { image: string; accountId: string; ownerId: string; directory: string; temporaryRoot: string; studioOrigin: string } | null = null;
       scriptRuntime = createScriptRuntimeSupervisor({
-        preflight: async () => {
+        preflight: async (signal) => {
           const resolved = resolveScriptRuntimeImage(process.env);
           if (!resolved.ok) throw new Error('IMMUTABLE_IMAGE_REQUIRED');
           const studioConfigUrl = process.env.HAPPY_APLUS_MCP_CONFIG_URL;
@@ -5600,23 +5622,23 @@ export async function startDaemon(): Promise<void> {
           if (studioUrl.protocol !== 'https:' && !(studioUrl.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(studioUrl.hostname))) throw new Error('SCRIPT_STUDIO_HTTPS_REQUIRED');
           const accountId = await scriptAutomationAccountId({
             workMachineAccountId: executionBinding?.accountId ?? null,
-            readProfile: () => request('GET', '/v1/account/profile'),
+            readProfile: () => request('GET', '/v1/account/profile', undefined, signal),
           });
           const ownerId = createHash('sha256').update(JSON.stringify([configuration.serverUrl, accountId, machineId])).digest('hex');
           const directory = join(configuration.happyHomeDir, 'script-automations', ownerId);
           const temporaryRoot = join(directory, 'work');
-          await prepareManagedScriptRuntime({ ownerId, directory: temporaryRoot, image: resolved.image });
-          await request('GET', `/v1/machines/${encodeURIComponent(machineId)}/script-automations`);
+          await prepareManagedScriptRuntime({ ownerId, directory: temporaryRoot, image: resolved.image }, signal);
+          await request('GET', `/v1/machines/${encodeURIComponent(machineId)}/script-automations`, undefined, signal);
           runtime = { image: resolved.image, accountId, ownerId, directory, temporaryRoot, studioOrigin: studioUrl.origin };
           return resolved;
         },
-        createWorker: async () => {
+        createWorker: async (signal) => {
           const ready = runtime;
           if (!ready) throw new Error('SCRIPT_RUNTIME_PREFLIGHT_FAILED');
           const { image, accountId, ownerId, directory, temporaryRoot, studioOrigin } = ready;
           const authorize = async (runId: string, claimToken: string, secretRefs?: { [name: string]: string }) => {
             const response = await request('POST', '/api/automation/script-execution', { machineId, runId, claimToken,
-              ...(secretRefs ? { secretRefs } : {}) }, studioOrigin);
+              ...(secretRefs ? { secretRefs } : {}) }, undefined, studioOrigin);
             return z.object({ executionProof: z.string().min(1), secrets: z.record(z.string(), z.string()),
               approvedPrivateOrigins: z.array(z.string()) }).parse(response);
           };
@@ -5624,7 +5646,7 @@ export async function startDaemon(): Promise<void> {
             machineSecretKey: machineAutomationKey.secretKey, trust: payloadTrust,
             onUnauthenticated: (what) => recordUnauthenticated(what),
             image, directory: join(directory, 'outbox'), request,
-            recoverContainers: () => recoverManagedScriptContainers({ ownerId, directory: temporaryRoot }),
+            recoverContainers: (signal) => recoverManagedScriptContainers({ ownerId, directory: temporaryRoot }, signal),
             execute: (input) => runManagedScript({ ...input, ownerId, temporaryRoot }),
             authorizeStart: async (_record, runId, token) => (await authorize(runId, token)).executionProof,
             resolveSecrets: async (_record, refs, runId, token) => {
@@ -5632,18 +5654,16 @@ export async function startDaemon(): Promise<void> {
               return { secrets, approvedPrivateOrigins };
             },
             log: (message) => logger.debug(`[script-automations] ${message}`) });
-          await worker.recover();
+          await worker.recover(signal);
           return worker;
         },
         probe: probeManagedScriptEngine,
-        publish: publishScriptRuntime,
+        publish: (readiness, version) => apiMachine.updateScriptRuntime(readiness, version),
         now: () => Date.now(),
         log: (message) => logger.debug(`[script-automations] ${message}`),
       });
-      stopScriptWorker = () => scriptRuntime!.stop();
-      await scriptRuntime.start();
     } else if (!standaloneWindows) {
-      publishScriptRuntime(scriptRuntimeReadiness({
+      apiMachine.updateScriptRuntime(scriptRuntimeReadiness({
         state: 'disabled',
         code: managedIdentity.status === 'active' ? 'MANAGED_RUNTIME' : 'DISABLED',
         now: Date.now(),
@@ -5660,7 +5680,7 @@ export async function startDaemon(): Promise<void> {
         machineAutomationKey,
         keyVersion,
       );
-    }, scriptProtocolVersion);
+    });
     /*
      * The lesson host. The studio origin is the daemon's own configured value
      * — the same one the MCP config uses — never anything from a request, and
@@ -6167,6 +6187,34 @@ export async function startDaemon(): Promise<void> {
         },
         createSession: (input) => api.getOrCreateSession({ ...input, state: { controlledByUser: false } }),
         spawnSession: (options) => spawnSessionAdmitted(options),
+        chatResume: {
+          state: (sessionId) => {
+            const exited = sessionIdToFinishedSession.get(sessionId);
+            const child = exited?.childProcess;
+            return channelChatProcessState({
+              machineId,
+              ready: launchReadiness.isReady() && launchReadiness.restartDeadline() === null,
+              launching: pendingMachineStarts.has(sessionId) || resumeInFlight.has(sessionId) || recoveryInFlight.has(sessionId)
+                || writeScopeRuntime?.isApplying(sessionId) === true,
+              live: hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
+              exited: exited?.encryption?.encryptionVariant === 'dataKey' && !readCheckpointSpawnContext(exited.agentEnvironment ?? {})
+                && exited.agentEnvironment?.[MANUAL_PERSONAL_ENV] === undefined
+                ? {
+                  idleExit: !!child && (child.exitCode !== null || child.signalCode !== null) && idleStoppedChannelChildren.has(exited),
+                  metadata: exited.happySessionMetadataFromLocalWebhook,
+                }
+                : undefined,
+            });
+          },
+          resume: (sessionId, options) => {
+            const binding = readSetupTokenResumeSelection(sessionIdToFinishedSession.get(sessionId)?.agentEnvironment)?.binding;
+            return resumeRememberingEnvironment(sessionId, {
+              ...options,
+              channelHostChat: true,
+              ...(binding ? { aiAuthRequirement: { version: 1, kind: 'organization', companyId: binding.companyId } } : {}),
+            });
+          },
+        },
         spawnWithSessionKey: async (options, dataKey) => {
           const runtime = await machineRotationFor(options);
           if (!runtime) return null;
@@ -6180,6 +6228,7 @@ export async function startDaemon(): Promise<void> {
         spawnChild: () => spawnChannelHostChild(channelHostEntry.entry, configuration.happyHomeDir),
         buildInit: () => ({
           v: 1,
+          chatResume: 1,
           dataDir: channelHostDirs.dataDir,
           extensionsDir: channelHostDirs.extensionsDir,
           machine: {
@@ -6218,10 +6267,10 @@ export async function startDaemon(): Promise<void> {
       return { machineId, credentials: currentCredentials, epoch: String(process.pid) };
     };
     const liveLaunch = (tracked: TrackedSession) => tracked.pid > 0 && isPidAlive(tracked.pid);
-    // Default OFF: the route refuses and agent-caller-binding answers only owned-journal sources.
+    // HAPPY_OWNER_CONTACT_V1=0: the route refuses and agent-caller-binding answers only owned-journal sources.
     // D5: a released daemon verifies A+ ownership documents with the pinned public trust unless the environment names its own.
     const ownershipOrigin = ownershipHappyOrigin(configuration.serverUrl), ownershipEnv = ownershipTrustEnv(process.env, ownershipOrigin);
-    callerLaunches = createAgentCallerLaunches({ enabled: process.env[OWNER_CONTACT_SWITCH] === '1',
+    callerLaunches = createAgentCallerLaunches({ enabled: ownerContactSwitchOn(process.env),
       identity: createOwnedContactIdentity(ownershipOrigin, ownedRegistration),
       trust: () => readOwnerContactTrust({ HAPPY_APLUS_STUDIO_ORIGIN: process.env.HAPPY_APLUS_STUDIO_ORIGIN, ...ownershipEnv }, ownershipOrigin), trackedByPid: pid => pidToTrackedSession.get(pid), live: liveLaunch });
     const ownedSpawn = createOwnedSpawnRuntime({ home: configuration.happyHomeDir, happyOrigin: ownershipOrigin, env: ownershipEnv,
@@ -6264,7 +6313,7 @@ export async function startDaemon(): Promise<void> {
       });
     }
     // Switch off: no lookup, so every launch is exactly the existing one.
-    if (process.env[OWNER_CONTACT_SWITCH] === '1') ownedLaunchLineage = sessionId => ownedSpawn.launchLineage(sessionId);
+    if (ownerContactSwitchOn(process.env)) ownedLaunchLineage = sessionId => ownedSpawn.launchLineage(sessionId);
     ownedPipeOnlyLaunch = options => ownedSpawn.pipeOnlyLaunch(options);
     const prepareBrowserSessionReconnect = createBrowserSessionReconnect();
     // Set RPC handlers
@@ -6300,11 +6349,7 @@ export async function startDaemon(): Promise<void> {
       difficultyRouting: difficultyRoutingHost,
       ...(channelHost ? { channelHostCall: channelHost.call } : {}),
       spawnSession: requestEnvironments.rememberSpawn(spawnSessionAdmitted),
-      resumeSession: requestEnvironments.rememberResume(
-        resumeSessionAdmitted,
-        sessionId => !resumeInFlight.has(sessionId)
-          && !hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
-      ),
+      resumeSession: resumeRememberingEnvironment,
       recoverSession: requestEnvironments.rememberResume(
         async (sessionId: string, options: Parameters<typeof recoverSession>[1]) => restartRefusal('resume') ?? admittedLaunches.track(() => recoverSession(sessionId, options)),
         sessionId => !recoveryInFlight.has(sessionId),
@@ -6460,6 +6505,8 @@ export async function startDaemon(): Promise<void> {
       const handoffResult = await handoffToReplacedBundle({
         preflightReplacement: async () => true,
         teardownCurrentDaemon: async () => {
+          scriptAutomationTickRunner.pause();
+          const scriptWorkerStopped = stopScriptWorker();
           await drainWorktreeOperations();
           clearInterval(restartOnStaleVersionAndHeartbeat);
           stopWorkMachineCredential();
@@ -6472,6 +6519,7 @@ export async function startDaemon(): Promise<void> {
           // leaving nothing running once we also exit.
           stopPersonalProbes();
           claudeSwapSupervisor.shutdown();
+          await scriptWorkerStopped;
           // Before the replacement exists: it starts its own host, and two hosts must never
           // overlap. stop() returns only once the child has exited (SIGKILL after its grace).
           await channelHost?.stop();
@@ -6627,6 +6675,8 @@ export async function startDaemon(): Promise<void> {
       });
     }
     channelHost?.start();
+    // Script automation has its own readiness. Docker must not delay machine presence or RPC.
+    void scriptRuntime?.start();
 
     // Emit session-end events for dead sessions from previous daemon run
     if (deadSessionsToCleanup.length > 0) {
@@ -6893,6 +6943,8 @@ export async function startDaemon(): Promise<void> {
       startupShutdownFallback = undefined;
       // Closes bash admission now, before anything below is awaited; the wait is collected before the socket goes.
       const bashRpcsDrained = drainBashRpcs();
+      scriptAutomationTickRunner.pause();
+      const scriptWorkerStopped = stopScriptWorker();
       // A ready drain closes its terminals (socket still up, so each says why) and writes its outcome line.
       await restartDrainRuntime?.finalizeReady();
       restartDrainRuntime?.dispose();
@@ -6914,8 +6966,7 @@ export async function startDaemon(): Promise<void> {
       stopLogHousekeeping();
       stopPersonalProbes();
       claudeSwapSupervisor.shutdown();
-      scriptAutomationTickRunner.pause();
-      await stopScriptWorker();
+      await scriptWorkerStopped;
       // Closes every open project store. Flips its own closed flag first, so a
       // binding in flight stops resolving before the database goes away.
       await lessonHosts.close().catch((error) => logger.debug(
@@ -7019,7 +7070,7 @@ export async function startDaemon(): Promise<void> {
     await residentModules?.close().catch(() => {});
     stopLogHousekeeping();
     stopClaudeSwapSupervisor();
-    await stopScriptWorker().catch((shutdownError) => logger.debug('[script-automations] Shutdown report remains in outbox', shutdownError));
+    await stopScriptWorker();
     logger.debug('[DAEMON RUN][FATAL] Failed somewhere unexpectedly - exiting with code 1', error);
     await Promise.all([drainWorktreeOperations(), bashRpcsDrained]);
     process.exit(1);

@@ -24,8 +24,23 @@ const reportSchema = z.object({ sessionId: ownershipId, runtimeId: ownershipId, 
     callerPublicKey: key32, capability: key32 }).strict();
 /** Names the inherited pipe that carries the launch capability; the value is only a descriptor number. */
 export const OWNER_CONTACT_FD = 'HAPPY_OWNER_CONTACT_FD';
-/** Rollout switch of the daemon and host. Default OFF; it never supplies source, owner or scope. */
+/** Rollout switch of the daemon and host. Default ON since rollout stage 0 (Windows: opt-in); '0' turns it off. It never supplies source, owner or scope. */
 export const OWNER_CONTACT_SWITCH = 'HAPPY_OWNER_CONTACT_V1';
+/** On unless this machine opted out: the daemon only vouches for its own launches and grants no authority by itself,
+ * while an env-only opt-in was lost on every manual or update restart (2026-12-05 real-device test). Windows stays opt-in
+ * ('1') until the extra capability pipe is verified there, like the MCP caller-grant pipe. '0' is env-only, so it holds
+ * only while the daemon is started from an environment that sets it. */
+export function ownerContactSwitchOn(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): boolean {
+    const value = env[OWNER_CONTACT_SWITCH];
+    return value === '1' || value !== '0' && platform !== 'win32';
+}
+/** A binding an earlier daemon run issued: never vouched for again, only named so the user learns why (Desktop #3924). */
+export const CALLER_LOST_ON_RESTART = 'caller-lost-on-restart';
+/** The host's reading of a `/caller-binding/current` answer: true only when vouched for; any other reply is false. */
+export function callerBindingCurrentAnswer(result: unknown): boolean | typeof CALLER_LOST_ON_RESTART {
+    const answer = result as { current?: unknown; reason?: unknown } | null | undefined;
+    return answer?.current === true || (answer?.current === false && answer.reason === CALLER_LOST_ON_RESTART ? CALLER_LOST_ON_RESTART : false);
+}
 
 /** The daemon's existing ownership trust (as ownedSpawnRuntime verifies proofs) and its trusted Studio origin. */
 export function readOwnerContactTrust(env: Record<string, string | undefined>, happyOrigin: string): OwnerContactTrust | null {
@@ -45,7 +60,7 @@ const sameIdentity = (current: Identity | null, issued: Identity) => current?.ep
     && current.machineId === issued.machineId && current.happyAccountId === issued.happyAccountId;
 
 export function createAgentCallerLaunches(deps: {
-    /** Rollout switch (HAPPY_OWNER_CONTACT_V1). Default OFF; enabling grants no authority by itself. */
+    /** Rollout switch (HAPPY_OWNER_CONTACT_V1, ownerContactSwitchOn). Enabling grants no authority by itself. */
     enabled: boolean;
     identity(): Promise<Identity | null>;
     trust(): OwnerContactTrust | null;
@@ -55,6 +70,8 @@ export function createAgentCallerLaunches(deps: {
     realpath?(path: string): string;
 }) {
     const bound = new Map<string, { pid: number; caller: Caller; identity: Identity }>();
+    /** Every binding this daemon run issued. Only a reason label: an id outside it was issued before a restart. */
+    const issuedIds = new Set<string>();
     /** In memory only: a daemon restart forgets them, so a recovered host gets no binding. */
     const launches = new Map<number, { capability: Buffer; cwd: string; depth: number | null; owned?: OwnedLaunchLineage }>();
     const realpath = deps.realpath ?? realpathSync;
@@ -137,15 +154,19 @@ export function createAgentCallerLaunches(deps: {
             const caller = OwnershipCallerBindingSchema.parse({ callerBindingId: randomUUID(), sessionId: report.sessionId,
                 runtimeId: report.runtimeId, machineId: identity.machineId, happyAccountId: identity.happyAccountId,
                 scope: realpath(record.cwd), depth: record.depth, hostEpoch: randomUUID(), callerPublicKey: report.callerPublicKey });
-            bound.set(report.sessionId, { pid: report.hostPid, caller, identity });
+            bound.set(report.sessionId, { pid: report.hostPid, caller, identity }); issuedIds.add(caller.callerBindingId);
             return { caller: { ...caller }, trust };
         },
         /** Lets a host check, before each signature and reply, that the daemon still vouches for its binding.
          * Same fences as query(): an ended launch or a changed/unknown identity revokes the binding. */
-        async current(raw: unknown): Promise<{ current: boolean }> {
+        async current(raw: unknown): Promise<{ current: boolean; reason?: typeof CALLER_LOST_ON_RESTART }> {
             const input = z.object({ sessionId: ownershipId, callerBindingId: ownershipId }).strict().parse(raw);
             const entry = bound.get(input.sessionId);
-            if (!deps.enabled || !entry || entry.caller.callerBindingId !== input.callerBindingId) return { current: false };
+            if (!deps.enabled) return { current: false };
+            // Never vouched for again; the reason only tells the host why (Desktop #3924).
+            if (!entry || entry.caller.callerBindingId !== input.callerBindingId) {
+                return issuedIds.has(input.callerBindingId) ? { current: false } : { current: false, reason: CALLER_LOST_ON_RESTART };
+            }
             const session = deps.trackedByPid(entry.pid);
             if (!session || session.pid !== entry.pid || session.startedBy !== 'daemon' || !deps.live(session)
                 || (session.happySessionId !== undefined && session.happySessionId !== input.sessionId)) {

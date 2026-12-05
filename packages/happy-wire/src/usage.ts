@@ -88,8 +88,17 @@ const providerUsageEventShape = {
      * accept it **before** a CLI sends it — the receivers are strict.
      */
     planTier: z.string().trim().max(64).nullish(),
+    /**
+     * The run account's sign-in email (`dev@example.com`), so an admin can tell two
+     * accounts of one member apart. Same receiver-first rule as `planTier`: the ledger
+     * validates the shape and stores NULL for anything unusable.
+     */
+    accountEmail: z.string().trim().max(320).nullish(),
+    /** Opaque vault-compatible account identity when the rotation proxy identifies the payer. */
+    accountIdentity: z.string().regex(/^[a-f0-9]{64}$/).nullish(),
     /** The run account's five-hour and weekly windows at that moment. Mirrors `rateLimits` in aiUsageContract.ts. */
     rateLimits: z.object({
+        observedAt: z.number().int().positive().max(8_640_000_000_000_000).nullish(),
         fiveHour: UsageRateLimitWindowV1Schema.nullish(),
         weekly: UsageRateLimitWindowV1Schema.nullish(),
     }).nullish(),

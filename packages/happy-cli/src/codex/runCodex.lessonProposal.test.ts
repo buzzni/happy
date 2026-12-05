@@ -82,6 +82,8 @@ vi.mock('@/claude/utils/startHappyServer', () => ({ startHappyServer: vi.fn(asyn
 }) }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), debugLargeJson: vi.fn(), info: vi.fn(), infoDeveloper: vi.fn(), warn: vi.fn() } }));
 vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
+    enableUsageAccountObservation = vi.fn();
+    proxyUsageForResponse = () => null;
     setCuaShadow = () => {};
     threadId: string | null = null;
     connect = async () => {};

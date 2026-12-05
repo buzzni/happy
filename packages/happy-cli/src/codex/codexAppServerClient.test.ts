@@ -7586,10 +7586,15 @@ describe('ChatGPT plan observation (aplus specs/org-member-ai-plan-usage H3)', (
         mockExecSync.mockReturnValue('codex-cli 0.140.0');
     });
 
-    async function connected() {
+    async function connected(onRequest?: Parameters<typeof createMockProcess>[0], endpoint?: string | false) {
         const { CodexAppServerClient } = await import('./codexAppServerClient');
         const requests: string[] = [];
-        const proc = createMockProcess({ onRequest: (msg) => { if (msg.method) requests.push(msg.method); } });
+        const proc = createMockProcess({ onRequest: (msg, stdout) => {
+            if (msg.method) requests.push(msg.method);
+            if (msg.method === 'config/read' && endpoint !== false) pushJsonLine(stdout, { id: msg.id, result: { config: { chatgpt_base_url: endpoint } } });
+            if (msg.method === 'thread/start') pushJsonLine(stdout, { id: msg.id, result: { thread: { id: 'thread' }, modelProvider: 'openai' } });
+            onRequest?.onRequest?.(msg, stdout);
+        } });
         mockSpawn.mockReturnValueOnce(proc);
         const client = new CodexAppServerClient();
         await client.connect();
@@ -7632,10 +7637,86 @@ describe('ChatGPT plan observation (aplus specs/org-member-ai-plan-usage H3)', (
         await client.disconnect();
     });
 
+    it('binds quota to the app-server login and ignores an older account read after a switch', async () => {
+        const reply: Array<(email: string) => void> = [];
+        const { client, notify, requests } = await connected({
+            onRequest(msg, stdout) {
+                if (msg.method !== 'account/read') return;
+                expect(msg.params).toEqual({ refreshToken: false });
+                reply.push(email => pushJsonLine(stdout, { id: msg.id, result: { account: { type: 'chatgpt', email }, requiresOpenaiAuth: true } }));
+            },
+        });
+        try {
+            client.enableUsageAccountObservation();
+            await client.startThread({});
+            expect(client.authRecoveryBusy).toBe(false);
+            expect(client.aiAccountEmail).toBeNull();
+            // The first read is still outstanding when switching to another login.
+            await notify('account/updated', { authMode: 'chatgpt', planType: 'pro' });
+            reply[1](' Second@Example.com ');
+            reply[0]('first@example.com');
+            await vi.waitFor(() => expect(client.aiAccountEmail).toBe('second@example.com'));
+            await notify('account/rateLimits/updated', {
+                rateLimits: { primary: { usedPercent: 23, windowDurationMins: 300, resetsAt: null } },
+            });
+            expect(client.aiRateLimits?.fiveHour?.usedPercent).toBe(23);
+            expect(requests.filter(method => method === 'account/read')).toHaveLength(2);
+            await notify('account/updated', { authMode: 'apikey' });
+            expect(client.aiAccountEmail).toBeNull();
+            expect(client.aiRateLimits).toBeNull();
+        } finally {
+            await client.disconnect();
+        }
+    });
+
+    it.each([
+        { endpoint: undefined, expected: 'direct@example.com' },
+        { endpoint: 'https://proxy.example.test/backend-api', expected: null },
+    ])('retries the optional login observation and checks the thread endpoint', async ({ endpoint, expected }) => {
+        let reads = 0;
+        const { client, notify } = await connected({ onRequest(msg, stdout) {
+            if (msg.method !== 'account/read') return;
+            if (++reads === 1) pushJsonLine(stdout, { id: msg.id, error: { code: -1, message: 'temporary' } });
+            else pushJsonLine(stdout, { id: msg.id, result: {
+                account: { type: 'chatgpt', email: 'direct@example.com' }, requiresOpenaiAuth: true,
+            } });
+        } }, endpoint);
+        try {
+            client.enableUsageAccountObservation();
+            await client.startThread({});
+            await notify('account/rateLimits/updated', { rateLimits: { planType: 'pro' } });
+            await vi.waitFor(() => {
+                expect(reads).toBe(2);
+                expect(client.aiAccountEmail).toBe(expected);
+            });
+        } finally {
+            await client.disconnect();
+        }
+    });
+
+    it('starts the thread and remains idle while endpoint metadata is outstanding', async () => {
+        const { client, requests } = await connected(undefined, false);
+        try {
+            client.enableUsageAccountObservation();
+            const threadStarted = vi.fn();
+            const starting = client.startThread({}).then(threadStarted);
+            await vi.waitFor(() => expect(threadStarted).toHaveBeenCalled(), { timeout: 450 });
+            expect(requests.indexOf('thread/start')).toBeLessThan(requests.indexOf('config/read'));
+            expect(client.authRecoveryBusy).toBe(false);
+            expect(client.aiAccountEmail).toBeNull();
+            await starting;
+        } finally {
+            await client.disconnect();
+        }
+    });
+
     it('reports nothing through an account rotation proxy — the proxy picks the payer', async () => {
         mockPrepareCodexMultiAuthProxy.mockResolvedValue({ args: ['-c', 'proxy'], env: {}, cleanup: vi.fn() });
-        const { client, notify } = await connected();
+        const { client, notify, requests } = await connected();
+        client.enableUsageAccountObservation();
         await notify('account/rateLimits/updated', { rateLimits: { planType: 'pro', primary: { usedPercent: 5, windowDurationMins: 300, resetsAt: null } } });
+        expect(requests).not.toContain('account/read');
+        expect(client.aiAccountEmail).toBeNull();
         expect(client.aiPlanTier).toBeNull();
         expect(client.aiRateLimits).toBeNull();
         await client.disconnect();

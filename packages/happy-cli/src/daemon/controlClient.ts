@@ -12,6 +12,7 @@ import type { SetupTokenUsageObservation } from './setupTokenAccountSwitch';
 import { configuration } from '@/configuration';
 import { randomUUID } from 'node:crypto';
 import { verifyDaemonIdentity } from './daemonIdentity';
+import { CALLER_LOST_ON_RESTART, callerBindingCurrentAnswer } from './agentCallerLaunches';
 import {
     DaemonStopRefusedError,
     stopDaemonWithDrain,
@@ -224,10 +225,11 @@ export async function requestDaemonCallerBinding(report: { sessionId: string; ru
   return result;
 }
 
-/** Whether the daemon still vouches for this host's binding (H2-R-03); any failure is "no". */
-export async function isDaemonCallerBindingCurrent(binding: { sessionId: string; callerBindingId: string }): Promise<boolean> {
+/** Whether the daemon still vouches for this host's binding (H2-R-03); any failure is "no".
+ * A binding an earlier daemon run issued comes back as its reason instead of a plain "no" (Desktop #3924). */
+export async function isDaemonCallerBindingCurrent(binding: { sessionId: string; callerBindingId: string }): Promise<boolean | typeof CALLER_LOST_ON_RESTART> {
   const result = await daemonPost('/caller-binding/current', { sessionId: binding.sessionId, callerBindingId: binding.callerBindingId });
-  return result?.current === true;
+  return callerBindingCurrentAnswer(result);
 }
 
 export async function consumeLocalCodexSkillPermit(selection: { machineId: string; sessionId: string; cwd: string; ref: string; turnHash: string; permit: string }): Promise<boolean> {
@@ -627,8 +629,10 @@ export async function requestSetupTokenStart(sessionId: string, binding: string,
   // daemonPost answers { error } without a status when the daemon was never reached or did not answer: not an account refusal.
   if (result?.ok !== true && result?.error && !result.status) throw new Error('SETUP_TOKEN_START_DAEMON_UNREACHABLE');
   if (result?.reason === 'CAPACITY_ACTOR_REQUIRED') throw new Error('CAPACITY_ACTOR_REQUIRED');
-  // The daemon reached for Studio and got no answer: no account check ran either.
-  if (result?.reason === 'STUDIO_TIMEOUT' || result?.reason === 'STUDIO_UNREACHABLE') throw new Error(`SETUP_TOKEN_START_${result.reason}`);
+  // The daemon reached for Studio and got no answer, or Studio failed to process it: no account check decided it either.
+  if (result?.reason === 'STUDIO_TIMEOUT' || result?.reason === 'STUDIO_UNREACHABLE' || result?.reason === 'STUDIO_FAILED') throw new Error(`SETUP_TOKEN_START_${result.reason}`);
+  // Studio no longer replays the permit it issued for this request: an expired start, not an account refusal.
+  if (result?.reason === 'START_EXPIRED') throw new Error('SETUP_TOKEN_START_REPLAY_EXPIRED');
   if (result?.ok !== true) throw new Error(result?.reason === 'START_ACCOUNT_EXHAUSTED' ? 'SETUP_TOKEN_START_ACCOUNT_EXHAUSTED' : 'SETUP_TOKEN_START_UNAVAILABLE');
   const value = result.admission;
   if (value?.state === 'allowed' && Number.isSafeInteger(value.validForMs) && value.validForMs > 0 && value.validForMs <= 15_000) return value;

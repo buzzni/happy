@@ -3,7 +3,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { readDaemonControlPort } from './browserClient'
 import { readCredentials } from '@/persistence'
-import { readMcpCallerGrant } from '@/aplus/mcpCallerGrantPipe'
+import { mcpCallerGrantTransport, readMcpCallerGrant } from '@/aplus/mcpCallerGrantPipe'
 
 /** Discovery is not caller authorization. Desktop verifies caller/session on every request. */
 export function attachLocalToolAgentRelayRoutes(app: FastifyInstance, now = Date.now) {
@@ -27,6 +27,8 @@ export function attachLocalToolAgentRelayRoutes(app: FastifyInstance, now = Date
 export interface LocalToolAgentContext {
     serverUrl: string; machineId: string; sessionId: string; projectId: string | null
     callerGrant?: string; callerToken?: string
+    /** How `callerGrant` arrived; sent only with browser-login requests (specs/browser-login-vault R8). */
+    grantTransport?: 'pipe' | 'env'
 }
 export async function localToolAgentContext(sessionId: string, machineId?: string): Promise<LocalToolAgentContext | null> {
     const configured = process.env.HAPPY_APLUS_MCP_CONFIG_URL
@@ -41,11 +43,13 @@ export async function localToolAgentContext(sessionId: string, machineId?: strin
     const callerToken = !callerGrant && local ? (await readCredentials())?.token : undefined
     if (!callerGrant && !callerToken) return null
     return { serverUrl: url.origin, machineId, sessionId, projectId: url.searchParams.get('project_id'),
-        ...(callerGrant ? { callerGrant } : { callerToken }) }
+        ...(callerGrant ? { callerGrant, grantTransport: mcpCallerGrantTransport() } : { callerToken }) }
 }
 export async function requestLocalToolAgent(context: LocalToolAgentContext, operation: Record<string, unknown>, signal?: AbortSignal, dependencies = {
     daemon: readDaemonControlPort, fetch: globalThis.fetch,
 }): Promise<Record<string, unknown>> {
+    const { grantTransport, ...fixed } = context
+    const { grantTransport: _ignored, ...operationFields } = operation
     const daemon = await dependencies.daemon()
     if (!daemon) throw new Error('DESKTOP_REQUIRED')
     const response = await dependencies.fetch(`http://127.0.0.1:${daemon.port}/local-tools/relay`, {
@@ -58,8 +62,9 @@ export async function requestLocalToolAgent(context: LocalToolAgentContext, oper
         || typeof relay.expiresAt !== 'number' || relay.expiresAt <= Date.now() || relay.expiresAt > Date.now() + 31000) throw new Error('INVALID_RELAY')
     const result = await dependencies.fetch(`http://127.0.0.1:${relay.port}/call`, {
         method: 'POST', headers: { Authorization: `Bearer ${relay.secret}`, 'Content-Type': 'application/json' },
-        // Fixed context wins over any tool argument; agents cannot choose another caller/session.
-        body: JSON.stringify({ ...operation, ...context, version: 1 }),
+        // Fixed context wins over any tool argument; agents cannot choose another caller/session. Only browser-login
+        // carries the grant transport, and only from the fixed context (older Desktops reject unknown fields elsewhere).
+        body: JSON.stringify({ ...operationFields, ...fixed, ...(operation.action === 'browser-login' && grantTransport ? { grantTransport } : {}), version: 1 }),
         signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(35000)]),
     })
     const body = await result.json() as Record<string, unknown>

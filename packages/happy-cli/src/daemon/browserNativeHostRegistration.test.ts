@@ -80,7 +80,7 @@ describe('browser native host registration', () => {
             helperPath: '/opt/happy/bin/happy-browser-native-host.mjs',
         })).toEqual({
             name: 'ai.saycode.happy_browser',
-            description: 'Provides local Happy Browser Bridge pairing settings',
+            description: 'Provides local Saycode Browser Extension pairing settings',
             path: '/opt/happy/bin/happy-browser-native-host.mjs',
             type: 'stdio',
             allowed_origins: [`chrome-extension://${EXTENSION_ID}/`, 'chrome-extension://oonefemjapkafdiibkllemkjdlmmblbc/'],

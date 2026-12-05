@@ -89,7 +89,7 @@ export function buildBrowserNativeHostManifest({ extensionId, helperPath }: {
     }
     return {
         name: BROWSER_NATIVE_HOST_NAME,
-        description: 'Provides local Happy Browser Bridge pairing settings',
+        description: 'Provides local Saycode Browser Extension pairing settings',
         path: helperPath,
         type: 'stdio' as const,
         allowed_origins: [...new Set([extensionId, CHROME_WEB_STORE_EXTENSION_ID])].map(id => `chrome-extension://${id}/`),

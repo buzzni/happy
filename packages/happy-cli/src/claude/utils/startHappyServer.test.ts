@@ -965,6 +965,98 @@ describe('approved Desktop computer tools in the session MCP', () => {
         }
     });
 
+    it.each(['pipe', 'env'] as const)('offers browser_login only on macOS with a piped grant (%s) and sends it through the relay', async grantTransport => {
+        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller', grantTransport };
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue(context);
+        vi.mocked(requestLocalToolAgent).mockImplementation(async (_context, request) =>
+            request.action === 'browser-login' ? { version: 1, op: 'list', entries: [] } : { version: 1, tools: [] });
+        const server = await onDarwin(() => startHappyServer(client));
+        try {
+            const offered = grantTransport === 'pipe';
+            const names = (await listTools(server)).map(tool => tool.name);
+            expect(names.includes('browser_login')).toBe(offered);
+            expect(server.toolNames.includes('browser_login')).toBe(offered);
+            if (!offered) return;
+            const result = await callTool(server, 1, 'browser_login', { op: 'list' });
+            expect(JSON.parse(result.result.content[0].text)).toEqual({ version: 1, op: 'list', entries: [] });
+            expect(requestLocalToolAgent).toHaveBeenLastCalledWith(context, { action: 'browser-login', parameters: { op: 'list' } }, expect.any(AbortSignal));
+            const forged = await callTool(server, 2, 'browser_login', { op: 'list', password: 'x' });
+            expect(forged.result?.isError ?? Boolean(forged.error)).toBe(true);
+        } finally {
+            server.stop();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+
+    // Installer-managed browser hosts are not the signed-in person's own PC (managedBrowserHost in startHappyServer).
+    it.each([['HAPPY_BROWSER_TASK_TENANCY', 'shared'], ['HAPPY_BROWSER_TASK_HOST_MODE', 'browser-only']])('keeps browser_login out of managed browser hosts (%s=%s)', async (name, value) => {
+        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller', grantTransport: 'pipe' as const };
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue(context);
+        vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: [] });
+        vi.stubEnv('HAPPY_BROWSER_TASK_RUNTIME_URL', 'http://127.0.0.1:1');
+        vi.stubEnv('HAPPY_BROWSER_TASK_GRANT_FILE', '/nonexistent/grant');
+        vi.stubEnv(name, value);
+        const server = await onDarwin(() => startHappyServer(client));
+        try {
+            expect((await listTools(server)).map(tool => tool.name)).not.toContain('browser_login');
+            expect(server.toolNames).not.toContain('browser_login');
+        } finally {
+            server.stop();
+            vi.unstubAllEnvs();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+
+    it('refuses browser_login through the session admission gate before calling Desktop', async () => {
+        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller', grantTransport: 'pipe' as const };
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue(context);
+        vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: [] });
+        const admitTool = vi.fn(async () => { throw new Error('closed'); });
+        const server = await onDarwin(() => startHappyServer(client, { admitTool }));
+        try {
+            const result = await callTool(server, 1, 'browser_login', { op: 'list' });
+            expect(result.result?.content[0].text).toBe('Tool unavailable during session shutdown');
+            expect(vi.mocked(requestLocalToolAgent).mock.calls.some(([, request]) => request.action === 'browser-login')).toBe(false);
+        } finally {
+            server.stop();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+
+    it('keeps browser_login out of organization-mandated sandbox sessions', async () => {
+        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller', grantTransport: 'pipe' as const };
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue(context);
+        vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: [] });
+        vi.stubEnv('HAPPY_SANDBOX_POLICY_MODE', 'mandatory');
+        const server = await onDarwin(() => startHappyServer(client));
+        try {
+            expect((await listTools(server)).map(tool => tool.name)).not.toContain('browser_login');
+            expect(server.toolNames).not.toContain('browser_login');
+        } finally {
+            server.stop();
+            vi.unstubAllEnvs();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+
+    async function onDarwin<T>(work: () => Promise<T>): Promise<T> {
+        const original = Object.getOwnPropertyDescriptor(process, 'platform')!
+        Object.defineProperty(process, 'platform', { ...original, value: 'darwin' })
+        try { return await work() } finally { Object.defineProperty(process, 'platform', original) }
+    }
+
     async function listTools(server: McpServerHandle): Promise<Array<{ name: string; description?: string }>> {
         const response = await mcpFetch(server)(server.url, {
             method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },

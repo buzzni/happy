@@ -85,6 +85,12 @@ describe.skipIf(process.platform === 'win32')('owner-contact-v1 local transport'
         h.call.mockResolvedValueOnce({ ...reply, secret: 'do-not-leak' } as unknown as typeof reply);
         const invalid = await send(h.socket);
         expect(invalid.status).toBe(503); expect(invalid.body).not.toContain('do-not-leak');
+        expect(JSON.parse(response.body)).toEqual({ error: 'owner-contact-unavailable' });
+    });
+    it('names a binding lost to a daemon restart instead of the generic refusal (Desktop #3924)', async () => {
+        const h = await fixture(vi.fn(async () => { throw new Error('caller-lost-on-restart'); }));
+        const response = await send(h.socket);
+        expect(response.status).toBe(503); expect(JSON.parse(response.body)).toEqual({ error: 'caller-lost-on-restart' });
     });
     it('closes pending sockets promptly even when an adapter ignores cancellation, without late replies', async () => {
         let resolve!: (value: typeof reply) => void;

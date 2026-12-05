@@ -92,6 +92,8 @@ let turnsSent: { text: string; skillInputs?: unknown }[] = [];
 
 vi.mock('@/codex/codexAppServerClient', () => ({
     CodexAppServerClient: class {
+        enableUsageAccountObservation = vi.fn();
+        proxyUsageForResponse = () => null;
         setCuaShadow = () => {};
         private eventHandler?: (message: unknown) => void;
         setEventHandler = (handler: (message: unknown) => void) => { this.eventHandler = handler; };
