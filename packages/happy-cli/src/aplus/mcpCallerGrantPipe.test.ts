@@ -8,6 +8,7 @@ import {
     MCP_CALLER_GRANT_ENV,
     MCP_CALLER_GRANT_FD_ENV,
     captureMcpCallerGrantFromPipe,
+    mcpCallerGrantTransport,
     prepareMcpCallerGrantPipe,
     readMcpCallerGrant,
     writeMcpCallerGrant,
@@ -125,6 +126,16 @@ describe('MCP caller grant launch pipe', () => {
         const env: NodeJS.ProcessEnv = { [MCP_CALLER_GRANT_FD_ENV]: String(openSync(path, 'r')) }
         captureMcpCallerGrantFromPipe(env)
         expect(env).toEqual({})
+    })
+
+    it('says how the grant arrived, so the browser login vault can refuse an environment grant', () => {
+        const path = join(mkdtempSync(join(tmpdir(), 'grant-pipe-')), 'pipe')
+        writeFileSync(path, GRANT)
+        captureMcpCallerGrantFromPipe({ [MCP_CALLER_GRANT_FD_ENV]: String(openSync(path, 'r')) })
+        expect(mcpCallerGrantTransport({})).toBe('pipe')
+        captureMcpCallerGrantFromPipe({ [MCP_CALLER_GRANT_FD_ENV]: 'x' })
+        expect(mcpCallerGrantTransport({ [MCP_CALLER_GRANT_ENV]: GRANT })).toBe('env')
+        expect(mcpCallerGrantTransport({})).toBeUndefined()
     })
 
     it('keeps an environment grant when the launch carried no pipe (Windows, tmux)', () => {
