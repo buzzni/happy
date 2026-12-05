@@ -125,6 +125,8 @@ describe('next-steps card guidance', () => {
   });
 
   it('never asks for an empty reply after the card, which Claude Code answers with a retry nudge', () => {
-    expect(build({ saycodePromptBlocks: { nextSteps: true } })).not.toContain('write nothing after the call');
+    const prompt = build({ saycodePromptBlocks: { nextSteps: true } });
+    expect(prompt).not.toContain('write nothing after the call');
+    expect(prompt).toContain('When the card has a question, end the turn after the call with one short sentence that points the user to the card. After the card is shown');
   });
 });

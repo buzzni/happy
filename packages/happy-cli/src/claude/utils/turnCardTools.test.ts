@@ -112,7 +112,7 @@ describe('next_steps tool', () => {
             expect(text).toContain('Do not repeat your answer or the recap');
             expect(text).not.toContain('say it now in a short closing message');
             expect(text).not.toContain('otherwise end the turn');
-            expect(text).toContain('one short sentence');
+            expect(text).toContain('End the turn with one short sentence: something new if anything is left to say, otherwise a brief close that points to the recap.');
         } finally { server.stop(); }
     });
 
@@ -126,8 +126,8 @@ describe('next_steps tool', () => {
             const text = reply.result.content[0].text as string;
             expect(text).toMatch(/^Shown/);
             expect(text).not.toContain('Write nothing more');
-            expect(text).toContain('Do not repeat your answer or the recap');
-            expect(text).toContain('one short sentence');
+            expect(text).toContain('Do not repeat your answer or the recap.');
+            expect(text).toContain('End the turn with one short sentence that points the user to the card;');
         } finally { server.stop(); }
     });
 
