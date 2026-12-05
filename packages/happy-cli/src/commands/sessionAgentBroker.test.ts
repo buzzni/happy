@@ -43,6 +43,14 @@ describe('trusted session agent execution', () => {
     expect(output.response).toEqual({ type: 'owner-contact-v1-result', requestId: 'request', error: 'owner-contact-unavailable' })
     expect(JSON.stringify(output)).not.toContain('secret-bearer')
   })
+  it('names a binding lost to a daemon restart over private IPC (Desktop #3924)', async () => {
+    const root = await fixture(), entrypoint = join(root, 'owner-cli.mjs')
+    await writeFile(entrypoint, `process.on('message', m => { console.log(JSON.stringify({exitCode:0,stdout:JSON.stringify({ok:true,response:m})})); process.disconnect() }); process.send({type:'owner-contact-v1',requestId:'request',request:{v:1,entry:'chat',operation:'lookup-readable-sessions',payload:{sessionIds:[]}}})`)
+    const execute = createAgentHostExecutor({ sessionId: 'current', directory: root, env: {}, entrypoint,
+      ownerContact: { call: async () => { throw new Error('caller-lost-on-restart') }, close() {} } })
+    const output = JSON.parse((await execute(['chat'], new AbortController().signal)).stdout)
+    expect(output.response).toEqual({ type: 'owner-contact-v1-result', requestId: 'request', error: 'caller-lost-on-restart' })
+  })
   // aplus specs/org-llm-endpoints r3 — a child would start under the machine's default source.
   it('refuses a spawn from an organization LLM endpoint session without running the CLI, and runs every other verb', async () => {
     const root = await fixture(), entrypoint = join(root, 'cli.mjs')

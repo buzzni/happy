@@ -4,7 +4,7 @@ import { mkdtemp, chmod, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { OwnerContactRequestSchema, encodeOwnerRelayReply } from '@slopus/happy-wire';
-import type { SessionOwnerContact } from './sessionOwnerContact';
+import { ownerContactFailure, type SessionOwnerContact } from './sessionOwnerContact';
 
 export interface SessionOwnerContactLocal {
     environment: { SAYCODE_OWNER_CONTACT_SOCKET: string };
@@ -29,9 +29,9 @@ export async function startSessionOwnerContactLocal(input: {
     let active = 0;
     let closeFlight: Promise<void> | undefined;
     const server = createServer(async (req, res) => {
-        const fail = (status: number) => {
+        const fail = (status: number, error: ReturnType<typeof ownerContactFailure> = 'owner-contact-unavailable') => {
             if (!res.destroyed && !res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
-                .end('{"error":"owner-contact-unavailable"}');
+                .end(JSON.stringify({ error }));
         };
         if (closing) { fail(503); return; }
         if (req.headers.origin !== undefined) { fail(403); return; }
@@ -58,7 +58,7 @@ export async function startSessionOwnerContactLocal(input: {
             // H1 validates the closed result union and the complete 128KiB response.
             const body = encodeOwnerRelayReply(reply);
             res.writeHead(200, { 'content-type': 'application/json' }).end(body);
-        } catch { fail(503); }
+        } catch (error) { fail(503, ownerContactFailure(error)); }
         finally {
             clearDeadline(); res.removeListener('close', clearDeadline); active--;
         }

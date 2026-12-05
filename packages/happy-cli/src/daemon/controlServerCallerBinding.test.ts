@@ -3,7 +3,7 @@ import { startDaemonControlServer } from './controlServer'
 
 const report = { sessionId: 'source', runtimeId: 'runtime', hostPid: 42, callerPublicKey: 'k'.repeat(43) }
 async function control(issue: ((raw: unknown) => Promise<unknown>) | null, managedRuntime = false,
-  current: (raw: unknown) => Promise<{ current: boolean }> = async () => ({ current: false })) {
+  current: (raw: unknown) => Promise<{ current: boolean; reason?: string }> = async () => ({ current: false })) {
   return startDaemonControlServer({
     getCallerLaunches: () => issue ? { issue, current } : null, managedRuntime,
     getChildren: () => [], stopSession: () => ({ status: 'not-found' } as any),
@@ -57,5 +57,12 @@ describe('owner-contact caller-binding control route (T1c-b2 H2)', () => {
       expect(await post(absent, body, true, '/caller-binding/current')).toEqual({ status: 200, body: { current: false } })
       expect(await post(throwing, body, true, '/caller-binding/current')).toEqual({ status: 200, body: { current: false } })
     } finally { await server.stop(); await absent.stop(); await throwing.stop() }
+  })
+  it('passes on why a binding from before a daemon restart is no longer current (Desktop #3924)', async () => {
+    const server = await control(async () => ({}), false, async () => ({ current: false, reason: 'caller-lost-on-restart' }))
+    try {
+      expect(await post(server, { sessionId: 'source', callerBindingId: 'old' }, true, '/caller-binding/current'))
+        .toEqual({ status: 200, body: { current: false, reason: 'caller-lost-on-restart' } })
+    } finally { await server.stop() }
   })
 })

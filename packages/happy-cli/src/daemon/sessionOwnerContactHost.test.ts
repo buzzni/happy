@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 import nacl from 'tweetnacl';
 import { ownerRelayV1Fixture as fixture, signOwnership, signOwnerRelayReply, verifyOwnerRelayRequest, type OwnershipRelayContact } from '@slopus/happy-wire';
-import { createAgentCallerLaunches } from './agentCallerLaunches';
+import { callerBindingCurrentAnswer, createAgentCallerLaunches } from './agentCallerLaunches';
 import { startHostOwnerContact, startSessionOwnerContactHost, takeOwnerContactCapability } from './sessionOwnerContactHost';
 import type { TrackedSession } from './types';
 import { startSessionAgentBroker } from '@/commands/sessionAgentBroker';
@@ -50,19 +50,20 @@ function harness(options: { enabled?: boolean; daemonEnabled?: boolean; depth?: 
     const issued: unknown[] = [], lookups: Array<{ url: string; body: unknown; auth: string | null }> = [], sends: unknown[] = [];
     let contact: OwnershipRelayContact | null = null;
     let identity: { machineId: string; happyAccountId: string; epoch: string } | null = { machineId: 'machine', happyAccountId: 'account', epoch: 'e1' };
-    const launches = createAgentCallerLaunches({ enabled: options.daemonEnabled ?? true,
+    const build = () => createAgentCallerLaunches({ enabled: options.daemonEnabled ?? true,
         identity: async () => identity,
         trust: () => ({ issuer: fixture.contact.issuer, audience: fixture.contact.audience,
             publicKeys: { [fixture.contact.keyId]: b64(server.publicKey) }, lookupOrigin: 'https://studio.example' }),
         trackedByPid: hostPid => hostPid === pid ? { startedBy: 'daemon', pid, directory: '/project', happySessionId: 'source' } as TrackedSession : undefined,
         live: () => alive, realpath: path => path });
+    let launches = build();
     // Depth >= 1 reaches a host only from an owned lineage the daemon recorded (H3); simulate that daemon reply.
     const issue = async (report: unknown) => {
         const reply = await launches.issue(report);
         return options.depth ? { ...reply, caller: { ...reply.caller, depth: Number(options.depth) } } : reply;
     };
     const current = async (caller: { sessionId: string; callerBindingId: string }) =>
-        (await launches.current({ sessionId: caller.sessionId, callerBindingId: caller.callerBindingId })).current;
+        callerBindingCurrentAnswer(await launches.current({ sessionId: caller.sessionId, callerBindingId: caller.callerBindingId }));
     const register = (caller: { callerBindingId: string; runtimeId: string; hostEpoch: string; callerPublicKey: string; scope: string; depth: number }) => {
         contact = signOwnership({ ...fixture.contact, hubId: 'source', sourceRuntimeId: caller.runtimeId, callerBindingId: caller.callerBindingId,
             hostEpoch: caller.hostEpoch, callerPublicKey: caller.callerPublicKey, machineId: 'machine', happyAccountId: 'account',
@@ -82,7 +83,7 @@ function harness(options: { enabled?: boolean; daemonEnabled?: boolean; depth?: 
     const start = async () => startSessionOwnerContactHost({ enabled: options.enabled ?? true, session, hostPid: pid, live: () => sessionLive,
         capability: await launchCapability(launches, pid) ?? '', current,
         issue: async report => { issued.push(report); return issue(report); }, token: async () => 'happy-token', fetch: fetcher, now: () => now });
-    return { start, launches, issue, current, register, issued, lookups, sends, session, fetcher, contact: () => contact!, pid: () => pid,
+    return { start, get launches() { return launches; }, restartDaemon: () => { launches = build(); }, issue, current, register, issued, lookups, sends, session, fetcher, contact: () => contact!, pid: () => pid,
         resume: (next: number) => { pid = next; }, stopSession: () => { sessionLive = false; }, exit: () => { alive = false; },
         setIdentity: (next: typeof identity) => { identity = next; } };
 }
@@ -140,6 +141,20 @@ describe('host owner-contact bootstrap', () => {
         await h.start();
         await expect(old.contact.call(request)).rejects.toThrow();
         expect(h.sends).toEqual([]);
+    });
+    it('names a binding lost to a daemon restart and still sends nothing (Desktop #3924)', async () => {
+        const h = harness();
+        const host = (await h.start())!;
+        h.register(host.binding);
+        h.restartDaemon();
+        await expect(host.contact.call(request)).rejects.toThrow('caller-lost-on-restart');
+        expect(h.sends).toEqual([]);
+    });
+    it('keeps the generic refusal for a binding this daemon replaced', async () => {
+        const h = harness();
+        const old = (await h.start())!;
+        h.register(old.binding); h.resume(77); await h.start();
+        await expect(old.contact.call(request)).rejects.toThrow('owner-contact-unavailable');
     });
     it('discards the reply when the daemon replaces the binding during the exchange [H2-R-03]', async () => {
         const h = harness();

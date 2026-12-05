@@ -148,7 +148,7 @@ export function startDaemonControlServer({
   sessionRetention?: SessionRetention;
   localCodexSkills?: (input: unknown) => Promise<Record<string, unknown>>;
   /** T1c-b2 H2 owner-contact launch bootstrap; null while the rollout switch is off. */
-  getCallerLaunches?: () => { issue(raw: unknown): Promise<unknown>; current(raw: unknown): Promise<{ current: boolean }> } | null;
+  getCallerLaunches?: () => { issue(raw: unknown): Promise<unknown>; current(raw: unknown): Promise<{ current: boolean; reason?: string }> } | null;
   getDeviceEnrollment?: () => ReturnType<typeof createDeviceEnrollment> | null;
   /** Saycode specs/claude-setup-token-account-selection — null until the AI credential runtime exists. */
   getSetupTokenAccountSwitch?: () => (Pick<SetupTokenAccountSwitch, 'availability' | 'returnFromPersonal' | 'reportUsage' | 'reportActivity' | 'rebind'> & Partial<Pick<SetupTokenAccountSwitch, 'requestStart' | 'capacity'>>) | null;
@@ -614,8 +614,10 @@ export function startDaemonControlServer({
     });
     // Read-only: a host rechecks before each signature and reply that its binding was not replaced or revoked.
     typed.post('/caller-binding/current', { bodyLimit: 1024, schema: { body: z.unknown() } }, async request => {
-      try { return { current: (await getCallerLaunches()?.current(request.body))?.current === true }; }
-      catch { return { current: false }; }
+      try {
+        const answer = await getCallerLaunches()?.current(request.body);
+        return answer?.current === true ? { current: true } : { current: false, ...(answer?.reason ? { reason: answer.reason } : {}) };
+      } catch { return { current: false }; }
     });
     typed.post('/setup-token/rebind', {
       bodyLimit: 4096,
