@@ -627,8 +627,10 @@ export async function requestSetupTokenStart(sessionId: string, binding: string,
   // daemonPost answers { error } without a status when the daemon was never reached or did not answer: not an account refusal.
   if (result?.ok !== true && result?.error && !result.status) throw new Error('SETUP_TOKEN_START_DAEMON_UNREACHABLE');
   if (result?.reason === 'CAPACITY_ACTOR_REQUIRED') throw new Error('CAPACITY_ACTOR_REQUIRED');
-  // The daemon reached for Studio and got no answer: no account check ran either.
-  if (result?.reason === 'STUDIO_TIMEOUT' || result?.reason === 'STUDIO_UNREACHABLE') throw new Error(`SETUP_TOKEN_START_${result.reason}`);
+  // The daemon reached for Studio and got no answer, or Studio failed to process it: no account check decided it either.
+  if (result?.reason === 'STUDIO_TIMEOUT' || result?.reason === 'STUDIO_UNREACHABLE' || result?.reason === 'STUDIO_FAILED') throw new Error(`SETUP_TOKEN_START_${result.reason}`);
+  // Studio no longer replays the permit it issued for this request: an expired start, not an account refusal.
+  if (result?.reason === 'START_EXPIRED') throw new Error('SETUP_TOKEN_START_REPLAY_EXPIRED');
   if (result?.ok !== true) throw new Error(result?.reason === 'START_ACCOUNT_EXHAUSTED' ? 'SETUP_TOKEN_START_ACCOUNT_EXHAUSTED' : 'SETUP_TOKEN_START_UNAVAILABLE');
   const value = result.admission;
   if (value?.state === 'allowed' && Number.isSafeInteger(value.validForMs) && value.validForMs > 0 && value.validForMs <= 15_000) return value;

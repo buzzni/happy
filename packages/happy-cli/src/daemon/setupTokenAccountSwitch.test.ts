@@ -612,13 +612,14 @@ describe('shared PC start budget (Saycode specs/shared-pc-start-budget)', () => 
   })
 
   it.each([
-    ['an older Studio without the route', () => new Response('{}', { status: 404 })],
-    ['a Studio failure', () => new Response('{}', { status: 503 })],
-    ['a refusal', () => Response.json({ error: 'SETUP_TOKEN_DAEMON_GENERATION_CHANGED' }, { status: 409 })],
-    ['an unreadable answer', () => new Response('not json')],
-  ])('requires a positive server decision on %s', async (_name, answer) => {
+    ['an older Studio without the route', () => new Response('{}', { status: 404 }), 'REQUEST_FAILED'],
+    // A 5xx is Studio failing to process the check, not refusing the account.
+    ['a Studio failure', () => new Response('{}', { status: 503 }), 'STUDIO_FAILED'],
+    ['a refusal', () => Response.json({ error: 'SETUP_TOKEN_DAEMON_GENERATION_CHANGED' }, { status: 409 }), 'REQUEST_FAILED'],
+    ['an unreadable answer', () => new Response('not json'), 'REQUEST_FAILED'],
+  ])('requires a positive server decision on %s', async (_name, answer, reason) => {
     const { switcher } = startSetup(answer)
-    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason })
   })
 
   it.each([
@@ -846,6 +847,17 @@ it('refuses an ordinary rebind over a pending explicit organization return', asy
  expect(f.deps.fetch).toHaveBeenCalledTimes(1); expect(f.deps.recordAgentEnvironment).toHaveBeenCalledTimes(1)
 })
 
+it('names a start Studio failed to process apart from a refusal', async () => {
+ // Saycode #saycode-chat-issue 2026-12-04: a 5xx start answer reached the member as an account-assignment notice.
+ const {switcher,deps}=setup()
+ vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({error:'SETUP_TOKEN_DAEMON_REQUEST_FAILED'},{status:503}))
+   .mockResolvedValueOnce(Response.json({error:'SETUP_TOKEN_DAEMON_SESSION_FORBIDDEN'},{status:403}))
+   .mockResolvedValueOnce(Response.json({error:'SETUP_TOKEN_DAEMON_START_CONFLICT'},{status:409}))
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'STUDIO_FAILED'})
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'FORBIDDEN'})
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'REQUEST_FAILED'})
+})
+
 it('requests start admission using only the current authenticated binding', async () => {
  const {switcher,deps,requests}=setup()
  vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({version:1,state:'allowed',validForMs:15000}))
@@ -898,7 +910,7 @@ it('does not drop disabled-account exclusions when an older Studio rejects them'
  expect(f.deps.recordAgentEnvironment).not.toHaveBeenCalled()
 })
 
-it.each([[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','START_ACCOUNT_EXHAUSTED'],[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_UNAVAILABLE','REQUEST_FAILED'],[403,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','FORBIDDEN']])('preserves only authenticated confirmed start exhaustion (%s, %s)',async(status,error,reason)=>{
+it.each([[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','START_ACCOUNT_EXHAUSTED'],[409,'SETUP_TOKEN_DAEMON_START_EXPIRED','START_EXPIRED'],[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_UNAVAILABLE','REQUEST_FAILED'],[403,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','FORBIDDEN']])('preserves only authenticated confirmed start exhaustion (%s, %s)',async(status,error,reason)=>{
  const {switcher}=setup({fetch:vi.fn(async()=>Response.json({error},{status})) as typeof fetch})
  expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason})
 })

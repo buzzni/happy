@@ -73,6 +73,7 @@ export function createMachineSetupTokenProtocol(deps: {
       const safeCode = typeof code === 'string' && /^SETUP_TOKEN_DAEMON_[A-Z_]+$/.test(code) ? code : 'UNKNOWN'
       logger.debug(`[setup-token-switch] ${body.action} refused: HTTP ${response.status} ${safeCode}`)
       if (body.action === 'start' && response.status === 409 && code === 'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED') throw new MachineRotationError('START_ACCOUNT_EXHAUSTED')
+      if (body.action === 'start' && response.status === 409 && code === 'SETUP_TOKEN_DAEMON_START_EXPIRED') throw new MachineRotationError('START_EXPIRED')
       if (response.status === 429) {
         const value = response.headers.get('Retry-After'), seconds = value && /^\d+$/.test(value) ? Number(value) * 1000 : value ? Date.parse(value) - now() : 60000
         throw new MachineRotationError('STUDIO_BUDGET', Number.isFinite(seconds) ? Math.max(1000, Math.min(seconds, 1800000)) : 60000)
@@ -81,7 +82,8 @@ export function createMachineSetupTokenProtocol(deps: {
       if (code === 'SETUP_TOKEN_DAEMON_APPLY_REQUIRED') throw new MachineRotationError('APPLY_REQUIRED')
       if (typeof code === 'string' && code.includes('CAPACITY_')) throw new MachineRotationError('CAPACITY_ACTOR_REQUIRED')
       if (code === 'SETUP_TOKEN_DAEMON_UNSUPPORTED') throw new MachineRotationError('UNSUPPORTED')
-      throw new MachineRotationError(response.status === 401 || response.status === 403 ? 'FORBIDDEN' : 'REQUEST_FAILED')
+      // A 5xx on start is Studio failing to process the check, not refusing the account.
+      throw new MachineRotationError(response.status === 401 || response.status === 403 ? 'FORBIDDEN' : body.action === 'start' && response.status >= 500 ? 'STUDIO_FAILED' : 'REQUEST_FAILED')
     }
     let result: MachineRotationResult
     try { result = resultSchema.parse(raw) } catch { throw new MachineRotationError('REQUEST_FAILED') }
