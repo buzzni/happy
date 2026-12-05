@@ -1,6 +1,6 @@
 {
   "name": "happy-browser-extension",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
   "description": "Chrome extension bridging happy CLI sessions to the user's logged-in browser",

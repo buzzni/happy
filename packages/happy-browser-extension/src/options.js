@@ -82,7 +82,7 @@ if (autoConnect) {
         pairingId: autoConnect.pairingId,
         viewerKey: autoConnect.viewerKey,
     })
-    status.textContent = `링크로 자동 연결되었습니다. ${status.textContent}`
+    status.textContent = `링크의 연결 설정을 저장했어요. ${status.textContent}`
     if (autoConnect.debuggerTier !== undefined) {
         status.textContent += autoConnect.debuggerTier
             ? ' 정밀 제어도 켰습니다.'
@@ -91,12 +91,12 @@ if (autoConnect) {
 }
 
 const REFUSAL_MESSAGES = {
-    DAEMON_OFFLINE: '이 컴퓨터에서 Saycode가 실행 중이 아닙니다. Saycode를 실행한 뒤 다시 확인하세요.',
-    MACHINE_NOT_ELIGIBLE: '이 컴퓨터는 내 개인 컴퓨터로 등록돼 있지 않아 연결 버튼을 쓸 수 없습니다. 아래 고급 설정에서 직접 연결하세요.',
-    SCOPE_UNAVAILABLE: 'Saycode 서버에서 연결 정보를 받지 못했습니다. 잠시 뒤 다시 확인하세요.',
-    INVALID_PROFILE: '이 Chrome 프로필 이름을 쓸 수 없습니다. 고급 설정의 프로필 이름을 확인하세요.',
+    DAEMON_OFFLINE: 'Saycode를 실행한 뒤 다시 확인해 주세요.',
+    MACHINE_NOT_ELIGIBLE: 'Saycode에서 이 컴퓨터가 내 작업PC로 등록됐는지 확인해 주세요.',
+    SCOPE_UNAVAILABLE: 'Saycode 연결 정보를 가져오지 못했어요. 잠시 뒤 다시 확인해 주세요.',
+    INVALID_PROFILE: '고급 설정에서 Chrome 프로필 이름을 확인해 주세요.',
 }
-const HOST_MISSING_MESSAGE = '자동 연결 도우미를 찾지 못했습니다. Saycode를 최신 버전으로 업데이트한 뒤 Saycode와 Chrome을 다시 시작하세요.'
+const HOST_MISSING_MESSAGE = 'Saycode 연결 도우미를 찾지 못했어요. Saycode를 업데이트하고 Chrome을 다시 열어 주세요.'
 
 async function showStoredConnection() {
     const local = await chrome.storage.local.get(['host', 'port', 'token', 'profile'])
@@ -109,46 +109,48 @@ async function showStoredConnection() {
 async function tryNativePairing() {
     retryAutoPairingButton.hidden = true
     connectOffer.hidden = true
-    autoPairingStatus.textContent = '이 컴퓨터의 Saycode를 확인하고 있습니다…'
-    const result = await prepareLocalConnection(chrome)
+    autoPairingStatus.textContent = 'Saycode를 확인하고 있어요…'
+    const result = await prepareLocalConnection(chrome).catch(() => ({ status: 'invalid-response' }))
 
     if (result.status === 'awaiting-approval') {
         autoPairingStatus.textContent = ''
-        connectQuestion.textContent = `${result.account} 계정으로 이 Chrome을 연결할까요?`
+        connectQuestion.textContent = `Saycode 계정 · ${result.account}`
         connectOffer.hidden = false
         return
     }
     if (result.status === 'already-configured') {
         const { viewerKey } = await chrome.storage.local.get(['viewerKey'])
         autoPairingStatus.textContent = viewerKey
-            ? '이 Chrome은 Saycode에 연결돼 있습니다.'
-            : '저장된 연결 설정을 사용하고 있습니다.'
+            ? '연결 설정이 저장돼 있어요. Saycode에서 연결을 확인할 수 있어요.'
+            : '저장된 연결 설정을 사용 중이에요.'
         return
     }
     if (result.status === 'paired') {
-        await showStoredConnection()
-        autoPairingStatus.textContent = '자동 연결 설정을 저장했습니다. Happy 데몬에 연결을 시도합니다.'
+        await showStoredConnection().catch(() => {})
+        autoPairingStatus.textContent = '연결 설정을 저장했어요. Saycode에서 연결을 확인해 주세요.'
         return
     }
 
     autoPairingStatus.textContent = REFUSAL_MESSAGES[result.reason]
-        ?? (result.status === 'unavailable' ? HOST_MISSING_MESSAGE : '연결 응답을 확인하지 못했습니다. 다시 확인하거나 아래 고급 설정에서 직접 연결하세요.')
+        ?? (result.status === 'unavailable' ? HOST_MISSING_MESSAGE : '연결 상태를 확인하지 못했어요. 다시 확인해 주세요.')
     retryAutoPairingButton.hidden = false
 }
 
 approveConnectionButton.addEventListener('click', async () => {
+    if (approveConnectionButton.disabled || connectOffer.hidden) return
     approveConnectionButton.disabled = true
-    autoPairingStatus.textContent = '연결하고 있습니다…'
-    const result = await approveLocalConnection(chrome)
+    approveConnectionButton.textContent = '연결 중…'
+    const result = await approveLocalConnection(chrome).catch(() => ({ status: 'invalid-response' }))
     approveConnectionButton.disabled = false
+    approveConnectionButton.textContent = '연결'
     if (result.status === 'paired') {
         connectOffer.hidden = true
-        await showStoredConnection()
-        autoPairingStatus.textContent = '연결했습니다. 이제 Saycode 대화에서 이 Chrome을 쓸 수 있습니다.'
+        await showStoredConnection().catch(() => {})
+        autoPairingStatus.textContent = '연결 설정을 저장했어요. Saycode에서 연결을 확인해 주세요.'
         return
     }
     autoPairingStatus.textContent = REFUSAL_MESSAGES[result.reason]
-        ?? (result.status === 'unavailable' ? HOST_MISSING_MESSAGE : '연결하지 못했습니다. 다시 확인한 뒤 시도하세요.')
+        ?? (result.status === 'unavailable' ? HOST_MISSING_MESSAGE : '연결에 실패했어요. 다시 확인해 주세요.')
     connectOffer.hidden = true
     retryAutoPairingButton.hidden = false
 })

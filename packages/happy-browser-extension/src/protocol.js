@@ -24,7 +24,7 @@ async function readAllowlist(chrome) {
     return parseAllowlist(allowlist)
 }
 
-const ALLOWLIST_HINT = 'the site allowlist configured in the Happy Browser Bridge extension'
+const ALLOWLIST_HINT = 'the site allowlist configured in Saycode Browser Extension'
 
 /**
  * For a URL the caller supplied (a navigate/tabs_open destination). Echoing

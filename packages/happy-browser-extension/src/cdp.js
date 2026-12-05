@@ -32,7 +32,7 @@ const PROTOCOL_VERSION = '1.3'
 
 export class DebuggerUnavailableError extends Error {
     constructor() {
-        super('The debugger tier is turned off. Ask the user to enable "정밀 제어(디버거)" in the Happy Browser Bridge options page — only they can turn it on.')
+        super('The debugger tier is turned off. Ask the user to enable "정밀 제어" in the Saycode Browser Extension options page — only they can turn it on.')
         this.code = 'DEBUGGER_NOT_AVAILABLE'
     }
 }
