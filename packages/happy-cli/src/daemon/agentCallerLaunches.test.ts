@@ -117,6 +117,22 @@ describe('daemon launch caller bindings', () => {
         await expect(h.launches.issue(h.report({ capability }))).rejects.toThrow('caller-capability-invalid');
         await expect(h.launches.query({ sessionId: 'source', nonce })).rejects.toThrow('caller-unavailable');
     });
+    it('names a binding issued before a daemon restart, still without vouching for it (Desktop #3924)', async () => {
+        const h = harness(); await h.spawn();
+        const issued = await h.launches.issue(h.report());
+        const ask = () => h.launches.current({ sessionId: 'source', callerBindingId: issued.caller.callerBindingId });
+        h.restartDaemon();
+        expect(await ask()).toEqual({ current: false, reason: 'caller-lost-on-restart' });
+        await expect(h.launches.query({ sessionId: 'source', nonce })).rejects.toThrow('caller-unavailable');
+    });
+    it('does not call a binding this daemon revoked a restart loss', async () => {
+        const h = harness(); await h.spawn();
+        const issued = await h.launches.issue(h.report());
+        const ask = () => h.launches.current({ sessionId: 'source', callerBindingId: issued.caller.callerBindingId });
+        h.stop();
+        expect(await ask()).toEqual({ current: false });
+        expect(await ask()).toEqual({ current: false });
+    });
     it('is default off: no pipe, no env and nothing issued', async () => {
         const h = harness({ enabled: false });
         expect(h.launches.prepareLaunch({ cwd: '/project' })).toBeNull();

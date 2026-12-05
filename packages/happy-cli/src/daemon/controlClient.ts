@@ -12,6 +12,7 @@ import type { SetupTokenUsageObservation } from './setupTokenAccountSwitch';
 import { configuration } from '@/configuration';
 import { randomUUID } from 'node:crypto';
 import { verifyDaemonIdentity } from './daemonIdentity';
+import { CALLER_LOST_ON_RESTART, callerBindingCurrentAnswer } from './agentCallerLaunches';
 import {
     DaemonStopRefusedError,
     stopDaemonWithDrain,
@@ -224,10 +225,11 @@ export async function requestDaemonCallerBinding(report: { sessionId: string; ru
   return result;
 }
 
-/** Whether the daemon still vouches for this host's binding (H2-R-03); any failure is "no". */
-export async function isDaemonCallerBindingCurrent(binding: { sessionId: string; callerBindingId: string }): Promise<boolean> {
+/** Whether the daemon still vouches for this host's binding (H2-R-03); any failure is "no".
+ * A binding an earlier daemon run issued comes back as its reason instead of a plain "no" (Desktop #3924). */
+export async function isDaemonCallerBindingCurrent(binding: { sessionId: string; callerBindingId: string }): Promise<boolean | typeof CALLER_LOST_ON_RESTART> {
   const result = await daemonPost('/caller-binding/current', { sessionId: binding.sessionId, callerBindingId: binding.callerBindingId });
-  return result?.current === true;
+  return callerBindingCurrentAnswer(result);
 }
 
 export async function consumeLocalCodexSkillPermit(selection: { machineId: string; sessionId: string; cwd: string; ref: string; turnHash: string; permit: string }): Promise<boolean> {

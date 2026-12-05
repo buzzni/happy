@@ -7,6 +7,7 @@ import {
 } from '@slopus/happy-wire';
 import { z } from 'zod';
 import type { createAgentCallerBindings } from './agentCallerBinding';
+import { CALLER_LOST_ON_RESTART } from './agentCallerLaunches';
 type Binding = z.infer<typeof OwnershipCallerBindingSchema>;
 export interface SessionOwnerContactDependencies {
     /** Trusted host configuration, never a request/provider environment switch. Default OFF. */
@@ -26,6 +27,10 @@ export interface SessionOwnerContactDependencies {
 }
 export type OwnerContactSource = { sessionId: string; machineId: string; happyAccountId: string; callerBindingId: string; hostEpoch: string };
 export interface SessionOwnerContact { call(raw: unknown): Promise<OwnerRelayReply>; close(): void }
+/** The only refusal a caller may see besides the generic one; every other exception stays hidden. */
+export function ownerContactFailure(error: unknown): typeof CALLER_LOST_ON_RESTART | 'owner-contact-unavailable' {
+    return error instanceof Error && error.message === CALLER_LOST_ON_RESTART ? CALLER_LOST_ON_RESTART : 'owner-contact-unavailable';
+}
 /** Desktop P0a §4.5: an operation stays on the instance it was first sent to; its creation journal and
  * localId dedupe live only there. Keyed by wire ids; other operations keep a Desktop-free selection. */
 function operationKey(request: OwnerContactRequest): string | null {
@@ -147,7 +152,7 @@ export function createSessionOwnerContact(deps: SessionOwnerContactDependencies)
                     signal.addEventListener('abort', onAbort, { once: true });
                     if (signal.aborted) onAbort();
                 })]);
-            } catch { throw new Error('owner-contact-unavailable'); }
+            } catch (error) { throw new Error(ownerContactFailure(error)); }
             finally { clearTimeout(timer); signal.removeEventListener('abort', onAbort); drop(); }
         },
     };
