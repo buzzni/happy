@@ -111,6 +111,8 @@ describe('next_steps tool', () => {
             expect(text).toMatch(/^Shown/);
             expect(text).toContain('Do not repeat your answer or the recap');
             expect(text).not.toContain('say it now in a short closing message');
+            expect(text).not.toContain('otherwise end the turn');
+            expect(text).toContain('one short sentence');
         } finally { server.stop(); }
     });
 

@@ -126,7 +126,7 @@ export function registerTurnCardTools(mcp: McpServer, options: {
         }
         return reply(args.question
             ? 'Shown: the card with your recap, question and buttons is under this turn. Do not repeat your answer or the recap. End the turn with one short sentence that points the user to the card; the user answers with a button or a message.'
-            : 'Shown: the recap is under this turn. Do not repeat your answer or the recap. Only if something new is left to say, add one short sentence; otherwise end the turn.');
+            : 'Shown: the recap is under this turn. Do not repeat your answer or the recap. End the turn with one short sentence: something new if anything is left to say, otherwise a brief close that points to the recap.');
     }));
 
     mcp.registerTool('archive_conversation', {
