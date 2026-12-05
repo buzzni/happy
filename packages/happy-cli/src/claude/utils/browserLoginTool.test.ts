@@ -69,6 +69,11 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/do not end your turn/i)
     })
 
+    // Live check (2026-12-05): the add card waits until the 3-minute request deadline (card-save R31), not 2 minutes.
+    it('gives the longer wait when the user saves a new login on the card', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/up to 3 minutes when the user saves a new login on the card/)
+    })
+
     it('says when to use it and what to check before requesting (policy 4.1)', () => {
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/instead of asking for or typing/i)
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/still control/i)
