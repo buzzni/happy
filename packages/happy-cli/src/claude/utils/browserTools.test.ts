@@ -92,6 +92,8 @@ describe('runBrowserTool', () => {
         })
         expect(result.isError).toBe(true)
         expect(textOf(result)).toContain('browser-bridge.token')
+        // The name the user sees in Chrome (Web Store listing and manifest), not the old repo name.
+        expect(textOf(result)).toContain('Saycode Browser Extension')
     })
 
     it('sends the user to the account connection, not the token, when Chrome is paired only with the machine token', async () => {
@@ -102,6 +104,7 @@ describe('runBrowserTool', () => {
         })
         expect(result.isError).toBe(true)
         expect(textOf(result)).toContain('연결')
+        expect(textOf(result)).toContain('Saycode Browser Extension')
         expect(textOf(result)).not.toContain('browser-bridge.token')
     })
 
