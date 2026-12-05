@@ -17,7 +17,7 @@ import {
     registerManagedGracefulStop,
 } from '@/managed/managedGracefulStop';
 import { reportManagedStopOutcome } from '@/managed/managedStartup';
-import { clearInheritedSessionLineage } from '@/utils/childEnv';
+import { clearInheritedSessionLineage, sanitizeChildEnv } from '@/utils/childEnv';
 import { MANAGED_STOP_CLEAN } from '@/managed/managedControlChannel';
 
 /**
@@ -85,6 +85,8 @@ import {
     resolveMcpFloorServerNames,
 } from '@/aplus/fetchAplusMcpServers';
 import { buildConnectorToolGuidance, listExpectedMcpServices } from '@/aplus/connectorToolGuidance';
+import { buildAgentEnvKeyGuidance } from '@/aplus/agentEnvKeyGuidance';
+import { readEnvKeyReport } from '@/aplus/envKeyReport';
 import { createMcpServerInstructionsReader } from '@/aplus/mcpServerInstructions';
 import { bridgeAplusMcpServers } from '@/aplus/mergeAplusMcpServers';
 import { codexLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside } from '@/aplus/launchMcpServers';
@@ -2356,6 +2358,12 @@ export async function runCodex(opts: {
         listExternalServices(mcpServers),
         { connectorPlatformConfigured: isConnectorPlatformConfigured() },
     );
+    // The app-server gets this environment (codexAppServerClient); it does not change while this process runs.
+    const envKeyGuidance = buildAgentEnvKeyGuidance({
+        report: readEnvKeyReport(process.env),
+        agentEnv: sanitizeChildEnv(process.env, { boundary: 'in-session' }),
+        sandboxed: false,
+    });
     // Codex leaves MCP server instructions out of the prompt, and the skill catalogs arrive only that way.
     const mcpServerInstructionsReader = createMcpServerInstructionsReader();
     let currentDeveloperInstructions: string | undefined = buildConnectorGuidance({
@@ -2810,6 +2818,7 @@ export async function runCodex(opts: {
                             ? async ({ threadId, mcpServers }) => {
                                 const nextDeveloperInstructions = buildCodexDeveloperInstructions({
                                     connectorGuidance: buildConnectorGuidance(mcpServers),
+                                    envKeyGuidance,
                                     mcpServerInstructions,
                                     checkpointGuidance,
                                     agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
@@ -2830,6 +2839,7 @@ export async function runCodex(opts: {
 
                     const nextDeveloperInstructions = buildCodexDeveloperInstructions({
                         connectorGuidance: buildConnectorGuidance(mcpSync.mcpServers),
+                        envKeyGuidance,
                         mcpServerInstructions,
                         checkpointGuidance,
                         agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,

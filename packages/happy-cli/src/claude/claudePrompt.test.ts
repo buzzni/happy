@@ -130,3 +130,11 @@ describe('next-steps card guidance', () => {
     expect(prompt).toContain('When the card has a question, end the turn after the call with one short sentence that points the user to the card. After the card is shown');
   });
 });
+
+describe('buildClaudeSystemPromptOptions env key facts (aplus specs/agent-harness-f1-cli-env-key-report R3)', () => {
+  it('puts the process env key facts right after the connector facts, also with Saycode instructions off', () => {
+    const input = { appendSystemPrompt: 'CLIENT APPEND', saycodeSystemPrompt: 'SAYCODE BASE', connectorGuidance: 'CONNECTOR FACTS', envKeyGuidance: 'ENV KEY FACTS' };
+    expect(buildClaudeSystemPromptOptions({ ...input, saycodeSystemPromptEnabled: false }).appendSystemPrompt)
+      .toBe('CLIENT APPEND\n\nCONNECTOR FACTS\n\nENV KEY FACTS');
+  });
+});

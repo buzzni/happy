@@ -41,6 +41,14 @@ describe('resolveCodexSaycodePromptBlocks', () => {
 });
 
 describe('buildCodexDeveloperInstructions', () => {
+    it('puts the process env key facts right after the connector facts, also with Saycode instructions off (F1 R3)', () => {
+        expect(buildCodexDeveloperInstructions({
+            connectorGuidance: 'CONNECTOR FACTS',
+            envKeyGuidance: 'ENV KEY FACTS',
+            mode: { saycodeSystemPromptEnabled: false },
+        })).toBe('CONNECTOR FACTS\n\nENV KEY FACTS');
+    });
+
     it('carries the Saycode MCP server instructions (skill catalogs) right after the connector facts', () => {
         expect(buildCodexDeveloperInstructions({
             connectorGuidance: 'CONNECTOR FACTS',

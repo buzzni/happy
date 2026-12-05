@@ -7,6 +7,8 @@ import type { GeminiMode } from './types';
 export function buildGeminiTurnPrompt(input: {
   userText: string;
   appendSystemPrompt?: string;
+  /** Which project env keys reached the agent process (aplus F1); a fact, so not under the Saycode switch. */
+  envKeyGuidance?: string;
   previousConversationContext?: string;
   agentOrchestrationPrompt?: string;
   saycodeSystemPromptEnabled?: boolean;
@@ -21,6 +23,7 @@ export function buildGeminiTurnPrompt(input: {
   ) ? input.agentOrchestrationPrompt : undefined;
   return [
     input.isNewSession ? input.appendSystemPrompt : undefined,
+    input.isNewSession ? input.envKeyGuidance : undefined,
     input.isNewSession && input.saycodeSystemPromptEnabled !== false ? SAYCODE_API_GATEWAY_PROMPT : undefined,
     input.isNewSession ? agentOrchestrationPrompt : undefined,
     input.isNewSession ? input.previousConversationContext?.trim() : undefined,
