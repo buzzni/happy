@@ -534,12 +534,14 @@ async function runClaudeRemote(
         expectedMcpServices: readExpectedMcpServices(),
         configuredServerNames: Object.keys(mergedMcpServers),
     }), { connectorPlatformConfigured: isConnectorPlatformConfigured() });
-    // query() hands the agent exactly this (sdk/query.ts); the process sandbox then keeps only its fixed set.
+    // query() hands the agent exactly this (sdk/query.ts). Only the mandatory launcher (encodeLauncherInput) then keeps
+    // a fixed set; the write-scope launcher (sessionWriteScopeClaude.ts) passes the environment through.
     const inSessionEnv = sanitizeChildEnv(process.env, { boundary: 'in-session' });
+    const envNarrowedBySandbox = !opts.scopeProcessSandbox && opts.sandboxPolicyMode === 'mandatory';
     const envKeyGuidance = buildAgentEnvKeyGuidance({
         report: readEnvKeyReport(process.env),
-        agentEnv: processSandbox ? filterClaudeProcessEnv(inSessionEnv) : inSessionEnv,
-        sandboxed: Boolean(processSandbox),
+        agentEnv: envNarrowedBySandbox ? filterClaudeProcessEnv(inSessionEnv) : inSessionEnv,
+        sandboxed: envNarrowedBySandbox,
     });
     // Every message this process takes shares the initial mode's hash (a different
     // `nextSteps` restarts it), so the tool and the prompt agree turn by turn.

@@ -275,6 +275,19 @@ export function buildSpawnRequestEnvironment(
     }
 }
 
+/**
+ * The requested values a session gets as the request's own: what survives the request filters and the managed
+ * credentials' claim, before the inherited environment or the managed values are added back. Spawn and resume
+ * both report requested env keys against this (aplus-dev-studio specs/agent-harness-f1-cli-env-key-report), so a
+ * key Saycode's managed credentials own reads the same either way.
+ */
+export function requestEnvironmentReachingSession(
+    requested: Record<string, string> | undefined,
+    managed: Record<string, string>,
+): Record<string, string> {
+    return stripManagedCredentialConflicts(sanitizeChildEnv(stripUnsafeRequestedEnvironment(requested ?? {})), managed)
+}
+
 export function overlayManagedCredentialEnvironment(
     requested: Record<string, string>,
     managed: Record<string, string>,

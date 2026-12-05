@@ -150,6 +150,7 @@ import {
   captureSaycodeAgentEnvironment,
   honorsManagedAiCredentials,
   isUnsafeRequestKey,
+  requestEnvironmentReachingSession,
   overlayManagedCredentialEnvironment,
   stripManagedCredentialConflicts,
   verifyAiAuthSelection,
@@ -2512,10 +2513,11 @@ export async function startDaemon(): Promise<void> {
           delegatedFrom: options.delegatedFrom,
         }));
         // Names only: the runner tells the agent which of these reached it (specs/agent-harness-f1-cli-env-key-report).
+        // A spawn that continues a conversation (recovery, fork) is a resumed process for the agent.
         extraEnv[ENV_KEY_REPORT_ENV] = encodeEnvKeyReport(buildEnvKeyReport({
-          origin: 'spawn',
+          origin: options.resumeClaudeSessionId || options.resumeCodexThreadId ? 'resume' : 'spawn',
           requested: options.environmentVariables,
-          forwarded: extraEnv,
+          forwarded: requestEnvironmentReachingSession(options.environmentVariables, managedAiCredentialEnvironment),
           isUnsafe: isUnsafeRequestKey,
         }));
         logger.debug(`[DAEMON RUN] Environment variable keys (before expansion) (${Object.keys(extraEnv).length}): ${Object.keys(extraEnv).join(', ')}`);
@@ -3771,10 +3773,11 @@ export async function startDaemon(): Promise<void> {
           };
         }
         // Rebuilt for every resumed process: a resume that carries no project keys (a checkpoint restart) reports none.
+        const requestedResumeEnvironment = { ...options?.environmentVariables, ...options?.automation?.environmentVariables };
         mcpEnvironment.environmentVariables[ENV_KEY_REPORT_ENV] = encodeEnvKeyReport(buildEnvKeyReport({
           origin: 'resume',
-          requested: { ...options?.environmentVariables, ...options?.automation?.environmentVariables },
-          forwarded: mcpEnvironment.environmentVariables,
+          requested: requestedResumeEnvironment,
+          forwarded: requestEnvironmentReachingSession(requestedResumeEnvironment, managedAiCredentialEnvironment),
           isUnsafe: isUnsafeRequestKey,
         }));
         const checkpointProjectId = resumeMcpConfigProjectId?.trim()

@@ -11,9 +11,13 @@ const source = (path: string) => readFile(fileURLToPath(new URL(path, import.met
 const count = (text: string, pattern: RegExp) => text.match(new RegExp(pattern.source, 'g'))?.length ?? 0
 
 describe('runners hand the env key facts to the agent', () => {
-    it('Claude: judges against what query() passes on, narrowed by the process sandbox when there is one', async () => {
+    it('Claude: judges against what query() passes on, narrowed only by the mandatory process sandbox', async () => {
+        // The write-scope launcher (sessionWriteScopeClaude.ts) passes the environment through; only the mandatory
+        // launcher (encodeLauncherInput) keeps a fixed set. Judging a write-scope session against that set told the
+        // agent none of its keys were there (review 2026-12-06).
         const remote = await source('../claude/claudeRemote.ts')
-        expect(remote).toMatch(/const envKeyGuidance = buildAgentEnvKeyGuidance\(\{\s*report: readEnvKeyReport\(process\.env\),\s*agentEnv: processSandbox \? filterClaudeProcessEnv\(inSessionEnv\) : inSessionEnv,\s*sandboxed: Boolean\(processSandbox\),/)
+        expect(remote).toMatch(/const envNarrowedBySandbox = !opts\.scopeProcessSandbox && opts\.sandboxPolicyMode === 'mandatory';/)
+        expect(remote).toMatch(/const envKeyGuidance = buildAgentEnvKeyGuidance\(\{\s*report: readEnvKeyReport\(process\.env\),\s*agentEnv: envNarrowedBySandbox \? filterClaudeProcessEnv\(inSessionEnv\) : inSessionEnv,\s*sandboxed: envNarrowedBySandbox,/)
         expect(remote).toMatch(/const inSessionEnv = sanitizeChildEnv\(process\.env, \{ boundary: 'in-session' \}\)/)
         expect(remote).toMatch(/buildClaudeSystemPromptOptions\(\{[\s\S]*?connectorGuidance,\s*envKeyGuidance,/)
     })

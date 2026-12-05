@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { buildPersonalEndpointEnvironment, PERSONAL_ENDPOINT_BINDING_ENV, personalEndpointMarker } from './personalLlmEndpoint'
 import { prepareWorkMachineNewSession } from './workMachineNewSession'
 import { selectTmuxSpawn } from './tmuxSpawnSelection'
-import { buildManagedSessionSpawnEnvironment, buildSpawnRequestEnvironment, isUnsafeRequestKey, overlayManagedCredentialEnvironment, stripManagedCredentialConflicts, verifyAiAuthSelection } from './sessionEnv'
+import { buildManagedSessionSpawnEnvironment, buildSpawnRequestEnvironment, isUnsafeRequestKey, overlayManagedCredentialEnvironment, requestEnvironmentReachingSession, stripManagedCredentialConflicts, verifyAiAuthSelection } from './sessionEnv'
 import { buildEnvKeyReport, encodeEnvKeyReport, ENV_KEY_REPORT_ENV } from '@/aplus/envKeyReport'
 
 // Execute the actual daemon closure with process/network boundaries replaced. This catches
@@ -43,7 +43,7 @@ function fixture() {
         applyManualPersonal: overlay, readAppliedOrgLlmEndpoint: () => undefined, personalEndpointMarker,
         injectMcpCallerGrant: inject, stripManagedCredentialConflicts, buildSpawnRequestEnvironment,
         injectCheckpointSpawnContext: (value: object) => value, buildSessionRequesterEnv: () => ({}), expandEnvironmentVariables: (value: object) => value,
-        ENV_KEY_REPORT_ENV, encodeEnvKeyReport, buildEnvKeyReport, isUnsafeRequestKey,
+        ENV_KEY_REPORT_ENV, encodeEnvKeyReport, buildEnvKeyReport, isUnsafeRequestKey, requestEnvironmentReachingSession,
         releasePersonalEndpointEnvironment: release, pendingMachineStarts: new Set(),
         credentials: { token: 'fixture' }, managedIdentity: { status: 'inactive' }, lessonStudioOrigin: undefined,
         applyLessonLaunchEnvironment: async ({ environment }: { environment: object }) => ({ environment, decision: { owner: 'none', reason: 'fixture' } }),

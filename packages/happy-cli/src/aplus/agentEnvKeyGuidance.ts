@@ -39,7 +39,9 @@ export function buildAgentEnvKeyGuidance(input: {
     }
     const set: string[] = []
     const empty: string[] = []
-    const missing: Array<{ key: string; reason: MissingReason }> = [...report.dropped]
+    // A dropped name the agent has anyway carries a value Saycode (managed credentials) or the machine set.
+    const notRequestedValue = report.dropped.filter(({ key }) => input.agentEnv[key] !== undefined).map(({ key }) => key).sort()
+    const missing: Array<{ key: string; reason: MissingReason }> = report.dropped.filter(({ key }) => input.agentEnv[key] === undefined)
     for (const key of report.passed) {
         const value = input.agentEnv[key]
         if (value === undefined) missing.push({ key, reason: input.sandboxed ? 'sandbox' : 'filtered' })
@@ -49,9 +51,10 @@ export function buildAgentEnvKeyGuidance(input: {
     missing.sort((a, b) => a.key.localeCompare(b.key))
     return [
         '# Project environment variables in this process',
-        'Saycode checked which of this project\'s variables reached your process (names only):',
+        'Saycode checked which variables this session\'s request asked for reached your process (names only):',
         ...(set.length > 0 ? [`- Set: ${backticked(set)}`] : []),
         ...(empty.length > 0 ? [`- Set but empty: ${backticked(empty)}`] : []),
+        ...(notRequestedValue.length > 0 ? [`- Set, but not to the requested value (Saycode or this machine sets it): ${backticked(notRequestedValue)}`] : []),
         ...(missing.length > 0 ? [`- Not in this process: ${missing.map(({ key, reason }) => `\`${key}\` (${MISSING_REASON_TEXT[reason]})`).join(', ')}`] : []),
         ...(report.truncated ? ['More project variables were requested than are listed here.'] : []),
         NOT_SET_HINT,

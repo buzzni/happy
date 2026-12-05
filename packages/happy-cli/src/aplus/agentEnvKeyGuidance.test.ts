@@ -18,6 +18,7 @@ describe('buildAgentEnvKeyGuidance', () => {
         expect(guidance).toContain('`LD_PRELOAD` (Saycode never passes this name)')
         expect(guidance).toContain('`OTHER` (not passed to this process)')
         expect(guidance).toContain('.env')
+        expect(guidance).toContain("which variables this session's request asked for")
         expect(guidance).not.toContain('sk-live-value')
     })
 
@@ -27,13 +28,17 @@ describe('buildAgentEnvKeyGuidance', () => {
         expect(guidance).not.toContain('- Set:')
     })
 
-    it('treats a dropped name the agent happens to have as not the project\'s value', () => {
-        // The machine's own LD_LIBRARY_PATH is not what the project asked for.
+    it('says a dropped name the agent has anyway holds a value from Saycode or the machine, not the requested one', () => {
+        // The machine's LD_LIBRARY_PATH, or the model Saycode's managed credentials set over the requested one.
         const guidance = buildAgentEnvKeyGuidance({
-            report: report({ dropped: [{ key: 'LD_LIBRARY_PATH', reason: 'unsafe' }] }), agentEnv: { LD_LIBRARY_PATH: '/usr/lib' }, sandboxed: false,
+            report: report({ dropped: [{ key: 'LD_LIBRARY_PATH', reason: 'unsafe' }, { key: 'ANTHROPIC_MODEL', reason: 'filtered' }] }),
+            agentEnv: { LD_LIBRARY_PATH: '/usr/lib', ANTHROPIC_MODEL: 'managed-model' },
+            sandboxed: false,
         })!
         expect(guidance).not.toContain('- Set:')
-        expect(guidance).toContain('`LD_LIBRARY_PATH` (Saycode never passes this name)')
+        expect(guidance).toContain('- Set, but not to the requested value (Saycode or this machine sets it): `ANTHROPIC_MODEL`, `LD_LIBRARY_PATH`')
+        expect(guidance).not.toContain('Not in this process')
+        expect(guidance).not.toContain('managed-model')
     })
 
     it('tells a resumed process that received no project variables so', () => {
