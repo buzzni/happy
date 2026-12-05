@@ -219,7 +219,7 @@ const UNSAFE_REQUEST_ENV_PREFIXES = ['LD_', 'DYLD_', 'GIT_', 'HAPPY_', 'SAYCODE_
 /** Request values under the Happy/Saycode prefixes that are legitimately per-session (validated elsewhere). */
 const REQUEST_ENV_ALLOWED_INTERNAL = new Set(['HAPPY_PROJECT_SANDBOX_CONFIG'])
 
-function isUnsafeRequestKey(key: string): boolean {
+export function isUnsafeRequestKey(key: string): boolean {
     // Environment names are case-insensitive on Windows (Path, node_options): compare them upper-cased.
     const name = key.toUpperCase()
     // Commit identity only; every other GIT_* variable can point git at config, hooks or programs.
