@@ -92,7 +92,7 @@ function autoConnectLink(extensionId: string, token: string, bridgePort: number,
 }
 
 export function formatBrowserStatus({ token, extensionDir, extensionId, bridgePort, daemonRunning, connections, hasRecentAuthFailure, bridgePortInUse, bridgeHost, publicHost }: BrowserStatusInput): string {
-    const lines: string[] = ['', chalk.bold('Happy Browser Bridge'), '']
+    const lines: string[] = ['', chalk.bold('Saycode Browser Extension'), '']
     // A rejected connection is strong evidence of a stale-token extension
     // only while loopback is the sole way in. Once anyone can reach the port,
     // a passing scanner trips the same flag — and the confident wording would
