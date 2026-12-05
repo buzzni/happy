@@ -14,11 +14,15 @@ export const ENV_KEY_REPORT_ENV = 'HAPPY_ENV_KEY_REPORT'
 /** `unsafe`: the daemon refuses the name from any request. `filtered`: dropped for another reason. */
 export type EnvKeyDropReason = 'unsafe' | 'filtered'
 
+/** `resume`: a resumed or restarted session process, which may have lost keys its first start had. */
+export type EnvKeyReportOrigin = 'spawn' | 'resume'
+
 export type EnvKeyReport = {
     passed: string[]
     dropped: Array<{ key: string; reason: EnvKeyDropReason }>
     /** More names than MAX_REPORTED_KEYS were requested; the rest are not listed. */
     truncated: boolean
+    origin: EnvKeyReportOrigin
 }
 
 const MAX_REPORTED_KEYS = 256
@@ -27,6 +31,7 @@ const MAX_REPORTED_KEYS = 256
 const REPORTABLE_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 const PROTOCOL_KEY_PREFIXES = ['HAPPY_', 'SAYCODE_']
 const DROP_REASONS: readonly EnvKeyDropReason[] = ['unsafe', 'filtered']
+const ORIGINS: readonly EnvKeyReportOrigin[] = ['spawn', 'resume']
 
 /** Saycode's own transport keys ride in the same request but are not project variables. */
 function isReportableProjectKey(key: string): boolean {
@@ -36,6 +41,7 @@ function isReportableProjectKey(key: string): boolean {
 }
 
 export function buildEnvKeyReport(input: {
+    origin: EnvKeyReportOrigin
     requested: Record<string, string> | undefined
     /** What the daemon passes on from the request; a requested name missing here was dropped. */
     forwarded: Record<string, string>
@@ -51,6 +57,7 @@ export function buildEnvKeyReport(input: {
         dropped: listed.filter((key) => !reached(key))
             .map((key) => ({ key, reason: input.isUnsafe(key) ? 'unsafe' as const : 'filtered' as const })),
         truncated: keys.length > listed.length,
+        origin: input.origin,
     }
 }
 
@@ -63,8 +70,9 @@ export function readEnvKeyReport(env: NodeJS.ProcessEnv): EnvKeyReport | null {
     const raw = env[ENV_KEY_REPORT_ENV]
     if (raw === undefined) return null
     try {
-        const parsed = JSON.parse(raw) as { v?: unknown; passed?: unknown; dropped?: unknown; truncated?: unknown }
+        const parsed = JSON.parse(raw) as { v?: unknown; passed?: unknown; dropped?: unknown; truncated?: unknown; origin?: unknown }
         if (parsed.v !== 1 || !Array.isArray(parsed.passed) || !Array.isArray(parsed.dropped)) return null
+        if (!ORIGINS.includes(parsed.origin as EnvKeyReportOrigin)) return null
         const passed = parsed.passed
         const dropped = parsed.dropped as Array<{ key?: unknown; reason?: unknown }>
         const validName = (key: unknown): key is string => typeof key === 'string' && REPORTABLE_KEY.test(key)
@@ -74,6 +82,7 @@ export function readEnvKeyReport(env: NodeJS.ProcessEnv): EnvKeyReport | null {
             passed,
             dropped: dropped.map((entry) => ({ key: entry.key as string, reason: entry.reason as EnvKeyDropReason })),
             truncated: parsed.truncated === true,
+            origin: parsed.origin as EnvKeyReportOrigin,
         }
     } catch {
         return null

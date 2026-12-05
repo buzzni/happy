@@ -2513,6 +2513,7 @@ export async function startDaemon(): Promise<void> {
         }));
         // Names only: the runner tells the agent which of these reached it (specs/agent-harness-f1-cli-env-key-report).
         extraEnv[ENV_KEY_REPORT_ENV] = encodeEnvKeyReport(buildEnvKeyReport({
+          origin: 'spawn',
           requested: options.environmentVariables,
           forwarded: extraEnv,
           isUnsafe: isUnsafeRequestKey,
@@ -3771,6 +3772,7 @@ export async function startDaemon(): Promise<void> {
         }
         // Rebuilt for every resumed process: a resume that carries no project keys (a checkpoint restart) reports none.
         mcpEnvironment.environmentVariables[ENV_KEY_REPORT_ENV] = encodeEnvKeyReport(buildEnvKeyReport({
+          origin: 'resume',
           requested: { ...options?.environmentVariables, ...options?.automation?.environmentVariables },
           forwarded: mcpEnvironment.environmentVariables,
           isUnsafe: isUnsafeRequestKey,

@@ -20,7 +20,7 @@ async function runSource(startMarker: string, endMarker: string): Promise<string
 describe('the daemon reports requested project keys to each new session process', () => {
   it('spawn: reports against what it forwards, before the variables are expanded and anything launches', async () => {
     const spawn = await runSource('const spawnSessionUnchecked = async (', 'const spawnSession = async (')
-    const report = spawn.search(/extraEnv\[ENV_KEY_REPORT_ENV\] = encodeEnvKeyReport\(buildEnvKeyReport\(\{\s*requested: options\.environmentVariables,\s*forwarded: extraEnv,\s*isUnsafe: isUnsafeRequestKey/)
+    const report = spawn.search(/extraEnv\[ENV_KEY_REPORT_ENV\] = encodeEnvKeyReport\(buildEnvKeyReport\(\{\s*origin: 'spawn',\s*requested: options\.environmentVariables,\s*forwarded: extraEnv,\s*isUnsafe: isUnsafeRequestKey/)
     expect(report).toBeGreaterThan(-1)
     for (const later of ['expandEnvironmentVariables(extraEnv', 'tmux.spawnInTmux(', 'spawnTrackedHappyProcess(']) {
       const at = spawn.indexOf(later)
@@ -31,7 +31,7 @@ describe('the daemon reports requested project keys to each new session process'
   it('resume: reports the resume and automation requests after the MCP environment is prepared, before the child launches', async () => {
     const resume = await runSource('const spawnResumedSession = async (', 'const resumeSession = (')
     const prepared = resume.indexOf('if (!mcpEnvironment.ok)')
-    const report = resume.search(/mcpEnvironment\.environmentVariables\[ENV_KEY_REPORT_ENV\] = encodeEnvKeyReport\(buildEnvKeyReport\(\{\s*requested: \{ \.\.\.options\?\.environmentVariables, \.\.\.options\?\.automation\?\.environmentVariables \},\s*forwarded: mcpEnvironment\.environmentVariables,\s*isUnsafe: isUnsafeRequestKey/)
+    const report = resume.search(/mcpEnvironment\.environmentVariables\[ENV_KEY_REPORT_ENV\] = encodeEnvKeyReport\(buildEnvKeyReport\(\{\s*origin: 'resume',\s*requested: \{ \.\.\.options\?\.environmentVariables, \.\.\.options\?\.automation\?\.environmentVariables \},\s*forwarded: mcpEnvironment\.environmentVariables,\s*isUnsafe: isUnsafeRequestKey/)
     expect(prepared).toBeGreaterThan(-1)
     expect(report).toBeGreaterThan(prepared)
     expect(resume.indexOf('applyLessonLaunchEnvironment(')).toBeGreaterThan(report)
