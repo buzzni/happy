@@ -52,6 +52,12 @@ ON이어도 trust 설정(`HAPPY_SESSION_OWNERSHIP_ENABLED/ISSUER/AUDIENCE/PUBLIC
   depth 0, scope는 daemon이 실제로 띄운 cwd의 realpath. agent grant가 있는 launch는 lineage를 daemon이
   확인할 수 없으므로 `caller-lineage-unknown`으로 소유 확장만 unavailable이다. 기존 provider env 전달은
   그대로다. depth≥1 binding은 daemon이 기록한 owned lineage(H3)에서만 생긴다.
+  - 보완(2026-12-05): 소유 생성(owned spawn) 경로의 depth 0 scope는 spawn env의 `SAYCODE_AGENT_SCOPE`(Desktop이 보내는 프로젝트
+    폴더)를 쓴다. 이 경로의 spawn 옵션은 A+가 서명한 intent의 `spawnDigest`와 같아야만 받아들여지므로 형식만 검사된 요청 값이
+    아니다. 그 값이 절대 경로이고, 실제 launch 디렉터리를 포함하며, 파일시스템 루트가 아닐 때만 쓰고 아니면 launch 디렉터리
+    realpath를 그대로 쓴다. 소유자가 프로젝트 폴더에서 직접 대화를 열 때와 같은 범위라 새 권한이 아니다. 작업트리
+    (`.aplus/worktrees/…`)에서 연 대화의 scope가 그 작업트리로 좁아져, Desktop target read가 같은 프로젝트의 다른 작업트리 대화를
+    모두 `out-of-scope`로 빼던 문제(회사 PC 실기, `lookup … returned=` 0건)를 고친다. owned spawn이 아닌 launch는 그대로다.
 - **현재 binding 확인(H2-R-03·R-06)**: host는 서명 전·전송 후·응답 채택 전 각 단계에서 daemon
   `/caller-binding/current`로 자기 callerBindingId가 아직 현재인지 확인한다. 재개로 교체되었거나 launch가
   끝났으면 만료 전 contact가 남아 있어도 서명·전송·응답 채택을 하지 않는다. 확인 실패는 "현재 아님"이다.

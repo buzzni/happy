@@ -2,6 +2,7 @@
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
+import { isAbsolute, parse as parsePath } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { rotationIsFresh, verifyOwnership, rotationDecodeBinary, sessionCreateBodyHash, OwnershipCallerBindingSchema } from '@slopus/happy-wire';
 import { ApiClient } from '@/api/api';
@@ -9,6 +10,7 @@ import { decodeBase64, decrypt, encodeBase64 } from '@/api/encryption';
 import type { Metadata, Session } from '@/api/types';
 import type { Credentials, SessionPersistenceResult } from '@/persistence';
 import type { SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
+import { isWithin as within } from '@/modules/common/pathSecurity';
 import { createOwnedSpawn, OwnedSpawnRejected, OwnedStartRefused, type OwnedSpawnRecord, type OwnedSpawnSnapshot } from './ownedSpawn';
 import { createOwnedSpawnJournal } from './ownedSpawnJournal';
 import { createAgentCallerBindings } from './agentCallerBinding';
@@ -196,6 +198,13 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
     function options(record: OwnedSpawnRecord): SpawnSessionOptions {
         return parseOwnedSpawn(record.spawn);
     }
+    /** The owner's agent scope when it holds the launch directory, so worktree siblings stay in reach; never the
+     * filesystem root. A child keeps its parent's scope and may launch anywhere inside it (2026-12-05 relay). */
+    function launchScope(spawn: SpawnSessionOptions, directory: string) {
+        const env = spawn.environmentVariables, asked = env?.SAYCODE_AGENT_ENV === '1' ? env.SAYCODE_AGENT_SCOPE?.trim() : undefined;
+        const scope = asked && isAbsolute(asked) ? realpath(asked) : null;
+        return scope && scope !== parsePath(scope).root && within(directory, scope) ? scope : directory;
+    }
     async function json(path: string, body?: unknown) {
         const state = await deps.registration();
         const response = await fetcher(deps.happyOrigin + path, { method: body === undefined ? 'GET' : 'POST', redirect: 'error',
@@ -275,12 +284,12 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
     async function bind(record: OwnedSpawnRecord) {
         const sessionId = record.created!.sessionId;
         const parentId = record.intent.parentHubSessionId;
-        let depth = 0, scopePath = options(record).directory;
+        let depth = 0, scopePath = launchScope(options(record), options(record).directory);
         if (parentId) {
             const parent = await caller.query({ sessionId: parentId, nonce: randomUUID() });
             depth = parent.caller.depth + 1; scopePath = parent.caller.scope;
             // Existing launch scope cannot widen while adding owner inheritance.
-            if (scopePath !== options(record).directory) throw new Error('caller-scope-mismatch');
+            if (!within(options(record).directory, scopePath)) throw new Error('caller-scope-mismatch');
         }
         const binding = caller.prepare({ sessionId, scope: scopePath, depth });
         const tracked = deps.tracked(sessionId);
@@ -289,12 +298,12 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
     /** Depth and scope come from the journal and the parent's current binding, never from the parent's contact. */
     async function lineageOf(record: OwnedSpawnRecord): Promise<OwnedLaunchLineage> {
         const sessionId = record.created!.sessionId, parentId = record.intent.parentHubSessionId, directory = realpath(options(record).directory);
-        if (!parentId) return { sessionId, scope: directory, depth: 0 };
+        if (!parentId) return { sessionId, scope: launchScope(options(record), directory), depth: 0 };
         const parent = await hostCallers()?.currentCaller(parentId)
             ?? (await caller.query({ sessionId: parentId, nonce: randomUUID() }).catch(() => null))?.caller;
         if (!parent) throw new Error('caller-unavailable');
         // Existing launch scope cannot widen while adding owner inheritance.
-        if (parent.scope !== directory) throw new Error('caller-scope-mismatch');
+        if (!within(directory, parent.scope)) throw new Error('caller-scope-mismatch');
         return { sessionId, scope: parent.scope, depth: parent.depth + 1, parentCallerPublicKey: parent.callerPublicKey };
     }
     /** The child host's own binding for its live launch, matching the fixed lineage; waits up to waitMs. */

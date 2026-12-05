@@ -73,6 +73,8 @@ daemon custody(스위치 OFF 포함)와 owned가 아닌 spawn의 tmux 동작은 
   없음) provider를 띄운다. child host는 H2와 같은 launch capability pipe로 provider 시작 전에 자기 key의
   공개키와 실제 runtimeId를 보고하고, daemon은 예약된 owned lineage(depth = 부모 depth + 1, scope = 부모
   scope)로 발급한다. 요청 env의 agent grant는 owned lineage가 있으면 근거로 쓰이지 않는다.
+  child의 launch 디렉터리는 부모 scope와 같을 필요는 없고 그 **안**이어야 한다(2026-12-05 보완: 부모 scope가 프로젝트 폴더이고
+  child가 작업트리에서 시작하는 경우). child scope는 여전히 부모 scope이며 넓어지지 않는다. Desktop의 owned child 검사(`inScope`)와 같다.
 - **started의 의미**: provider가 시작되고(webhook) 그 child host가 자기 binding을 받았을 때만 `started`이며,
   `providerRuntimeId`는 child host의 실제 `ApiSessionClient.runtimeId`, journal `caller`는 child host의 binding이다.
   start는 binding을 최대 5초 기다린다(main의 start RPC deadline 20초 중 webhook 대기가 이미 쓴 시간을 고려).
