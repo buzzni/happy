@@ -42,6 +42,30 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
                 .toEqual({ version: 1, op, requestId: 'r_1', status: 'outcome-unknown', browserUnresponsive: false })
     })
 
+    it('lets request omit entryId for a site not in the vault, so the user can save it on the Desktop card (card-save R27)', async () => {
+        const request = vi.fn(async () => ({ version: 1, op: 'request', status: 'pending', requestId: 'r_2', deadlineAt: 1 }))
+        await invokeBrowserLogin({ op: 'request', spaceId: 3, page: 'p1' }, undefined, { context: async () => context, request })
+        expect(request).toHaveBeenLastCalledWith(context, { action: 'browser-login', parameters: { op: 'request', spaceId: 3, page: 'p1' } }, undefined)
+        const missing = await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa' }, undefined, { context: async () => context, request })
+        expect((missing.content[0] as { text: string }).text).toBe('INVALID_INPUT: op=request needs spaceId, page')
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/omit entryId/)
+        // Live check (2026-12-05): list shows origins only, so the agent picked a same-origin entry for a different login path and got
+        // not-applicable. Desktop matches the page itself when entryId is omitted, so that is the default.
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/usually omit entryId/i)
+    })
+
+    // #1414 review (low): the opening sentence limited the tool to sites op=list already has, contradicting the card save.
+    it('is for any login page, not only sites already in the vault', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).not.toMatch(/op=list has an entry for that site/)
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/even if op=list has no entry for the site/)
+    })
+
+    // Desktop builds without card-save R27 (Desktop main 16b6fae348, 2026-12-05) answer an entry-less request `unsupported`.
+    // Read as "vault off", that stops sign-ins that worked with an entryId, so the agent retries once with one.
+    it('has the agent retry with an entryId when a request without one is unsupported (Desktop before R27)', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/If op=request without entryId returns unsupported, call op=list and retry once with the entryId for this site/)
+    })
+
     it('reports missing fields for the chosen op without calling Desktop', async () => {
         const request = vi.fn()
         const result = await invokeBrowserLogin({ op: 'request', entryId: 'e_aaaaaaaa' }, undefined, { context: async () => context, request })
@@ -55,6 +79,11 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
     it('tells the agent to keep polling within the turn while the user decides', () => {
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/up to 2 minutes/)
         expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/do not end your turn/i)
+    })
+
+    // Live check (2026-12-05): the add card waits until the 3-minute request deadline (card-save R31), not 2 minutes.
+    it('gives the longer wait when the user saves a new login on the card', () => {
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/up to 3 minutes when the user saves a new login on the card/)
     })
 
     it('says when to use it and what to check before requesting (policy 4.1)', () => {

@@ -21,9 +21,9 @@ export const browserLoginInput = z.object({
 }).strict()
 type BrowserLoginInput = z.infer<typeof browserLoginInput>
 
-export const BROWSER_LOGIN_DESCRIPTION = 'Sign in on an Ego Lite page with a login the user saved in Saycode Desktop\'s login vault. When a login page needs credentials and op=list has an entry for that site, use this instead of asking for or typing a username or password; you never see, send or type them. '
-    + 'op=list returns saved entries (entryId, name, login origins). op=request with entryId, the Ego Lite task space id (spaceId) and tab label (page, e.g. p1); first check that the login page is open in that tab and that you still control the task space (not handed to the user): '
-    + 'Desktop checks the page, then asks the user to approve on Desktop, types and submits. It returns status pending with requestId. The user has up to 2 minutes to answer: keep calling op=status about every 5 seconds in this same turn until it is no longer pending, and do not end your turn or ask the user to report back while it is pending (op=cancel withdraws it). '
+export const BROWSER_LOGIN_DESCRIPTION = 'Sign in on an Ego Lite page with a login the user saved in Saycode Desktop\'s login vault. When a login page needs credentials, use this (even if op=list has no entry for the site; the user can save one on the Desktop card) instead of asking for or typing a username or password; you never see, send or type them. '
+    + 'op=list returns saved entries (entryId, name, login origins). op=request with the Ego Lite task space id (spaceId) and tab label (page, e.g. p1). Usually omit entryId: Desktop picks the saved login that matches this exact page, or lets the user save a new one on its card; pass entryId only to choose between several saved logins. If op=request without entryId returns unsupported, call op=list and retry once with the entryId for this site (an older Desktop needs it). First check that the login page is open in that tab and that you still control the task space (not handed to the user): '
+    + 'Desktop checks the page, then asks the user to approve on Desktop, types and submits. It returns status pending with requestId. The user has up to 2 minutes to answer (up to 3 minutes when the user saves a new login on the card): keep calling op=status about every 5 seconds in this same turn until it is no longer pending, and do not end your turn or ask the user to report back while it is pending (op=cancel withdraws it). '
     + 'not-applicable: the vault cannot fill this page, so hand the sign-in to the user. unsupported: the vault is off or unavailable here. browserUnresponsive=true: ask the user to restart Ego Lite. '
     + 'outcome-unknown: do not retry automatically; check the page (a request may still be pending in Desktop; op=cancel withdraws it). Two-factor codes, CAPTCHAs and extra confirmation screens stay with the user.'
 
@@ -32,7 +32,9 @@ export function browserLoginAvailable(context: LocalToolAgentContext | null, pla
     return platform === 'darwin' && context?.grantTransport === 'pipe'
 }
 
-const OP_FIELDS = { list: [], request: ['entryId', 'spaceId', 'page'], status: ['requestId'], cancel: ['requestId'] } as const
+const OP_FIELDS = { list: [], request: ['spaceId', 'page'], status: ['requestId'], cancel: ['requestId'] } as const
+/** card-save R27: without entryId Desktop offers to save a new login on its card. */
+const OPTIONAL_FIELDS = { list: [], request: ['entryId'], status: [], cancel: [] } as const
 
 export async function invokeBrowserLogin(input: BrowserLoginInput, signal: AbortSignal | undefined, dependencies: {
     context: () => Promise<LocalToolAgentContext | null>
@@ -41,7 +43,8 @@ export async function invokeBrowserLogin(input: BrowserLoginInput, signal: Abort
     const fields = OP_FIELDS[input.op]
     const missing = fields.filter(field => input[field] === undefined)
     if (missing.length) return { isError: true, content: [{ type: 'text', text: `INVALID_INPUT: op=${input.op} needs ${missing.join(', ')}` }] }
-    const parameters = Object.fromEntries([['op', input.op], ...fields.map(field => [field, input[field]])])
+    const present = [...fields, ...OPTIONAL_FIELDS[input.op].filter(field => input[field] !== undefined)]
+    const parameters = Object.fromEntries([['op', input.op], ...present.map(field => [field, input[field]])])
     // Relay refusals (no Desktop, caller check failed) read as unsupported for list/request: the user, not a retry, changes them.
     // For status/cancel the request may still be pending in Desktop, so the answer is outcome-unknown, never unsupported.
     const unreachable = input.op === 'status' || input.op === 'cancel'
