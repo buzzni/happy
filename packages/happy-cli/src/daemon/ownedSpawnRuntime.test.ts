@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -618,6 +618,16 @@ describe('owned launch scope in a worktree (2026-12-05 relay: worktree siblings 
     it('lets a child launch inside its parent scope and keeps the parent scope, never wider', async () => {
         expect(await lineageFor({ directory: wt, agent: 'codex' }, { scope: '/project' }))
             .toMatchObject({ sessionId: 'session', scope: '/project', depth: 1 });
+    });
+    it('binds a daemon-custody worktree session to the project scope through a symlinked project path', async () => {
+        const base = await mkdtemp(join(tmpdir(), 'owned-scope-')); homes.push(base);
+        const real = join(base, 'real'), link = join(base, 'link'), tree = join(link, '.aplus', 'worktrees', 'w1');
+        await mkdir(join(real, '.aplus', 'worktrees', 'w1'), { recursive: true }); await symlink(real, link, process.platform === 'win32' ? 'junction' : 'dir');
+        const spawn = { directory: tree, agent: 'codex', environmentVariables: { SAYCODE_AGENT_ENV: '1', SAYCODE_AGENT_ROOT: tree, SAYCODE_AGENT_SCOPE: real } };
+        const f = await fixture({ spawn }), runtime = f.build({ metadata: meta(tree) });
+        await runtime.start(await createdSession(f, runtime));
+        const reply = await runtime.callerBinding({ sessionId: 'session', nonce: 'main-verifier-nonce' }) as { caller: { scope: string } };
+        expect(reply.caller.scope).toBe(await realpath(real));
     });
     it('refuses a child launched outside its parent scope', async () => {
         expect(JSON.stringify(await lineageFor({ directory: '/elsewhere', agent: 'codex' }, { scope: '/project' }))).toContain('caller-scope-mismatch');

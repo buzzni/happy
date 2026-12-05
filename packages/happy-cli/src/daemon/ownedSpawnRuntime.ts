@@ -283,13 +283,13 @@ export function createOwnedSpawnRuntime(deps: OwnedSpawnRuntimeDependencies): Ow
     }
     async function bind(record: OwnedSpawnRecord) {
         const sessionId = record.created!.sessionId;
-        const parentId = record.intent.parentHubSessionId;
-        let depth = 0, scopePath = launchScope(options(record), options(record).directory);
+        const parentId = record.intent.parentHubSessionId, directory = realpath(options(record).directory);
+        let depth = 0, scopePath = launchScope(options(record), directory);
         if (parentId) {
             const parent = await caller.query({ sessionId: parentId, nonce: randomUUID() });
             depth = parent.caller.depth + 1; scopePath = parent.caller.scope;
             // Existing launch scope cannot widen while adding owner inheritance.
-            if (!within(options(record).directory, scopePath)) throw new Error('caller-scope-mismatch');
+            if (!within(directory, scopePath)) throw new Error('caller-scope-mismatch');
         }
         const binding = caller.prepare({ sessionId, scope: scopePath, depth });
         const tracked = deps.tracked(sessionId);
