@@ -123,4 +123,8 @@ describe('next-steps card guidance', () => {
   it('keeps the answer above the card from being written again after it', () => {
     expect(build({ saycodePromptBlocks: { nextSteps: true } })).toContain('After the card is shown, do not write your answer again');
   });
+
+  it('never asks for an empty reply after the card, which Claude Code answers with a retry nudge', () => {
+    expect(build({ saycodePromptBlocks: { nextSteps: true } })).not.toContain('write nothing after the call');
+  });
 });

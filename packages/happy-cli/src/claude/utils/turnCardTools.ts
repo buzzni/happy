@@ -125,7 +125,7 @@ export function registerTurnCardTools(mcp: McpServer, options: {
             return reply('NEXT_STEPS_NOT_RECORDED: the card could not be recorded. End your turn with an ordinary message that says the same.', true);
         }
         return reply(args.question
-            ? 'Shown: the card with your recap, question and buttons is under this turn. Write nothing more; the user answers with a button or a message.'
+            ? 'Shown: the card with your recap, question and buttons is under this turn. Do not repeat your answer or the recap. End the turn with one short sentence that points the user to the card; the user answers with a button or a message.'
             : 'Shown: the recap is under this turn. Do not repeat your answer or the recap. Only if something new is left to say, add one short sentence; otherwise end the turn.');
     }));
 
