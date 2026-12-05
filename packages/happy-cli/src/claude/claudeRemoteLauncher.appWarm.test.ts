@@ -25,7 +25,9 @@ const modeHash = (mode: EnhancedMode) => hashObject({
 const appProfile = { version: 1 as const, mcpServers: ['shopping'], systemPrompt: '너는 쇼핑 도우미다.' };
 const warmMode: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5' };
 
-function warmSession(queue: MessageQueue2<EnhancedMode>, takeTurnGrant: () => Promise<boolean>): Session {
+type Resolved = { model: string; effort: string | null } | null;
+
+function warmSession(queue: MessageQueue2<EnhancedMode>, takeTurnGrant: () => Promise<boolean>, resolved?: () => Resolved, warm: EnhancedMode = warmMode): Session {
     const client = new Proxy({
         sessionId: 'warm-app-session',
         rpcHandlerManager: { registerHandler: vi.fn() },
@@ -46,12 +48,15 @@ function warmSession(queue: MessageQueue2<EnhancedMode>, takeTurnGrant: () => Pr
             fetchAplusServers: async () => ({ ok: true, servers: { shopping: { type: 'http', url: 'https://shop/mcp', headers: { 'X-Saycode-End-User': 'end-user-1' } } } }),
         },
         updateMcpConfiguration: vi.fn(),
-        appProfile, exitAfterFirstTurn: true, appWarm: { mode: warmMode, takeTurnGrant },
+        appProfile, exitAfterFirstTurn: true, appWarm: { mode: warm, takeTurnGrant },
+        ...(resolved ? { onModeResolved: resolved, onModeApplied: vi.fn() } : {}),
     } as unknown as Session;
 }
 
 /** Starts the session, waits for its provider to be up with no input, then sends the turn. */
-async function run(send: (queue: MessageQueue2<EnhancedMode>) => void, takeTurnGrant = async () => true) {
+async function run(send: (queue: MessageQueue2<EnhancedMode>) => void, takeTurnGrant = async () => true, options: {
+    resolved?: () => Resolved; warm?: EnhancedMode;
+} = {}) {
     const queue = new MessageQueue2<EnhancedMode>(modeHash);
     const launches: Options[] = [];
     const received: Array<{ text: string; generation: number }> = [];
@@ -66,7 +71,7 @@ async function run(send: (queue: MessageQueue2<EnhancedMode>) => void, takeTurnG
             }
         })(), { mcpServerStatus: async () => [], setPermissionMode: async () => {}, setMcpServers: async () => ({ added: [], removed: [], errors: {} }) }) as unknown as ReturnType<typeof query>;
     });
-    const session = warmSession(queue, takeTurnGrant);
+    const session = warmSession(queue, takeTurnGrant, options.resolved, options.warm);
     const launcher = claudeRemoteLauncher(session);
     await vi.waitFor(() => expect(launches).toHaveLength(1));
     expect(received).toEqual([]);
@@ -78,6 +83,21 @@ async function run(send: (queue: MessageQueue2<EnhancedMode>) => void, takeTurnG
 describe('a warm app session in the launcher', () => {
     it('answers a first message of the spawn mode on the provider it started before that message', async () => {
         const { launches, received } = await run((queue) => queue.push('운동화 추천해줘', warmMode));
+
+        expect(launches).toHaveLength(1);
+        expect(received).toEqual([{ text: '운동화 추천해줘', generation: 1 }]);
+    }, 15_000);
+
+    /*
+     * 1.1.10-aplus.447 compared the first message's mode after the turn boundary rewrote it (the routed model and
+     * effort) with the warm mode, taken before any boundary: every warm session's first turn tore its provider down
+     * (+1.3–1.7s on the app machines). The warm provider's first message is compared as the queue hashed it.
+     */
+    it('keeps the provider when only the turn boundary rewrote the first message after it was queued', async () => {
+        const warmWithEffort: EnhancedMode = { ...warmMode, effort: 'medium' };
+        const { launches, received } = await run((queue) => queue.push('운동화 추천해줘', warmWithEffort), async () => true, {
+            resolved: () => ({ model: warmMode.model!, effort: null }), warm: warmWithEffort,
+        });
 
         expect(launches).toHaveLength(1);
         expect(received).toEqual([{ text: '운동화 추천해줘', generation: 1 }]);
