@@ -42,7 +42,7 @@ it('remembers basic Chrome access for the authenticated pairing and revokes it w
     })
     const createAccess = () => createProtectedToolAccess({
         grants: createPolicyGrantStore(), approver: () => ({ requestPolicyApproval: approve }),
-        unattended: () => false, checkPolicy: () => ({ revision: policyRevision, mayRememberChrome }),
+        unattended: () => false, checkPolicy: () => ({ revision: policyRevision, chromeRevision: policyRevision, mayRememberChrome }),
     })
     let access = createAccess()
     let bridge = new BrowserBridge({ authToken })

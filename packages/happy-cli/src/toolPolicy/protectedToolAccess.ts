@@ -18,6 +18,8 @@ interface ChromeContinuingAccess {
 
 interface ProtectedToolPolicy {
     revision: string;
+    /** Binds only the remembered Chrome grant; session grants use `revision`. */
+    chromeRevision?: string;
     mayRememberChrome?: boolean;
     previousChromeRevision?: string;
 }
@@ -47,12 +49,13 @@ export function createProtectedToolAccess(deps: {
         if (deps.grants.view().recentlyDenied(key)) throw new Error('TOOL_ACCESS_DENIED');
         const approver = deps.approver();
         if (deps.unattended() || !approver) throw new Error('TOOL_ACCESS_APPROVER_REQUIRED');
-        const chromeBasicGrant = chrome && policy.mayRememberChrome && chromePolicyRevision.safeParse(policyRevision).success
-            ? { generation: chrome.current.generation, policyRevision } : undefined;
+        const parsedChromeRevision = chromePolicyRevision.safeParse(policy.chromeRevision);
+        const chromeBasicGrant = chrome && policy.mayRememberChrome && parsedChromeRevision.success
+            ? { generation: chrome.current.generation, policyRevision: parsedChromeRevision.data } : undefined;
         const savedRevision = chrome?.current.policyRevision;
-        if (chromeBasicGrant && savedRevision && (savedRevision === policyRevision
-            || savedRevision === SETTINGS_CHROME_APPROVAL || savedRevision === policy.previousChromeRevision)) {
-            return { key: null, chromeBasicGrant: { ...chromeBasicGrant, policyRevision: savedRevision } };
+        if (chromeBasicGrant && savedRevision) {
+            const savedGrant = { ...chromeBasicGrant, policyRevision: savedRevision };
+            if (chromeGrantCurrent(savedGrant, policy)) return { key: null, chromeBasicGrant: savedGrant };
         }
         const revision = deps.grants.revision();
         const controller = new AbortController();
@@ -75,7 +78,7 @@ export function createProtectedToolAccess(deps: {
             }), cancelled]);
             if (disposed || signal.aborted || controller.signal.aborted) throw new Error('TOOL_ACCESS_CANCELLED');
             const currentPolicy = deps.checkPolicy?.(scope) ?? DEFAULT_POLICY;
-            if (currentPolicy.revision !== policyRevision || (chromeBasicGrant && !currentPolicy.mayRememberChrome)) throw new Error('TOOL_ACCESS_POLICY_CHANGED');
+            if (currentPolicy.revision !== policyRevision || (chromeBasicGrant && !chromeGrantCurrent(chromeBasicGrant, currentPolicy))) throw new Error('TOOL_ACCESS_POLICY_CHANGED');
             if (deps.grants.revision() !== revision) throw new Error('TOOL_ACCESS_CHANGED');
             if (!answer.approved) { deps.grants.recordDenial(key); throw new Error('TOOL_ACCESS_DENIED'); }
             if (answer.hostToolConsentVersion !== 1) throw new Error('TOOL_ACCESS_CLIENT_UPDATE_REQUIRED');
@@ -97,20 +100,26 @@ export function createProtectedToolAccess(deps: {
         async run<T>(scope: ProtectedToolScope, signal: AbortSignal, work: (approvedScope: ProtectedToolScope, assertCurrent: () => void, signal: AbortSignal, chromeBasicGrant?: ChromeBasicGrant) => Promise<T>, chrome?: ChromeContinuingAccess): Promise<T> {
             scope = snapshotScope(scope);
             const revision = deps.grants.revision();
-            const policyRevision = (deps.checkPolicy?.(scope) ?? DEFAULT_POLICY).revision;
+            const policy = deps.checkPolicy?.(scope) ?? DEFAULT_POLICY;
             signal = AbortSignal.any([signal, lifetime.signal]);
             const { key: grantKey, chromeBasicGrant } = await authorize(scope, signal, chrome);
             const assertCurrent = () => {
             if (disposed || signal.aborted) throw new Error('TOOL_ACCESS_CANCELLED');
-                const currentPolicy = deps.checkPolicy?.(scope) ?? DEFAULT_POLICY;
-                if ((grantKey !== null && !deps.grants.view().hasGrant(grantKey)) || deps.grants.revision() !== revision
-                    || currentPolicy.revision !== policyRevision || (chromeBasicGrant && !currentPolicy.mayRememberChrome)) throw new Error('TOOL_ACCESS_CHANGED');
+            const currentPolicy = deps.checkPolicy?.(scope) ?? DEFAULT_POLICY;
+            if ((grantKey !== null && !deps.grants.view().hasGrant(grantKey)) || deps.grants.revision() !== revision
+                || currentPolicy.revision !== policy.revision || (chromeBasicGrant && (currentPolicy.chromeRevision !== policy.chromeRevision
+                    || !chromeGrantCurrent(chromeBasicGrant, currentPolicy)))) throw new Error('TOOL_ACCESS_CHANGED');
             };
             assertCurrent();
             return work(scope, assertCurrent, signal, chromeBasicGrant);
         },
         dispose() { disposed = true; lifetime.abort(); for (const controller of pending) controller.abort(); pending.clear(); },
     };
+}
+
+function chromeGrantCurrent(grant: ChromeBasicGrant, policy: ProtectedToolPolicy): boolean {
+    return policy.mayRememberChrome === true && (grant.policyRevision === policy.chromeRevision
+        || grant.policyRevision === SETTINGS_CHROME_APPROVAL || grant.policyRevision === policy.previousChromeRevision);
 }
 
 function snapshotScope(scope: ProtectedToolScope): ProtectedToolScope {
