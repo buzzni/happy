@@ -149,6 +149,8 @@ import {
   BROWSER_CONTINUATION_ENV,
   captureSaycodeAgentEnvironment,
   honorsManagedAiCredentials,
+  isUnsafeRequestKey,
+  requestEnvironmentReachingSession,
   overlayManagedCredentialEnvironment,
   stripManagedCredentialConflicts,
   verifyAiAuthSelection,
@@ -176,6 +178,7 @@ import { detectCLIAvailability } from '@/utils/detectCLI';
 import { buildResumeLaunch, resumeLaunchAgent } from '@/resume/handleResumeCommand';
 import { agentMcpServerNames, prepareLaunchMcpServers, type LaunchMcpRequest, type PreparedLaunchMcpServers } from '@/aplus/launchMcpServers';
 import { stageLaunchMcpServersSeedFile } from '@/aplus/launchMcpSeed';
+import { buildEnvKeyReport, encodeEnvKeyReport, ENV_KEY_REPORT_ENV } from '@/aplus/envKeyReport';
 import { prepareMcpCallerGrantPipe } from '@/aplus/mcpCallerGrantPipe';
 import { fetchAplusMcpServerNames } from '@/aplus/fetchAplusMcpServers';
 import { detectResumeSupport } from '@/resume/localHappyAgentAuth';
@@ -2509,6 +2512,14 @@ export async function startDaemon(): Promise<void> {
           sessionSource,
           delegatedFrom: options.delegatedFrom,
         }));
+        // Names only: the runner tells the agent which of these reached it (specs/agent-harness-f1-cli-env-key-report).
+        // A spawn that continues a conversation (recovery, fork) is a resumed process for the agent.
+        extraEnv[ENV_KEY_REPORT_ENV] = encodeEnvKeyReport(buildEnvKeyReport({
+          origin: options.resumeClaudeSessionId || options.resumeCodexThreadId ? 'resume' : 'spawn',
+          requested: options.environmentVariables,
+          forwarded: requestEnvironmentReachingSession(options.environmentVariables, managedAiCredentialEnvironment),
+          isUnsafe: isUnsafeRequestKey,
+        }));
         logger.debug(`[DAEMON RUN] Environment variable keys (before expansion) (${Object.keys(extraEnv).length}): ${Object.keys(extraEnv).join(', ')}`);
 
         // Expand ${VAR} references from daemon's process.env
@@ -3761,6 +3772,14 @@ export async function startDaemon(): Promise<void> {
             errorMessage: `MCP caller grant rejected (${mcpEnvironment.reason})`,
           };
         }
+        // Rebuilt for every resumed process: a resume that carries no project keys (a checkpoint restart) reports none.
+        const requestedResumeEnvironment = { ...options?.environmentVariables, ...options?.automation?.environmentVariables };
+        mcpEnvironment.environmentVariables[ENV_KEY_REPORT_ENV] = encodeEnvKeyReport(buildEnvKeyReport({
+          origin: 'resume',
+          requested: requestedResumeEnvironment,
+          forwarded: requestEnvironmentReachingSession(requestedResumeEnvironment, managedAiCredentialEnvironment),
+          isUnsafe: isUnsafeRequestKey,
+        }));
         const checkpointProjectId = resumeMcpConfigProjectId?.trim()
           || priorCheckpointContext?.projectId;
         if (

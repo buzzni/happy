@@ -219,7 +219,7 @@ const UNSAFE_REQUEST_ENV_PREFIXES = ['LD_', 'DYLD_', 'GIT_', 'HAPPY_', 'SAYCODE_
 /** Request values under the Happy/Saycode prefixes that are legitimately per-session (validated elsewhere). */
 const REQUEST_ENV_ALLOWED_INTERNAL = new Set(['HAPPY_PROJECT_SANDBOX_CONFIG'])
 
-function isUnsafeRequestKey(key: string): boolean {
+export function isUnsafeRequestKey(key: string): boolean {
     // Environment names are case-insensitive on Windows (Path, node_options): compare them upper-cased.
     const name = key.toUpperCase()
     // Commit identity only; every other GIT_* variable can point git at config, hooks or programs.
@@ -273,6 +273,19 @@ export function buildSpawnRequestEnvironment(
         ...auth,
         ...requestedInputEvidenceEnvironment(requested ?? {}),
     }
+}
+
+/**
+ * The requested values a session gets as the request's own: what survives the request filters and the managed
+ * credentials' claim, before the inherited environment or the managed values are added back. Spawn and resume
+ * both report requested env keys against this (aplus-dev-studio specs/agent-harness-f1-cli-env-key-report), so a
+ * key Saycode's managed credentials own reads the same either way.
+ */
+export function requestEnvironmentReachingSession(
+    requested: Record<string, string> | undefined,
+    managed: Record<string, string>,
+): Record<string, string> {
+    return stripManagedCredentialConflicts(sanitizeChildEnv(stripUnsafeRequestedEnvironment(requested ?? {})), managed)
 }
 
 export function overlayManagedCredentialEnvironment(

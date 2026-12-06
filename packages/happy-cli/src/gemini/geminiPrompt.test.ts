@@ -5,6 +5,12 @@ import { CHANGE_TITLE_INSTRUCTION } from './constants';
 import { buildGeminiTurnPrompt, hashGeminiMode } from './geminiPrompt';
 
 describe('buildGeminiTurnPrompt', () => {
+  it('carries the process env key facts on a new backend session only, also with Saycode instructions off (F1 R3)', () => {
+    const base = { userText: 'go', envKeyGuidance: 'ENV KEY FACTS', saycodeSystemPromptEnabled: false, hasTitle: true };
+    expect(buildGeminiTurnPrompt({ ...base, isNewSession: true })).toBe('ENV KEY FACTS\n\ngo');
+    expect(buildGeminiTurnPrompt({ ...base, isNewSession: false })).toBe('go');
+  });
+
   it('keeps the chat title instruction on every new session', () => {
     const prompt = buildGeminiTurnPrompt({
       userText: 'inspect the repository',

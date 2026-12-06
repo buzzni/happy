@@ -1,5 +1,5 @@
 import type { ScopeClaudeSandbox } from '@/daemon/sessionWriteScopeClaude';
-import { prepareClaudeProcessSandbox, type ClaudeProcessSandbox } from '@/sandbox/claudeProcessSandbox';
+import { filterClaudeProcessEnv, prepareClaudeProcessSandbox, type ClaudeProcessSandbox } from '@/sandbox/claudeProcessSandbox';
 import type { SandboxConfig } from '@/persistence';
 import type { SandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import type { ClaudeLessonReviewLifecycle } from './session';
@@ -52,6 +52,9 @@ import { buildWorkerAgents, readWorkerConfigFromEnv } from "@/orchestrator/worke
 import { buildSkillGovernanceOptions, readSkillGovernanceConfigFromEnv } from "@/orchestrator/skillGovernance";
 import { isConnectorPlatformConfigured, readExpectedConnectors, readExpectedMcpServices } from '@/aplus/fetchAplusMcpServers';
 import { buildConnectorToolGuidance, listExpectedMcpServices } from '@/aplus/connectorToolGuidance';
+import { buildAgentEnvKeyGuidance } from '@/aplus/agentEnvKeyGuidance';
+import { readEnvKeyReport } from '@/aplus/envKeyReport';
+import { sanitizeChildEnv } from '@/utils/childEnv';
 import { buildClaudeSystemPromptOptions } from './claudePrompt';
 import { AGENT_ORCHESTRATION_SYSTEM_PROMPT } from '@/prompt/agentOrchestrationPrompt';
 import { NEXT_STEPS_PROMPT } from '@/prompt/nextStepsPrompt';
@@ -531,6 +534,15 @@ async function runClaudeRemote(
         expectedMcpServices: readExpectedMcpServices(),
         configuredServerNames: Object.keys(mergedMcpServers),
     }), { connectorPlatformConfigured: isConnectorPlatformConfigured() });
+    // query() hands the agent exactly this (sdk/query.ts). Only the mandatory launcher (encodeLauncherInput) then keeps
+    // a fixed set; the write-scope launcher (sessionWriteScopeClaude.ts) passes the environment through.
+    const inSessionEnv = sanitizeChildEnv(process.env, { boundary: 'in-session' });
+    const envNarrowedBySandbox = !opts.scopeProcessSandbox && opts.sandboxPolicyMode === 'mandatory';
+    const envKeyGuidance = buildAgentEnvKeyGuidance({
+        report: readEnvKeyReport(process.env),
+        agentEnv: envNarrowedBySandbox ? filterClaudeProcessEnv(inSessionEnv) : inSessionEnv,
+        sandboxed: envNarrowedBySandbox,
+    });
     // Every message this process takes shares the initial mode's hash (a different
     // `nextSteps` restarts it), so the tool and the prompt agree turn by turn.
     // No switch means no next_steps tool (mandatory sandbox), so no guidance for it either.
@@ -550,6 +562,7 @@ async function runClaudeRemote(
         orchestratorPrompt,
         workerDelegationPrompt: workerAgents.delegationPrompt,
         connectorGuidance,
+        envKeyGuidance,
         checkpointGuidance: await opts.checkpointGuidance?.(),
         nextStepsPrompt: turnCardsDrawn ? NEXT_STEPS_PROMPT : undefined,
         saycodeSystemPromptEnabled: initial.mode.saycodeSystemPromptEnabled,

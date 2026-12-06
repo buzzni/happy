@@ -46,6 +46,9 @@ import type { GeminiMode, CodexMessagePayload } from '@/gemini/types';
 import type { PermissionMode } from '@/api/types';
 import { GEMINI_MODEL_ENV, DEFAULT_GEMINI_MODEL } from '@/gemini/constants';
 import { buildGeminiTurnPrompt, hashGeminiMode } from '@/gemini/geminiPrompt';
+import { buildAgentEnvKeyGuidance } from '@/aplus/agentEnvKeyGuidance';
+import { readEnvKeyReport } from '@/aplus/envKeyReport';
+import { sanitizeChildEnv } from '@/utils/childEnv';
 import {
   prepareGeminiInitialPrompt,
   prepareGeminiSessionStart,
@@ -244,6 +247,12 @@ export async function runGemini(opts: {
   let currentPermissionMode: PermissionMode | undefined = undefined;
   let currentModel: string | undefined = preparedInitialPrompt.model;
   let currentAppendSystemPrompt = preparedInitialPrompt.appendSystemPrompt;
+  // AcpBackend starts Gemini with this environment plus its own settings; it does not change while this process runs.
+  const envKeyGuidance = buildAgentEnvKeyGuidance({
+    report: readEnvKeyReport(process.env),
+    agentEnv: sanitizeChildEnv(process.env, { boundary: 'in-session' }),
+    sandboxed: false,
+  });
   let currentSaycodeSystemPromptEnabled =
     preparedInitialPrompt.saycodeSystemPromptEnabled;
   let currentSaycodePromptBlocks = preparedInitialPrompt.saycodePromptBlocks;
@@ -1193,6 +1202,7 @@ export async function runGemini(opts: {
         const promptToSend = buildGeminiTurnPrompt({
           userText: message.message,
           appendSystemPrompt: message.mode.appendSystemPrompt,
+          envKeyGuidance,
           agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
           saycodeSystemPromptEnabled: message.mode.saycodeSystemPromptEnabled,
           saycodePromptBlocks: message.mode.saycodePromptBlocks,
