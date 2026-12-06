@@ -91,14 +91,16 @@ describe('browser_login tool (Desktop login vault, specs/browser-login-vault T18
     // Live check on .456 (2026-12-06): with the Chrome bridge blocked the agent offered to take a test password in chat
     // instead, so every other sign-in route is ruled out by name.
     it('moves a sign-in from another browser to Ego Lite and rules out every other route', () => {
-        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/If the login page is open in another browser \(the Agent Browser, or Chrome through the Saycode Browser Extension\) or not open yet, open the same URL in an Ego Lite task space with ego-browser and request there\. Never sign in through another browser, an HTTP request or a script; if Ego Lite is not available, hand the sign-in to the user\./)
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/If the login page is open in another browser \(the Agent Browser, or Chrome through the Saycode Browser Extension\) or not open yet, open the same URL in an Ego Lite task space with ego-browser and request there\. Never sign in to a site through another browser, an HTTP request or a script; if Ego Lite is not available, hand the sign-in to the user\./)
     })
 
     // Live check on .456 (2026-12-06): told only "do not type it", the agent posted a chat password to the site with an
     // HTTP request. Any use is ruled out, and the card is where the user puts it.
     it('never asks for, offers to take or uses a chat password, and sends the user to the card (policy 4.1)', () => {
-        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/Never ask for a password in chat or offer to take one there\. If the user writes one in chat, do not use it in any way \(not in a browser, an HTTP request, a script or any other tool\): request the Desktop card right away, tell them to paste it there, and suggest changing a password written in chat\./)
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/Never ask for a site password in chat or offer to take one there\. If the user writes one in chat, do not use it to sign in to the site in any way \(browser, HTTP request, script or any other tool\): request the Desktop card once the login page is open in Ego Lite, tell them to paste it there, and suggest changing a password written in chat\./)
         expect(BROWSER_LOGIN_DESCRIPTION).not.toMatch(/do not type it/)
+        // PR #1427 review: only site sign-ins; a secret the user gives for their own project's code or config stays usable.
+        expect(BROWSER_LOGIN_DESCRIPTION).toMatch(/This covers site sign-ins only, not secrets the user gives for their own project's code or config\./)
     })
 
     it('says when to use it and what to check before requesting (policy 4.1)', () => {
