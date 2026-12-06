@@ -81,7 +81,11 @@ ON이어도 trust 설정(`HAPPY_SESSION_OWNERSHIP_ENABLED/ISSUER/AUDIENCE/PUBLIC
 - **lookup 제한**: 목적지는 daemon trust의 Studio origin뿐이고 요청 body는
   `{machineId, callerBindingId, hostEpoch}`로 고정이다(A+ `relays/lookup`). bearer는 host 프로세스의
   Happy credential이며 CLI/provider/로그로 나가지 않는다. `currentContact`는 같은 lookup이 서명된 동일
-  contact를 계속 돌려주는지로 등록·철회를 재확인한다.
+  contact를 계속 돌려주는지로 등록·철회를 재확인한다. 응답을 받은 뒤의 재확인만은 같은 Desktop instance가 그사이
+  갱신한 contact도 인정한다. 서명·만료·binding이 유효하고 `desktopInstanceId`·`ownerSubject`·`sourceAuthority`가
+  같으며 `issuedAt`이 같거나 늦어야 한다. Desktop은 약 40초마다 새 key·method·epoch로 다시 등록하므로, 동일 contact만
+  인정하면 갱신마다 처리 중이던 응답 하나를 버렸다(2026-12-07 실기, 반복 읽기 12회 중 3회). 철회, 다른 Desktop,
+  다른 owner면 여전히 버린다. 송신 전 재확인은 동일 contact만 인정한다.
 - **broker entry 정책(H2-R-04)**: main은 broker와 직접 경로를 구분할 수 없으므로 §2.3의 "broker agent
   형제 확장은 depth 0"을 host가 집행한다. depth≥1 binding의 broker IPC에서 `entry:'agent'`의 형제·부모
   조회·변경(lookup/read/prompt/resume/permission/abort)은 lookup 전에 거부한다. 자기 자식 연산

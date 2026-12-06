@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createAgentCallerBindings } from './agentCallerBinding';
 import { createSessionOwnerContact } from './sessionOwnerContact';
-import { ownerRelayV1Fixture as fixture, signOwnership, signOwnerRelayReply } from '@slopus/happy-wire';
+import { canonicalOwnerRelayJson, ownerRelayV1Fixture as fixture, signOwnership, signOwnerRelayReply } from '@slopus/happy-wire';
 import nacl from 'tweetnacl';
 
 function harness(enabled = true) {
     let epoch = 'registration', live = true, lookups = 0, sends = 0, tamper = false, race = false;
+    let swap: ((served: typeof contact) => typeof contact) | null = null;
     const registry = createAgentCallerBindings({ identity: () => ({ machineId: 'machine', happyAccountId: 'account', epoch }), live: () => live });
     const binding = registry.prepare({ sessionId: 'source', runtimeId: 'actual-runtime', scope: '/project', depth: 0 });
     const server = nacl.sign.keyPair(), desktop = nacl.sign.keyPair();
@@ -18,7 +19,7 @@ function harness(enabled = true) {
         trust: { issuer: contact.issuer, audience: contact.audience, publicKey: id => id === contact.keyId ? server.publicKey : null },
         lookup: async query => { lookups++; expect(query).toEqual({ sessionId: 'source', machineId: 'machine', happyAccountId: 'account',
             callerBindingId: binding.callerBindingId, hostEpoch: binding.hostEpoch }); return [contact]; },
-        currentContact: async () => true,
+        currentContact: async c => canonicalOwnerRelayJson(c) === canonicalOwnerRelayJson(contact),
         exchange: async (_contact, request) => {
             sends++;
             if (request.operation !== 'lookup-readable-sessions') throw new Error('unexpected operation');
@@ -26,11 +27,21 @@ function harness(enabled = true) {
             if (race) epoch = 'changed';
             const reply = signOwnerRelayReply({ ...bound, responderSubject: contact.ownerSubject, checkedAt: now,
                 result: 'allowed', owners: [] }, desktop.secretKey);
+            // The Desktop's 40s re-registration (or a revocation) lands while this reply is on its way back.
+            if (swap) contact = swap(contact);
             return tamper ? { ...reply, nonce: 'invalid' } : reply;
         },
     });
+    const resign = (fields: Record<string, unknown>) => (served: typeof contact) => {
+        const { signature, ...body } = served;
+        return signOwnership({ ...body, publicKey: Buffer.from(nacl.sign.keyPair().publicKey).toString('base64url'),
+            method: 'owner-relay-v1:renewed-receiver-0001', epoch: 'renewed-epoch', issuedAt: now + 1, ...fields }, server.secretKey);
+    };
     return { port, registry, binding, counts: () => ({ lookups, sends }), switch: () => { epoch = 'changed'; },
-        tamper: () => { tamper = true; }, race: () => { race = true; }, stop: () => { live = false; }, corrupt: () => { contact = { ...contact, signature: Buffer.alloc(64).toString('base64url') }; } };
+        tamper: () => { tamper = true; }, race: () => { race = true; },
+        renew: () => { swap = resign({}); }, replace: () => { swap = resign({ desktopInstanceId: 'other-desktop' }); },
+        reown: () => { swap = resign({ ownerSubject: { ...contact.ownerSubject, userId: 'other-user' } }); },
+        withdraw: () => { swap = served => ({ ...served, signature: Buffer.alloc(64).toString('base64url') }); }, stop: () => { live = false; }, corrupt: () => { contact = { ...contact, signature: Buffer.alloc(64).toString('base64url') }; } };
 }
 /** Several Desktop instances, each with its own creation journal. An exchange is recorded, then answers with
  * that Desktop's signed child state; a status it has no journal for is unknown (operation-not-found), and a
@@ -119,6 +130,14 @@ describe('host owner contact', () => {
         await expect(h.port.call(request)).rejects.toThrow(); expect(h.counts().sends).toBe(0);
     });
     it.each(['tamper', 'race'] as const)('discards %s response', async action => {
+        const h = harness(); h[action](); await expect(h.port.call(request)).rejects.toThrow();
+        expect(h.counts().sends).toBe(1);
+    });
+    it('accepts a reply when its Desktop re-registered while the reply was in flight', async () => {
+        const h = harness(); h.renew();
+        expect((await h.port.call(request)).result).toBe('allowed');
+    });
+    it.each(['replace', 'reown', 'withdraw'] as const)('discards a reply after a %s of the contact meanwhile', async action => {
         const h = harness(); h[action](); await expect(h.port.call(request)).rejects.toThrow();
         expect(h.counts().sends).toBe(1);
     });
