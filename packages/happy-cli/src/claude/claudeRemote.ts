@@ -34,6 +34,7 @@ import { claudeCheckSession } from "./utils/claudeCheckSession";
 import { pluginsFromArgs } from "./utils/pluginsFromArgs";
 import { createUsageLimitsCollector, usageReaderOf } from "./utils/usageLimitsCollector";
 import type { UsageLimitsPatch } from "./utils/usageLimits";
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseSpecialCommand } from "@/parsers/specialCommands";
 import { logger } from "@/lib";
@@ -79,6 +80,8 @@ import type { LessonDeliveryTicket, LessonTurnHost } from '@/memory/lessonTurnHo
 import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import { applyAppProfile, type ClaudeAppProfile } from './appProfile';
+import { claudeIntegrationFilter } from '@/integrationPolicy/claudeFilter';
+import { currentIntegrationRule } from '@/integrationPolicy/rule';
 import { AppWarmTurnError, type ClaudeAppWarmStart } from './appWarm';
 
 export type ClaudeActiveInputSender = (text: string) => Promise<boolean>;
@@ -257,6 +260,8 @@ export async function claudeRemote(opts: {
     onTurnLatency?: (diagnostic: ClaudeTurnLatencyDiagnostic) => void,
     onPromptSuggestionChange?: (suggestion: string | null) => void,
     onCompletionEvent?: (message: string) => void,
+    /** aplus-dev-studio-desktop specs/org-integration-control R15 — what this launch turned off, for the conversation. */
+    onIntegrationsBlocked?: (names: string[]) => void,
     onSessionReset?: () => void,
     onMcpStatus?: (status: McpRuntimeServerStatus) => void,
     onMcpStatusReaderReady?: (reader: Pick<McpRuntimeRecovery, 'readStatuses'> | null) => void,
@@ -589,6 +594,18 @@ async function runClaudeRemote(
         }
     };
     const writerProcessTree = opts.completeTurn ? new CheckpointWriterProcessTree() : null;
+    // aplus-dev-studio-desktop specs/org-integration-control R12·R12a — judged at every launch, restarts included.
+    // A process sandbox loads no user plugins or servers (`settingSources: []`), so there is nothing to turn off.
+    const claudeConfigDir = opts.claudeEnvVars?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR;
+    const integrationFilter = processSandbox ? null : await claudeIntegrationFilter(currentIntegrationRule(), {
+        configDir: claudeConfigDir || join(homedir(), '.claude'),
+        stateDir: claudeConfigDir || homedir(),
+        cwd: providerPath,
+    });
+    if (integrationFilter?.blocked.length) {
+        logger.debug(`[integration-policy] turned off ${integrationFilter.blocked.map(item => item.key).join(', ')}`);
+        opts.onIntegrationsBlocked?.(integrationFilter.blocked.map(item => item.kind === 'plugin' ? `${item.name} 플러그인` : `${item.name} MCP`));
+    }
     const assembledOptions: QueryOptions = {
         isolatedAutomationContext: isolatedAutomation || undefined,
         personalClaudeAuth: opts.personalClaudeAuth,
@@ -608,6 +625,8 @@ async function runClaudeRemote(
         effort: initial.mode.effort,
         agents: workerAgents.agents,
         settingSources: processSandbox ? [] : settingSources,
+        ...(integrationFilter?.disabledPlugins.length ? { disabledPlugins: integrationFilter.disabledPlugins } : {}),
+        ...(integrationFilter?.deniedMcpServers.length ? { deniedMcpServers: integrationFilter.deniedMcpServers } : {}),
         skills: skillGovernance.skills,
         canCallTool: (toolName: string, input: unknown, options: { signal: AbortSignal; toolUseID: string }) => opts.canCallTool(toolName, input, mode, options),
         abort: opts.signal,

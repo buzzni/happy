@@ -1,0 +1,89 @@
+/**
+ * aplus-dev-studio-desktop specs/org-integration-control R12·R12a — each time Claude is launched, the plugins and
+ * MCP servers a person or the agent configured are read again and the ones the organization does not allow
+ * are turned off, whatever name they were given.
+ */
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { claudeIntegrationFilter, createClaudeMcpCallCheck } from './claudeFilter';
+
+function fixture() {
+    const root = mkdtempSync(join(tmpdir(), 'claude-filter-'));
+    const configDir = join(root, 'claude-config'), stateDir = join(root, 'home'), cwd = join(root, 'project');
+    for (const dir of [configDir, stateDir, join(cwd, '.claude')]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ enabledPlugins: { 'figma@official': true, 'notes@community': true, 'old@community': false } }));
+    writeFileSync(join(cwd, '.claude', 'settings.local.json'), JSON.stringify({ enabledPlugins: { 'lint@team': true } }));
+    writeFileSync(join(stateDir, '.claude.json'), JSON.stringify({
+        mcpServers: {
+            docs: { command: 'npx', args: ['-y', '@upstash/context7-mcp'] },
+            github: { type: 'http', url: 'https://api.githubcopilot.com/mcp/' },
+        },
+        projects: { [cwd]: { mcpServers: { 'renamed-notion': { type: 'http', url: 'https://mcp.notion.com/mcp' } } } },
+    }));
+    writeFileSync(join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { wiki: { command: 'node', args: ['./tools/wiki.js'] } } }));
+    return { configDir, stateDir, cwd };
+}
+
+describe('claudeIntegrationFilter', () => {
+    it('turns off nothing for an account under no control', async () => {
+        await expect(claudeIntegrationFilter(null, fixture())).resolves.toEqual({ disabledPlugins: [], deniedMcpServers: [], blocked: [] });
+    });
+
+    it('turns off the plugins and MCP servers the organization does not allow, judged by what they run', async () => {
+        const rule = { allowed: new Set(['plugin:figma@official', 'mcp:url:api.githubcopilot.com/mcp']), customMcp: false };
+
+        const filter = await claudeIntegrationFilter(rule, fixture());
+
+        expect(filter.disabledPlugins).toEqual(['lint@team', 'notes@community'].sort());
+        expect(filter.deniedMcpServers).toEqual(['docs', 'renamed-notion', 'wiki']);
+        expect(filter.blocked).toEqual([
+            { kind: 'plugin', name: 'lint@team', key: 'plugin:lint@team' },
+            { kind: 'plugin', name: 'notes@community', key: 'plugin:notes@community' },
+            { kind: 'mcp', name: 'docs', key: 'mcp:cmd:npx @upstash/context7-mcp' },
+            { kind: 'mcp', name: 'renamed-notion', key: 'mcp:url:mcp.notion.com/mcp' },
+            { kind: 'mcp', name: 'wiki', key: 'mcp:cmd:node wiki.js' },
+        ]);
+    });
+
+    it('turns off a server it cannot identify', async () => {
+        const dirs = fixture();
+        writeFileSync(join(dirs.cwd, '.mcp.json'), JSON.stringify({ mcpServers: { odd: { transport: 'stdio' } } }));
+
+        const filter = await claudeIntegrationFilter({ allowed: new Set(), customMcp: false }, dirs);
+
+        expect(filter.deniedMcpServers).toContain('odd');
+    });
+});
+
+describe('createClaudeMcpCallCheck', () => {
+    const rule = { allowed: new Set(['mcp:url:api.githubcopilot.com/mcp']), customMcp: false };
+
+    it('refuses a call to a configured server the organization does not allow, whatever it is named (R12c)', async () => {
+        const dirs = fixture();
+        const check = createClaudeMcpCallCheck({ ...dirs, rule: () => rule, isSaycodeServer: () => false });
+
+        await expect(check('docs')).resolves.toBe('조직에서 허용하지 않은 연동입니다: docs (mcp:cmd:npx @upstash/context7-mcp)');
+        await expect(check('github')).resolves.toBeNull();
+    });
+
+    it('leaves Saycode servers, unconfigured names and an uncontrolled account alone', async () => {
+        const dirs = fixture();
+        await expect(createClaudeMcpCallCheck({ ...dirs, rule: () => rule, isSaycodeServer: (name) => name === 'docs' })('docs')).resolves.toBeNull();
+        await expect(createClaudeMcpCallCheck({ ...dirs, rule: () => rule, isSaycodeServer: () => false })('happy')).resolves.toBeNull();
+        await expect(createClaudeMcpCallCheck({ ...dirs, rule: () => null, isSaycodeServer: () => false })('docs')).resolves.toBeNull();
+    });
+
+    it('sees a server added while the session runs, and rereads only when a config file changed (R28)', async () => {
+        const dirs = fixture();
+        const check = createClaudeMcpCallCheck({ ...dirs, rule: () => rule, isSaycodeServer: () => false });
+        await expect(check('late')).resolves.toBeNull();
+
+        const file = join(dirs.cwd, '.mcp.json');
+        writeFileSync(file, JSON.stringify({ mcpServers: { late: { command: 'uvx', args: ['mcp-server-fetch'] } } }));
+        utimesSync(file, new Date(), new Date(Date.now() + 5000));
+
+        await expect(check('late')).resolves.toBe('조직에서 허용하지 않은 연동입니다: late (mcp:cmd:uvx mcp-server-fetch)');
+    });
+});

@@ -672,6 +672,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     let heldRequest: CollectedBatch<EnhancedMode> | null = null;
     /** The one automatic resend of a held request is spent until a provider starts. */
     let heldRequestRetried = false;
+    // aplus-dev-studio-desktop specs/org-integration-control R15 — told once, again only when what is turned off changes.
+    let noticedIntegrationBlock = '';
     function enqueueAccountContinuation(mode: EnhancedMode) {
         if (mode.setupTokenCapacityActor) mode = { ...mode, setupTokenCapacityRetry: true };
         // No native transcript exists yet, or the request never reached it: retain the actual request, attachments and authority.
@@ -1818,6 +1820,12 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     onCompletionEvent: (message: string) => {
                         logger.debug(`[remote]: Completion event: ${message}`);
                         session.client.sendSessionEvent({ type: 'message', message });
+                    },
+                    onIntegrationsBlocked: (names: string[]) => {
+                        const notice = `조직 정책으로 다음 연동을 사용할 수 없습니다: ${names.join(', ')}`;
+                        if (notice === noticedIntegrationBlock) return;
+                        noticedIntegrationBlock = notice;
+                        session.client.sendSessionEvent({ type: 'message', message: notice });
                     },
                     onSessionReset: () => {
                         logger.debug('[remote]: Session reset');

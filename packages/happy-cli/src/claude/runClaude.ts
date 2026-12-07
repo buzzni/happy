@@ -151,6 +151,9 @@ import { RuntimeProducerGate } from '@/sessionDrain/runtimeProducerGate';
 import { ClaudeStandaloneDrain } from './claudeStandaloneDrain';
 import { createClaudeDrainProvider } from './claudeDrainProvider';
 import { createSessionOrgRequirementsGate } from '@/orgRequirements/sessionGate';
+import { createClaudeMcpCallCheck } from '@/integrationPolicy/claudeFilter';
+import { mcpEntryAllowed } from '@/integrationPolicy/identity';
+import { currentIntegrationRule, isSaycodeMcpServer } from '@/integrationPolicy/rule';
 import { orgRequirementsDirectory } from '@/orgRequirements/store';
 import { createClaudeOrgRequirements, orgTitleModel, stripModelSelectionEnv, type OrgModelRequest } from './claudeOrgRequirements';
 import { messageModelOrigin } from '@/orgRequirements/resolve';
@@ -915,6 +918,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         hostToolsAllowed: principal.kind === 'account',
         hostMcpServers: async () => principal.kind === 'account' ? { ...claudeLaunchMcpServers(launchMcpServers),
             ...await readClaudeHostServers(process.env.CLAUDE_CONFIG_DIR || homedir(), workingDirectory, buildSkillGovernanceOptions(readSkillGovernanceConfigFromEnv(process.env)).settingSources) } : {},
+        // Desktop extension servers are judged by their extension in Desktop (org-integration-control R13).
+        hostIntegrationAllowed: (source, raw) => Object.hasOwn(claudeLaunchMcpServers(launchMcpServers), source) || mcpEntryAllowed(currentIntegrationRule(), raw),
         browserClientApprover: () => currentSession?.policyApprover ?? null,
         // A mandatory scope launch needs the broker most: its trust floor denies access.key (#898). The
         // agent-sbx launcher drops SAYCODE_AGENT_* from the provider env, so it gets none.
@@ -950,6 +955,12 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             unattended: () => turnAttendance.policyUnattended(),
             terminalPrompt: () => currentSession?.mode === 'local',
             ...(orgGate ? { orgRules: () => orgGate.toolRules(), orgAudit: (entry) => orgGate.auditToolRule(entry), chromeScope: () => orgGate.confirmedScope() } : {}),
+            integrationCheck: createClaudeMcpCallCheck({
+                stateDir: process.env.CLAUDE_CONFIG_DIR || homedir(),
+                cwd: workingDirectory,
+                rule: currentIntegrationRule,
+                isSaycodeServer: isSaycodeMcpServer,
+            }),
             grantTtlMs: REMOTE_GRANT_TTL_MS,
             rpc: session.rpcHandlerManager,
         })
