@@ -80,8 +80,9 @@ import type { LessonDeliveryTicket, LessonTurnHost } from '@/memory/lessonTurnHo
 import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import { applyAppProfile, type ClaudeAppProfile } from './appProfile';
-import { claudeIntegrationFilter } from '@/integrationPolicy/claudeFilter';
-import { currentIntegrationRule } from '@/integrationPolicy/rule';
+import { filterClaudeIntegrations, readClaudeIntegrations } from '@/integrationPolicy/claudeFilter';
+import { integrationReportRequested, reportIntegrations } from '@/integrationPolicy/report';
+import { currentIntegrationRule, defaultIntegrationPolicyDir } from '@/integrationPolicy/rule';
 import { AppWarmTurnError, type ClaudeAppWarmStart } from './appWarm';
 
 export type ClaudeActiveInputSender = (text: string) => Promise<boolean>;
@@ -596,12 +597,17 @@ async function runClaudeRemote(
     const writerProcessTree = opts.completeTurn ? new CheckpointWriterProcessTree() : null;
     // aplus-dev-studio-desktop specs/org-integration-control R12·R12a — judged at every launch, restarts included.
     // A process sandbox loads no user plugins or servers (`settingSources: []`), so there is nothing to turn off.
+    // R14·R29: the same read feeds the organization's report, sent in the background when Studio asked for it.
     const claudeConfigDir = opts.claudeEnvVars?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR;
-    const integrationFilter = processSandbox ? null : await claudeIntegrationFilter(currentIntegrationRule(), {
+    const integrationRule = currentIntegrationRule();
+    const reportRequested = integrationReportRequested();
+    const integrations = processSandbox || (!integrationRule && !reportRequested) ? [] : await readClaudeIntegrations({
         configDir: claudeConfigDir || join(homedir(), '.claude'),
         stateDir: claudeConfigDir || homedir(),
         cwd: providerPath,
     });
+    if (reportRequested && !processSandbox) void reportIntegrations('claude', integrations, { dir: defaultIntegrationPolicyDir() });
+    const integrationFilter = integrationRule ? filterClaudeIntegrations(integrationRule, integrations) : null;
     if (integrationFilter?.blocked.length) {
         logger.debug(`[integration-policy] turned off ${integrationFilter.blocked.map(item => item.key).join(', ')}`);
         opts.onIntegrationsBlocked?.(integrationFilter.blocked.map(item => item.kind === 'plugin' ? `${item.name} 플러그인` : `${item.name} MCP`));

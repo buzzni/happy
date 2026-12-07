@@ -17,6 +17,7 @@ import type { OrgRequirementsFetchOutcome } from '@/orgRequirements/snapshot'
 import { workMachineMcpHeaders, type WorkMachineMcpProof } from './workMachineMcpProof'
 import { readMcpCallerGrant } from './mcpCallerGrantPipe'
 import { defaultIntegrationPolicyDir, noteSaycodeMcpServerNames, recordIntegrationPolicy } from '@/integrationPolicy/rule'
+import { noteIntegrationReportRequest } from '@/integrationPolicy/report'
 
 type McpHttpServerEntry = {
     type: 'http'
@@ -230,6 +231,8 @@ export async function fetchAplusMcpConfigSnapshot(
     const unasked = !fetched.result.ok && (fetched.result.reason === 'not-configured' || fetched.result.reason === 'missing-machine-id')
     if (!unasked) recordIntegrationPolicy(token, integration.body ? { kind: 'response', body: integration.body } : { kind: 'failed' }, defaultIntegrationPolicyDir())
     if (fetched.result.ok) noteSaycodeMcpServerNames(Object.keys(fetched.servers))
+    const configUrl = context.configUrl ?? process.env.HAPPY_APLUS_MCP_CONFIG_URL
+    if (integration.body && configUrl) noteIntegrationReportRequest(integration.body, { configUrl, token, machineId })
     return fetched
 }
 

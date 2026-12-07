@@ -84,8 +84,9 @@ import { sanitizeChildEnv } from '@/utils/childEnv';
 import { codexAccountEmail, codexPlanTier } from '@/usage/aiPlanTier';
 import { codexRateLimits } from '@/usage/aiRateLimits';
 import type { UsageRateLimitsV1 } from '@slopus/happy-wire';
-import { codexIntegrationOverrides } from '@/integrationPolicy/codexFilter';
-import { currentIntegrationRule } from '@/integrationPolicy/rule';
+import { codexIntegrationOverrides, codexIntegrations } from '@/integrationPolicy/codexFilter';
+import { integrationReportRequested, reportIntegrations } from '@/integrationPolicy/report';
+import { currentIntegrationRule, defaultIntegrationPolicyDir } from '@/integrationPolicy/rule';
 
 type PendingRequest = {
     resolve: (result: unknown) => void;
@@ -2046,13 +2047,16 @@ export class CodexAppServerClient {
         if (mcpServers) config.mcp_servers = mcpServers;
         // aplus-dev-studio-desktop specs/org-integration-control R12d — an isolated automation already turns every native server off.
         const integrationRule = this.isolatedAutomationContext ? null : currentIntegrationRule();
-        if (integrationRule) {
+        const reportRequested = !this.isolatedAutomationContext && integrationReportRequested();
+        if (integrationRule || reportRequested) {
             let native: unknown;
             try {
                 native = await readNativeServers();
             } catch {
                 logger.debug('[integration-policy] Codex config.toml unreadable; plugin and app servers turned off only');
             }
+            // R14·R29: reported in the background, and only from a config Happy could read.
+            if (reportRequested && native !== undefined) void reportIntegrations('codex', codexIntegrations(native, mcpServers ?? {}), { dir: defaultIntegrationPolicyDir() });
             const overrides = codexIntegrationOverrides(integrationRule, native, mcpServers ?? {});
             if (overrides) {
                 config.mcp_servers = { ...overrides.mcpServers, ...(mcpServers ?? {}) };

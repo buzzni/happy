@@ -15,6 +15,18 @@ export type CodexIntegrationOverrides = {
     features: { plugins: false; apps: false };
 };
 
+function nativeEntries(native: unknown, sessionServers: Record<string, unknown>): Array<[string, unknown]> {
+    const entries = native && typeof native === 'object' && !Array.isArray(native) ? Object.entries(native as Record<string, unknown>) : [];
+    return entries.filter(([name]) => !Object.hasOwn(sessionServers, name)).sort(([a], [b]) => a.localeCompare(b));
+}
+
+/** R14 — the person's own `config.toml` servers, for the organization's report. */
+export function codexIntegrations(native: unknown, sessionServers: Record<string, unknown>): Array<{ kind: 'mcp'; name: string; key: string }> {
+    return nativeEntries(native, sessionServers)
+        .filter(([, value]) => !(value && typeof value === 'object' && (value as { enabled?: unknown }).enabled === false))
+        .map(([name, value]) => ({ kind: 'mcp', name, key: mcpServerKey(value) ?? `mcp:unknown:${name}` }));
+}
+
 /** `native` is `config/read`'s `mcp_servers` (undefined when unreadable); servers this session supplies keep their name. */
 export function codexIntegrationOverrides(
     rule: IntegrationRule | null,
@@ -23,9 +35,7 @@ export function codexIntegrationOverrides(
 ): CodexIntegrationOverrides | null {
     if (!rule) return null;
     const mcpServers: Record<string, unknown> = {};
-    const entries = native && typeof native === 'object' && !Array.isArray(native) ? Object.entries(native as Record<string, unknown>) : [];
-    for (const [name, value] of entries.sort(([a], [b]) => a.localeCompare(b))) {
-        if (Object.hasOwn(sessionServers, name)) continue;
+    for (const [name, value] of nativeEntries(native, sessionServers)) {
         const key = mcpServerKey(value);
         if (key && integrationAllowed(rule, key)) continue;
         const entry = value !== null && typeof value === 'object' ? value as Record<string, unknown> : {};

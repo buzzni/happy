@@ -27,22 +27,22 @@ function enabledPlugins(file: string): string[] {
     }
 }
 
-export async function claudeIntegrationFilter(rule: IntegrationRule | null, input: {
+type ClaudeConfigDirs = {
     /** Where Claude's settings.json lives (`CLAUDE_CONFIG_DIR`, else `~/.claude`). */
     configDir: string;
     /** Where Claude's `.claude.json` lives (`CLAUDE_CONFIG_DIR`, else the home directory). */
     stateDir: string;
     cwd: string;
-}): Promise<ClaudeIntegrationFilter> {
-    if (!rule) return { disabledPlugins: [], deniedMcpServers: [], blocked: [] };
+};
+
+/** Every plugin and MCP server this launch would load from the person's own config, with its key. */
+export async function readClaudeIntegrations(input: ClaudeConfigDirs): Promise<BlockedIntegration[]> {
     const plugins = [...new Set([
         ...enabledPlugins(join(input.configDir, 'settings.json')),
         ...enabledPlugins(join(input.cwd, '.claude', 'settings.json')),
         ...enabledPlugins(join(input.cwd, '.claude', 'settings.local.json')),
     ])].sort();
-    const blocked: BlockedIntegration[] = plugins
-        .filter((id) => !integrationAllowed(rule, pluginKey(id)))
-        .map((id) => ({ kind: 'plugin', name: id, key: pluginKey(id) }));
+    const integrations: BlockedIntegration[] = plugins.map((id) => ({ kind: 'plugin', name: id, key: pluginKey(id) }));
     let servers: Record<string, unknown> = {};
     try {
         servers = await readClaudeHostServers(input.stateDir, input.cwd);
@@ -51,14 +51,24 @@ export async function claudeIntegrationFilter(rule: IntegrationRule | null, inpu
     }
     for (const [name, raw] of Object.entries(servers).sort(([a], [b]) => a.localeCompare(b))) {
         if (raw && typeof raw === 'object' && (raw as { enabled?: unknown }).enabled === false) continue;
-        const key = mcpServerKey(raw);
-        if (!key || !integrationAllowed(rule, key)) blocked.push({ kind: 'mcp', name, key: key ?? `mcp:unknown:${name}` });
+        integrations.push({ kind: 'mcp', name, key: mcpServerKey(raw) ?? `mcp:unknown:${name}` });
     }
+    return integrations;
+}
+
+/** The ones the organization does not allow; a server whose key is unknown is never allowed. */
+export function filterClaudeIntegrations(rule: IntegrationRule | null, integrations: readonly BlockedIntegration[]): ClaudeIntegrationFilter {
+    if (!rule) return { disabledPlugins: [], deniedMcpServers: [], blocked: [] };
+    const blocked = integrations.filter((item) => item.key.startsWith('mcp:unknown:') || !integrationAllowed(rule, item.key));
     return {
         disabledPlugins: blocked.filter((item) => item.kind === 'plugin').map((item) => item.name),
         deniedMcpServers: blocked.filter((item) => item.kind === 'mcp').map((item) => item.name),
         blocked,
     };
+}
+
+export async function claudeIntegrationFilter(rule: IntegrationRule | null, input: ClaudeConfigDirs): Promise<ClaudeIntegrationFilter> {
+    return rule ? filterClaudeIntegrations(rule, await readClaudeIntegrations(input)) : filterClaudeIntegrations(null, []);
 }
 
 /**

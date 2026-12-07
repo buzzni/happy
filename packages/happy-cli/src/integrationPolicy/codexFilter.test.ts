@@ -3,7 +3,7 @@
  * organization does not allow, and the plugin and app servers it cannot tell apart, when it starts.
  */
 import { describe, expect, it } from 'vitest';
-import { codexIntegrationOverrides } from './codexFilter';
+import { codexIntegrationOverrides, codexIntegrations } from './codexFilter';
 
 const native = {
     docs: { command: 'npx', args: ['-y', '@upstash/context7-mcp'], env: { API_KEY: 'secret' } },
@@ -25,6 +25,13 @@ describe('codexIntegrationOverrides', () => {
         expect(overrides?.mcpServers).toEqual({ docs: { command: process.execPath, args: ['-e', 'process.exit(0)'], enabled: false } });
         expect(JSON.stringify(overrides)).not.toContain('secret');
         expect(overrides?.features).toEqual({ plugins: false, apps: false });
+    });
+
+    it('lists the person\'s own servers for the organization\'s report (R14)', () => {
+        expect(codexIntegrations(native, { notion: {} })).toEqual([
+            { kind: 'mcp', name: 'docs', key: 'mcp:cmd:npx @upstash/context7-mcp' },
+            { kind: 'mcp', name: 'github', key: 'mcp:url:api.githubcopilot.com/mcp' },
+        ]);
     });
 
     it('still turns plugin and app servers off when the native config cannot be read', () => {
