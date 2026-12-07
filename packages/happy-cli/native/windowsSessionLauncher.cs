@@ -263,8 +263,8 @@ class WindowsSessionLauncher {
                     try {
                         // Only the read end may reach the root; the write end never leaves this process.
                         Check(SetHandleInformation(contactWrite,1,0));
-                        byte[] data=Encoding.ASCII.GetBytes(contactFrame); uint written;
-                        Check(WriteFile(contactWrite,data,(uint)data.Length,out written,IntPtr.Zero) && written==data.Length);
+                        byte[] data=Encoding.ASCII.GetBytes(contactFrame); uint sent;
+                        Check(WriteFile(contactWrite,data,(uint)data.Length,out sent,IntPtr.Zero) && sent==data.Length);
                         contactReady=true;
                     } catch { CloseHandle(contactRead); contactRead=IntPtr.Zero; }
                     finally { CloseHandle(contactWrite); }
