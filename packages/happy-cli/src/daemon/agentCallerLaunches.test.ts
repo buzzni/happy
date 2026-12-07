@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import nacl from 'tweetnacl';
 import { createAgentCallerLaunches, ownerContactSwitchOn, readOwnerContactTrust } from './agentCallerLaunches';
+import type { StoredCallerBinding } from './agentCallerBindingStore';
 import { createOwnedContactIdentity } from './ownedSpawnRuntime';
 import type { TrackedSession } from './types';
 import { buildSpawnRequestEnvironment, buildResumedSessionSpawnEnvironment, captureSaycodeAgentEnvironment } from './sessionEnv';
@@ -23,15 +24,21 @@ async function spawnHost(launches: Launches, pid: number, input: { cwd?: string;
     await new Promise(resolve => pipe.once('finish', resolve));
     return { capability: JSON.parse(Buffer.concat(chunks).toString()).capability as string, environment, stdio };
 }
-function harness(options: { enabled?: boolean; tracked?: Partial<TrackedSession> | null; agentEnvironment?: TrackedSession['agentEnvironment'] } = {}) {
+function harness(options: { enabled?: boolean; tracked?: Partial<TrackedSession> | null; agentEnvironment?: TrackedSession['agentEnvironment'];
+    /** Gives the daemon a binding store that outlives restartDaemon(), and process start times. */
+    durable?: boolean } = {}) {
     let identity: { machineId: string; happyAccountId: string; epoch: string } | null = { machineId: 'machine', happyAccountId: 'account', epoch: 'e1' };
     let alive = true;
     let session: TrackedSession | undefined = options.tracked === null ? undefined : { startedBy: 'daemon', pid: 42, directory: '/project',
         happySessionId: 'source', ...options.tracked } as TrackedSession;
     let identityFails = false;
+    let stored: StoredCallerBinding[] = [];
+    const startedAt = new Map<number, number | undefined>();
+    const durable = options.durable ? { store: { load: async () => structuredClone(stored), save: async (records: StoredCallerBinding[]) => { stored = structuredClone(records); } },
+        processStartedAt: (pid: number) => startedAt.has(pid) ? startedAt.get(pid) : 1_000 } : {};
     const build = () => createAgentCallerLaunches({ enabled: options.enabled ?? true,
         identity: async () => { if (identityFails) throw new Error('profile unavailable'); return identity; }, trust: () => trust,
-        trackedByPid: pid => pid === session?.pid ? session : undefined, live: () => alive, realpath: path => path });
+        trackedByPid: pid => pid === session?.pid ? session : undefined, live: () => alive, realpath: path => path, ...durable });
     let launches = build();
     let capabilities = new Map<number, string | undefined>();
     const spawn = async (pid = 42, agentEnvironment = options.agentEnvironment) => {
@@ -42,7 +49,9 @@ function harness(options: { enabled?: boolean; tracked?: Partial<TrackedSession>
         return { sessionId: 'source', runtimeId: 'actual-runtime', hostPid, callerPublicKey: key(), capability: capabilities.get(hostPid) ?? 'c'.repeat(43), ...override };
     };
     return { get launches() { return launches; }, spawn, report, stop: () => { alive = false; }, resume: (pid: number) => { session = { ...session!, pid }; },
-        restartDaemon: () => { launches = build(); capabilities = new Map(); },
+        // The identity epoch is the daemon's own pid, so every restart changes it.
+        restartDaemon: () => { identity = identity && { ...identity, epoch: `${identity.epoch}-restarted` }; launches = build(); capabilities = new Map(); },
+        get stored() { return stored; }, processStartedAt: (pid: number, at: number | undefined) => { startedAt.set(pid, at); },
         webhook: (id: string | undefined) => { session = { ...session!, happySessionId: id }; },
         switchAccount: () => { identity = { ...identity!, happyAccountId: 'other' }; }, forget: () => { identity = null; },
         changeEpoch: () => { identity = { ...identity!, epoch: 'e2' }; }, failIdentity: () => { identityFails = true; },
@@ -124,6 +133,63 @@ describe('daemon launch caller bindings', () => {
         h.restartDaemon();
         expect(await ask()).toEqual({ current: false, reason: 'caller-lost-on-restart' });
         await expect(h.launches.query({ sessionId: 'source', nonce })).rejects.toThrow('caller-unavailable');
+    });
+    it('keeps vouching after a daemon restart for the very host process it issued the binding to (Desktop #3924)', async () => {
+        const h = harness({ durable: true }); await h.spawn();
+        const issued = await h.launches.issue(h.report());
+        h.restartDaemon();
+        expect(await h.launches.current({ sessionId: 'source', callerBindingId: issued.caller.callerBindingId })).toEqual({ current: true });
+        expect((await h.launches.query({ sessionId: 'source', nonce })).caller).toEqual(issued.caller);
+        expect(await h.launches.currentCaller('source')).toEqual(issued.caller);
+        // From then on it is this run's binding: a later identity change revokes it as before.
+        h.changeEpoch();
+        expect(await h.launches.current({ sessionId: 'source', callerBindingId: issued.caller.callerBindingId })).toMatchObject({ current: false });
+    });
+    it.each([
+        ['another process now has the host pid', (h: ReturnType<typeof harness>) => h.processStartedAt(42, 2_000)],
+        ['the host start time cannot be read', (h: ReturnType<typeof harness>) => h.processStartedAt(42, undefined)],
+        ['the account changed', (h: ReturnType<typeof harness>) => h.switchAccount()],
+        ['the host ended', (h: ReturnType<typeof harness>) => h.stop()],
+    ])('does not vouch again after a restart when %s, and still names the restart', async (_, change) => {
+        const h = harness({ durable: true }); await h.spawn();
+        const issued = await h.launches.issue(h.report());
+        h.restartDaemon(); change(h);
+        const ask = () => h.launches.current({ sessionId: 'source', callerBindingId: issued.caller.callerBindingId });
+        expect(await ask()).toEqual({ current: false, reason: 'caller-lost-on-restart' });
+        expect(await ask()).toEqual({ current: false, reason: 'caller-lost-on-restart' });
+        await expect(h.launches.query({ sessionId: 'source', nonce })).rejects.toThrow('caller-unavailable');
+    });
+    it('stores no binding it could not recognise again, and forgets a revoked one', async () => {
+        const unknown = harness({ durable: true }); unknown.processStartedAt(42, undefined); await unknown.spawn();
+        await unknown.launches.issue(unknown.report());
+        expect(unknown.stored).toEqual([]);
+        const h = harness({ durable: true }); await h.spawn();
+        const issued = await h.launches.issue(h.report());
+        expect(h.stored).toEqual([{ pid: 42, processStartedAt: 1_000, caller: issued.caller, identity: { machineId: 'machine', happyAccountId: 'account', epoch: 'e1' } }]);
+        h.stop();
+        expect(await h.launches.current({ sessionId: 'source', callerBindingId: issued.caller.callerBindingId })).toEqual({ current: false });
+        await vi.waitFor(() => expect(h.stored).toEqual([]));
+    });
+    it('stores only bindings of running launches and probes only those on restart', async () => {
+        const sessions = new Map<number, TrackedSession>(), ended = new Set<number>(), probed: number[] = [];
+        let stored: StoredCallerBinding[] = [];
+        const build = () => createAgentCallerLaunches({ enabled: true, trust: () => trust, realpath: path => path,
+            identity: async () => ({ machineId: 'machine', happyAccountId: 'account', epoch: 'e1' }),
+            trackedByPid: pid => sessions.get(pid), live: session => !ended.has(session.pid),
+            store: { load: async () => stored, save: async records => { stored = records; } },
+            processStartedAt: pid => { probed.push(pid); return 1_000; } });
+        const launches = build();
+        for (const pid of [42, 43, 44]) {
+            sessions.set(pid, { startedBy: 'daemon', pid, directory: '/project', happySessionId: `s${pid}` } as TrackedSession);
+            const { capability } = await spawnHost(launches, pid);
+            await launches.issue({ sessionId: `s${pid}`, runtimeId: 'runtime', hostPid: pid, callerPublicKey: key(), capability });
+            if (pid === 42) ended.add(42);
+        }
+        // The ended host's binding was never asked about again, yet it is not kept.
+        expect(stored.map(record => record.caller.sessionId)).toEqual(['s43', 's44']);
+        ended.add(44); probed.length = 0;
+        build();
+        await vi.waitFor(() => expect(probed).toEqual([43]));
     });
     it('does not call a binding this daemon revoked a restart loss', async () => {
         const h = harness(); await h.spawn();
