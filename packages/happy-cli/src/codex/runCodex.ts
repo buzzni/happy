@@ -227,6 +227,8 @@ import { toolPolicyAdapterEnv } from '@/toolPolicy/policyClient';
 import { createToolPolicyRuntime, type ToolPolicyRuntime } from '@/toolPolicy/runtime';
 import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttendance, inputAttendanceFromMeta, TurnAttendanceState } from '@/api/turnAttendance';
 import { isDelegatedDifficultyRoutingMessage } from '@/difficultyRouting';
+import { mcpEntryAllowed } from '@/integrationPolicy/identity';
+import { currentIntegrationRule } from '@/integrationPolicy/rule';
 
 /** See the Claude counterpart. */
 const CODEX_INITIAL_PROMPT_ACK_TIMEOUT_MS = 30_000;
@@ -2230,6 +2232,8 @@ export async function runCodex(opts: {
         protectedToolAccess: () => toolPolicy?.protectedAccess,
         hostToolsAllowed: accountToken !== null,
         hostMcpServers: async () => accountToken !== null ? { ...launchMcpServers, ...await client.readHostMcpServers(process.cwd()) } : {},
+        // Desktop extension servers are judged by their extension in Desktop (org-integration-control R13).
+        hostIntegrationAllowed: (source, raw) => Object.hasOwn(launchMcpServers, source) || mcpEntryAllowed(currentIntegrationRule(), raw),
         linkedPullRequestTools,
         ...(agentPlanSession ? { webSearch: agentPlanSession.webSearch } : {}),
         browserClientApprover: () => permissionHandler,
@@ -2344,6 +2348,14 @@ export async function runCodex(opts: {
     // `config.toml` servers are only known through the app-server's `config/read`; the client drops these names
     // there when the user's config holds them (Codex would keep the user's env and run our command).
     if (Object.keys(sessionLaunchMcpServers).length > 0) client.setLaunchMcpServerNames(Object.keys(sessionLaunchMcpServers));
+    // aplus-dev-studio-desktop specs/org-integration-control R15 — told once, again only when what is turned off changes.
+    let noticedIntegrationBlock = '';
+    client.setIntegrationNoticeHandler((blocked) => {
+        const notice = `조직 정책으로 다음 연동을 사용할 수 없습니다: ${blocked.map((name) => `${name} MCP`).join(', ')}`;
+        if (notice === noticedIntegrationBlock) return;
+        noticedIntegrationBlock = notice;
+        session.sendSessionEvent({ type: 'message', message: notice });
+    });
     const listExternalServices = (mcpServers: Record<string, unknown>) => listExpectedMcpServices({
         expectedConnectors: readExpectedConnectors(),
         expectedMcpServices: readExpectedMcpServices(),
