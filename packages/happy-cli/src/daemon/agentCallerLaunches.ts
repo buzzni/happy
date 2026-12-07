@@ -115,6 +115,11 @@ export function createAgentCallerLaunches(deps: {
             const requestedGrant = input.agentEnvironment?.SAYCODE_AGENT_ENV === '1'
                 && input.agentEnvironment[DAEMON_AGENT_GRANT_STATE_ENV] !== 'root';
             const depth = owned ? owned.depth : input.owned === 'unknown' || requestedGrant ? null : 0;
+            /** Keeps the capability for the host pid it was handed to; the returned forget ends it with that process. */
+            const remember = (pid: number) => {
+                launches.set(pid, { capability, cwd: owned?.scope ?? input.cwd, depth, ...(owned ? { owned } : {}) });
+                return () => { if (launches.get(pid)?.capability === capability) launches.delete(pid); };
+            };
             let index = -1;
             return {
                 stdio(base: StdioOptions) {
@@ -126,8 +131,7 @@ export function createAgentCallerLaunches(deps: {
                 attach(child: ChildProcess) {
                     const pipe = child.stdio[index] as Writable | null | undefined, pid = child.pid;
                     if (!pid || index < 3 || !pipe) return;
-                    launches.set(pid, { capability, cwd: owned?.scope ?? input.cwd, depth, ...(owned ? { owned } : {}) });
-                    const forget = () => { if (launches.get(pid)?.capability === capability) launches.delete(pid); };
+                    const forget = remember(pid);
                     child.once('exit', forget); child.once('error', forget); pipe.on('error', forget);
                     pipe.end(JSON.stringify({ capability: capability.toString('base64url') }));
                 },
