@@ -1177,6 +1177,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             const usageLimitsQuery = (usageLimitsQueries.get(session.client) ?? 0) + 1;
             usageLimitsQueries.set(session.client, usageLimitsQuery);
             let providerOauthAccount: LiveOauthAccount | null = null;
+            /** The user stopped this run: its turn closes as cancelled once the run's own output has gone out (see the finally). */
+            let stoppedByUser = false;
             try {
                 const remoteResult = await claudeRemote({
                     sessionId: session.sessionId,
@@ -1894,10 +1896,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     session.consumeOneTimeFlags();
                 }
                 
-                if (!exitReason && abortController.signal.aborted) {
-                    session.client.closeClaudeSessionTurn('cancelled');
-                    session.client.sendSessionEvent({ type: 'message', message: 'Aborted by user' });
-                }
+                if (!exitReason && abortController.signal.aborted) stoppedByUser = true;
             } catch (e) {
                 if (e instanceof MandatorySandboxError) throw e;
                 logger.debug('[remote]: launch error', e);
@@ -1975,19 +1974,25 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
 
                 logger.debug('[remote]: launch finally');
 
-                // Terminate all ongoing tool calls
+                // Terminate all ongoing tool calls. Queued, not sent: their starts can still be waiting in
+                // the queue for these results, and a result sent ahead of its start opens a turn of its own.
                 for (let [toolCallId, { parentToolCallId }] of ongoingToolCalls) {
                     const converted = sdkToLogConverter.generateInterruptedToolResult(toolCallId, parentToolCallId);
                     if (converted) {
                         logger.debug('[remote]: terminating tool call ' + toolCallId + ' parent: ' + parentToolCallId);
-                        session.client.sendClaudeSessionMessage(converted);
+                        messageQueue.enqueue(converted);
                     }
                 }
                 ongoingToolCalls.clear();
+                // Behind everything the stopped run produced, for the same reason as `onReady`: closed ahead of
+                // that output, the turn ended empty and the late output opened an unlinked turn that never closed,
+                // so the next request was answered inside it without a turn-start of its own.
+                if (stoppedByUser) messageQueue.enqueue(turnEndItem('cancelled'));
 
                 // Flush any remaining messages in the queue
                 logger.debug('[remote]: flushing message queue');
                 await messageQueue.flush();
+                if (stoppedByUser) session.client.sendSessionEvent({ type: 'message', message: 'Aborted by user' });
                 await session.client.finishClaudeUsageExecution?.();
                 messageQueue.destroy();
                 logger.debug('[remote]: message queue flushed');
