@@ -97,6 +97,19 @@ export function createSessionOwnerContact(deps: SessionOwnerContactDependencies)
             && contact.callerPublicKey === binding.callerPublicKey && contact.machineId === binding.machineId
             && contact.happyAccountId === binding.happyAccountId && contact.scope === binding.scope && contact.depth === binding.depth;
     }
+    /** After a reply: the contact is still served, or its own Desktop re-registered it meanwhile. A Desktop renews
+     * every ~40s with a fresh key, method and epoch, so an exact match dropped about one in-flight reply per renewal
+     * (2026-12-07). A revocation or another owner or Desktop instance still fails. */
+    async function stillServed(contact: OwnershipRelayContact, signal: AbortSignal) {
+        if (await deps.currentContact(contact, signal)) return true;
+        const served = await deps.lookup({ sessionId: binding.sessionId, machineId: binding.machineId,
+            happyAccountId: binding.happyAccountId, callerBindingId: binding.callerBindingId, hostEpoch: binding.hostEpoch }, signal);
+        return Array.isArray(served) && served.length <= 100 && served.some(c => {
+            const p = OwnershipRelayContactSchema.safeParse(c);
+            return p.success && valid(p.data) && p.data.desktopInstanceId === contact.desktopInstanceId && p.data.issuedAt >= contact.issuedAt
+                && same(p.data.ownerSubject, contact.ownerSubject) && same(p.data.sourceAuthority, contact.sourceAuthority);
+        });
+    }
     return {
         close() { lifetime.abort(); deps.registry.revokeBinding(binding); },
         async call(raw) {
@@ -136,7 +149,7 @@ export function createSessionOwnerContact(deps: SessionOwnerContactDependencies)
                 if (pin && local.operation === 'spawn-owned-child') { pin.spawned = true; pin.finished = false; }
                 const rawReply = JSON.parse(canonicalOwnerRelayJson(await deps.exchange(contact, request, signal)));
                 await current(); signal.throwIfAborted();
-                if (!valid(contact) || !await deps.currentContact(contact, signal)
+                if (!valid(contact) || !await stillServed(contact, signal)
                     || !await verifyOwnerRelayReply(rawReply, request, contact, deps.now())) throw new Error('invalid-owner-reply');
                 await current(); signal.throwIfAborted();
                 if (!valid(contact)) throw new Error('contact-unavailable');
