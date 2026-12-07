@@ -6,12 +6,13 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
+import { createCodexProxyQuotaObservation, type ProxyQuotaObservation, type ProxyQuotaParser } from './codexProxyQuotaObservation'
 
 const QUOTA_REMAINING_THRESHOLD = 5
 const PROVIDER_ID = 'codex-multi-auth-runtime-proxy'
 const execFile = promisify(execFileCallback)
 
-type ProxyServer = { baseUrl: string; close(): Promise<void> }
+type ProxyServer = { baseUrl: string; close(): Promise<void>; usageForResponse?(id: string): ProxyQuotaObservation | null }
 
 type ProxyDependencies = {
   readFile(path: string): Promise<string>
@@ -26,6 +27,7 @@ export type PreparedCodexMultiAuthProxy = {
   args: string[]
   env: Record<string, string>
   cleanup(): Promise<void>
+  usageForResponse?(id: string): ProxyQuotaObservation | null
 }
 
 let activeRoutes = 0
@@ -79,6 +81,7 @@ export async function prepareCodexMultiAuthProxy(
       CODEX_MULTI_AUTH_DIR: multiAuthDir,
       OPENAI_API_KEY: clientApiKey,
     }).filter((entry): entry is [string, string] => typeof entry[1] === 'string')),
+    usageForResponse: proxy.usageForResponse,
     cleanup: async () => {
       if (cleaned) return
       cleaned = true
@@ -110,11 +113,17 @@ async function startSupportedRuntimeRotationProxy(options: {
     'runtime-rotation-proxy.js',
   )).href
   // The companion module must be loaded from npm's global root, not bundled.
-  const importModule = Function('moduleUrl', 'return import(moduleUrl)') as (url: string) => Promise<{
-    startRuntimeRotationProxy(value: typeof options): Promise<ProxyServer>
-  }>
-  const runtimeModule = await importModule(moduleUrl)
-  return runtimeModule.startRuntimeRotationProxy(options)
+  const importModule = Function('moduleUrl', 'return import(moduleUrl)') as (url: string) => Promise<unknown>
+  const runtimeModule = await importModule(moduleUrl) as {
+    startRuntimeRotationProxy(value: typeof options & { fetchImpl?: typeof fetch }): Promise<ProxyServer>
+  }
+  const quotaModule = await importModule(pathToFileURL(join(packageRoot, 'dist', 'lib', 'runtime', 'quota-headers.js')).href)
+    .catch(() => null) as { parseCodexQuotaSnapshot?: ProxyQuotaParser } | null
+  const observation = typeof quotaModule?.parseCodexQuotaSnapshot === 'function'
+    ? createCodexProxyQuotaObservation(quotaModule.parseCodexQuotaSnapshot) : null
+  const proxy = await runtimeModule.startRuntimeRotationProxy({ ...options, ...(observation && { fetchImpl: observation.fetch }) })
+  return { baseUrl: proxy.baseUrl, close: () => proxy.close(), usageForResponse: observation?.usageForResponse }
+
 }
 
 function runtimeProviderArgs(baseUrl: string): string[] {

@@ -13,6 +13,7 @@ import { createAgentRelationAuthority, readAgentRelationHost } from '@/daemon/ag
 import type { DelegatedAttendance } from '@/api/turnAttendance';
 import { registerSessionWriteScopeTools } from '@/daemon/sessionWriteScopeAgentTools';
 import { localToolAgentContext, requestLocalToolAgent } from '@/daemon/localToolAgentRelay';
+import { BROWSER_LOGIN_DESCRIPTION, BROWSER_LOGIN_TOOL_NAME, browserLoginAvailable, browserLoginInput, invokeBrowserLogin } from './browserLoginTool';
 /**
  * Happy MCP server
  * Provides Happy CLI specific tools including chat session title management
@@ -70,6 +71,8 @@ export interface HappyServerHandlers {
     hostedTools?: ReturnType<typeof createHostedTools>;
     chromeAvailable?: boolean;
     localToolAvailable?: boolean;
+    /** Desktop login vault requests (browserLoginTool.ts); fixed at startup like localToolAvailable. */
+    browserLoginAvailable?: boolean;
     checkpointReader?: CheckpointAgentReader;
     admitTool?: <T>(work: () => Promise<T>) => Promise<T>;
     changeTitle: (title: string, branchSlug?: string) => Promise<{ success: boolean; error?: string }>;
@@ -210,7 +213,20 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
 
     if (!handlers.mandatorySandbox && !scopedSession) mcp.registerTool('scheduled_tasks', {
         title: 'Manage AI Repeating Tasks',
-        description: 'Manage AI repeating tasks in the current Work Chat or owned Project conversation only. list/get/create/set_paused. List first and use the returned exact ID and revision; if the task or time is ambiguous, ask the user. create uses a stable registrationKey (16-128 letters, digits, _ or -) for the same request across retries, a name, prompt, and interval (minimum 15 minutes) or daily time in the execution PC timezone. Results are displayed in the same conversation. executionContext.kind distinguishes continued tasks (shared AI context) from isolated tasks (fresh context for each run, optional explicit references). list/get/set_paused support both. create registers a continued-context task; use the web UI to configure isolated execution. Never infer shared AI context from the display conversation. set_paused=true stops future runs, preserves history and does not abort a running turn; false resumes. Do not retry with a new key after uncertain creation. A registration receipt is not proof that its first run finished. Never install cron, hidden timers, or use script_automations for AI prompts.',
+        description: [
+            'Manage AI repeating tasks in the current Work Chat or owned Project conversation only. list/get/create/set_paused.',
+            'List first and use the returned exact ID and revision. If the task or time is ambiguous, ask the user.',
+            'create takes a name, prompt, schedule, and stable registrationKey (16-128 letters, digits, _ or -). Reuse that key when retrying the same request.',
+            'Choose interval (minimum 15 minutes), daily time, weekly days (0=Sunday..6=Saturday) with a time, or once on a future date (YYYY-MM-DD) with a time. Creation uses the execution PC clock.',
+            'On SCHEDULED_TASK_SCHEDULE_UNSUPPORTED or SCHEDULED_TASK_RUNNER_UNSUPPORTED, suggest updating the execution PC or using a supported PC. Do not substitute a daily or interval schedule or add a weekday check as a workaround.',
+            'On SCHEDULED_TASK_RUNNER_STATUS_UNAVAILABLE, report that the PC status could not be checked. If retrying, reuse the registration key for creation or reread the reservation and its revision before resuming.',
+            'On SCHEDULED_TASK_TIME_PASSED, ask for a future time. Use a new registration key only for a new create request with the changed time. To change an existing reservation, use its editor to preserve history.',
+            'Report the stored schedule and timeZone (execution-pc means the PC clock). Results are displayed in the same conversation.',
+            'executionContext.kind distinguishes continued tasks (shared AI context) from isolated tasks (fresh context for each run, optional explicit references). list/get/set_paused support both. create registers a continued-context task. Use the web UI to configure isolated execution. Never infer shared AI context from the display conversation.',
+            'set_paused=true stops future runs and preserves history and the active turn. false resumes future runs.',
+            'runnerApplied means the execution PC received this revision. It does not confirm the runner can execute it, the next occurrence, or a completed run.',
+            'Never install cron, hidden timers, or use script_automations for AI prompts.',
+        ].join(' '),
         inputSchema: { request: scheduledTaskToolRequestSchema },
     }, async ({ request }) => runTool(async () => {
         try {
@@ -412,6 +428,11 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
             inputSchema: z.object({ action: z.enum(['run', 'cancel']), extensionId: z.string().regex(/^[a-z][a-z0-9.-]{1,127}$/), operation: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/).optional(), parameters: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional() }).strict(),
         }, (input, extra) => invoke({ ...input, ...(input.action === 'run' ? { parameters: input.parameters ?? {} } : {}) }, extra.signal));
     }
+    if (handlers.browserLoginAvailable) mcp.registerTool(BROWSER_LOGIN_TOOL_NAME, {
+        title: 'Sign in with the Desktop login vault', description: BROWSER_LOGIN_DESCRIPTION, inputSchema: browserLoginInput,
+    }, (input, extra) => runTool(() => invokeBrowserLogin(input, extra.signal, {
+        context: () => localToolAgentContext(handlers.client.sessionId, handlers.client.getMetadata()?.machineId), request: requestLocalToolAgent,
+    })));
     return mcp;
 }
 
@@ -713,6 +734,10 @@ export async function startHappyServer(
         } catch { return false; }
     };
     const initialComputerAvailable = await computerAvailable();
+    // No Desktop round trip: a missing or refusing Desktop answers each call with `unsupported` (specs/browser-login-vault R10).
+    // Organization-mandated sandbox sessions keep their reviewed tool surface.
+    const initialBrowserLoginAvailable = !managedBrowserHost && !options.mandatorySandbox && process.env.HAPPY_SANDBOX_POLICY_MODE !== 'mandatory'
+        && browserLoginAvailable(await localToolAgentContext(client.sessionId, client.getMetadata?.()?.machineId).catch(() => null));
     const changeTitle = createChangeTitleHandler(client);
     const linkedPullRequestTools = options.linkedPullRequestTools === true && !options.mandatorySandbox
         && process.env.HAPPY_WRITE_SCOPE_SESSION !== '1';
@@ -769,6 +794,7 @@ export async function startHappyServer(
             // Keep the advertised tools and stateless request registration in sync.
             // Invocation still resolves the caller and enforces current grants.
             localToolAvailable: initialComputerAvailable,
+            browserLoginAvailable: initialBrowserLoginAvailable,
             protectedToolAccess: options.protectedToolAccess, hostedTools, chromeAvailable,
             changeTitle,
             checkpointReader: options.checkpointReader,
@@ -833,7 +859,7 @@ export async function startHappyServer(
         if (privateDir) rmSync(privateDir, { recursive: true, force: true });
         throw error;
     });
-    // T1c-b2 H2 owner contact, default OFF (HAPPY_OWNER_CONTACT_V1): off starts exactly the existing broker.
+    // T1c-b2 H2 owner contact, on unless HAPPY_OWNER_CONTACT_V1=0: off starts exactly the existing broker.
     const ownerContact = await startHostOwnerContact({ env: process.env, session: client,
         capability: () => takeOwnerContactCapability(process.env), issue: requestDaemonCallerBinding, current: isDaemonCallerBindingCurrent,
         token: async () => (await readCredentials())?.token ?? null,
@@ -865,7 +891,7 @@ export async function startHappyServer(
         socketPath,
         mcpConfig,
         bridgeEnv,
-        toolNames: [...(hostedTools ? ['host_tool'] : []), ...(chromeAvailable ? BROWSER_TOOL_NAMES : []), ...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(linkedPullRequestTools ? LINKED_PULL_REQUEST_TOOL_NAMES : []), ...(options.webSearch && !options.mandatorySandbox ? ['web_search'] : []), ...(initialComputerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
+        toolNames: [...(hostedTools ? ['host_tool'] : []), ...(chromeAvailable ? BROWSER_TOOL_NAMES : []), ...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(linkedPullRequestTools ? LINKED_PULL_REQUEST_TOOL_NAMES : []), ...(options.webSearch && !options.mandatorySandbox ? ['web_search'] : []), ...(initialComputerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(initialBrowserLoginAvailable ? [BROWSER_LOGIN_TOOL_NAME] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
             ? ['change_title', ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])]
             : [...(options.proposeLesson ? ['propose_lesson'] : []), 'change_title', ...(process.env.HAPPY_WRITE_SCOPE_SESSION === '1' ? [] : ['bash_stream', 'script_automations', 'scheduled_tasks']), ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])])],
         stop: () => {

@@ -10,7 +10,8 @@ import { describe, expect, it } from 'vitest'
  * Each entry is the call every spawn site in the file makes, and how many sites there are.
  */
 const SPAWN_PATHS: Record<string, [call: string, sites: number]> = {
-    'daemon/sessionEnv.ts': ['sanitizeChildEnv(', 4],
+    // The fifth is requestEnvironmentReachingSession: the request's own values compared for the env key report, not a spawn.
+    'daemon/sessionEnv.ts': ['sanitizeChildEnv(', 5],
     'daemon/run.ts': ['sanitizeChildEnv(process.env)', 1],
     'utils/spawnHappyCLI.ts': ['sanitizeChildEnv(', 1],
     'resume/handleResumeCommand.ts': ['sanitizeChildEnv(process.env)', 1],

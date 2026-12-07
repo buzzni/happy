@@ -1,7 +1,7 @@
 /**
  * 살아있는 세션의 caller grant 교환.
  *
- * grant 는 spawn/resume 때 child env 에 한 번 주입되고 끝이다. 기본 수명이
+ * grant 는 spawn/resume 때 세션에 전달된다. 기본 수명이
  * 24시간이므로, 그보다 오래 사는 child 는 그 뒤로 mcp-config 조회가 403 이
  * 되고 마지막 정상 설정에 갇힌다. 그 설정 안의 커넥터 capability 토큰도 같은
  * 24시간에 만료되므로 커넥터부터 죽는다.
@@ -13,6 +13,7 @@
 import { logger } from '@/ui/logger'
 import { createSerialLock, credentialFingerprint, recoverCredential, RefreshFailure } from '@/utils/refreshRecovery'
 import { workMachineMcpHeaders, type WorkMachineMcpProof } from './workMachineMcpProof'
+import { readMcpCallerGrant, writeMcpCallerGrant } from './mcpCallerGrantPipe'
 
 /** 턴 시작을 오래 붙잡지 않도록 갱신 상한(45초, C-R2)보다 짧게 둔다. */
 const TIMEOUT_MS = 3000
@@ -42,7 +43,7 @@ export function grantExpiresWithin(grant: string, withinMs: number, now: number)
     return exp - now <= withinMs
 }
 
-function readConfigProjectId(configUrl: string): string | undefined {
+export function readConfigProjectId(configUrl: string): string | undefined {
     try {
         return new URL(configUrl).searchParams.get('project_id')?.trim() || undefined
     } catch {
@@ -104,19 +105,19 @@ async function readRefusalCode(res: Response): Promise<string | undefined> {
  */
 export function replaceMcpCallerGrant(next: string): Promise<void> {
     return exchangeLock(async () => {
-        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = next
+        writeMcpCallerGrant(next)
     })
 }
 
 /**
- * @returns 교환에 성공해 env 를 갱신했으면 `true`.
+ * @returns 교환에 성공해 현재 grant 를 갱신했으면 `true`.
  */
 export async function refreshMcpCallerGrantIfExpiring(
     token: string,
     machineId: string,
     context: { projectId?: string; sessionId?: string; now?: number; workMachineExecution?: WorkMachineMcpProof } = {},
 ): Promise<boolean> {
-    const grant = process.env.HAPPY_APLUS_MCP_CALLER_GRANT
+    const grant = readMcpCallerGrant()
     const configUrl = process.env.HAPPY_APLUS_MCP_CONFIG_URL
     if (!grant || !configUrl || !machineId) return false
     if (!grantExpiresWithin(grant, REFRESH_THRESHOLD_MS, context.now ?? Date.now())) return false
@@ -137,7 +138,7 @@ export async function refreshMcpCallerGrantIfExpiring(
     let grantNotRenewable = false
 
     const outcome = await recoverCredential<string>({
-        read: async () => process.env.HAPPY_APLUS_MCP_CALLER_GRANT || null,
+        read: async () => readMcpCallerGrant() || null,
         fingerprint,
         refresh: async (current, signal) => {
             const proof = context.workMachineExecution
@@ -168,7 +169,7 @@ export async function refreshMcpCallerGrantIfExpiring(
             return body.grant
         },
         write: async (next) => {
-            process.env.HAPPY_APLUS_MCP_CALLER_GRANT = next
+            writeMcpCallerGrant(next)
         },
     }, fingerprint(grant), { lock: exchangeLock, refreshTimeoutMs: TIMEOUT_MS })
 

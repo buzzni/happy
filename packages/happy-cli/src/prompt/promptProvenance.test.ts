@@ -26,6 +26,7 @@ describe('prompt provenance inventory', () => {
       'claude:orchestrator': 'selected-feature',
       'claude:worker-delegation': 'saycode',
       'claude:connector-guidance': 'operational',
+      'claude:automation-delivery': 'operational',
       'claude:ax-base': 'saycode',
       'claude:ax-step-guide': 'selected-feature',
       'claude:ax-dynamic-context': 'selected-feature',
@@ -342,5 +343,14 @@ describe('nextSteps turn-card block', () => {
     expect(desktop.standing).toEqual({ axBase: false });
     expect(resolveMessagePromptBlocks(desktop.standing, {}).turn).toEqual({ axBase: false });
     expect(withoutTurnScopedBlocks({ axBase: true, archiveRequest: true })).toEqual({ axBase: true });
+  });
+
+  // Saycode specs/automation-result-channel-delivery R9: "the app sends this scheduled turn's result".
+  it('treats automationDelivery as turn-scoped: the scheduled turn has it, the user\'s next turn does not', () => {
+    const scheduled = resolveMessagePromptBlocks({ axBase: false }, { automationDelivery: true });
+    expect(scheduled.turn).toEqual({ axBase: false, automationDelivery: true });
+    expect(scheduled.standing).toEqual({ axBase: false });
+    expect(resolveMessagePromptBlocks(scheduled.standing, {}).turn).toEqual({ axBase: false });
+    expect(withoutTurnScopedBlocks({ axBase: true, automationDelivery: true })).toEqual({ axBase: true });
   });
 });

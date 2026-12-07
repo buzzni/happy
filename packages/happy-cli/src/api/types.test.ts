@@ -54,6 +54,10 @@ describe('MessageMetaSchema saycodePromptBlocks resilience', () => {
   it('keeps nextSteps and strips a key it does not know without touching the rest', () => {
     expect(MessageMetaSchema.parse({ saycodePromptBlocks: { axBase: false, nextSteps: true } }).saycodePromptBlocks)
       .toEqual({ axBase: false, nextSteps: true });
+    // Saycode specs/automation-result-channel-delivery R9: a top-level key, outside the user's block overrides —
+    // an older session process drops it and keeps the overrides, instead of reading `{}` as "reset them".
+    expect(MessageMetaSchema.parse({ automationDelivery: true }).automationDelivery).toBe(true);
+    expect(MessageMetaSchema.parse({ saycodePromptBlocks: { automationDelivery: true } }).saycodePromptBlocks).toEqual({});
     const future = MessageMetaSchema.safeParse({ permissionMode: 'default', saycodePromptBlocks: { axBase: false, someLaterBlock: true } });
     expect(future.success && future.data.saycodePromptBlocks).toEqual({ axBase: false });
   });

@@ -9,7 +9,7 @@ import { adoptAgentCallerBinding } from './agentCallerBinding';
 import { createSessionOwnerContact, type SessionOwnerContact } from './sessionOwnerContact';
 import { createOwnerContactNetwork } from './sessionOwnerContactNetwork';
 import { startSessionOwnerContactLocal } from './sessionOwnerContactLocal';
-import { OWNER_CONTACT_FD, OWNER_CONTACT_SWITCH } from './agentCallerLaunches';
+import { CALLER_LOST_ON_RESTART, OWNER_CONTACT_FD, ownerContactSwitchOn } from './agentCallerLaunches';
 
 type Caller = z.infer<typeof OwnershipCallerBindingSchema>;
 const issuedSchema = z.object({ caller: OwnershipCallerBindingSchema, trust: z.object({ issuer: z.string().min(1), audience: z.string().min(1),
@@ -45,7 +45,7 @@ export async function takeOwnerContactCapability(env: NodeJS.ProcessEnv): Promis
 }
 
 export async function startSessionOwnerContactHost(input: {
-    /** Rollout switch (HAPPY_OWNER_CONTACT_V1). Default OFF: no key, report or lookup. */
+    /** Rollout switch (HAPPY_OWNER_CONTACT_V1, ownerContactSwitchOn). Off: no key, report or lookup. */
     enabled?: boolean;
     session: OwnerContactHostSession;
     hostPid?: number;
@@ -56,7 +56,7 @@ export async function startSessionOwnerContactHost(input: {
     /** Private daemon bootstrap (control server `/caller-binding`). Carries only the public key. */
     issue(report: LaunchReport): Promise<unknown>;
     /** Whether the daemon still vouches for this binding; checked before every signature and reply. */
-    current(binding: Caller): Promise<boolean>;
+    current(binding: Caller): Promise<boolean | typeof CALLER_LOST_ON_RESTART>;
     token(): Promise<string | null>;
     fetch?: typeof fetch;
     now?: () => number;
@@ -99,7 +99,7 @@ export async function startHostOwnerContact<Broker>(input: {
     /** Reads (and closes) the launch capability pipe; called even when the host switch is off. */
     capability(): Promise<string | null>;
     issue(report: LaunchReport): Promise<unknown>;
-    current(binding: Caller): Promise<boolean>;
+    current(binding: Caller): Promise<boolean | typeof CALLER_LOST_ON_RESTART>;
     token(): Promise<string | null>;
     fetch?: typeof fetch;
     startBroker(contact: SessionOwnerContact | undefined): Promise<Broker | null>;
@@ -107,7 +107,8 @@ export async function startHostOwnerContact<Broker>(input: {
     const capability = await input.capability();
     // An inherited address names another host's contact, so no path may hand it to this host's provider.
     delete input.env.SAYCODE_OWNER_CONTACT_SOCKET;
-    if (input.env[OWNER_CONTACT_SWITCH] !== '1' || input.session.getManagedOrigin() !== null || !capability) {
+    // No launch capability (a host the daemon did not prepare) settles it before asking the session anything.
+    if (!capability || !ownerContactSwitchOn(input.env) || input.session.getManagedOrigin() !== null) {
         return { broker: await input.startBroker(undefined), close: async () => {} };
     }
     let closed = false;

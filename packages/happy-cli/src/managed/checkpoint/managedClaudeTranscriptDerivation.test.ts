@@ -245,6 +245,19 @@ describe('persisted outputs a transcript references', () => {
         });
     });
 
+    it('shouldNameALongProjectFolderAsClaudeCodeDoes', () => {
+        // Claude Code cuts a project folder name past 200 characters and appends a hash of the path.
+        const cwd = '/fixture/' + 'w'.repeat(240);
+        const slug = cwd.replace(/[^a-zA-Z0-9]/g, '-');
+        let hash = 0;
+        for (let i = 0; i < cwd.length; i++) hash = (hash << 5) - hash + cwd.charCodeAt(i) | 0;
+        const folder = `${slug.slice(0, 200)}-${Math.abs(hash).toString(36)}`;
+        const at = (dir: string) => deriveClaudeTranscriptDependencies({ nativeId: ID, canonicalCwd: cwd, providerHome: HOME,
+            records: persisted({ path: `${HOME}/.claude/projects/${dir}/${ID}/tool-results/bwmc1gbmg.txt` }), children: new Map() });
+        expect(at(folder)).toMatchObject({ derived: true, references: [{ segment: 'bwmc1gbmg.txt' }] });
+        expect(at(slug)).toEqual({ derived: false, refusal: 'reference-foreign' });
+    });
+
     it('shouldKeepTheReferenceEvenThoughNothingOnDiskWasConsulted', () => {
         // The derivation never touches a filesystem. A reference survives into
         // the result precisely so a missing artifact can be refused later -

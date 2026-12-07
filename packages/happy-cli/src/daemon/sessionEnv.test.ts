@@ -25,6 +25,7 @@ import {
     parseOrgEndpointBinding,
     readOrgEndpointResumeSelection,
     readAppliedOrgLlmEndpoint,
+    requestEnvironmentReachingSession,
 } from './sessionEnv'
 import { buildZaiClaudeEnvironment } from '../managed/zaiClaudeEnvironment'
 import { injectMcpCallerGrant } from './mcpCallerGrantEnvelope'
@@ -1232,5 +1233,17 @@ describe('personal endpoint capture preserves an invalid binding', () => {
         expect(captured).toEqual({ [PERSONAL_ENDPOINT_BINDING_ENV]: '' })
         const persisted = JSON.parse(JSON.stringify(captured))
         expect(() => personalEndpointMarker(persisted[PERSONAL_ENDPOINT_BINDING_ENV])).toThrow('PERSONAL_ENDPOINT_INVALID')
+    })
+})
+
+describe('requestEnvironmentReachingSession (aplus specs/agent-harness-f1-cli-env-key-report)', () => {
+    it('keeps only the requested values a session gets as the request\'s own, the same on spawn and resume', () => {
+        // Spawn compared against its request part and resume against the whole environment (inherited and
+        // managed values included), so a managed-owned key read "not passed" on spawn and "set" on resume.
+        expect(requestEnvironmentReachingSession(
+            { PROJECT_KEY: 'p', ANTHROPIC_MODEL: 'requested-model', NODE_OPTIONS: '--require x', HAPPY_FORK_CLAUDE_SESSION_ID: 's' },
+            { ANTHROPIC_BASE_URL: 'https://endpoint.test', ANTHROPIC_AUTH_TOKEN: 'managed' },
+        )).toEqual({ PROJECT_KEY: 'p' })
+        expect(requestEnvironmentReachingSession(undefined, {})).toEqual({})
     })
 })

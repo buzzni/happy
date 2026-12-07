@@ -18,8 +18,18 @@ describe('daemon lookup of its owner browser key', () => {
         expect(JSON.parse(String(init.body))).toEqual({ action: 'extension-scope' })
     })
     it.each([401, 403])('maps %i to a machine that cannot connect a browser', async status => {
-        await expect(fetchBrowserExtensionScope({ origin: 'https://saycode.ai', machineId: 'M1', token: 't', fetch: respond(status, {}) }))
+        const fetch = respond(status, {})
+        await expect(fetchBrowserExtensionScope({ origin: 'https://saycode.ai', machineId: 'M1', token: 't', fetch }))
             .rejects.toThrow('MACHINE_NOT_ELIGIBLE')
+        expect(fetch).toHaveBeenCalledTimes(1)
+    })
+    it.each([502, 503, 504])('rechecks the owner after a temporary %i without replacing the credentials', async status => {
+        const fetch = respond(200, { routingVersion: 1, viewerKey, account: { label: 'Fixture' } })
+            .mockResolvedValueOnce(new Response(null, { status }))
+        await expect(fetchBrowserExtensionScope({ origin: 'https://saycode.ai', machineId: 'M1', token: 't', fetch }))
+            .resolves.toEqual({ viewerKey, account: 'Fixture' })
+        expect(fetch).toHaveBeenCalledTimes(2)
+        expect(fetch.mock.calls[1]).toEqual(fetch.mock.calls[0])
     })
     it.each([
         ['server failure', respond(503, { code: 'BROWSER_SETUP_UNAVAILABLE' })],

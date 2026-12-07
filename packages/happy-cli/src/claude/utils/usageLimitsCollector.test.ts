@@ -16,6 +16,19 @@ function setup(readUsage: (() => Promise<unknown>) | null = null) {
 describe('createUsageLimitsCollector', () => {
     afterEach(() => { vi.useRealTimers(); });
 
+    it('keeps the time of a rate-limit event through repeated reads and delayed publication', async () => {
+        let now = 1_000;
+        const publish = vi.fn();
+        const collector = createUsageLimitsCollector({ readUsage: null, publish, now: () => now });
+        collector.observe(event({ status: 'allowed', rateLimitType: 'five_hour', utilization: 0.5, resetsAt: RESET }));
+        now = 2_000;
+        expect(collector.current()?.capturedAt).toBe(1_000);
+        now = 3_000;
+        await collector.turnEnded();
+        expect(publish).toHaveBeenCalledWith(expect.objectContaining({ capturedAt: 1_000 }));
+        expect(collector.current()?.capturedAt).toBe(1_000);
+    });
+
     it('publishes at most once per turn, with the latest reading of each window', async () => {
         const { collector, published } = setup();
         collector.observe(event({ status: 'allowed', rateLimitType: 'five_hour', utilization: 0.5, resetsAt: RESET }));

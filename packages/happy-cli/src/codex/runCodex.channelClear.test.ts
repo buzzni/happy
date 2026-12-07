@@ -10,6 +10,7 @@
  * real acceptance and approval, the real gate. Only the things that would reach the network, a
  * process, or a provider are faked (Saycode specs/desktop-messenger-channels — R1/R5).
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,7 @@ import type { ExecSyncOptions } from 'node:child_process';
 import { logger } from '@/ui/logger';
 import { buildReconnectSessionEnvironment, RECONNECT_FRESH_LAUNCH_ENV } from '@/daemon/reconnectSessionEnv';
 import type { Metadata, UserMessage } from '@/api/types';
+import { consumeLocalCodexSkillPermit } from '@/daemon/controlClient';
 
 vi.mock('@/utils/broadKillShims', () => ({ installBroadKillShims: vi.fn() }));
 
@@ -36,8 +38,25 @@ vi.mock('node:child_process', async (importOriginal) => {
 vi.mock('@/ui/logger', () => ({
     logger: { debug: vi.fn(), debugLargeJson: vi.fn(), info: vi.fn(), infoDeveloper: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock('@/daemon/controlClient', () => ({ notifyDaemonSessionStarted: vi.fn(async () => {}) }));
+vi.mock('@/daemon/controlClient', () => ({ notifyDaemonSessionStarted: vi.fn(async () => {}), consumeLocalCodexSkillPermit: vi.fn(async () => false) }));
 vi.mock('@/daemon/run', () => ({ initialMachineMetadata: {} }));
+vi.mock('./codexSelfUpdate', async (importOriginal) => ({
+    ...await importOriginal<typeof import('./codexSelfUpdate')>(),
+    createCodexSelfUpdater: () => ({
+        get runningVersion() {
+            return (async () => {
+                if (stopDuringUpgrade === 'version') await rpc.get('abort')?.({});
+                return null;
+            })();
+        },
+        update: vi.fn(async () => {
+            codexUpdatesStarted++;
+            if (stopDuringUpgrade === 'install') await rpc.get('abort')?.({});
+            return { text: '0.166.0' };
+        }),
+        markRunning: vi.fn(),
+    }),
+}));
 vi.mock('@/memory/codexRecallHost', () => ({ prepareCodexRecallHost: vi.fn(async () => null) }));
 vi.mock('@/persistence', async (importOriginal) => ({
     ...await importOriginal<typeof import('@/persistence')>(),
@@ -65,14 +84,25 @@ const clientLog: string[] = [];
 let threadId: string | null = 'thread-before';
 let onConnect: (() => Promise<void>) | null = null;
 let onListSkills: ((cwd: string) => Promise<unknown>) | null = null;
-let turnsSent: { text: string }[] = [];
+let personalSkillLogin = true;
+let firstTurnNeedsUpgrade = false;
+let stopDuringUpgrade: 'version' | 'install' | 'retry-queued' | null = null;
+let codexUpdatesStarted = 0;
+let turnsSent: { text: string; skillInputs?: unknown }[] = [];
 
 vi.mock('@/codex/codexAppServerClient', () => ({
     CodexAppServerClient: class {
+        enableUsageAccountObservation = vi.fn();
+        proxyUsageForResponse = () => null;
         setCuaShadow = () => {};
-        setEventHandler = vi.fn();
+        private eventHandler?: (message: unknown) => void;
+        setEventHandler = (handler: (message: unknown) => void) => { this.eventHandler = handler; };
         setApprovalHandler = vi.fn();
         setUserInputHandler = vi.fn();
+        authRecoverySource = 'cli-login';
+        enableLocalSkillProviderCheck = vi.fn();
+        hasPersonalSkillLogin = async () => personalSkillLogin;
+        isConnected = true;
         supportsGoalActions = () => false;
         get threadId() { return threadId; }
         hasActiveThread = () => threadId !== null;
@@ -88,8 +118,11 @@ vi.mock('@/codex/codexAppServerClient', () => ({
                 options?.onDispatched?.();
                 const text = typeof input === 'object' && input !== null && 'text' in input
                     ? String((input as { text: unknown }).text) : String(input);
-                turnsSent.push({ text });
+                turnsSent.push({ text, skillInputs: options && (options as { extraInputItems?: unknown }).extraInputItems });
                 clientLog.push('sendTurnAndWait');
+                if (firstTurnNeedsUpgrade && turnsSent.length === 1) {
+                    this.eventHandler?.({ type: 'task_complete', status: 'failed', error: 'This model requires a newer version of Codex' });
+                }
                 return { ok: true };
             } finally { options?.onCompletionObservationSettled?.(); }
         }
@@ -120,7 +153,12 @@ function sessionStub() {
         sessionId: 'sess-1',
         runtimeId: 'runtime-test',
         awaitMessageAck: vi.fn(async () => ({ ok: true })),
-        sendSessionEvent: vi.fn((event: unknown) => { sessionEvents.push(event); }),
+        sendSessionEvent: vi.fn((event: unknown) => {
+            sessionEvents.push(event);
+            if (stopDuringUpgrade === 'retry-queued' && (event as { message?: string })?.message === 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.') {
+                void rpc.get('abort')?.({});
+            }
+        }),
         sendSessionProtocolMessage: vi.fn((envelope: unknown) => {
             protocolMessages.push(envelope);
             // `channel-ready` is raised at the dispatch boundary, not at accept time. Core answers
@@ -166,6 +204,11 @@ describe('the real Codex consumer loop', () => {
     beforeEach(() => {
         queues.length = 0; clientLog.length = 0; protocolMessages.length = 0; sessionEvents.length = 0;
         turnsSent = []; rpc.clear(); threadId = 'thread-before'; onConnect = null; onListSkills = null;
+        personalSkillLogin = true;
+        firstTurnNeedsUpgrade = false;
+        stopDuringUpgrade = null;
+        codexUpdatesStarted = 0;
+        vi.mocked(consumeLocalCodexSkillPermit).mockReset().mockResolvedValue(false);
         sessionMetadata = { path: '/workspace/project', codexThreadId: 'thread-before' };
         vi.mocked(logger.warn).mockClear();
         for (const key of Object.keys(process.env)) {
@@ -175,7 +218,7 @@ describe('the real Codex consumer loop', () => {
     });
     afterEach(() => { vi.unstubAllEnvs(); });
 
-    async function run(seed: () => Promise<void>, cwd = '/workspace/project') {
+    async function run(seed: () => Promise<void>, cwd = '/workspace/project', startedBy?: 'daemon') {
         const { runCodex } = await import('@/codex/runCodex');
         const { ApiClient } = await import('@/api/api');
         const stub = sessionStub();
@@ -194,7 +237,7 @@ describe('the real Codex consumer loop', () => {
         const signals = ['SIGTERM', 'SIGINT'] as const;
         const initialSignalListeners = signals.map(signal => new Set(process.listeners(signal)));
         try {
-            await runCodex({ principal: { kind: 'account', credentials: { token: 't', secret: new Uint8Array(32) } as never } });
+            await runCodex({ startedBy, principal: { kind: 'account', credentials: { token: 't', secret: new Uint8Array(32) } as never } });
         } finally {
             createSpy.mockRestore();
             cwdSpy.mockRestore();
@@ -308,6 +351,41 @@ describe('the real Codex consumer loop', () => {
         expect(turnsSent).toHaveLength(0);
         expect(sessionEvents).toContainEqual(expect.objectContaining({ type: 'message', isError: true }));
         expect(protocolMessages).toContainEqual(expect.objectContaining({ ev: { t: 'turn-end', status: 'failed' } }));
+    }, 60_000);
+
+    it.skipIf(process.platform !== 'darwin').each([
+        { permitted: true, losesLogin: false, upgrade: false, stop: null },
+        { permitted: false, losesLogin: false, upgrade: false, stop: null },
+        { permitted: true, losesLogin: true, upgrade: false, stop: null },
+        { permitted: true, losesLogin: false, upgrade: true, stop: null },
+        { permitted: true, losesLogin: false, upgrade: true, stop: 'install' as const },
+        { permitted: true, losesLogin: false, upgrade: true, stop: 'version' as const },
+        { permitted: true, losesLogin: false, upgrade: true, stop: 'retry-queued' as const },
+    ])('checks the local skill at dispatch (permit=$permitted, login lost=$losesLogin, upgrade=$upgrade, stop=$stop)', async ({ permitted, losesLogin, upgrade, stop }) => {
+        const cwd = realpathSync(tmpdir());
+        const skill = { name: 'local-skill', path: join(cwd, '.agents/skills/local/SKILL.md'), scope: 'user', enabled: true };
+        const catalog = { data: [{ cwd, skills: [skill] }] };
+        const [{ ref }] = catalogCodexSkills(catalog, 'machine-test', cwd);
+        const permit = 'k'.repeat(43);
+        const text = 'local turn text';
+        onListSkills = async () => catalog;
+        firstTurnNeedsUpgrade = upgrade;
+        stopDuringUpgrade = stop;
+        vi.mocked(consumeLocalCodexSkillPermit).mockResolvedValueOnce(permitted);
+        await run(async () => {
+            expect(await rpc.get('codex-skill:status')?.({})).toMatchObject({ localPermit: true });
+            receiveUserMessage!({ role: 'user', content: { type: 'text', text }, meta: { codexSkillRef: ref, codexSkillLocalPermit: permit } });
+            await vi.waitFor(() => expect(queues[0]?.size()).toBe(1));
+            personalSkillLogin = !losesLogin;
+            if (losesLogin) expect(await rpc.get('codex-skill:status')?.({})).toMatchObject({ localPermit: false });
+            queues[0]!.close();
+        }, cwd, 'daemon');
+        expect(consumeLocalCodexSkillPermit).toHaveBeenCalledTimes(losesLogin ? 0 : 1);
+        if (!losesLogin) expect(consumeLocalCodexSkillPermit).toHaveBeenCalledWith({ machineId: 'machine-test', sessionId: 'sess-1', cwd, ref, permit,
+            turnHash: createHash('sha256').update(text).digest('hex') });
+        expect(turnsSent).toHaveLength(permitted && !losesLogin ? (upgrade && !stop ? 2 : 1) : 0);
+        expect(codexUpdatesStarted).toBe(upgrade && stop !== 'version' ? 1 : 0);
+        for (const turn of turnsSent) expect(turn.skillInputs).toContainEqual({ type: 'skill', name: skill.name, path: skill.path });
     }, 60_000);
 
     it.each(['stale-then-skill', 'stale-then-plain', 'stale-then-goal', 'skill-then-plain', 'skill-then-channel'])(

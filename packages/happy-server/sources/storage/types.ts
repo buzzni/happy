@@ -4,6 +4,9 @@ import type { SessionMessageContent as WireSessionMessageContent } from "@slopus
 import type { CheckpointEventEnvelope } from "../app/events/checkpointEventEnvelope";
 declare global {
     namespace PrismaJson {
+        // aplus-dev-studio-desktop specs/org-ip-access-control — AccountIpAccessRule.entries
+        type IpAccessEntries = { cidr: string; note?: string }[];
+
         // Session message content types
         type SessionMessageContent = WireSessionMessageContent;
 

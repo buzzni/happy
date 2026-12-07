@@ -16,6 +16,7 @@ describe('formatBrowserStatus', () => {
     it('shows the token so the user can paste it into the extension', () => {
         const out = formatBrowserStatus({ ...base, daemonRunning: true, connections: [] })
         expect(out).toContain('a'.repeat(64))
+        expect(out).toContain('Saycode Browser Extension')
     })
 
     it('reports connected profiles when the extension is paired', () => {

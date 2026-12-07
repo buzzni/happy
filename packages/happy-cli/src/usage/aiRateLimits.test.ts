@@ -11,6 +11,7 @@ describe('claudeRateLimits (aplus specs/org-member-ai-plan-usage P10)', () => {
                 { id: 'seven_day_opus', utilization: 99, resetsAt: null },
             ],
         })).toEqual({
+            observedAt: 1,
             fiveHour: { usedPercent: 72, resetsAt: Date.parse('2026-11-24T05:00:00.000Z') },
             weekly: { usedPercent: 40.5, resetsAt: null },
         });

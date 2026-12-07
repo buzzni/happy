@@ -13,7 +13,7 @@ import type { ReasoningEffort } from './codexAppServerTypes';
 import type { ModelOrigin } from '@/orgRequirements/resolve';
 
 export interface CodexEnhancedMode {
-    skill?: { ref: string; messageId: string };
+    skill?: { ref: string; messageId: string; localPermit?: { token: string; turnHash: string } };
     permissionMode: PermissionMode;
     model?: string;
     /** Happy app instructions appended to the first Codex prompt for option chips. */
@@ -62,19 +62,29 @@ export function hashCodexEnhancedMode(mode: CodexEnhancedMode): string {
 
 export function buildCodexDeveloperInstructions({
     connectorGuidance,
+    envKeyGuidance,
+    mcpServerInstructions,
     checkpointGuidance,
     agentOrchestrationPrompt,
     nextStepsPrompt,
     mode,
 }: {
     connectorGuidance?: string;
+    /** Which project env keys reached the agent process (aplus F1); a fact, so not under the Saycode switch. */
+    envKeyGuidance?: string;
+    /** Saycode MCP servers' initialize instructions (skill catalogs); Codex does not surface them itself. */
+    mcpServerInstructions?: string;
     checkpointGuidance?: string;
     agentOrchestrationPrompt?: string;
     /** Turn-card guidance (common:next-steps); only on a turn whose client draws the card. */
     nextStepsPrompt?: string;
     mode: Pick<CodexEnhancedMode, 'appendSystemPrompt' | 'saycodeSystemPromptEnabled' | 'saycodePromptBlocks'>;
 }): string | undefined {
-    const blocks = [connectorGuidance, checkpointGuidance];
+    const blocks = [connectorGuidance, envKeyGuidance];
+    if (mode.saycodeSystemPromptEnabled !== false) {
+        blocks.push(mcpServerInstructions);
+    }
+    blocks.push(checkpointGuidance);
     if (isSaycodePromptBlockEnabled(
         'agentOrchestration',
         mode.saycodePromptBlocks,

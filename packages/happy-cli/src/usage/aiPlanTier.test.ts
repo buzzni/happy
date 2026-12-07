@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { claudePlanTier, codexPlanTier } from './aiPlanTier';
+import { claudeAccountEmail, claudePlanTier, codexPlanTier } from './aiPlanTier';
 
 const ownLogin = {
     email: 'dev@example.com',
@@ -83,5 +83,29 @@ describe('codexPlanTier', () => {
         expect(codexPlanTier({ type: 'chatgpt', planType: 'unknown' })).toBeNull();
         expect(codexPlanTier({ type: 'chatgpt', planType: null })).toBeNull();
         expect(codexPlanTier(null)).toBeNull();
+    });
+});
+
+describe('claudeAccountEmail (aplus specs/org-member-ai-plan-usage P15)', () => {
+    it('reports the stored claude.ai login the run spends', () => {
+        expect(claudeAccountEmail({ account: { ...ownLogin, subscriptionType: 'max' } })).toBe('dev@example.com');
+        // 구독 등급을 알 수 없어도(구형 CLI) 로그인은 하나다.
+        expect(claudeAccountEmail({ account: { ...ownLogin } })).toBe('dev@example.com');
+    });
+
+    it('reports nothing under the same doubts as the plan — never another account', () => {
+        expect(claudeAccountEmail({ account: { ...ownLogin, tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN' } })).toBeNull();
+        expect(claudeAccountEmail({ account: { ...ownLogin, apiKeySource: 'ANTHROPIC_API_KEY' } })).toBeNull();
+        expect(claudeAccountEmail({ account: { ...ownLogin, apiProvider: 'bedrock' } })).toBeNull();
+        expect(claudeAccountEmail({
+            account: ownLogin,
+            env: { ANTHROPIC_AUTH_TOKEN: 'x' },
+        })).toBeNull();
+        expect(claudeAccountEmail({ account: undefined })).toBeNull();
+    });
+
+    it('treats a blank or missing email as unknown', () => {
+        expect(claudeAccountEmail({ account: { ...ownLogin, email: '   ' } })).toBeNull();
+        expect(claudeAccountEmail({ account: { ...ownLogin, email: undefined } })).toBeNull();
     });
 });

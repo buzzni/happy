@@ -28,12 +28,27 @@ describe('Desktop local tool relay discovery', () => {
     fetcher.mockImplementation(async () => new Response(JSON.stringify({ version: 1, port: -1, secret: 'a'.repeat(43), expiresAt: Date.now() + 30000 })))
     await expect(requestLocalToolAgent(context, {}, undefined, { daemon: async () => ({ port: 23456, controlSecret: 'secret' }), fetch: fetcher })).rejects.toThrow('INVALID_RELAY')
   })
+  it('sends the grant transport only on browser login requests and only from the fixed context', async () => {
+    const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'opaque-grant', grantTransport: 'env' as const }
+    const bodies: Record<string, unknown>[] = []
+    const fetcher = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith('/call')) { bodies.push(JSON.parse(String(init?.body))); return new Response(JSON.stringify({ version: 1 })) }
+      return new Response(JSON.stringify({ version: 1, port: 12345, secret: 'a'.repeat(43), expiresAt: Date.now() + 30000 }))
+    })
+    const dependencies = { daemon: async () => ({ port: 23456, controlSecret: 'secret' }), fetch: fetcher }
+    await requestLocalToolAgent(context, { action: 'browser-login', parameters: { op: 'list' }, grantTransport: 'pipe' }, undefined, dependencies)
+    await requestLocalToolAgent(context, { action: 'describe', grantTransport: 'pipe' }, undefined, dependencies)
+    await requestLocalToolAgent({ ...context, grantTransport: undefined }, { action: 'browser-login', parameters: { op: 'list' }, grantTransport: 'pipe' }, undefined, dependencies)
+    expect(bodies[0]).toMatchObject({ action: 'browser-login', grantTransport: 'env' })
+    expect(bodies[1]).not.toHaveProperty('grantTransport')
+    expect(bodies[2]).not.toHaveProperty('grantTransport')
+  })
   it('does not authorize Cloud with the machine bearer or injected URLs', async () => {
     vi.stubEnv('HAPPY_APLUS_MCP_CONFIG_URL', 'https://saycode.test/api/me/mcp-config?project_id=P1')
     vi.stubEnv('HAPPY_APLUS_MCP_CALLER_GRANT', '')
     expect(await localToolAgentContext('S1', 'M1')).toBeNull()
     vi.stubEnv('HAPPY_APLUS_MCP_CALLER_GRANT', 'signed-grant')
-    expect(await localToolAgentContext('S1', 'M1')).toMatchObject({ serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-grant' })
+    expect(await localToolAgentContext('S1', 'M1')).toMatchObject({ serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-grant', grantTransport: 'env' })
     vi.stubEnv('HAPPY_APLUS_MCP_CONFIG_URL', 'https://saycode.test/untrusted')
     expect(await localToolAgentContext('S1', 'M1')).toBeNull()
   })

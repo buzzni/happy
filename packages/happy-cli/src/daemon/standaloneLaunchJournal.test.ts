@@ -4,7 +4,7 @@ import { join, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { StandaloneLaunchJournal, protectStandaloneObservationDirectory } from './standaloneLaunchJournal';
+import { StandaloneLaunchJournal, WINDOWS_ACL_TIMEOUTS_MS, protectStandaloneObservationDirectory, runWindowsAclCommand } from './standaloneLaunchJournal';
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -48,6 +48,25 @@ it.skipIf(process.platform !== 'win32')('rejects a Windows junction in the stora
   await expect(protectStandaloneObservationDirectory(join(link, 'observations'), true)).rejects.toThrow('ACL protection failed');
   expect(existsSync(join(target, 'observations'))).toBe(false);
 }, 30000);
+it('retries a timed-out Windows ACL check once with the extended timeout', async () => {
+  const exec = vi.fn()
+    .mockRejectedValueOnce(Object.assign(new Error('timed out'), { code: null, killed: true, signal: 'SIGTERM', stderr: '' }))
+    .mockResolvedValueOnce({ stdout: '', stderr: '' });
+  await expect(runWindowsAclCommand('C:\\Users\\tester\\observations', true, '', exec)).resolves.toBeUndefined();
+  expect(exec.mock.calls.map(call => call[2].timeout)).toEqual([...WINDOWS_ACL_TIMEOUTS_MS]);
+});
+it('does not retry when Windows ACL verification rejects permissions rather than timing out', async () => {
+  const exec = vi.fn().mockRejectedValue(Object.assign(new Error('refused'), { code: 1, killed: false, signal: null, stderr: 'Credential ancestor permits replacement' }));
+  await expect(runWindowsAclCommand('C:\\Users\\tester\\observations', false, '', exec)).rejects.toThrow('ACL protection failed');
+  expect(exec).toHaveBeenCalledTimes(1);
+});
+it('fails once the extended Windows ACL retry also times out', async () => {
+  const exec = vi.fn().mockRejectedValue(Object.assign(new Error('timed out'), { code: null, killed: true, signal: 'SIGTERM', stderr: '' }));
+  const failure = await runWindowsAclCommand('C:\\Users\\tester\\observations', true, '', exec).then(() => null, error => error as Error);
+  expect(failure?.message).toBe('Standalone journal ACL protection failed');
+  expect(failure?.cause).toMatchObject({ killed: true, signal: 'SIGTERM' });
+  expect(exec.mock.calls.map(call => call[2].timeout)).toEqual([...WINDOWS_ACL_TIMEOUTS_MS]);
+});
 it('keeps pending ownership across reopen and blocks another daemon generation',async()=>{
   const {journal,directory}=await fixture();await journal.reserve('instance-a','launch-a');
   const reopened=await StandaloneLaunchJournal.open(directory);

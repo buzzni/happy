@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import nacl from 'tweetnacl';
 import { z } from 'zod';
 import { OwnershipCallerBindingSchema, canonicalOrgSetupTokenJson, ownershipId, signOwnerRelayRequest } from '@slopus/happy-wire';
+import { CALLER_LOST_ON_RESTART } from './agentCallerLaunches';
 type Caller = z.infer<typeof OwnershipCallerBindingSchema>;
 export function createAgentCallerBindings(deps: {
     identity(): { machineId: string; happyAccountId: string; epoch: string } | null;
@@ -61,7 +62,7 @@ export function createAgentCallerBindings(deps: {
 /** Host-held key for a daemon-issued launch binding (T1c-b2 H2). The secret never leaves this closure. */
 export function adoptAgentCallerBinding(input: { binding: Caller; secretKey: Uint8Array; live(): boolean;
     /** The issuer's current answer; a replaced or revoked binding stops signing even with an unexpired contact. */
-    current?(): Promise<boolean> }) {
+    current?(): Promise<boolean | typeof CALLER_LOST_ON_RESTART> }) {
     const caller = OwnershipCallerBindingSchema.parse(input.binding);
     if (Buffer.from(input.secretKey.subarray(32)).toString('base64url') !== caller.callerPublicKey) throw new Error('caller-key-mismatch');
     let key: Uint8Array | null = input.secretKey;
@@ -75,7 +76,8 @@ export function adoptAgentCallerBinding(input: { binding: Caller; secretKey: Uin
             const request = z.object({ sessionId: ownershipId, nonce: z.string().min(16).max(256) }).strict().parse(raw);
             if (request.sessionId !== caller.sessionId) throw new Error('caller-unavailable');
             current();
-            if (input.current && !await input.current().catch(() => false)) throw new Error('caller-changed');
+            const vouched = input.current ? await input.current().catch(() => false) : true;
+            if (vouched !== true) throw new Error(vouched === CALLER_LOST_ON_RESTART ? CALLER_LOST_ON_RESTART : 'caller-changed');
             current();
             return { version: 1 as const, nonce: request.nonce, caller: { ...caller } };
         },

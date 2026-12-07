@@ -11,6 +11,9 @@ const mocks = vi.hoisted(() => ({
 // Exercise the real CLI dispatch for `happy acp`, but never start a daemon or an agent.
 vi.mock('@/claude/runClaude', () => ({}))
 vi.mock('@/codex/runCodex', () => ({}))
+// The CLI imports the daemon and its control server for other subcommands.
+vi.mock('./daemon/run', () => ({}))
+vi.mock('./daemon/controlServer', () => ({}))
 vi.mock('./ui/auth', () => ({ authAndSetupMachineIfNeeded: async () => ({ credentials: { token: 'token' } }) }))
 vi.mock('./daemon/ensureDaemonRunning', () => ({ ensureDaemonRunning: async () => undefined }))
 vi.mock('@/agent/acp', async () => {

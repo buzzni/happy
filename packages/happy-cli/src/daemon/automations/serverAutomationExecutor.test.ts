@@ -4776,6 +4776,22 @@ describe('ordinary scheduled conversation execution', () => {
     await runServerAutomationTick(f.input);
     expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'ordinary', mcpSpawnContext: context }));
   });
+  // Saycode specs/automation-result-channel-delivery R9: the turn is told the app sends its result only when it does.
+  it('tells the conversation turn the app sends its result only when a result target is set', async () => {
+    const run = async (delivery: unknown) => {
+      const f = setup({ claim: { ok: true, value: { runId: 'r', claimToken: 't' } } });
+      f.input.resolveMcpSpawnContext = async () => ({ ok: true, value: { mcpCallerGrant: 'grant', mcpConfigProjectId: 'chat:c', bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [] } });
+      const base = f.input.decryptPayload(cacheRecord(), new Uint8Array(32));
+      f.input.decryptPayload = () => ({ ...base, conversation: { sessionId: 'ordinary' }, ...(delivery ? { delivery } : {}) } as never);
+      const deliver = vi.fn(async () => ({ ok: true as const, sessionId: 'ordinary' })); f.input.deliverConversation = deliver;
+      await runServerAutomationTick(f.input);
+      return (deliver.mock.calls[0] as unknown[] | undefined)?.[0] as { resultTargetMachineId?: string } | undefined;
+    };
+    const target = { machineId: 'm', connectionId: 'c', grantKey: 'k' };
+    expect((await run({ version: 1, result: target, failure: null }))?.resultTargetMachineId).toBe('m');
+    expect((await run({ version: 1, result: null, failure: target }))?.resultTargetMachineId).toBeUndefined();
+    expect((await run(null))?.resultTargetMachineId).toBeUndefined();
+  });
   it('revalidates the Project directory on each timer and never delivers after access is revoked', async () => {
     const f = setup({ claim: { ok: true, value: { runId: 'r', claimToken: 't' } } });
     f.input.resolveMcpSpawnContext = async () => ({ ok: true, value: { mcpCallerGrant: 'grant', mcpConfigProjectId: 'project', bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [] } });
@@ -5399,6 +5415,31 @@ describe('one-time and weekly schedules (desktop-schedule-kinds)', () => {
     await runServerAutomationTick(fixture.input)
 
     expect(fixture.transport.claim).not.toHaveBeenCalled()
+  })
+
+  it('claims a Friday-only schedule at 17:00 and does not start outside that slot', async () => {
+    const fixture = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'claim-token' } } })
+    withSchedule(fixture, { kind: 'weekly', days: [5], hour: 17, minute: 0 })
+    fixture.store.write({ ...fixture.store.read(), schedules: [] })
+    const friday = new Date(2026, 11, 4, 17).getTime()
+    const cache = fixture.input.cache.read()!
+    const tick = async (now: number) => runServerAutomationTick({
+      ...fixture.input, now, cache: { read: () => ({ ...cache, serverTime: now, syncedAt: now }) },
+    })
+
+    await tick(new Date(2026, 11, 3, 17).getTime())
+    await tick(friday - 60_000)
+    expect(fixture.transport.claim).not.toHaveBeenCalled()
+    expect(fixture.spawnSession).not.toHaveBeenCalled()
+
+    await tick(friday)
+    expect(fixture.transport.claim).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ scheduledFor: friday }))
+    expect(fixture.spawnSession).toHaveBeenCalledTimes(1)
+
+    await tick(friday + 60_000)
+    await tick(new Date(2026, 11, 5, 17).getTime())
+    expect(fixture.transport.claim).toHaveBeenCalledTimes(1)
+    expect(fixture.spawnSession).toHaveBeenCalledTimes(1)
   })
 
   it('places a weekly schedule on its next selected weekday after a run', async () => {

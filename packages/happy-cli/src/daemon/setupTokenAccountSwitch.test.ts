@@ -1,6 +1,7 @@
 import { logger } from '@/ui/logger'
 import { describe, expect, it, vi } from 'vitest'
 import { createSetupTokenAccountSwitch, type SetupTokenAccountSwitchDeps } from './setupTokenAccountSwitch'
+import { MachineRotationError } from './machineSetupTokenProtocol'
 import { formatSetupTokenBinding, SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_SHARED_ACCOUNT_ENV, sharedMachineSetupTokenAuthority, type AiAuthSelection, type SetupTokenBinding, type UserSetupTokenBinding } from './sessionEnv'
 import type { TrackedSession } from './types'
 
@@ -58,6 +59,60 @@ describe('setup-token account switch (specs/claude-setup-token-account-selection
     expect(deps.fetch).not.toHaveBeenCalled()
     expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', { ...actor, machineId: 'other' }, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_ACTOR_FORBIDDEN' })
     expect(deps.fetch).not.toHaveBeenCalled()
+  })
+  it('observes an admitted start without reading the local disabled accounts, so a busy credential queue cannot outlast its permit', async () => {
+    const disabledSetupTokenAccounts = vi.fn(async (): Promise<string[]> => { throw new Error('cswap list still queued') })
+    const { switcher, requests } = setup({ disabledSetupTokenAccounts })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    expect(await switcher.capacity('session-a', RUNNING_A, 'observe', actor, 'runtime', { legacyRequestId: 'permit-r' })).toHaveProperty('ok', true)
+    expect(disabledSetupTokenAccounts).not.toHaveBeenCalled()
+    expect(requests[0]).toMatchObject({ url: 'https://studio.test/api/claude-setup-token/capacity/observe', body: { legacyRequestId: 'permit-r', managedAccountId: A, credentialGeneration: 1, startSource: 'bound' } })
+  })
+  it('answers from the last disabled-account read while a fresh read is stuck behind the credential queue, reading once at a time', async () => {
+    vi.useFakeTimers()
+    try {
+      const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([B]).mockReturnValue(new Promise(() => {}))
+      const { switcher, requests } = setup({ disabledSetupTokenAccounts })
+      const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+      await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+      const stuck = Promise.all([switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime'), switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')])
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(await stuck).toEqual([expect.objectContaining({ ok: true }), expect.objectContaining({ ok: true })])
+      expect(requests.map(request => request.body.excludeManagedAccountIds)).toEqual([[B], [B], [B]])
+      expect(disabledSetupTokenAccounts).toHaveBeenCalledTimes(2)
+    } finally { vi.useRealTimers() }
+  })
+  it('waits for a fresh disabled-account read before a claim, so an account disabled since the last read is refused', async () => {
+    vi.useFakeTimers()
+    try {
+      let answer: (ids: string[]) => void = () => {}
+      const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([]).mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+      const { switcher, deps } = setup({ disabledSetupTokenAccounts })
+      const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+      await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+      const claim = switcher.capacity('session-a', RUNNING_A, 'claim', actor, 'runtime', { managedAccountId: A, credentialGeneration: 1, epoch: 1 })
+      await vi.advanceTimersByTimeAsync(5000)
+      answer([A])
+      expect(await claim).toEqual({ ok: false, reason: 'CAPACITY_BINDING_FORBIDDEN' })
+      expect(deps.fetch).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+  it('never stands the last disabled-account read in for a failed one', async () => {
+    const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([]).mockRejectedValue(new Error('cswap list failed'))
+    const { switcher, deps } = setup({ disabledSetupTokenAccounts })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+    expect(await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')).toEqual({ ok: false, reason: 'CAPACITY_UNAVAILABLE' })
+    expect(await switcher.capacity('session-a', RUNNING_A, 'claim', actor, 'runtime', { managedAccountId: A, credentialGeneration: 1, epoch: 1 })).toEqual({ ok: false, reason: 'CAPACITY_UNAVAILABLE' })
+    expect(deps.fetch).toHaveBeenCalledTimes(1)
+  })
+  it('uses a fresh disabled-account read that answers in time, so a PC-side disable is not one turn late', async () => {
+    const disabledSetupTokenAccounts = vi.fn<() => Promise<string[]>>().mockResolvedValueOnce([B]).mockResolvedValueOnce([C])
+    const { switcher, requests } = setup({ disabledSetupTokenAccounts })
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+    await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime')
+    expect(requests.map(request => request.body.excludeManagedAccountIds)).toEqual([[B], [C]])
   })
   it('passes the capacity handler code through but names any other Studio refusal by its HTTP status', async () => {
     const { switcher, deps } = setup()
@@ -434,6 +489,16 @@ describe('machine-rotation bindings', () => {
     await expect(switcher.reportUsage('session-a', running, observation)).resolves.toMatchObject({ ok: false, reason: 'STUDIO_UNAVAILABLE' })
     await expect(switcher.rebind('session-a', running, observation)).resolves.toMatchObject({ ok: false, reason: 'STUDIO_UNAVAILABLE' })
   })
+
+  it('names a start Studio never answered apart from a refusal', async () => {
+    const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    const runtime = { requestStart: vi.fn()
+      .mockRejectedValueOnce(new MachineRotationError('REQUEST_FAILED', undefined, timeout))
+      .mockRejectedValueOnce(new MachineRotationError('REQUEST_FAILED')) }
+    const { switcher } = setup({ machineRuntime: async () => runtime as never })
+    await expect(switcher.requestStart('session-a', running, 'start-1')).resolves.toEqual({ ok: false, reason: 'STUDIO_TIMEOUT' })
+    await expect(switcher.requestStart('session-a', running, 'start-2')).resolves.toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+  })
 })
 
 describe('shared PC setup-token account switch (Saycode specs/shared-pc-session-account-continuation)', () => {
@@ -547,14 +612,25 @@ describe('shared PC start budget (Saycode specs/shared-pc-start-budget)', () => 
   })
 
   it.each([
-    ['an older Studio without the route', () => new Response('{}', { status: 404 })],
-    ['a Studio failure', () => new Response('{}', { status: 503 })],
-    ['a refusal', () => Response.json({ error: 'SETUP_TOKEN_DAEMON_GENERATION_CHANGED' }, { status: 409 })],
-    ['no answer', () => { throw new TypeError('fetch failed') }],
-    ['an unreadable answer', () => new Response('not json')],
-  ])('requires a positive server decision on %s', async (_name, answer) => {
+    ['an older Studio without the route', () => new Response('{}', { status: 404 }), 'REQUEST_FAILED'],
+    // A 5xx is Studio failing to process the check, not refusing the account.
+    ['a Studio failure', () => new Response('{}', { status: 503 }), 'STUDIO_FAILED'],
+    ['a refusal', () => Response.json({ error: 'SETUP_TOKEN_DAEMON_GENERATION_CHANGED' }, { status: 409 }), 'REQUEST_FAILED'],
+    ['an unreadable answer', () => new Response('not json'), 'REQUEST_FAILED'],
+  ])('requires a positive server decision on %s', async (_name, answer, reason) => {
     const { switcher } = startSetup(answer)
-    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason })
+  })
+
+  it.each([
+    ['no answer', new TypeError('fetch failed'), 'STUDIO_UNREACHABLE'],
+    ['a timeout', new DOMException('The operation was aborted due to timeout', 'TimeoutError'), 'STUDIO_TIMEOUT'],
+  ])('names %s from Studio apart from a refusal, still without a start', async (_name, error, reason) => {
+    const { switcher } = startSetup(() => { throw error })
+    expect(await switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason })
+    // A fenced account needs a positive server decision before anything else.
+    const fenced = startSetup(() => { throw error }, { capacityFenced: async () => true })
+    expect(await fenced.switcher.requestStart('session-a', sharedRunning, REQUEST)).toEqual({ ok: false, reason: 'CAPACITY_ACTOR_REQUIRED' })
   })
 
   it('moves a waiting shared-PC session onto an account Studio says has start budget left', async () => {
@@ -771,6 +847,17 @@ it('refuses an ordinary rebind over a pending explicit organization return', asy
  expect(f.deps.fetch).toHaveBeenCalledTimes(1); expect(f.deps.recordAgentEnvironment).toHaveBeenCalledTimes(1)
 })
 
+it('names a start Studio failed to process apart from a refusal', async () => {
+ // Saycode #saycode-chat-issue 2026-12-04: a 5xx start answer reached the member as an account-assignment notice.
+ const {switcher,deps}=setup()
+ vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({error:'SETUP_TOKEN_DAEMON_REQUEST_FAILED'},{status:503}))
+   .mockResolvedValueOnce(Response.json({error:'SETUP_TOKEN_DAEMON_SESSION_FORBIDDEN'},{status:403}))
+   .mockResolvedValueOnce(Response.json({error:'SETUP_TOKEN_DAEMON_START_CONFLICT'},{status:409}))
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'STUDIO_FAILED'})
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'FORBIDDEN'})
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'REQUEST_FAILED'})
+})
+
 it('requests start admission using only the current authenticated binding', async () => {
  const {switcher,deps,requests}=setup()
  vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({version:1,state:'allowed',validForMs:15000}))
@@ -823,9 +910,16 @@ it('does not drop disabled-account exclusions when an older Studio rejects them'
  expect(f.deps.recordAgentEnvironment).not.toHaveBeenCalled()
 })
 
-it.each([[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','START_ACCOUNT_EXHAUSTED'],[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_UNAVAILABLE','REQUEST_FAILED'],[403,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','FORBIDDEN']])('preserves only authenticated confirmed start exhaustion (%s, %s)',async(status,error,reason)=>{
+it.each([[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','START_ACCOUNT_EXHAUSTED'],[409,'SETUP_TOKEN_DAEMON_START_EXPIRED','START_EXPIRED'],[409,'SETUP_TOKEN_DAEMON_START_ACCOUNT_UNAVAILABLE','REQUEST_FAILED'],[403,'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED','FORBIDDEN']])('preserves only authenticated confirmed start exhaustion (%s, %s)',async(status,error,reason)=>{
  const {switcher}=setup({fetch:vi.fn(async()=>Response.json({error},{status})) as typeof fetch})
  expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason})
+})
+it.each([['a timeout',new DOMException('The operation was aborted due to timeout','TimeoutError'),'STUDIO_TIMEOUT'],['no answer',new TypeError('fetch failed'),'STUDIO_UNREACHABLE']])('names %s from Studio on start apart from a refusal',async(_name,error,reason)=>{
+ const {switcher}=setup({fetch:vi.fn(async()=>{throw error}) as typeof fetch})
+ expect(await switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason})
+ // An answer that cannot be read did reach Studio: it stays a plain failure.
+ const unreadable=setup({fetch:vi.fn(async()=>new Response('not json')) as typeof fetch})
+ expect(await unreadable.switcher.requestStart('session-a',RUNNING_A,'start-1')).toEqual({ok:false,reason:'REQUEST_FAILED'})
 })
 it('passes start exhaustion as a distinct rebind reason',async()=>{
  const {switcher,requests}=setup()

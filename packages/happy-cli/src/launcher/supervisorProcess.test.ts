@@ -286,10 +286,10 @@ process.send?.('ready');
     /**
      * Waits for the descriptor count to come back to `expected`.
      *
-     * A failed launch answers once the helper's status pipe reports `end`;
-     * the two spawn pipes (status and release) are closed by libuv a moment
-     * later. Counting the instant the answer arrives races those closes on a
-     * loaded runner. A real leak never closes, so it still fails here.
+     * Receiving a reply can race the supervisor's socket close. A failed
+     * launch can also leave its helper's status and release pipes waiting
+     * for libuv to close them. A leaked descriptor still fails this check
+     * once the deadline expires.
      */
     async function fdsSettleTo(expected: number): Promise<number> {
         const deadline = Date.now() + 2_000;
@@ -327,8 +327,8 @@ process.send?.('ready');
         });
 
         expect(prepared).toEqual({ prepared: false, detail: 'descriptor-conflict' });
-        // Nothing was opened, so nothing can have been left open.
-        expect((await fdReport()).fds).toBe(before);
+        // Once the socket closes, neither staging descriptor should remain.
+        expect(await fdsSettleTo(before)).toBe(before);
     }, 30_000);
 
     it('lets a well-formed launch through and closes what it opened', async () => {

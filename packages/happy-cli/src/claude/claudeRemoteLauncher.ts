@@ -87,7 +87,7 @@ import {
 } from './claudeTransientRetry';
 import { SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_RESUME_REBOUND_ENV, sharedMachineSetupTokenAuthority } from '@/daemon/sessionEnv';
 import { orgEndpointLocalModeRefusal } from './utils/orgEndpointLocalMode';
-import { clientTurnPromptChange, describeClientPromptChange, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { clientTurnPromptChange, describeClientPromptChange, launchPromptBlocks, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
 import { AppWarmTurnError } from './appWarm';
 
 /** Sent when the member retries a turn the organization account refused to authenticate (Saycode specs/org-auth-failure-account-switch). */
@@ -1597,14 +1597,26 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                              * A block the client marked for one turn was never in the provider's prompt.
                              */
                             const nextLaunchHash = launchModeHash(msg.mode);
-                            const hashChanged = Boolean(modeHash) && nextLaunchHash !== modeHash;
+                            /*
+                             * A warm provider's first message (no mode applied yet): the organization gate and the routed
+                             * model and effort rewrote it after it was queued, never the warm mode, taken at spawn.
+                             * Compared only after them, every warm session's first turn tore its provider down
+                             * (1.1.10-aplus.447–452, +1.3–1.7s). It changed only when neither the queue's hash (without
+                             * the capacity proof, as the launch hash) nor the rewritten one matches the warm mode.
+                             */
+                            const warmFirst = Boolean(warm) && mode === null;
+                            const hashChanged = Boolean(modeHash) && nextLaunchHash !== modeHash && !(warmFirst && msg.hash === modeHash);
+                            if (warmFirst && !hashChanged && nextLaunchHash !== modeHash) {
+                                logger.debug('[remote]: warm provider kept for its first message; the turn boundary rewrote its launch settings');
+                            }
                             const promptChange = hashChanged ? clientTurnPromptChange(providerPromptOf(launched), providerPromptOf(msg.mode)) : null;
                             // Both sides as the organization gate rewrote them: the queue hashed this batch before that.
                             // A turn that starts like a command cannot carry a block in front of its text.
                             const turnBlocksOnly = promptChange !== null && !promptChange.restart && launched !== null
                                 && !(promptChange.added && isCommandText(msg.message))
-                                && launchModeHash({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens })
-                                    === launchModeHash(launched);
+                                && launchModeHash({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens,
+                                    saycodePromptBlocks: launchPromptBlocks(msg.mode.saycodePromptBlocks) })
+                                    === launchModeHash({ ...launched, saycodePromptBlocks: launchPromptBlocks(launched.saycodePromptBlocks) });
                             // A warm provider's first message is alone by construction: nothing went in before it.
                             if ((hashChanged && !turnBlocksOnly) || engineModeChanged || (msg.isolate && !warm)) {
                                 /*

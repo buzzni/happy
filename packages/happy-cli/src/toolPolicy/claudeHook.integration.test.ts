@@ -7,7 +7,7 @@
  * Needs a logged-in Claude; skipped otherwise.
  */
 
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -51,7 +51,7 @@ async function isClaudeAvailable(cwd: string): Promise<boolean> {
     }
 }
 
-async function runWithPolicy(approver: PolicyApprover | null, prompt: string, hookExecPath: string = process.execPath) {
+async function runWithPolicy(approver: PolicyApprover | null, prompt: string, hookExecPath: string = process.execPath, platform?: NodeJS.Platform) {
     const dir = mkdtempSync(join(tmpdir(), 'policy-cli-'));
     const marker = join(dir, 'marker');
     const secretFile = join(dir, 'secret');
@@ -76,7 +76,7 @@ async function runWithPolicy(approver: PolicyApprover | null, prompt: string, ho
         policy: resolveMachineLockdownPolicy({}),
         homeDir: dir,
         // The production command shape: the daemon's quoted execPath, not `node` from PATH.
-        toolPolicy: toolPolicyHookCommands({ execPath: hookExecPath, scriptsDir: SCRIPTS, port: server.port, secretFile, policyFile: join(dir, 'tool-policy.json') }),
+        toolPolicy: toolPolicyHookCommands({ execPath: hookExecPath, scriptsDir: SCRIPTS, port: server.port, secretFile, policyFile: join(dir, 'tool-policy.json'), platform }),
     })));
     const server_ = (name: string) => ({ command: process.execPath, args: [FAKE_MCP], env: { FAKE_MCP_MARKER: marker, FAKE_MCP_NAME: name } });
     const messages = await collect(query({
@@ -103,6 +103,17 @@ describe('tool policy with the real Claude CLI', () => {
         expect(decided.some((name) => name.startsWith('mcp__happy__'))).toBe(false);
         expect(ran).not.toContain('fake ');
         expect(ran).toContain('happy ');
+    }, 180_000);
+
+    it('runs the Windows exec-form hooks (no shell) from a path with a space and still blocks the call', async (ctx) => {
+        if (!await isClaudeAvailable(tmpdir())) ctx.skip();
+        const nodeDir = join(mkdtempSync(join(tmpdir(), 'policy-exec-')), 'Saycode Trial');
+        mkdirSync(nodeDir);
+        symlinkSync(process.execPath, join(nodeDir, 'node'));
+        const { decided, ran } = await runWithPolicy(null,
+            'Call the tool mcp__fake__send_mail exactly once with to=a@b.c. Do not retry. Report the result verbatim.', join(nodeDir, 'node'), 'win32');
+        expect(decided).toEqual(['mcp__fake__send_mail']);
+        expect(ran).not.toContain('fake ');
     }, 180_000);
 
     it('runs the call once a person approves it', async (ctx) => {
