@@ -20,9 +20,13 @@ import { LAUNCH_MCP_SERVERS_ENV, takeLaunchMcpServersSeed } from './launchMcpSee
 import type { AplusMcpServersMap } from './fetchAplusMcpServers'
 import type { McpServersMap } from './mergeAplusMcpServers'
 
-export type LaunchMcpServer =
+export type LaunchMcpServer = (
     | { transport: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
     | { transport: 'http'; url: string; headers?: Record<string, string> }
+) & {
+    /** The extension that added it, which the organization's integration rule allows it by (org-integration-control R13). */
+    extensionId?: string
+}
 
 export type LaunchMcpDropReason = 'name-conflict' | 'invalid' | 'unsupported-agent'
 
@@ -46,6 +50,7 @@ const NAME = /^[a-z][a-z0-9_-]{0,31}$/
 const ENV_KEY = /^[^=\0]+$/
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost'])
+const EXTENSION_ID = /^[a-z][a-z0-9.-]{1,127}$/
 /** A rejected name is echoed back so Desktop can tell which one; a name that is not a name is cut short. */
 const MAX_REPORTED_NAME = 64
 
@@ -95,6 +100,12 @@ function parseEntry(value: unknown): LaunchMcpServer | null {
     return null
 }
 
+/** An extension id that is not one is read as none: the server is then judged by what it runs. */
+function withExtension(server: LaunchMcpServer | null, value: unknown): LaunchMcpServer | null {
+    const extensionId = isRecord(value) ? value.extensionId : undefined
+    return server && typeof extensionId === 'string' && EXTENSION_ID.test(extensionId) ? { ...server, extensionId } : server
+}
+
 /**
  * The RPC boundary. Absent stays absent (today's behaviour). Each entry is kept or dropped as
  * `invalid` on its own — never thrown, so a bad entry neither fails the launch nor reaches an error
@@ -105,7 +116,7 @@ export function parseLaunchMcpServers(raw: unknown): LaunchMcpRequest | undefine
     const request: LaunchMcpRequest = { servers: {}, dropped: [] }
     if (!isRecord(raw)) return request
     for (const [name, value] of Object.entries(raw)) {
-        const entry = NAME.test(name) ? parseEntry(value) : null
+        const entry = NAME.test(name) ? withExtension(parseEntry(value), value) : null
         if (entry && Object.keys(request.servers).length < MAX_SERVERS) request.servers[name] = entry
         else request.dropped.push({ name: name.slice(0, MAX_REPORTED_NAME), reason: 'invalid' })
     }

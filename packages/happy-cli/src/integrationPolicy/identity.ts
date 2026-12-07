@@ -7,6 +7,7 @@
  * is reported to the organization's console.
  */
 import { basename } from 'node:path';
+import type { LaunchMcpServer } from '@/aplus/launchMcpServers';
 import { integrationAllowed, type IntegrationRule } from './rule';
 
 /** Package runners whose first positional argument is the server being run. */
@@ -19,6 +20,45 @@ export function mcpEntryAllowed(rule: IntegrationRule | null, raw: unknown): boo
     if (!rule) return true;
     const key = mcpServerKey(raw);
     return key !== null && integrationAllowed(rule, key);
+}
+
+/**
+ * R13 — a server a Desktop extension added to this launch is allowed with its extension. Without one (an older
+ * Desktop sends none) it is judged by what it runs, like any other entry.
+ */
+export function launchMcpEntryAllowed(rule: IntegrationRule | null, entry: LaunchMcpServer): boolean {
+    if (!rule) return true;
+    if (entry.extensionId !== undefined && integrationAllowed(rule, `extension:${entry.extensionId}`)) return true;
+    return mcpEntryAllowed(rule, entry);
+}
+
+/**
+ * `host_tool`'s judgement of the server named `name` with entry `raw`: the extension server of that name when it is
+ * the one being run, anything else — a same-named server of the person's own included — by what it runs.
+ */
+export function hostMcpEntryAllowed(
+    rule: IntegrationRule | null,
+    launchServers: Readonly<Record<string, LaunchMcpServer>>,
+    name: string,
+    raw: unknown,
+): boolean {
+    const injected = Object.hasOwn(launchServers, name) ? launchServers[name] : undefined;
+    return injected && mcpServerKey(injected) === mcpServerKey(raw) ? launchMcpEntryAllowed(rule, injected) : mcpEntryAllowed(rule, raw);
+}
+
+/**
+ * The servers Desktop extensions added to this launch that the organization does not allow, among `mcpServers` — the
+ * ones the agent would load. A name another server has since taken (the organization's) is that server's to keep.
+ */
+export function blockedLaunchMcpServers(
+    rule: IntegrationRule | null,
+    launchServers: Readonly<Record<string, LaunchMcpServer>>,
+    mcpServers: Record<string, unknown>,
+): string[] {
+    if (!rule) return [];
+    return Object.keys(mcpServers).filter((name) => Object.hasOwn(launchServers, name)
+        && mcpServerKey(launchServers[name]) === mcpServerKey(mcpServers[name])
+        && !launchMcpEntryAllowed(rule, launchServers[name])).sort();
 }
 
 export function pluginKey(id: string): string {

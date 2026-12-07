@@ -86,4 +86,16 @@ describe('createClaudeMcpCallCheck', () => {
 
         await expect(check('late')).resolves.toBe('조직에서 허용하지 않은 연동입니다: late (mcp:cmd:uvx mcp-server-fetch)');
     });
+
+    it('refuses a call to a server an extension the organization does not allow added (R13)', async () => {
+        const dirs = fixture();
+        const launchServers = () => ({
+            notes: { transport: 'stdio' as const, command: 'npx', args: ['@acme/notes'], extensionId: 'acme.notes' },
+            search: { transport: 'stdio' as const, command: 'npx', args: ['@acme/search'], extensionId: 'acme.search' },
+        });
+        const check = createClaudeMcpCallCheck({ ...dirs, rule: () => ({ ...rule, allowed: new Set(['extension:acme.search']) }), isSaycodeServer: () => false, launchServers });
+
+        await expect(check('notes')).resolves.toBe('조직에서 허용하지 않은 연동입니다: notes (extension:acme.notes)');
+        await expect(check('search')).resolves.toBeNull();
+    });
 });

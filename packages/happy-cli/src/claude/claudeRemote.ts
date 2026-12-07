@@ -81,8 +81,9 @@ import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import { applyAppProfile, type ClaudeAppProfile } from './appProfile';
 import { filterClaudeIntegrations, readClaudeIntegrations } from '@/integrationPolicy/claudeFilter';
+import { blockedLaunchMcpServers } from '@/integrationPolicy/identity';
 import { integrationReportRequested, reportIntegrations } from '@/integrationPolicy/report';
-import { currentIntegrationRule, defaultIntegrationPolicyDir } from '@/integrationPolicy/rule';
+import { currentIntegrationRule, defaultIntegrationPolicyDir, notedLaunchMcpServers } from '@/integrationPolicy/rule';
 import { AppWarmTurnError, type ClaudeAppWarmStart } from './appWarm';
 
 export type ClaudeActiveInputSender = (text: string) => Promise<boolean>;
@@ -608,9 +609,16 @@ async function runClaudeRemote(
     });
     if (reportRequested && !processSandbox) void reportIntegrations('claude', integrations, { dir: defaultIntegrationPolicyDir() });
     const integrationFilter = integrationRule ? filterClaudeIntegrations(integrationRule, integrations) : null;
-    if (integrationFilter?.blocked.length) {
-        logger.debug(`[integration-policy] turned off ${integrationFilter.blocked.map(item => item.key).join(', ')}`);
-        opts.onIntegrationsBlocked?.(integrationFilter.blocked.map(item => item.kind === 'plugin' ? `${item.name} 플러그인` : `${item.name} MCP`));
+    // R13: a server a Desktop extension added is judged by its extension, and left out of this launch's map.
+    const launchBlocked = blockedLaunchMcpServers(integrationRule, notedLaunchMcpServers(), mergedMcpServers);
+    for (const name of launchBlocked) delete mergedMcpServers[name];
+    const blocked = [
+        ...(integrationFilter?.blocked ?? []).map(item => ({ key: item.key, label: item.kind === 'plugin' ? `${item.name} 플러그인` : `${item.name} MCP` })),
+        ...launchBlocked.map(name => ({ key: `launch:${name}`, label: `${name} 확장 MCP` })),
+    ];
+    if (blocked.length) {
+        logger.debug(`[integration-policy] turned off ${blocked.map(item => item.key).join(', ')}`);
+        opts.onIntegrationsBlocked?.(blocked.map(item => item.label));
     }
     const assembledOptions: QueryOptions = {
         isolatedAutomationContext: isolatedAutomation || undefined,

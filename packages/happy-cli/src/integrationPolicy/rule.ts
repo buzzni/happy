@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { configuration } from '@/configuration';
+import type { LaunchMcpServer } from '@/aplus/launchMcpServers';
 
 export type IntegrationRule = { allowed: ReadonlySet<string>; customMcp: boolean };
 
@@ -29,6 +30,17 @@ export function noteSaycodeMcpServerNames(names: Iterable<string>): void {
 
 export function isSaycodeMcpServer(name: string): boolean {
     return saycodeServerNames.has(name);
+}
+
+/** The servers Desktop extensions added to this launch (R13), judged at every Claude launch by their extension. */
+let launchServers: Readonly<Record<string, LaunchMcpServer>> = {};
+
+export function noteLaunchMcpServers(servers: Record<string, LaunchMcpServer>): void {
+    launchServers = { ...servers };
+}
+
+export function notedLaunchMcpServers(): Readonly<Record<string, LaunchMcpServer>> {
+    return launchServers;
 }
 
 export function integrationAllowed(rule: IntegrationRule | null, key: string): boolean {
@@ -96,4 +108,5 @@ export function defaultIntegrationPolicyDir(env: NodeJS.ProcessEnv = process.env
 export function resetIntegrationPolicyForTest(): void {
     state = null;
     saycodeServerNames = new Set();
+    launchServers = {};
 }

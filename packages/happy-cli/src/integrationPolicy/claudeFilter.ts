@@ -8,8 +8,9 @@
  */
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import type { LaunchMcpServer } from '@/aplus/launchMcpServers';
 import { readClaudeHostServers } from '@/toolPolicy/hostToolCatalog';
-import { mcpServerKey, pluginKey } from './identity';
+import { launchMcpEntryAllowed, mcpServerKey, pluginKey } from './identity';
 import { integrationAllowed, type IntegrationRule } from './rule';
 
 export type BlockedIntegration = { kind: 'plugin' | 'mcp'; name: string; key: string };
@@ -75,12 +76,14 @@ export async function claudeIntegrationFilter(rule: IntegrationRule | null, inpu
  * R12c·R28 — a `mcp__<server>__*` call to one of the person's own configured servers, judged by what it
  * runs. Catches a server the running Claude picked up after launch, or one renamed to pass as another.
  * Saycode's servers are not judged here, and the config is reread only when one of its files changed.
+ * R13 — a server a Desktop extension added (which stands aside for the person's own names) by its extension.
  */
 export function createClaudeMcpCallCheck(input: {
     stateDir: string;
     cwd: string;
     rule: () => IntegrationRule | null;
     isSaycodeServer: (name: string) => boolean;
+    launchServers?: () => Readonly<Record<string, LaunchMcpServer>>;
 }): (serverName: string) => Promise<string | null> {
     const files = [join(input.stateDir, '.claude.json'), join(input.cwd, '.mcp.json')];
     let cached: { stamp: string; servers: Record<string, unknown> } | null = null;
@@ -100,7 +103,12 @@ export function createClaudeMcpCallCheck(input: {
         const rule = input.rule();
         if (!rule || serverName === 'happy' || input.isSaycodeServer(serverName)) return null;
         const configured = await servers();
-        if (!Object.hasOwn(configured, serverName)) return null;
+        if (!Object.hasOwn(configured, serverName)) {
+            const launched = input.launchServers?.() ?? {};
+            const injected = Object.hasOwn(launched, serverName) ? launched[serverName] : undefined;
+            if (!injected || launchMcpEntryAllowed(rule, injected)) return null;
+            return `조직에서 허용하지 않은 연동입니다: ${serverName} (${injected.extensionId ? `extension:${injected.extensionId}` : mcpServerKey(injected) ?? '식별할 수 없는 서버'})`;
+        }
         const key = mcpServerKey(configured[serverName]);
         if (key && integrationAllowed(rule, key)) return null;
         return `조직에서 허용하지 않은 연동입니다: ${serverName} (${key ?? '식별할 수 없는 서버'})`;
