@@ -291,6 +291,28 @@ describe('owned child launch bindings (T1c-b2 H3)', () => {
         expect(createAgentCallerLaunches({ ...base, enabled: true, trust: () => null }).available()).toBe(false);
     });
 });
+describe('Windows launcher hand-off (Desktop #3925)', () => {
+    function nativeHost(h: ReturnType<typeof harness>) {
+        const native = h.launches.prepareLaunch({ cwd: '/project' })!.native();
+        let exit!: () => void;
+        const exited = new Promise<void>(resolve => { exit = resolve; });
+        return { native, exited, exit, capability: (JSON.parse(native.frame) as { capability: string }).capability };
+    }
+    it('hands the launcher a capability for CRT fd 3 that counts only once bound to the root pid', async () => {
+        const h = harness(); const { native, exited, capability } = nativeHost(h);
+        expect(native.environment).toEqual({ HAPPY_OWNER_CONTACT_FD: '3' });
+        expect(native.frame).toMatch(/^\{"capability":"[A-Za-z0-9_-]{43}"\}$/);
+        // Unbound: the launcher reported no pipe, so the capability reached no process.
+        await expect(h.launches.issue(h.report({ capability }))).rejects.toThrow('caller-capability-invalid');
+        native.bind(42, exited);
+        await expect(h.launches.issue(h.report({ capability }))).resolves.toMatchObject({ caller: { depth: 0, scope: '/project' } });
+    });
+    it('forgets an unused capability once its root exits', async () => {
+        const h = harness(); const { native, exited, exit, capability } = nativeHost(h);
+        native.bind(42, exited); exit(); await exited;
+        await expect(h.launches.issue(h.report({ capability }))).rejects.toThrow('caller-capability-invalid');
+    });
+});
 describe('daemon owner-contact identity wiring', () => {
     it('confirms the registration with the server once, so a later server failure never revokes a live binding', async () => {
         let state = { machineId: 'machine', epoch: 'e1', credentials: { token: 'synthetic-machine-bearer',

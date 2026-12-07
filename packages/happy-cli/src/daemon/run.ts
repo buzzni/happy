@@ -3043,10 +3043,18 @@ export async function startDaemon(): Promise<void> {
       try {
       const residentDescriptor = ['claude', 'codex'].includes(args[0]) ? residentModules?.descriptor() : undefined;
       if (residentDescriptor) env = { ...env, [RESIDENT_MODULE_HOST_ENV]: residentDescriptor };
+      // Owner contact (ownerContactSwitchOn): a one-time capability on one more private pipe; null leaves the launch unchanged.
+      // The Windows launcher hands the root that pipe itself (specs/windows-owner-contact-pipe), so it is prepared first.
+      const ownedSessionId = resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID;
+      const owned = !ownedSessionId || !ownedLaunchLineage ? null
+        : await ownedLaunchLineage(ownedSessionId).catch(() => 'unknown' as const);
+      const ownerLaunch = callerLaunches?.prepareLaunch({ cwd, agentEnvironment: captureSaycodeAgentEnvironment(env), owned }) ?? null;
+      const nativeOwnerLaunch = standaloneWindows ? ownerLaunch?.native() : undefined;
       // Native preparation creates a suspended root; authorize execution at resume below.
       const prepareStartedAt = Date.now();
       if (standaloneWindows) { workspaceLaunch.submitted = true; onProcessSubmission?.(); }
-      const prepared = standaloneWindows ? await standaloneWindows.owner.prepare({ args, cwd, env }) : undefined;
+      const prepared = standaloneWindows ? await standaloneWindows.owner.prepare({ args, cwd,
+        env: nativeOwnerLaunch ? { ...env, ...nativeOwnerLaunch.environment } : env, ownerContactFrame: nativeOwnerLaunch?.frame }) : undefined;
       if (prepared) logger.debug(`[timing] spawn windows-prepare ${Date.now() - prepareStartedAt}ms`);
       const scopeReports = env.HAPPY_WRITE_SCOPE_SESSION === '1' ? writeScopeRuntime?.prepareReports(resumeTargetSessionId) : undefined;
       // Protected/other providers keep their existing path; unknown writers retain custody.
@@ -3054,11 +3062,6 @@ export async function startDaemon(): Promise<void> {
       try { standardWorkspace = !JSON.parse(env.HAPPY_PROJECT_SANDBOX_CONFIG ?? '{}').checkpointProtection; } catch { /* Existing startup validates malformed config. */ }
       const workspaceControlId = workspaceReservation?.acquired && !prepared && !scopeReports && (args[0] === 'codex' || args[0] === 'claude') && standardWorkspace
         ? randomUUID() : null;
-      // Owner contact (ownerContactSwitchOn): a one-time capability on one more private pipe; null leaves the launch unchanged.
-      const ownedSessionId = resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID;
-      const owned = prepared || !ownedSessionId || !ownedLaunchLineage ? null
-        : await ownedLaunchLineage(ownedSessionId).catch(() => 'unknown' as const);
-      const ownerLaunch = prepared ? null : callerLaunches?.prepareLaunch({ cwd, agentEnvironment: captureSaycodeAgentEnvironment(env), owned }) ?? null;
       const appWarmPipe = appWarmLaunchToken ? appWarmLaunchPipe(appWarmLaunchToken) : null;
       const withLaunchPipes = (base: import('child_process').SpawnOptions['stdio']) => {
         const owner = ownerLaunch?.stdio(base ?? 'ignore') ?? { stdio: base, environment: {} };
@@ -3112,7 +3115,9 @@ export async function startDaemon(): Promise<void> {
           finally { closeCapturedSpawnOutputStdio(stdio); }
         });
       scopeReports?.attach(happyProcess);
-      ownerLaunch?.attach(happyProcess);
+      // A suspended native root is bound before resume; its host reports only after it runs.
+      if (!prepared) ownerLaunch?.attach(happyProcess);
+      else if (prepared.ownerContact) nativeOwnerLaunch?.bind(prepared.pid, prepared.exit);
       if (appWarmPipe) {
         try { appWarmPipe.attach(happyProcess); }
         catch (error) { happyProcess.kill('SIGTERM'); throw error; }
@@ -6294,7 +6299,8 @@ export async function startDaemon(): Promise<void> {
       trust: () => readOwnerContactTrust({ HAPPY_APLUS_STUDIO_ORIGIN: process.env.HAPPY_APLUS_STUDIO_ORIGIN, ...ownershipEnv }, ownershipOrigin), trackedByPid: pid => pidToTrackedSession.get(pid), live: liveLaunch });
     const ownedSpawn = createOwnedSpawnRuntime({ home: configuration.happyHomeDir, happyOrigin: ownershipOrigin, env: ownershipEnv,
       registration: ownedRegistration,
-      // The Windows trial launch carries no capability pipe, so its owned children keep the daemon-held binding.
+      // Owned children on the Windows launcher keep the daemon-held binding until its owner-contact pipe is accepted
+      // on a real PC (Desktop specs/windows-owner-contact-pipe R7).
       launchCallers: { query: raw => callerLaunches!.query(raw), currentCaller: sessionId => callerLaunches!.currentCaller(sessionId),
         available: () => !standaloneWindows && callerLaunches!.available() },
       metadata: daemonCreatedSessionMetadata,

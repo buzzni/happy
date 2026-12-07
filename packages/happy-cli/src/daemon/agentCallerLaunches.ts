@@ -28,7 +28,7 @@ export const OWNER_CONTACT_FD = 'HAPPY_OWNER_CONTACT_FD';
 export const OWNER_CONTACT_SWITCH = 'HAPPY_OWNER_CONTACT_V1';
 /** On unless this machine opted out: the daemon only vouches for its own launches and grants no authority by itself,
  * while an env-only opt-in was lost on every manual or update restart (2026-12-05 real-device test). Windows stays opt-in
- * ('1') until the extra capability pipe is verified there, like the MCP caller-grant pipe. '0' is env-only, so it holds
+ * ('1') until its launcher's owner-contact pipe (native()) is accepted on a real PC (Desktop specs/windows-owner-contact-pipe). '0' is env-only, so it holds
  * only while the daemon is started from an environment that sets it. */
 export function ownerContactSwitchOn(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): boolean {
     const value = env[OWNER_CONTACT_SWITCH];
@@ -134,6 +134,15 @@ export function createAgentCallerLaunches(deps: {
                     const forget = remember(pid);
                     child.once('exit', forget); child.once('error', forget); pipe.on('error', forget);
                     pipe.end(JSON.stringify({ capability: capability.toString('base64url') }));
+                },
+                /** The Windows launcher instead: it gets the frame on its private stdin and hands the root an anonymous
+                 * pipe as CRT fd 3 (specs/windows-owner-contact-pipe). Bind only a root it reported that pipe for. */
+                native() {
+                    return {
+                        environment: { [OWNER_CONTACT_FD]: '3' },
+                        frame: JSON.stringify({ capability: capability.toString('base64url') }),
+                        bind(pid: number, exited: Promise<unknown>) { const forget = remember(pid); void exited.then(forget, forget); },
+                    };
                 },
             };
         },

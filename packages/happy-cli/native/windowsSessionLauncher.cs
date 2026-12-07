@@ -5,6 +5,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -29,6 +30,9 @@ class WindowsSessionLauncher {
     [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateProcess(string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string cwd,ref SIX startup,out PI pi);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateFile(string path,uint access,uint share,ref SA sa,uint creation,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool CreatePipe(out IntPtr read,out IntPtr write,ref SA sa,uint size);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetHandleInformation(IntPtr handle,uint mask,uint flags);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool WriteFile(IntPtr handle,byte[] buffer,uint count,out uint written,IntPtr overlapped);
     [DllImport("kernel32.dll",SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process,out uint code);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateJobObject(IntPtr job,uint code);
@@ -210,12 +214,29 @@ class WindowsSessionLauncher {
         if(job!=IntPtr.Zero) CloseHandle(job);
         return launched && rootDone && empty && error==0 && written ? (int)rootExit : 125;
     }
+    // Owner contact (specs/windows-owner-contact-pipe): one bounded ASCII line on the owner's private stdin before launch.
+    // Anything else means no pipe, never a failed launch; the owner learns it from the ready frame.
+    static string ReadOwnerContactFrame() {
+        var input=Console.OpenStandardInput(); var line=new StringBuilder();
+        while(true) {
+            int b=input.ReadByte();
+            if(b<0) return null;
+            if(b=='\n') break;
+            if(b<0x20 || b>0x7e || line.Length>=256) return null;
+            line.Append((char)b);
+        }
+        var match=Regex.Match(line.ToString(),"^owner-contact (\\{\"capability\":\"[A-Za-z0-9_-]{43}\"\\})$");
+        return match.Success ? match.Groups[1].Value : null;
+    }
     static int Main(string[] args) {
         if(args.Length>0 && args[0]=="--process-identity") return ProcessIdentity(args);
         if(args.Length>0 && (args[0]=="--browser-native-host" || args[0].StartsWith("--parent-window="))) return BrowserNativeHost(args);
         if(args.Length>0 && args[0]=="--pty-host") return PtyHost(args);
+        bool contact=args.Length>0 && args[0]=="--owner-contact-stdin";
+        if(contact) { var rest=new string[args.Length-1]; Array.Copy(args,1,rest,0,rest.Length); args=rest; }
         IntPtr job=IntPtr.Zero,process=IntPtr.Zero,thread=IntPtr.Zero,attrs=IntPtr.Zero,jobValue=IntPtr.Zero,list=IntPtr.Zero,nul=new IntPtr(-1);
-        bool initialized=false,launched=false,resumed=false,empty=false,forced=false,ownerTerminated=false,rootDone=false;
+        IntPtr contactRead=IntPtr.Zero,crtBlock=IntPtr.Zero;
+        bool initialized=false,launched=false,resumed=false,empty=false,forced=false,ownerTerminated=false,rootDone=false,contactReady=false;
         int terminateRequested=0;
         uint rootPid=0,rootExit=0; int error=0; string launchId="",instanceId="",output=null,pending=null; FileStream record=null;
         try {
@@ -235,18 +256,45 @@ class WindowsSessionLauncher {
             job=CreateJobObject(IntPtr.Zero,null); Check(job!=IntPtr.Zero);
             var sa=new SA { length=Marshal.SizeOf(typeof(SA)),inherit=1 };
             nul=CreateFile("NUL",0xc0000000,3,ref sa,3,0,IntPtr.Zero); Check(nul!=new IntPtr(-1));
+            string contactFrame=contact ? ReadOwnerContactFrame() : null;
+            if(contactFrame!=null) {
+                IntPtr contactWrite;
+                if(CreatePipe(out contactRead,out contactWrite,ref sa,0)) {
+                    try {
+                        // Only the read end may reach the root; the write end never leaves this process.
+                        Check(SetHandleInformation(contactWrite,1,0));
+                        byte[] data=Encoding.ASCII.GetBytes(contactFrame); uint written;
+                        Check(WriteFile(contactWrite,data,(uint)data.Length,out written,IntPtr.Zero) && written==data.Length);
+                        contactReady=true;
+                    } catch { CloseHandle(contactRead); contactRead=IntPtr.Zero; }
+                    finally { CloseHandle(contactWrite); }
+                }
+            }
+            int inherited=contactReady ? 2 : 1;
             IntPtr size=IntPtr.Zero; InitializeProcThreadAttributeList(IntPtr.Zero,2,0,ref size);
             attrs=Marshal.AllocHGlobal(size); Check(InitializeProcThreadAttributeList(attrs,2,0,ref size)); initialized=true;
             jobValue=Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(jobValue,job);
             Check(UpdateProcThreadAttribute(attrs,0,new IntPtr(0x2000d),jobValue,new IntPtr(IntPtr.Size),IntPtr.Zero,IntPtr.Zero));
-            list=Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(list,nul);
-            Check(UpdateProcThreadAttribute(attrs,0,new IntPtr(0x20002),list,new IntPtr(IntPtr.Size),IntPtr.Zero,IntPtr.Zero));
+            list=Marshal.AllocHGlobal(IntPtr.Size*inherited); Marshal.WriteIntPtr(list,nul);
+            if(contactReady) Marshal.WriteIntPtr(list,IntPtr.Size,contactRead);
+            Check(UpdateProcThreadAttribute(attrs,0,new IntPtr(0x20002),list,new IntPtr(IntPtr.Size*inherited),IntPtr.Zero,IntPtr.Zero));
             var startup=new SIX { si=new SI { cb=Marshal.SizeOf(typeof(SIX)),flags=0x100,input=nul,output=nul,error=nul },attrs=attrs };
+            if(contactReady) {
+                // CRT inheritance block: int count, count flag bytes, count unaligned HANDLEs.
+                // fd 0-2 NUL (FOPEN|FDEV), fd 3 the contact pipe (FOPEN|FPIPE), named by HAPPY_OWNER_CONTACT_FD=3.
+                const int fds=4; int bytes=4+fds+fds*IntPtr.Size;
+                crtBlock=Marshal.AllocHGlobal(bytes); Marshal.WriteInt32(crtBlock,0,fds);
+                byte[] fdFlags={0x41,0x41,0x41,0x09}; IntPtr[] fdHandles={nul,nul,nul,contactRead};
+                for(int i=0;i<fds;i++) Marshal.WriteByte(crtBlock,4+i,fdFlags[i]);
+                for(int i=0;i<fds;i++) Marshal.WriteIntPtr(crtBlock,4+fds+i*IntPtr.Size,fdHandles[i]);
+                startup.si.cbReserved=(short)bytes; startup.si.reserved2=crtBlock;
+            }
             PI pi;
-            // JOB_LIST assigns atomically. Only NUL is inheritable via HANDLE_LIST; helper pipes stay private.
+            // JOB_LIST assigns atomically. Only NUL (and the owner-contact read end) is inheritable via HANDLE_LIST; helper pipes stay private.
             Check(CreateProcess(exe,command,IntPtr.Zero,IntPtr.Zero,true,0x08080004,IntPtr.Zero,Environment.CurrentDirectory,ref startup,out pi));
             process=pi.process; thread=pi.thread; rootPid=pi.pid; launched=true;
-            Frame("{\"version\":1,\"type\":\"ready\",\"launchId\":\""+launchId+"\",\"instanceId\":\""+instanceId+"\",\"rootPid\":"+rootPid+"}");
+            Frame("{\"version\":1,\"type\":\"ready\",\"launchId\":\""+launchId+"\",\"instanceId\":\""+instanceId+"\",\"rootPid\":"+rootPid+
+                (contact ? ",\"ownerContact\":"+Bool(contactReady) : "")+"}");
             // Bounded command, no arbitrary ReadLine allocation. Parent pipe is never inherited by child.
             var input=Console.OpenStandardInput();
             foreach(byte expected in Encoding.ASCII.GetBytes("resume\n")) if(input.ReadByte()!=expected) throw new IOException("Resume handshake failed");
@@ -267,8 +315,9 @@ class WindowsSessionLauncher {
         } catch(Exception ex) { error=Error(ex); }
         finally {
             if(initialized) DeleteProcThreadAttributeList(attrs);
-            foreach(var ptr in new[]{attrs,jobValue,list}) if(ptr!=IntPtr.Zero) Marshal.FreeHGlobal(ptr);
+            foreach(var ptr in new[]{attrs,jobValue,list,crtBlock}) if(ptr!=IntPtr.Zero) Marshal.FreeHGlobal(ptr);
             if(nul!=new IntPtr(-1)) CloseHandle(nul);
+            if(contactRead!=IntPtr.Zero) CloseHandle(contactRead);
         }
         if(launched && !resumed) {
             // Roll back only our never-resumed process, never a running Job or a PID lookup.
