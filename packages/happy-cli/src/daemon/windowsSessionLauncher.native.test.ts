@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -15,7 +15,8 @@ const cli = fileURLToPath(new URL('../..', import.meta.url))
 let root = '', helperPath = '', helperSha256 = ''
 beforeAll(() => {
     if (!windows) return
-    root = mkdtempSync(join(tmpdir(), 'happy-owner-contact-'))
+    // The launcher accepts only canonical paths; a runner's TEMP can carry an 8.3 name (RUNNER~1).
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'happy-owner-contact-')))
     helperPath = join(root, 'session-launcher.exe')
     const build = spawnSync(process.execPath, [join(cli, 'scripts', 'build-windows-session-launcher.cjs'), helperPath], { encoding: 'utf8', windowsHide: true })
     if (build.status !== 0) throw new Error(`launcher build failed: ${build.stdout}${build.stderr}`)
