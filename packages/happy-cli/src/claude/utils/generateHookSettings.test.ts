@@ -35,7 +35,7 @@ describe('buildHookSettings', () => {
         const on = buildHookSettings({
             ...base,
             policy: resolveMachineLockdownPolicy({}),
-            toolPolicy: { forwarderCommand: 'node policy 1234 /s', fileGuardCommand: 'node guard-file /p' },
+            toolPolicy: { forwarderCommand: { command: 'node policy 1234 /s' }, fileGuardCommand: { command: 'node guard-file /p' } },
         }) as Settings;
         const [kill, policy, fileGuard] = on.hooks.PreToolUse;
         expect(kill.matcher).toBe('Bash');
@@ -62,9 +62,21 @@ describe('buildHookSettings', () => {
     it('passes protected directories and the skill lock file beside the policy file to the file guard', () => {
         const input = { execPath: '/n', scriptsDir: '/s', port: 1, secretFile: '/sec', policyFile: '/h/tool-policy.json' };
         const skillLocks = ' --skill-locks "/h/skill-locks.json" --hook 1 "/sec"';
-        expect(toolPolicyHookCommands(input).fileGuardCommand).toBe(`"/n" "/s/tool_policy_file_guard.cjs" "/h/tool-policy.json"${skillLocks}`);
-        expect(toolPolicyHookCommands({ ...input, protectedDirs: ['/h/org-requirements'] }).fileGuardCommand)
+        expect(toolPolicyHookCommands(input).fileGuardCommand.command).toBe(`"/n" "/s/tool_policy_file_guard.cjs" "/h/tool-policy.json"${skillLocks}`);
+        expect(toolPolicyHookCommands({ ...input, protectedDirs: ['/h/org-requirements'] }).fileGuardCommand.command)
             .toBe(`"/n" "/s/tool_policy_file_guard.cjs" "/h/tool-policy.json" --dir "/h/org-requirements"${skillLocks}`);
+    });
+
+    // Without Git Bash, Claude on Windows runs a hook's command line in PowerShell, which rejects a
+    // command that starts with a quoted path ("Unexpected token"); the blocking policy hook then
+    // refuses every MCP call. Exec form (Claude 2.1.276+) spawns the executable with no shell.
+    it('spawns the hooks without a shell on Windows, paths with spaces passed as plain arguments', () => {
+        const input = { execPath: '/Program Files/Saycode/node.exe', scriptsDir: '/Saycode Trial/scripts', port: 61195, secretFile: '/h/policy-secret', policyFile: '/h/tool-policy.json', protectedDirs: ['/h/org'], platform: 'win32' as const };
+        const { forwarderCommand, fileGuardCommand } = toolPolicyHookCommands(input);
+        expect(forwarderCommand).toEqual({ command: input.execPath, args: ['/Saycode Trial/scripts/policy_hook_forwarder.cjs', '61195', '/h/policy-secret'] });
+        expect(fileGuardCommand).toEqual({ command: input.execPath, args: ['/Saycode Trial/scripts/tool_policy_file_guard.cjs', '/h/tool-policy.json',
+            '--dir', '/h/org', '--skill-locks', '/h/skill-locks.json', '--hook', '61195', '/h/policy-secret'] });
+        expect(toolPolicyHookCommands({ ...input, platform: 'darwin' }).forwarderCommand.args).toBeUndefined();
     });
 
     // aplus specs/org-llm-endpoints r2 — the terminal's Claude reads settings files the daemon cannot pin live.
