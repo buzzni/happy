@@ -73,27 +73,33 @@ export function createAgentCallerLaunches(deps: {
     store?: AgentCallerBindingStore;
     /** OS start time of a process (getProcessStartedAt); undefined cannot tell the host from a process reusing its pid. */
     processStartedAt?(pid: number): number | undefined;
+    /** Whether a pid still runs (isPidAlive). Only running hosts are stored, and a restart probes processStartedAt,
+     * a blocking `ps`, only for them. Absent: every pid counts as running. */
+    pidAlive?(pid: number): boolean;
 }) {
     type Bound = { pid: number; caller: Caller; identity: Identity; processStartedAt?: number; restored?: true };
     const bound = new Map<string, Bound>();
     /** Every binding this daemon run issued. Only a reason label: an id outside it was issued before a restart. */
     const issuedIds = new Set<string>();
+    const pidAlive = deps.pidAlive ?? (() => true);
     /** A restart vouches again only for the very host process a binding was issued to (same pid and start time);
      * vouched() and current() still require its live daemon launch of the same session under the same identity. */
     const restored = (async () => {
         if (!deps.enabled || !deps.store || !deps.processStartedAt) return;
         for (const record of await deps.store.load()) {
-            if (bound.has(record.caller.sessionId) || deps.processStartedAt(record.pid) !== record.processStartedAt) continue;
+            if (bound.has(record.caller.sessionId) || !pidAlive(record.pid)
+                || deps.processStartedAt(record.pid) !== record.processStartedAt) continue;
             bound.set(record.caller.sessionId, { pid: record.pid, caller: record.caller, identity: record.identity,
                 processStartedAt: record.processStartedAt, restored: true });
         }
     })().catch(() => undefined);
     let saving: Promise<void> = Promise.resolve();
-    /** Records every binding whose host it can recognise again; a failed write only loses them on the next restart. */
+    /** Records every binding whose host still runs and can be recognised again; a failed write only loses them on the next restart.
+     * An ended host is never asked about again, so without the liveness filter its record would stay for the whole run. */
     function persist(): Promise<void> {
         const store = deps.store;
         if (!store) return saving;
-        const records = [...bound.values()].flatMap(entry => entry.processStartedAt === undefined ? []
+        const records = [...bound.values()].flatMap(entry => entry.processStartedAt === undefined || !pidAlive(entry.pid) ? []
             : [{ pid: entry.pid, processStartedAt: entry.processStartedAt, caller: entry.caller, identity: entry.identity }]);
         saving = saving.then(() => store.save(records)).catch(() => undefined);
         return saving;

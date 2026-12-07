@@ -24,6 +24,14 @@ describe('agent caller binding store', () => {
         await store.save([]);
         expect(await store.load()).toEqual([]);
     });
+    it('keeps the newest bindings within what it can read back', async () => {
+        const file = join(await home(), 'owner-contact-bindings.json');
+        const store = createAgentCallerBindingStore(file);
+        const records = Array.from({ length: 1025 }, (_, index) => ({ ...record, pid: index + 1,
+            caller: { ...record.caller, callerBindingId: `binding-${index + 1}`, sessionId: `session-${index + 1}` } }));
+        await store.save(records);
+        expect(await store.load()).toEqual(records.slice(1));
+    });
     it('treats a file it cannot trust as empty', async () => {
         const dir = await home(), file = join(dir, 'owner-contact-bindings.json');
         const store = createAgentCallerBindingStore(file);

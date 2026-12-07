@@ -6294,7 +6294,7 @@ export async function startDaemon(): Promise<void> {
       identity: createOwnedContactIdentity(ownershipOrigin, ownedRegistration),
       trust: () => readOwnerContactTrust({ HAPPY_APLUS_STUDIO_ORIGIN: process.env.HAPPY_APLUS_STUDIO_ORIGIN, ...ownershipEnv }, ownershipOrigin), trackedByPid: pid => pidToTrackedSession.get(pid), live: liveLaunch,
       // Desktop #3924: a restart keeps vouching for the very host processes it vouched for. Windows has no `ps`, so it keeps forgetting.
-      ...(process.platform === 'win32' ? {} : { store: createAgentCallerBindingStore(join(configuration.happyHomeDir, 'owner-contact-bindings.json')), processStartedAt: getProcessStartedAt }) });
+      ...(process.platform === 'win32' ? {} : { store: createAgentCallerBindingStore(join(configuration.happyHomeDir, 'owner-contact-bindings.json')), processStartedAt: getProcessStartedAt, pidAlive: isPidAlive }) });
     const ownedSpawn = createOwnedSpawnRuntime({ home: configuration.happyHomeDir, happyOrigin: ownershipOrigin, env: ownershipEnv,
       registration: ownedRegistration,
       // The Windows trial launch carries no capability pipe, so its owned children keep the daemon-held binding.

@@ -12,7 +12,8 @@ const storedSchema = z.object({
     pid: z.number().int().positive(), processStartedAt: z.number().int().nonnegative(), caller: OwnershipCallerBindingSchema,
     identity: z.object({ machineId: ownershipId, happyAccountId: ownershipId, epoch: z.string().min(1) }).strict(),
 }).strict();
-const fileSchema = z.object({ version: z.literal(1), bindings: z.array(storedSchema).max(1024) }).strict();
+const MAX_BINDINGS = 1024;
+const fileSchema = z.object({ version: z.literal(1), bindings: z.array(storedSchema).max(MAX_BINDINGS) }).strict();
 export type StoredCallerBinding = z.infer<typeof storedSchema>;
 export interface AgentCallerBindingStore {
     load(): Promise<StoredCallerBinding[]>;
@@ -36,7 +37,8 @@ export function createAgentCallerBindingStore(file: string): AgentCallerBindingS
             await mkdir(dirname(file), { recursive: true, mode: 0o700 });
             const temporary = `${file}.${process.pid}.tmp`;
             const handle = await open(temporary, 'w', 0o600);
-            try { await handle.writeFile(JSON.stringify({ version: 1, bindings: records })); await handle.sync(); }
+            // Keeps the newest within what load() accepts: one record over the cap would make the whole file unreadable.
+            try { await handle.writeFile(JSON.stringify({ version: 1, bindings: records.slice(-MAX_BINDINGS) })); await handle.sync(); }
             finally { await handle.close(); }
             await chmod(temporary, 0o600);
             await rename(temporary, file);
