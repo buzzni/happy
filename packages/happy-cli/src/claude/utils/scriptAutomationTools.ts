@@ -12,6 +12,7 @@ import { configuration } from '@/configuration';
 import { judgePayload } from '@/daemon/automations/payloadTrust';
 import { readMachineAutomationKey } from '@/daemon/automations/machineAutomationKey';
 import { refreshMcpCallerGrantIfExpiring } from '@/aplus/refreshMcpCallerGrant';
+import { readMcpCallerGrant } from '@/aplus/mcpCallerGrantPipe';
 
 const id = z.string().min(1).max(200);
 const action = scriptAutomationPayloadSchema.shape.action.shape;
@@ -206,10 +207,10 @@ export async function runScriptAutomationTool(raw: unknown, session: { directory
   const token = credentials?.token ?? machineCredentials!.token;
   const url = new URL(configUrl);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/api/me/mcp-config') throw new Error('SCRIPT_CONFIG_INVALID');
-  if (!process.env.HAPPY_APLUS_MCP_CALLER_GRANT) throw new Error('SCRIPT_CALLER_GRANT_REQUIRED');
+  if (!readMcpCallerGrant()) throw new Error('SCRIPT_CALLER_GRANT_REQUIRED');
   // The grant refresh keeps the grant's own scope; it reads project_id from the config URL itself.
   await refreshMcpCallerGrantIfExpiring(token, machineId);
-  const callerGrant = process.env.HAPPY_APLUS_MCP_CALLER_GRANT;
+  const callerGrant = readMcpCallerGrant();
   if (!callerGrant) throw new Error('SCRIPT_CALLER_GRANT_REQUIRED');
   const projectId = resolveScriptAutomationScope(configUrl, callerGrant);
   if (!projectId) throw new Error('SCRIPT_PROJECT_CONTEXT_REQUIRED');

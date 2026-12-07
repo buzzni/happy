@@ -17,7 +17,7 @@ import {
     registerManagedGracefulStop,
 } from '@/managed/managedGracefulStop';
 import { reportManagedStopOutcome } from '@/managed/managedStartup';
-import { clearInheritedSessionLineage } from '@/utils/childEnv';
+import { clearInheritedSessionLineage, sanitizeChildEnv } from '@/utils/childEnv';
 import { MANAGED_STOP_CLEAN } from '@/managed/managedControlChannel';
 
 /**
@@ -47,7 +47,7 @@ import { CodexPermissionHandler } from './utils/permissionHandler';
 import { codexUpgradeRequired, createCodexSelfUpdater } from './codexSelfUpdate';
 import { ReasoningProcessor } from './utils/reasoningProcessor';
 import { DiffProcessor } from './utils/diffProcessor';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execSync } from 'node:child_process';
 import { logger } from '@/ui/logger';
 import { installBroadKillShims } from '@/utils/broadKillShims';
@@ -85,12 +85,15 @@ import {
     resolveMcpFloorServerNames,
 } from '@/aplus/fetchAplusMcpServers';
 import { buildConnectorToolGuidance, listExpectedMcpServices } from '@/aplus/connectorToolGuidance';
+import { buildAgentEnvKeyGuidance } from '@/aplus/agentEnvKeyGuidance';
+import { readEnvKeyReport } from '@/aplus/envKeyReport';
+import { createMcpServerInstructionsReader } from '@/aplus/mcpServerInstructions';
 import { bridgeAplusMcpServers } from '@/aplus/mergeAplusMcpServers';
 import { codexLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside } from '@/aplus/launchMcpServers';
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { CodexDisplay } from "@/ui/ink/CodexDisplay";
 import { trimIdent } from "@/utils/trimIdent";
-import { notifyDaemonSessionStarted } from "@/daemon/controlClient";
+import { consumeLocalCodexSkillPermit, notifyDaemonSessionStarted } from "@/daemon/controlClient";
 import { initializeScopeReportSigner, takeScopeLaunchBootstrap } from '@/daemon/sessionWriteScopeReports';
 import { encodeBase64 } from '@/api/encryption';
 import type { Session as ApiSession, UserMessage } from '@/api/types';
@@ -514,6 +517,8 @@ export async function runCodex(opts: {
     let session: ApiSessionClient;
     let runtimeGate: RuntimeProducerGate | undefined;
     const automationExecution = response !== null && isAutomationExecutionSessionId(response.id);
+    const localSkillInput = process.platform === 'darwin' && !!machineId && opts.startedBy === 'daemon'
+        && !managedStartup && !agentPlanLaunch && !automationExecution;
     const filesystemAdmission = workspaceControl ? createFilesystemWriteAdmission({ home: configuration.happyHomeDir }) : undefined;
     const subprocessAdmission = workspaceControl ? createSubprocessWriteAdmission({ home: configuration.happyHomeDir }) : undefined;
     const admitSubprocess = subprocessAdmission ? (roots: readonly string[]) => runtimeGate
@@ -529,6 +534,7 @@ export async function runCodex(opts: {
     // (assigned later at line ~385 after client setup)
     let permissionHandler: CodexPermissionHandler;
     let client!: CodexAppServerClient;
+    const canUseLocalCodexSkill = () => localSkillInput && client?.authRecoverySource === 'cli-login';
     let memoryIngestHost: CodexIngestHost | null = null;
     const pendingMemoryIngest = new Set<Promise<void>>();
     const waitingMemoryIngest = new Set<() => void>();
@@ -607,10 +613,11 @@ export async function runCodex(opts: {
     let codexPendingRequestId: string | null = null;
     let codexCurrentRequestId: string | null = null;
     let shouldExit = false;
-    let pending: CollectedBatch<EnhancedMode> | null = null;
+    type CodexUpgradeRetry = { message: CollectedBatch<EnhancedMode>; localSkill: { scope: string; stopRevision: number } | null };
+    const upgradeQueue: { pending: CodexUpgradeRetry | null } = { pending: null };
     // Only a launch-bound local channel can invoke drain; never a session RPC.
     runtimeGate = session.tracksShutdownStorage && !managedStartup ? new RuntimeProducerGate({
-        hasUndeliveredInput: () => pending !== null || messageQueue.size() > 0,
+        hasUndeliveredInput: () => upgradeQueue.pending !== null || messageQueue.size() > 0,
         canFreezeInbound: () => !reconnectionHandle && session === initialSession && session.canFreezeInboundMessagesForShutdown(),
         freezeInbound: () => session.freezeInboundMessagesForShutdown(),
         stopLoop: () => { shouldExit = true; messageQueue.close(); },
@@ -885,12 +892,16 @@ export async function runCodex(opts: {
 
         const rawSkillRef = message.meta?.codexSkillRef;
         const parsedSkillRef = codexSkillRefSchema.safeParse(rawSkillRef);
-        if (rawSkillRef !== undefined && (managedStartup || workMachine || !parsedSkillRef.success || !machineId)) {
+        const localPermit = message.meta?.codexSkillLocalPermit;
+        const validLocalPermit = canUseLocalCodexSkill() && typeof localPermit === 'string' && /^[A-Za-z0-9_-]{43}$/.test(localPermit)
+            ? { token: localPermit, turnHash: createHash('sha256').update(message.content.text).digest('hex') } : undefined;
+        if (rawSkillRef !== undefined && (managedStartup || !parsedSkillRef.success || !machineId
+            || (localPermit !== undefined ? !validLocalPermit : !!workMachine))) {
             for (const envelope of refusedTurnEnvelopes('선택한 Codex 스킬을 이 대화에서 사용할 수 없어요.', undefined)) session.sendSessionProtocolMessage(envelope);
             return;
         }
         const enhancedMode: EnhancedMode = {
-            ...(parsedSkillRef.success ? { skill: { ref: parsedSkillRef.data, messageId: randomUUID() } } : {}),
+            ...(parsedSkillRef.success ? { skill: { ref: parsedSkillRef.data, messageId: randomUUID(), localPermit: validLocalPermit } } : {}),
             permissionMode: messagePermissionMode || 'default',
             model: messageModel,
             appendSystemPrompt: messageAppendSystemPrompt,
@@ -1074,6 +1085,8 @@ export async function runCodex(opts: {
     const acceptsCodexSkills = async () => !!skillMachineType && await skillMachineType.read().then(type => type === null, () => false);
     if (!managedStartup) session.rpcHandlerManager.registerHandler('codex-skill:status', async () => ({
         version: await acceptsCodexSkills() ? 1 : 0,
+        ...(localSkillInput ? { localPermit: !client?.isConnected ? 'starting'
+            : await Promise.resolve().then(() => client.hasPersonalSkillLogin(process.cwd())).catch(() => 'failed') } : {}),
     }));
     const initialPromptDelivered = await (runtimeGate ? runtimeGate.admit(deliverInitialPrompt) : deliverInitialPrompt());
     // A run-once marker is only valid together with the fresh prompt supplied by
@@ -1199,6 +1212,7 @@ export async function runCodex(opts: {
     let codexTurnId = '';
 
     let abortController = new AbortController();
+    let skillStopRevision = 0;
 
     /**
      * Handles aborting the current task/inference without exiting the process.
@@ -1238,6 +1252,8 @@ export async function runCodex(opts: {
         // aplus-dev-studio-desktop#2111 — before any await, so the mark is in place when this RPC answers.
         session.markCurrentTurnAborted?.(); // optional: test doubles of the session omit it; the abort must not depend on it
         preemptLessonReview();
+        // A skill may be between native requests while Stop is still awaiting an interrupt.
+        skillStopRevision++;
         // Stop means stop: a capacity continuation waiting to fire must not restart the work.
         cancelCapacityRetry();
         if (abortInProgress) {
@@ -1542,6 +1558,8 @@ export async function runCodex(opts: {
         isAutomationExecutionSessionId(session.sessionId),
         workspaceControl !== undefined,
     );
+    if (localSkillInput) client.enableLocalSkillProviderCheck();
+    client.enableUsageAccountObservation();
 
     let ingestThreadMetadata: { threadId: string; path: Promise<string | null> } | null = null;
     let memoryIngestOrdinal = 0;
@@ -2012,14 +2030,18 @@ export async function runCodex(opts: {
         }
         if (msg.type === 'codex_usage') {
             try {
+                const responseId = String(msg.response_id ?? '');
+                const quota = client.proxyUsageForResponse(responseId);
                 session.sendProviderUsageEvent(createCodexUsageEvent({
                     sessionId: session.sessionId,
-                    responseId: String(msg.response_id ?? ''),
+                    responseId,
                     occurredAt: Date.now(),
                     model: currentModel,
                     usage: msg.usage as Parameters<typeof createCodexUsageEvent>[0]['usage'],
                     planTier: client.aiPlanTier,
-                    rateLimits: client.aiRateLimits,
+                    accountEmail: msg.thread_id === client.threadId ? client.aiAccountEmail : null,
+                    accountIdentity: quota?.accountIdentity,
+                    rateLimits: quota?.rateLimits ?? client.aiRateLimits,
                 }));
             } catch (error) {
                 logger.warn('[Codex] Failed to normalize provider usage data:', error);
@@ -2336,6 +2358,14 @@ export async function runCodex(opts: {
         listExternalServices(mcpServers),
         { connectorPlatformConfigured: isConnectorPlatformConfigured() },
     );
+    // The app-server gets this environment (codexAppServerClient); it does not change while this process runs.
+    const envKeyGuidance = buildAgentEnvKeyGuidance({
+        report: readEnvKeyReport(process.env),
+        agentEnv: sanitizeChildEnv(process.env, { boundary: 'in-session' }),
+        sandboxed: false,
+    });
+    // Codex leaves MCP server instructions out of the prompt, and the skill catalogs arrive only that way.
+    const mcpServerInstructionsReader = createMcpServerInstructionsReader();
     let currentDeveloperInstructions: string | undefined = buildConnectorGuidance({
         ...baseMcpServers,
         ...initialAplusMcpServers,
@@ -2483,7 +2513,7 @@ export async function runCodex(opts: {
         const gracefulStop = managedStartup
             ? createManagedGracefulStop({
                 queueSize: () => messageQueue.size(),
-                hasPending: () => pending !== null,
+                hasPending: () => upgradeQueue.pending !== null,
                 wake: () => { messageQueue.close(); },
             })
             : null;
@@ -2522,7 +2552,7 @@ export async function runCodex(opts: {
         if (standaloneLaunch || workspaceControl) {
             if (!runtimeGate) throw new Error('Standalone runtime storage gate unavailable');
             const provider = scopeLaunch || workspaceControl ? {
-                freezeInputForShutdown: () => !thinking && !pending && messageQueue.size() === 0 && client.freezeInputForShutdown(),
+                freezeInputForShutdown: () => !thinking && !upgradeQueue.pending && messageQueue.size() === 0 && client.freezeInputForShutdown(),
                 interruptTurn: () => client.interruptTurn(),
                 endInputAndAwaitExit: async (budget: number, signal?: AbortSignal) => {
                     if (!workspaceControl) return client.endInputAndAwaitExit(budget, signal);
@@ -2550,12 +2580,12 @@ export async function runCodex(opts: {
 
         // aplus specs/codex-cli-update-recovery: one update and one retry per input when Codex is too old.
         const codexSelfUpdate = createCodexSelfUpdater();
-        let codexUpgradeRetryMessage: CollectedBatch<EnhancedMode> | null = null;
         while (!shouldExit) {
             logActiveHandles('loop-top');
-            let message: CollectedBatch<EnhancedMode> | null = pending;
+            const upgradeRetry = upgradeQueue.pending;
+            let message: CollectedBatch<EnhancedMode> | null = upgradeRetry?.message ?? null;
             if (message && runtimeGate && !runtimeGate.tryBeginPreparing()) break;
-            pending = null;
+            upgradeQueue.pending = null;
             if (!message) {
                 /*
                  * The turn boundary. A stop asked for mid-turn lands here,
@@ -2621,7 +2651,10 @@ export async function runCodex(opts: {
                 || continuationInputModes.has(message.mode)
                 || message.items?.some(item => continuationInputModes.has(item.mode));
             let inputInvalidated = false;
+            const skillStopAtAdmission = skillStopRevision;
+            const skillWasStopped = () => skillStopAtAdmission !== skillStopRevision || abortInProgress !== null;
             try {
+                if (upgradeRetry?.localSkill && (upgradeRetry.localSkill.stopRevision !== skillStopAtAdmission || skillWasStopped())) continue;
                 if (!isCurrentCapacityContinuation(message.mode)) continue;
                 /*
                  * The organization gate (codexcli-org-requirements R10.2): the batch as it would run. A
@@ -2646,7 +2679,7 @@ export async function runCodex(opts: {
                             runOnceTurnEnded = true;
                             if (capacityRetryTimer === null) shouldExit = true;
                         }
-                        emitReadyIfIdle({ pending, queueSize: () => messageQueue.size(), shouldExit, sendReady });
+                        emitReadyIfIdle({ pending: upgradeQueue.pending, queueSize: () => messageQueue.size(), shouldExit, sendReady });
                         continue;
                     }
                     if (org.modeClamped || org.substituteModel) {
@@ -2709,7 +2742,7 @@ export async function runCodex(opts: {
                         return nextMetadata;
                     });
                     emitReadyIfIdle({
-                        pending,
+                        pending: upgradeQueue.pending,
                         queueSize: () => messageQueue.size(),
                         shouldExit,
                         sendReady,
@@ -2718,7 +2751,7 @@ export async function runCodex(opts: {
                 }
 
                 // Display user messages in the UI
-                if (message.message.trim().length > 0 && codexUpgradeRetryMessage !== message) {
+                if (message.message.trim().length > 0 && !upgradeRetry) {
                     messageBuffer.addMessage(message.message, 'user');
                 }
 
@@ -2778,12 +2811,15 @@ export async function runCodex(opts: {
                     turnCards.set(isSaycodePromptBlockEnabled('nextSteps', message.mode.saycodePromptBlocks, message.mode.saycodeSystemPromptEnabled));
                     // A capability of this turn's client, not under the Saycode instructions switch.
                     turnCards.setArchives(message.mode.saycodePromptBlocks?.archiveRequest === true);
+                    const mcpServerInstructions = await mcpServerInstructionsReader.read(mcpConfigSynchronizer.aplusServers);
                     const mcpSync = await measure('mcp-sync', () => mcpConfigSynchronizer.sync({
                         threadId: client.threadId,
                         resumeThread: client.threadId
                             ? async ({ threadId, mcpServers }) => {
                                 const nextDeveloperInstructions = buildCodexDeveloperInstructions({
                                     connectorGuidance: buildConnectorGuidance(mcpServers),
+                                    envKeyGuidance,
+                                    mcpServerInstructions,
                                     checkpointGuidance,
                                     agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
                                     nextStepsPrompt: NEXT_STEPS_PROMPT,
@@ -2803,6 +2839,8 @@ export async function runCodex(opts: {
 
                     const nextDeveloperInstructions = buildCodexDeveloperInstructions({
                         connectorGuidance: buildConnectorGuidance(mcpSync.mcpServers),
+                        envKeyGuidance,
+                        mcpServerInstructions,
                         checkpointGuidance,
                         agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
                         nextStepsPrompt: NEXT_STEPS_PROMPT,
@@ -2958,15 +2996,28 @@ export async function runCodex(opts: {
                     if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                     if (owningReviewSignal.aborted) { lessonProposalTurn.cancel(); reviewInstruction = ''; }
                     const skillInputs = [];
+                    let localSkillScope: string | null = null;
                     if (message.mode.skill) {
-                        const cwd = await acceptsCodexSkills()
+                        if (skillWasStopped()) { lessonProposalTurn.cancel(); continue; }
+                        const selection = message.mode.skill;
+                        const cwd = (selection.localPermit ? localSkillInput : await acceptsCodexSkills())
                             ? await Promise.resolve().then(() => realSkillDirectory(process.cwd())).catch(() => null) : null;
+                        const allowed = cwd && (!selection.localPermit || await client.hasPersonalSkillLogin(cwd).catch(() => false));
                         if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
-                        const catalog = cwd ? await client.listSkills(cwd).catch(() => null) : null;
-                        if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
+                        const catalog = allowed && cwd ? await client.listSkills(cwd).catch(() => null) : null;
+                        if (owningForegroundSignal.aborted || skillWasStopped()) { lessonProposalTurn.cancel(); continue; }
                         if (owningReviewSignal.aborted) { lessonProposalTurn.cancel(); reviewInstruction = ''; }
-                        const skill = cwd && resolveCodexSkill(catalog, machineId ?? '', cwd, message.mode.skill.ref);
-                        if (!skill) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
+                        const skill = cwd && resolveCodexSkill(catalog, machineId ?? '', cwd, selection.ref);
+                        if (!skill || !cwd) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
+                        if (selection.localPermit) {
+                            const sessionId = session.sessionId;
+                            localSkillScope = JSON.stringify([sessionId, cwd]);
+                            const accepted = upgradeRetry ? upgradeRetry.localSkill?.scope === localSkillScope
+                                : machineId && await consumeLocalCodexSkillPermit({ machineId, sessionId, cwd, ref: selection.ref,
+                                    permit: selection.localPermit.token, turnHash: selection.localPermit.turnHash });
+                            if (!accepted || session.sessionId !== sessionId) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
+                        }
+                        if (owningForegroundSignal.aborted || skillWasStopped()) { lessonProposalTurn.cancel(); continue; }
                         skillInputs.push(skill);
                     }
                     if (canApplyContinuation && literalTurnText) preparedContinuation = deferredContinuation.prepare(message.message, { literalText: true });
@@ -3030,7 +3081,7 @@ export async function runCodex(opts: {
                     latestCodexFailure = null;
                     const result = await client.sendTurnAndWait(turnPrompt, {
                         beforeDispatch: () => {
-                            if (message.mode.skill && owningForegroundSignal.aborted) {
+                            if (message.mode.skill && (owningForegroundSignal.aborted || skillWasStopped())) {
                                 inputInvalidated = true;
                                 throw new Error('Codex skill turn was cancelled before dispatch');
                             }
@@ -3072,17 +3123,19 @@ export async function runCodex(opts: {
                     latency?.finish(result.aborted ? 'cancelled' : 'completed');
                     lessonFrame.acceptingSteer = false;
                     if (lessonFrame.pendingSteer) preemptLessonReview();
-                    if (latestCodexFailure && codexUpgradeRetryMessage !== message && codexUpgradeRequired(latestCodexFailure, await codexSelfUpdate.runningVersion)) {
-                        codexUpgradeRetryMessage = message;
+                    if (latestCodexFailure && !upgradeRetry && codexUpgradeRequired(latestCodexFailure, await codexSelfUpdate.runningVersion)) {
+                        if (localSkillScope && (owningForegroundSignal.aborted || skillWasStopped())) continue;
                         // Saycode Desktop's staging patch reads this tag as "self-update is built in" and leaves the bundle alone.
                         logger.debug('[codex-self-update] Codex CLI is too old for this turn; updating it and retrying once');
                         messageBuffer.addMessage('Updating Codex CLI and retrying...', 'status');
                         session.sendSessionEvent({ type: 'message', message: 'Codex CLI가 오래되어 자동 업데이트 중입니다. 완료 후 요청을 다시 시도합니다.' });
                         try {
                             const updatedVersion = await codexSelfUpdate.update();
+                            if (localSkillScope && (owningForegroundSignal.aborted || skillWasStopped())) continue;
                             await client.reconnectAndResumeThread();
                             codexSelfUpdate.markRunning(updatedVersion);
-                            pending = message;
+                            if (localSkillScope && (owningForegroundSignal.aborted || skillWasStopped())) continue;
+                            upgradeQueue.pending = { message, localSkill: localSkillScope ? { scope: localSkillScope, stopRevision: skillStopAtAdmission } : null };
                             messageBuffer.addMessage('Codex CLI updated; retrying request', 'status');
                             session.sendSessionEvent({ type: 'message', message: 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.' });
                             continue;
@@ -3172,11 +3225,11 @@ export async function runCodex(opts: {
                             capacityRetryTimer = null;
                             // Whatever the user sent meanwhile is the next turn instead.
                             if (turnCapacityRetryGeneration !== capacityRetryGeneration
-                                || shouldExit || thinking || pending || messageQueue.size() > 0 || messageQueue.isClosed()) {
+                                || shouldExit || thinking || upgradeQueue.pending || messageQueue.size() > 0 || messageQueue.isClosed()) {
                                 session.inputEvidence.cancelContinuation('replaced');
                                 logger.debug('[Codex] Capacity continuation skipped: session moved on');
                                 // A run-once session stayed only for this continuation; wake its idle wait so it exits.
-                                if (runOnceTurnEnded && !pending && messageQueue.size() === 0) {
+                                if (runOnceTurnEnded && !upgradeQueue.pending && messageQueue.size() === 0) {
                                     shouldExit = true;
                                     messageQueue.close();
                                 }
@@ -3275,7 +3328,7 @@ export async function runCodex(opts: {
                     thinking = false;
                     session.keepAlive(thinking, 'remote');
                     emitReadyIfIdle({
-                        pending,
+                        pending: upgradeQueue.pending,
                         queueSize: () => messageQueue.size(),
                         shouldExit,
                         sendReady,

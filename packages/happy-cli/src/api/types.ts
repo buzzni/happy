@@ -476,6 +476,7 @@ export type Machine = {
  */
 export const MessageMetaSchema = z.object({
   codexSkillRef: z.unknown().optional(),
+  codexSkillLocalPermit: z.unknown().optional(),
   setupTokenCapacityActor: z.unknown().optional(),
   // Retain malformed/unknown versions for explicit rejection; never strip into ordinary input.
   hubPrompt: z.unknown().optional(),
@@ -510,6 +511,10 @@ export const MessageMetaSchema = z.object({
   // this question). Claude gets those with the turn input, never in the system prompt, so they cannot force a
   // provider restart (Saycode specs/claude-turn-relaunch-latency). .catch(): a malformed list is "none marked".
   turnOnlyPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
+  // "the app sends this scheduled turn's result itself" (Saycode specs/automation-result-channel-delivery R9). Set by
+  // the daemon only, for this one turn. Top-level rather than in saycodePromptBlocks: a session process from before
+  // this key strips it and keeps the user's block overrides, where an emptied saycodePromptBlocks would reset them.
+  automationDelivery: z.boolean().optional().catch(undefined),
   // Per-block overrides for individually toggleable Saycode-owned blocks. Delegation
   // blocks default on; other missing entries inherit saycodeSystemPromptEnabled. The
   // chat title instruction is deliberately excluded because it is always on.

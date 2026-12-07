@@ -9,7 +9,7 @@ import { createBrowserNativeDeviceProof, type BrowserNativeDeviceSigner } from '
 import { createManualPersonalSpawn, MANUAL_PERSONAL_ENV } from './manualPersonalClaude';
 import { createOwnedContactIdentity, createOwnedSpawnRuntime, createOwnedStartGuard, ownedSessionAuthorship } from './ownedSpawnRuntime';
 import { ownershipHappyOrigin, ownershipTrustEnv } from './sessionOwnershipTrust';
-import { createAgentCallerLaunches, OWNER_CONTACT_SWITCH, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
+import { createAgentCallerLaunches, ownerContactSwitchOn, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
 import { drainWorktreeOperations } from './worktreeOps';
 import { drainBashRpcs } from '@/modules/common/bashRpcScheduler';
 import { createMachineSetupTokenProtocol, MachineRotationError } from './machineSetupTokenProtocol';
@@ -106,6 +106,8 @@ import { decideResumeCredentials, readStagedTokenFromHomeDir, tokensShareIdentit
 
 import { cleanupDaemonState, isDaemonRunningCurrentlyInstalledHappyVersion, stopDaemon } from './controlClient';
 import { preflightDaemonControlServer, startDaemonControlServer } from './controlServer';
+import { createLocalCodexSkillControl } from './localCodexSkills';
+import { approvedCodexSkillDirectory, createCodexSkillListHandler } from '@/codex/codexSkillCatalog';
 import { BrowserBridge } from './browserBridge';
 import { BrowserLocalSetup, shouldEnableBrowserLocalSetup } from './browserLocalSetup';
 import { fetchBrowserExtensionScope } from './browserExtensionScope';
@@ -147,6 +149,8 @@ import {
   BROWSER_CONTINUATION_ENV,
   captureSaycodeAgentEnvironment,
   honorsManagedAiCredentials,
+  isUnsafeRequestKey,
+  requestEnvironmentReachingSession,
   overlayManagedCredentialEnvironment,
   stripManagedCredentialConflicts,
   verifyAiAuthSelection,
@@ -174,6 +178,8 @@ import { detectCLIAvailability } from '@/utils/detectCLI';
 import { buildResumeLaunch, resumeLaunchAgent } from '@/resume/handleResumeCommand';
 import { agentMcpServerNames, prepareLaunchMcpServers, type LaunchMcpRequest, type PreparedLaunchMcpServers } from '@/aplus/launchMcpServers';
 import { stageLaunchMcpServersSeedFile } from '@/aplus/launchMcpSeed';
+import { buildEnvKeyReport, encodeEnvKeyReport, ENV_KEY_REPORT_ENV } from '@/aplus/envKeyReport';
+import { prepareMcpCallerGrantPipe } from '@/aplus/mcpCallerGrantPipe';
 import { fetchAplusMcpServerNames } from '@/aplus/fetchAplusMcpServers';
 import { detectResumeSupport } from '@/resume/localHappyAgentAuth';
 import { decodeBase64, decrypt, encodeBase64, encrypt } from '@/api/encryption';
@@ -230,6 +236,7 @@ import {
   readIdleStopGuardConfig,
   evaluateIdleStopGuard,
   evaluateBusyOnlyStopGuard,
+  isIdleReaperIdleStop,
   resolveStopSessionMode,
   restoreSessionStartTimes,
   readEmptySessionReaperMs,
@@ -409,7 +416,7 @@ import {
   spawnChannelHostChild,
   type ChannelHostSupervisor,
 } from '@/channelHost/channelHostSupervisor';
-import { createChannelHostSessions } from '@/channelHost/channelHostSessions';
+import { channelChatProcessState, createChannelHostSessions, isChannelChatMetadata } from '@/channelHost/channelHostSessions';
 import {
   injectCheckpointSpawnContext,
   readCheckpointSpawnContext,
@@ -1530,6 +1537,7 @@ export async function startDaemon(): Promise<void> {
     // Retain session data after process exits so resume can still find it.
     // Pre-populate from disk so sessions survive daemon restarts.
     const sessionIdToFinishedSession = new Map<string, TrackedSession>();
+    const idleStoppedChannelChildren = new WeakSet<TrackedSession>();
     for (const [id, s] of Object.entries(persistedSessions)) {
       sessionIdToFinishedSession.set(id, {
         ...hydrateTrackedSessionFromPersisted(s),
@@ -2504,6 +2512,14 @@ export async function startDaemon(): Promise<void> {
           sessionSource,
           delegatedFrom: options.delegatedFrom,
         }));
+        // Names only: the runner tells the agent which of these reached it (specs/agent-harness-f1-cli-env-key-report).
+        // A spawn that continues a conversation (recovery, fork) is a resumed process for the agent.
+        extraEnv[ENV_KEY_REPORT_ENV] = encodeEnvKeyReport(buildEnvKeyReport({
+          origin: options.resumeClaudeSessionId || options.resumeCodexThreadId ? 'resume' : 'spawn',
+          requested: options.environmentVariables,
+          forwarded: requestEnvironmentReachingSession(options.environmentVariables, managedAiCredentialEnvironment),
+          isUnsafe: isUnsafeRequestKey,
+        }));
         logger.debug(`[DAEMON RUN] Environment variable keys (before expansion) (${Object.keys(extraEnv).length}): ${Object.keys(extraEnv).join(', ')}`);
 
         // Expand ${VAR} references from daemon's process.env
@@ -3038,28 +3054,33 @@ export async function startDaemon(): Promise<void> {
       try { standardWorkspace = !JSON.parse(env.HAPPY_PROJECT_SANDBOX_CONFIG ?? '{}').checkpointProtection; } catch { /* Existing startup validates malformed config. */ }
       const workspaceControlId = workspaceReservation?.acquired && !prepared && !scopeReports && (args[0] === 'codex' || args[0] === 'claude') && standardWorkspace
         ? randomUUID() : null;
-      // Owner contact (default OFF): a one-time capability on one more private pipe; null leaves the launch unchanged.
+      // Owner contact (ownerContactSwitchOn): a one-time capability on one more private pipe; null leaves the launch unchanged.
       const ownedSessionId = resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID;
       const owned = prepared || !ownedSessionId || !ownedLaunchLineage ? null
         : await ownedLaunchLineage(ownedSessionId).catch(() => 'unknown' as const);
       const ownerLaunch = prepared ? null : callerLaunches?.prepareLaunch({ cwd, agentEnvironment: captureSaycodeAgentEnvironment(env), owned }) ?? null;
       const appWarmPipe = appWarmLaunchToken ? appWarmLaunchPipe(appWarmLaunchToken) : null;
-      const withOwnerPipe = (base: import('child_process').SpawnOptions['stdio']) => {
+      const withLaunchPipes = (base: import('child_process').SpawnOptions['stdio']) => {
         const owner = ownerLaunch?.stdio(base ?? 'ignore') ?? { stdio: base, environment: {} };
         const warm = appWarmPipe?.stdio(owner.stdio ?? 'ignore');
         return warm ? { stdio: warm.stdio, environment: { ...owner.environment, ...warm.environment } } : owner;
       };
+      // The caller grant goes on its own pipe: any same-user process can read a start environment.
+      const grantLaunch = prepared ? null : prepareMcpCallerGrantPipe(env);
       const startupLogFileName = 'daemon-session-startup.log';
       const happyProcess = prepared?.childProcess ?? await launchManagedAiCredentialSession(launchAuthorityEnvironment,
         () => {
-          const { stdio, environment: ownerEnvironment } = withOwnerPipe(scopeReports ? ['ignore', 'ignore', 'ignore', 'pipe']
+          const { stdio: launchStdio, environment: launchEnvironment } = withLaunchPipes(scopeReports ? ['ignore', 'ignore', 'ignore', 'pipe']
             : captureSpawnOutputStdio(startupLogFileName, `session ${resumeTargetSessionId ?? 'new'} from ${cwd}`));
+          const { stdio, environment: grantEnvironment } = grantLaunch?.stdio(launchStdio ?? 'ignore') ?? { stdio: launchStdio, environment: {} };
           try {
             workspaceLaunch.submitted = true; onProcessSubmission?.();
             const childStdio: import('node:child_process').SpawnOptions['stdio'] = onOwnedChild || workspaceControlId
               ? [...(Array.isArray(stdio) ? stdio : [stdio ?? 'ignore', stdio ?? 'ignore', stdio ?? 'ignore']), 'ipc'] : stdio;
-            const child = spawnHappyCLI(args, { cwd, detached: true, stdio: childStdio, env: { ...env, ...scopeReports?.environment, ...ownerEnvironment,
-              ...(workspaceControlId ? { [WORKSPACE_CONTEXT_CONTROL_ENV]: workspaceControlId } : {}) } });
+            const child = spawnHappyCLI(args, { cwd, detached: true, stdio: childStdio, env: { ...(grantLaunch?.env ?? env), ...scopeReports?.environment, ...launchEnvironment,
+              ...grantEnvironment, ...(workspaceControlId ? { [WORKSPACE_CONTEXT_CONTROL_ENV]: workspaceControlId } : {}) } });
+            // Written at once: the session blocks on this pipe at startup.
+            grantLaunch?.attach(child);
             if (workspaceControlId && workspaceReservation?.acquired && child.pid) {
               const reservation = workspaceReservation, pid = child.pid;
               const owned = observeWorkspaceContextChild({ child, launchId: workspaceControlId, persist: async () => {
@@ -3316,6 +3337,8 @@ export async function startDaemon(): Promise<void> {
       mcpCallerGrantEnvelope?: string;
       mcpConfigProjectId?: string;
       personalChatId?: string;
+      /** Private channel host request. The public machine RPC cannot set this field. */
+      channelHostChat?: true;
       /** Daemon-internal only: the grant a scheduled run exchanged for the conversation it delivers to. */
       trustedMcpContext?: AutomationMcpSpawnContext;
       expectedConnectors?: string[];
@@ -3445,7 +3468,7 @@ export async function startDaemon(): Promise<void> {
             errorMessage: `Cannot resume session ${happySessionId}: ${credentialDecision.reason}`,
           };
         }
-        if (options?.automation && !workMachine
+        if ((options?.automation || options?.channelHostChat) && !workMachine
             && !tokensShareIdentity(credentialDecision.token, credentials.token)) {
           return {
             type: 'error',
@@ -3475,6 +3498,10 @@ export async function startDaemon(): Promise<void> {
             code: 'SESSION_SERVER_UNAVAILABLE',
             errorMessage: `Cannot safely resume session ${happySessionId}: latest server metadata is unavailable. Retry when the server is reachable.`,
           };
+        }
+        if (options?.channelHostChat && (!options.personalChatId
+          || !isChannelChatMetadata(serverSnapshot.metadata, machineId, options.personalChatId))) {
+          return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: 'The channel Chat is no longer on this machine.' };
         }
         // The skip baseline is the last seq the previous child delivered to its
         // agent loop — NOT the server head: messages that arrived while the
@@ -3745,6 +3772,14 @@ export async function startDaemon(): Promise<void> {
             errorMessage: `MCP caller grant rejected (${mcpEnvironment.reason})`,
           };
         }
+        // Rebuilt for every resumed process: a resume that carries no project keys (a checkpoint restart) reports none.
+        const requestedResumeEnvironment = { ...options?.environmentVariables, ...options?.automation?.environmentVariables };
+        mcpEnvironment.environmentVariables[ENV_KEY_REPORT_ENV] = encodeEnvKeyReport(buildEnvKeyReport({
+          origin: 'resume',
+          requested: requestedResumeEnvironment,
+          forwarded: requestEnvironmentReachingSession(requestedResumeEnvironment, managedAiCredentialEnvironment),
+          isUnsafe: isUnsafeRequestKey,
+        }));
         const checkpointProjectId = resumeMcpConfigProjectId?.trim()
           || priorCheckpointContext?.projectId;
         if (
@@ -4143,6 +4178,11 @@ export async function startDaemon(): Promise<void> {
       restartRefusal('launch') ?? admittedLaunches.track(() => spawnSession(options, trustedMcpContext));
     const resumeSessionAdmitted = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> =>
       restartRefusal('resume') ?? admittedLaunches.track(() => resumeSession(happySessionId, options));
+    const resumeRememberingEnvironment = requestEnvironments.rememberResume(
+      resumeSessionAdmitted,
+      sessionId => !resumeInFlight.has(sessionId)
+        && !hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
+    );
 
     const recoverSession = (
       happySessionId: string,
@@ -4375,7 +4415,12 @@ export async function startDaemon(): Promise<void> {
             }
           }
 
-          if (signalSent && session.happySessionId) pidToStoppedSessionId.set(pid, session.happySessionId);
+          if (signalSent && session.happySessionId) {
+            pidToStoppedSessionId.set(pid, session.happySessionId);
+            if (isIdleReaperIdleStop(context) && session.happySessionMetadataFromLocalWebhook?.source === 'channel') {
+              idleStoppedChannelChildren.add(session);
+            }
+          }
           pidToTrackedSession.delete(pid);
           recoveredPendingSpawnStartedAt.delete(pid);
           sessionStartTimes.delete(pid);
@@ -4673,7 +4718,14 @@ export async function startDaemon(): Promise<void> {
         bridge: browserBridge, readToken: async () => nativeMessaging.token,
         port: DEFAULT_BROWSER_BRIDGE_PORT, extension: localBrowserExtensionMetadata,
         persistPolicy: policy => writeBrowserSetupPolicy(browserSetupPolicyFile, policy),
-        extensionScope: () => fetchBrowserExtensionScope({ origin: readTrustedStudioOrigin(process.env), machineId, token: credentials.token }),
+        extensionScope: (signal, projectCaller) => fetchBrowserExtensionScope({
+          origin: readTrustedStudioOrigin(process.env), machineId, token: credentials.token, signal, projectCaller,
+        }),
+        settingsScope: async (token, studioOrigin, signal) => {
+          const origin = readTrustedStudioOrigin(process.env);
+          if (studioOrigin !== origin) throw new Error('SCOPE_UNAVAILABLE');
+          return (await fetchBrowserExtensionScope({ origin, machineId, token, signal })).viewerKey;
+        },
       }) : undefined;
     let stopBrowserBridge: () => Promise<void> = async () => {};
     // Chrome's native host finds this daemon through this record when its home is not a documented one.
@@ -4752,8 +4804,24 @@ export async function startDaemon(): Promise<void> {
       enabled: !standaloneWindows && terminalWorkersEnabled(),
       log: (message) => logger.debug(message),
     });
+    const localControlRoot = resolveDaemonAllowedRoot(process.env, os.homedir());
+    const localControlApprovedRoots = resolveDaemonApprovedRoots(process.env, configuration.happyHomeDir);
+    const localSkillMachineType = createMachineTypeMarker({ home: configuration.happyHomeDir, machineId });
+    const newLocalSkillCatalog = () => createCodexSkillListHandler({ machineId, allowedRoot: localControlRoot,
+      approvedRoots: () => localControlApprovedRoots?.() ?? [], isOrganizationMachine: async () => false,
+      localLoginOnly: true, createClient: () => new CodexAppServerClient() });
+    const localCodexSkills = process.platform === 'darwin' && !managedRuntimeActive ? createLocalCodexSkillControl({
+      machineId,
+      permitsUse: async () => launchReadiness.isReady() && await localSkillMachineType.read() !== 'shared' && (await readSettings()).machineType !== 'shared',
+      sessionActive: id => getCurrentChildren().some(child => child.happySessionId === id && child.happySessionMetadataFromLocalWebhook?.flavor === 'codex'),
+      // A chooser in another window can load without rejecting a user's send.
+      list: newLocalSkillCatalog(),
+      verifySelection: newLocalSkillCatalog(),
+      directory: cwd => approvedCodexSkillDirectory(cwd, localControlRoot, localControlApprovedRoots?.() ?? []).catch(() => null),
+    }) : undefined;
     const { port: controlPort, stop: stopControlServer, controlSecret, adoptTerminals } = await startDaemonControlServer({
       ...(managedRuntimeActive ? {} : { sessionRetention }),
+      localCodexSkills,
       terminalWorkers,
       takeAppWarmTurnGrant: (sessionId, launchToken) => appWarmTurnGrants.take(sessionId, launchToken),
       restartDrain: restartDrainControlPort,
@@ -4794,8 +4862,8 @@ export async function startDaemon(): Promise<void> {
         },
       } } : {}),
       // 제어 서버의 파일 접근도 같은 잠금 정책을 따른다(HAPPY_RPC_ALLOWED_ROOT).
-      allowedRoot: resolveDaemonAllowedRoot(process.env, os.homedir()),
-      approvedRoots: resolveDaemonApprovedRoots(process.env, configuration.happyHomeDir),
+      allowedRoot: localControlRoot,
+      approvedRoots: localControlApprovedRoots,
       standaloneDrain: standaloneWindows?.drain,
       writeScopeRuntime,
       managedRuntime: managedIdentity.status === 'active',
@@ -5894,6 +5962,7 @@ export async function startDaemon(): Promise<void> {
           sessionId,
         }),
         deliverConversation: (input) => deliverAutomationConversation(input, {
+          machineId,
           resolveSession: (sessionId) => {
             const tracked = findTrackedSessionById(sessionId);
             const directory = tracked?.happySessionMetadataFromLocalWebhook?.path ?? tracked?.directory;
@@ -6137,6 +6206,34 @@ export async function startDaemon(): Promise<void> {
         },
         createSession: (input) => api.getOrCreateSession({ ...input, state: { controlledByUser: false } }),
         spawnSession: (options) => spawnSessionAdmitted(options),
+        chatResume: {
+          state: (sessionId) => {
+            const exited = sessionIdToFinishedSession.get(sessionId);
+            const child = exited?.childProcess;
+            return channelChatProcessState({
+              machineId,
+              ready: launchReadiness.isReady() && launchReadiness.restartDeadline() === null,
+              launching: pendingMachineStarts.has(sessionId) || resumeInFlight.has(sessionId) || recoveryInFlight.has(sessionId)
+                || writeScopeRuntime?.isApplying(sessionId) === true,
+              live: hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
+              exited: exited?.encryption?.encryptionVariant === 'dataKey' && !readCheckpointSpawnContext(exited.agentEnvironment ?? {})
+                && exited.agentEnvironment?.[MANUAL_PERSONAL_ENV] === undefined
+                ? {
+                  idleExit: !!child && (child.exitCode !== null || child.signalCode !== null) && idleStoppedChannelChildren.has(exited),
+                  metadata: exited.happySessionMetadataFromLocalWebhook,
+                }
+                : undefined,
+            });
+          },
+          resume: (sessionId, options) => {
+            const binding = readSetupTokenResumeSelection(sessionIdToFinishedSession.get(sessionId)?.agentEnvironment)?.binding;
+            return resumeRememberingEnvironment(sessionId, {
+              ...options,
+              channelHostChat: true,
+              ...(binding ? { aiAuthRequirement: { version: 1, kind: 'organization', companyId: binding.companyId } } : {}),
+            });
+          },
+        },
         spawnWithSessionKey: async (options, dataKey) => {
           const runtime = await machineRotationFor(options);
           if (!runtime) return null;
@@ -6150,6 +6247,7 @@ export async function startDaemon(): Promise<void> {
         spawnChild: () => spawnChannelHostChild(channelHostEntry.entry, configuration.happyHomeDir),
         buildInit: () => ({
           v: 1,
+          chatResume: 1,
           dataDir: channelHostDirs.dataDir,
           extensionsDir: channelHostDirs.extensionsDir,
           machine: {
@@ -6188,10 +6286,10 @@ export async function startDaemon(): Promise<void> {
       return { machineId, credentials: currentCredentials, epoch: String(process.pid) };
     };
     const liveLaunch = (tracked: TrackedSession) => tracked.pid > 0 && isPidAlive(tracked.pid);
-    // Default OFF: the route refuses and agent-caller-binding answers only owned-journal sources.
+    // HAPPY_OWNER_CONTACT_V1=0: the route refuses and agent-caller-binding answers only owned-journal sources.
     // D5: a released daemon verifies A+ ownership documents with the pinned public trust unless the environment names its own.
     const ownershipOrigin = ownershipHappyOrigin(configuration.serverUrl), ownershipEnv = ownershipTrustEnv(process.env, ownershipOrigin);
-    callerLaunches = createAgentCallerLaunches({ enabled: process.env[OWNER_CONTACT_SWITCH] === '1',
+    callerLaunches = createAgentCallerLaunches({ enabled: ownerContactSwitchOn(process.env),
       identity: createOwnedContactIdentity(ownershipOrigin, ownedRegistration),
       trust: () => readOwnerContactTrust({ HAPPY_APLUS_STUDIO_ORIGIN: process.env.HAPPY_APLUS_STUDIO_ORIGIN, ...ownershipEnv }, ownershipOrigin), trackedByPid: pid => pidToTrackedSession.get(pid), live: liveLaunch });
     const ownedSpawn = createOwnedSpawnRuntime({ home: configuration.happyHomeDir, happyOrigin: ownershipOrigin, env: ownershipEnv,
@@ -6234,7 +6332,7 @@ export async function startDaemon(): Promise<void> {
       });
     }
     // Switch off: no lookup, so every launch is exactly the existing one.
-    if (process.env[OWNER_CONTACT_SWITCH] === '1') ownedLaunchLineage = sessionId => ownedSpawn.launchLineage(sessionId);
+    if (ownerContactSwitchOn(process.env)) ownedLaunchLineage = sessionId => ownedSpawn.launchLineage(sessionId);
     ownedPipeOnlyLaunch = options => ownedSpawn.pipeOnlyLaunch(options);
     const prepareBrowserSessionReconnect = createBrowserSessionReconnect();
     // Set RPC handlers
@@ -6270,11 +6368,7 @@ export async function startDaemon(): Promise<void> {
       difficultyRouting: difficultyRoutingHost,
       ...(channelHost ? { channelHostCall: channelHost.call } : {}),
       spawnSession: requestEnvironments.rememberSpawn(spawnSessionAdmitted),
-      resumeSession: requestEnvironments.rememberResume(
-        resumeSessionAdmitted,
-        sessionId => !resumeInFlight.has(sessionId)
-          && !hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
-      ),
+      resumeSession: resumeRememberingEnvironment,
       recoverSession: requestEnvironments.rememberResume(
         async (sessionId: string, options: Parameters<typeof recoverSession>[1]) => restartRefusal('resume') ?? admittedLaunches.track(() => recoverSession(sessionId, options)),
         sessionId => !recoveryInFlight.has(sessionId),

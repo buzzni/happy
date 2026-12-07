@@ -1,4 +1,4 @@
-import type { SessionOwnerContact } from '@/daemon/sessionOwnerContact'
+import { ownerContactFailure, type SessionOwnerContact } from '@/daemon/sessionOwnerContact'
 import { OwnerContactRequestSchema } from '@slopus/happy-wire'
 /** Executes the pinned CLI with private parent IPC; provider requests cannot supply authority. */
 import { fork } from 'node:child_process'
@@ -40,7 +40,7 @@ export function runAgentHostProcess(input: {
         try {
           const request = OwnerContactRequestSchema.parse(value.request)
           if (input.ownerContact) response = { reply: await input.ownerContact.call(request) }
-        } catch { /* Never forward adapter exceptions or credentials to the CLI. */ }
+        } catch (error) { response = { error: ownerContactFailure(error) } /* Never forward adapter exceptions or credentials to the CLI. */ }
         finally { pending-- }
         if (child.connected) child.send({ type: 'owner-contact-v1-result', requestId: value.requestId, ...response }, () => {})
         return

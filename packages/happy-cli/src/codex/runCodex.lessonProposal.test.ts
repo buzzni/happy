@@ -68,7 +68,7 @@ vi.mock('@/daemon/controlClient', () => ({ notifyDaemonSessionStarted: vi.fn(asy
 vi.mock('@/checkpoint/checkpointSessionComposition', () => ({ createCheckpointSessionComposition: vi.fn(async () => ({})) }));
 vi.mock('@/codex/codexSkills', () => ({ discoverCodexSkillCommands: vi.fn(async () => []) }));
 vi.mock('@/aplus/fetchAplusMcpServers', async (original) => ({ ...await original<typeof import('@/aplus/fetchAplusMcpServers')>(), fetchAplusMcpConfigSnapshot: vi.fn(async () => null) }));
-vi.mock('@/codex/codexMcpConfigSynchronizer', () => ({ CodexMcpConfigSynchronizer: class { mcpServers = {}; sync = async () => ({ mcpServers: this.mcpServers }); } }));
+vi.mock('@/codex/codexMcpConfigSynchronizer', () => ({ CodexMcpConfigSynchronizer: class { mcpServers = {}; aplusServers = {}; sync = async () => ({ mcpServers: this.mcpServers }); } }));
 vi.mock('@/codex/codexMcpRuntimeRecovery', () => ({ CodexMcpRuntimeRecovery: class {
     recoverBeforeTurn = async () => ({ status: 'ready' });
     readStatuses = async () => {
@@ -82,6 +82,8 @@ vi.mock('@/claude/utils/startHappyServer', () => ({ startHappyServer: vi.fn(asyn
 }) }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), debugLargeJson: vi.fn(), info: vi.fn(), infoDeveloper: vi.fn(), warn: vi.fn() } }));
 vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
+    enableUsageAccountObservation = vi.fn();
+    proxyUsageForResponse = () => null;
     setCuaShadow = () => {};
     threadId: string | null = null;
     connect = async () => {};

@@ -15,11 +15,13 @@
  * path and report null keys.
  */
 import { randomUUID } from 'node:crypto';
+import { basename, dirname } from 'node:path';
 
 import { encodeBase64, getRandomBytes, wrapDataEncryptionKey } from '@/api/encryption';
 import type { Metadata, Session } from '@/api/types';
 import { buildReconnectSessionEnvironment } from '@/daemon/reconnectSessionEnv';
-import type { SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
+import { stripUnsafeRequestedEnvironment } from '@/daemon/sessionEnv';
+import type { ResumeSessionResult, SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
 import type { Credentials } from '@/persistence';
 
 import { ChannelHostRequestError } from './channelHostSupervisor';
@@ -29,6 +31,26 @@ type SessionKeys = { dataEncryptionKey: string | null; dek: string | null };
 const RECONNECTING_AGENTS = new Set(['claude', 'codex']);
 /** A messenger conversation, not one started in a Saycode client (aplus-dev-studio specs/session-source-metadata). */
 const CHANNEL_SESSION_SOURCE = 'channel';
+
+type ChatProcessState = 'missing' | 'present' | 'unknown';
+type RetiredChat = { idleExit: boolean; metadata?: { source?: string; machineId?: string } };
+
+export function channelChatProcessState(input: {
+    machineId: string; ready: boolean; launching: boolean; live: boolean; exited?: RetiredChat;
+}): ChatProcessState {
+    if (!input.ready || input.launching) return 'unknown';
+    if (input.live) return 'present';
+    const { exited } = input;
+    return exited?.idleExit && exited.metadata?.source === CHANNEL_SESSION_SOURCE && exited.metadata.machineId === input.machineId
+        ? 'missing' : 'unknown';
+}
+
+export function isChannelChatMetadata(metadata: Pick<Metadata, 'source' | 'machineId' | 'path'>, machineId: string, chatId: string): boolean {
+    return metadata.source === CHANNEL_SESSION_SOURCE && metadata.machineId === machineId
+        && basename(metadata.path) === chatId && basename(dirname(metadata.path)) === 'chats';
+}
+
+type ResumeChatOptions = { personalChatId: string; environmentVariables?: Record<string, string>; mcpCallerGrantEnvelope?: string };
 
 const KNOWN_AGENTS = new Set(['claude', 'codex', 'gemini', 'grok', 'openclaw', 'opencode']);
 
@@ -81,6 +103,10 @@ export function createChannelHostSessions(deps: {
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     /** Trusted daemon creates a proof-bound session inside its ordinary spawn boundary. Null keeps the existing path. */
     spawnWithSessionKey?: (options: SpawnSessionOptions, dataKey: { key: Uint8Array; wrapped: Uint8Array }) => Promise<SpawnSessionResult | null>;
+    chatResume?: {
+        state(sessionId: string): ChatProcessState;
+        resume(sessionId: string, options: ResumeChatOptions): Promise<ResumeSessionResult>;
+    };
 }): { handle(method: string, params: unknown): Promise<unknown> } {
     const keys = new Map<string, SessionKeys>();
 
@@ -179,10 +205,33 @@ export function createChannelHostSessions(deps: {
         return { ...known };
     };
 
+    const chatRequest = async (method: string, params: unknown, recovery: NonNullable<typeof deps.chatResume>) => {
+        if (typeof params !== 'object' || !params || Array.isArray(params)) throw new ChannelHostRequestError('INVALID_PARAMS');
+        const { sessionId, personalChatId, environmentVariables, mcpCallerGrantEnvelope } = params as Record<string, unknown>;
+        if (typeof sessionId !== 'string' || !sessionId.trim()) throw new ChannelHostRequestError('INVALID_PARAMS');
+        if (method === 'chat-session-state') return recovery.state(sessionId);
+        if (typeof personalChatId !== 'string' || !personalChatId.trim() || !optionalString(mcpCallerGrantEnvelope)
+            || (environmentVariables !== undefined && (!environmentVariables || typeof environmentVariables !== 'object'
+                || Array.isArray(environmentVariables) || Object.values(environmentVariables).some(value => typeof value !== 'string')))) {
+            throw new ChannelHostRequestError('INVALID_PARAMS');
+        }
+        if (recovery.state(sessionId) !== 'missing') throw new ChannelHostRequestError('SESSION_NOT_STOPPED');
+        const requestedEnv = stripUnsafeRequestedEnvironment((environmentVariables as Record<string, string> | undefined) ?? {});
+        const chatEnv = Object.fromEntries(Object.entries(requestedEnv).filter(([key]) => key.toUpperCase() !== 'HAPPY_PROJECT_SANDBOX_CONFIG'));
+        const result = await recovery.resume(sessionId, {
+            personalChatId,
+            ...(environmentVariables === undefined ? {} : { environmentVariables: chatEnv }),
+            mcpCallerGrantEnvelope: mcpCallerGrantEnvelope as string | undefined,
+        });
+        if (result.type !== 'success' || result.sessionId !== sessionId) throw new ChannelHostRequestError('RESUME_FAILED');
+        return result.sessionId;
+    };
+
     return {
         async handle(method, params) {
             if (method === 'spawn') return spawn(params);
             if (method === 'dek') return dek(params);
+            if (deps.chatResume && (method === 'chat-session-state' || method === 'resume-chat')) return chatRequest(method, params, deps.chatResume);
             throw new ChannelHostRequestError('METHOD_UNKNOWN');
         },
     };

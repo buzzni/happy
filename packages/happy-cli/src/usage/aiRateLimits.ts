@@ -23,14 +23,18 @@ function withWindows(fiveHour: UsageRateLimitWindowV1 | null, weekly: UsageRateL
 }
 
 export function claudeRateLimits(limits: UsageLimits | null | undefined): UsageRateLimitsV1 | null {
+    if (!limits) return null;
     const window = (id: string): UsageRateLimitWindowV1 | null => {
-        const found = limits?.windows.find((candidate) => candidate.id === id);
+        const found = limits.windows.find((candidate) => candidate.id === id);
         const usedPercent = percent(found?.utilization);
         if (!found || usedPercent === null) return null;
         const resetsAt = found.resetsAt ? Date.parse(found.resetsAt) : NaN;
         return { usedPercent, resetsAt: Number.isFinite(resetsAt) ? resetsAt : null };
     };
-    return withWindows(window('five_hour'), window('seven_day'));
+    const rateLimits = withWindows(window('five_hour'), window('seven_day'));
+    const observedAt = limits.capturedAt;
+    return rateLimits && (Number.isSafeInteger(observedAt) && observedAt > 0 && observedAt <= 8_640_000_000_000_000
+        ? { ...rateLimits, observedAt } : rateLimits);
 }
 
 /** `rateLimits` of Codex's `account/rateLimits/updated` (`RateLimitSnapshot` in its v2 protocol). */

@@ -24,7 +24,7 @@ async function readAllowlist(chrome) {
     return parseAllowlist(allowlist)
 }
 
-const ALLOWLIST_HINT = 'the site allowlist configured in the Happy Browser Bridge extension'
+const ALLOWLIST_HINT = 'the site allowlist configured in Saycode Browser Extension'
 
 /**
  * For a URL the caller supplied (a navigate/tabs_open destination). Echoing
@@ -231,6 +231,17 @@ const handlers = {
             // image that isn't what was asked for, with nothing saying so.
             return captureFullPage(chrome, tab.id)
         }
+        // captureVisibleTab shoots whatever tab is in front of the window, not
+        // tab.id — a background tab would come back as another page, past the
+        // approval and the allowlist both.
+        const notInFront = () => new CommandError('TAB_NOT_ACTIVE',
+            `Tab ${tab.id} is not the front tab of its window; bring it to the front before a screenshot`)
+        if (!tab.active) {
+            // CDP attaches to tab.id, so it shoots the right page — and on a
+            // headless box it is the only way, since nobody can bring the tab forward.
+            if (await isDebuggerTierEnabled(chrome)) return captureViewport(chrome, tab.id)
+            throw notInFront()
+        }
         let dataUrl
         try {
             dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' })
@@ -243,6 +254,9 @@ const handlers = {
             if (!(await isDebuggerTierEnabled(chrome))) throw e
             return captureViewport(chrome, tab.id)
         }
+        // The front tab can change while the shot is taken; such a shot is of another page.
+        const [front] = await chrome.tabs.query({ active: true, windowId: tab.windowId })
+        if (front?.id !== tab.id) throw notInFront()
         const [, dataB64] = dataUrl.split(',')
         return { mimeType: 'image/png', dataB64 }
     },

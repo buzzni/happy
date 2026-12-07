@@ -1794,7 +1794,9 @@ describe('ApiSessionClient v3 messages API migration', () => {
 
         it('stamps the run plan tier for the event provider', async () => {
             const client = new ApiSessionClient('fake-token', session);
-            client.setAiPlanTierSource({ current: (provider) => (provider === 'openai' ? 'chatgpt:plus' : null) });
+            client.setAiPlanTierSource({
+                current: (provider) => (provider === 'openai' ? 'chatgpt:plus' : null),
+            });
             client.sendProviderUsageEvent(usageEvent());
             expect(sentEvents()[0]).toMatchObject({ planTier: 'chatgpt:plus' });
             await client.close();
@@ -1810,8 +1812,29 @@ describe('ApiSessionClient v3 messages API migration', () => {
                 model: 'claude-test', usage: { input_tokens: 10, output_tokens: 5 }, env: {},
             }));
             expect(sentEvents()[0]).toMatchObject({
-                rateLimits: { fiveHour: { usedPercent: 72, resetsAt: Date.parse('2026-11-24T05:00:00.000Z') } },
+                rateLimits: { observedAt: 1, fiveHour: { usedPercent: 72, resetsAt: Date.parse('2026-11-24T05:00:00.000Z') } },
             });
+            await client.close();
+        });
+
+        it('keeps the prior Claude login quota anonymous until the new query supplies its own windows', async () => {
+            const client = new ApiSessionClient('fake-token', session);
+            (client as unknown as { agentState: unknown }).agentState = {
+                usageLimits: { capturedAt: 1, windows: [{ id: 'seven_day', utilization: 72, resetsAt: null }] },
+            };
+            const rateLimits = { fiveHour: { usedPercent: 23, resetsAt: null } };
+            const accountQuota = vi.fn().mockReturnValueOnce(null).mockReturnValue({ accountEmail: 'new@example.com', rateLimits });
+            client.setAiPlanTierSource({ current: () => 'claude:pro', accountQuota });
+            for (const messageId of ['before-observation', 'after-observation']) {
+                client.sendProviderUsageEvent(createClaudeUsageEvent({
+                    sessionId: 'test-session-id', occurredAt: 1_788_000_000_000, messageId, transcriptUuid: messageId,
+                    model: 'claude-test', usage: { input_tokens: 10, output_tokens: 5 }, env: {},
+                }));
+            }
+            expect(sentEvents()[0]).not.toHaveProperty('accountEmail');
+            expect(sentEvents()[0].rateLimits).toEqual({ observedAt: 1, weekly: { usedPercent: 72, resetsAt: null } });
+            expect(sentEvents()[1]).toMatchObject({ accountEmail: 'new@example.com', rateLimits });
+            expect(sentEvents()[1].rateLimits).toEqual(rateLimits);
             await client.close();
         });
 
@@ -1825,6 +1848,7 @@ describe('ApiSessionClient v3 messages API migration', () => {
                 usage: { totalTokens: 15, inputTokens: 10, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 5, reasoningOutputTokens: 0 },
             }));
             expect(sentEvents().map((event) => 'planTier' in event)).toEqual([false, false]);
+            expect(sentEvents().map((event) => 'accountEmail' in event)).toEqual([false, false]);
             // A Codex event never takes Claude's session windows.
             expect(sentEvents().map((event) => 'rateLimits' in event)).toEqual([false, false]);
             await client.close();

@@ -565,6 +565,38 @@ function formatGoalHookJsonValidationWarning(version) {
     ].join(' ');
 }
 
+const EXEC_FORM_HOOKS_VERSION = '2.1.276';
+
+/**
+ * Happy writes Windows hooks in exec form (`command` + `args`, no shell). A Claude that predates exec
+ * form runs `command` alone as a shell line — the bare executable — so the tool policy hooks never
+ * run and every call goes unchecked. Such a Claude is refused rather than run without the gate.
+ * @param {string|null} version
+ * @param {string} platform
+ * @param {string|null} settingsText - the `--settings` file Happy passes, if any
+ * @returns {boolean}
+ */
+function execFormHooksUnsupported(version, platform, settingsText) {
+    if (platform !== 'win32' || !version || !settingsText) return false;
+    if (compareVersions(version, EXEC_FORM_HOOKS_VERSION) >= 0) return false;
+    try {
+        const hooks = Object.values(JSON.parse(settingsText).hooks ?? {}).flat().flatMap((entry) => entry.hooks ?? []);
+        return hooks.some((hook) => Array.isArray(hook.args));
+    } catch (e) {
+        return false;
+    }
+}
+
+function readSettingsArg(argv) {
+    const index = argv.indexOf('--settings');
+    if (index < 0 || !argv[index + 1]) return null;
+    try {
+        return fs.readFileSync(argv[index + 1], 'utf8');
+    } catch (e) {
+        return null;
+    }
+}
+
 /**
  * Get the CLI path to use (global installation)
  * @returns {string} Path to cli.js
@@ -592,6 +624,11 @@ function getClaudeCliPath() {
     console.error(`\x1b[90mUsing Claude Code${versionStr} from ${result.source}\x1b[0m`);
     if (shouldWarnAboutGoalHookJsonValidationRisk(version)) {
         console.error(formatGoalHookJsonValidationWarning(version));
+    }
+    if (execFormHooksUnsupported(version, process.platform, readSettingsArg(process.argv))) {
+        console.error(`\n\x1b[1m\x1b[33mClaude Code v${version} is too old for Happy on Windows.\x1b[0m`);
+        console.error(`Update Claude Code to ${EXEC_FORM_HOOKS_VERSION} or newer (\x1b[36mclaude update\x1b[0m), then start again.\n`);
+        process.exit(1);
     }
 
     return result.path;
@@ -692,6 +729,7 @@ module.exports = {
     shouldWarnAboutGoalHookJsonValidationRisk,
     formatGoalHookJsonValidationWarning,
     GOAL_HOOK_JSON_VALIDATION_FIXED_VERSION,
+    execFormHooksUnsupported,
     getClaudeCliPath,
     runClaudeCli
 };

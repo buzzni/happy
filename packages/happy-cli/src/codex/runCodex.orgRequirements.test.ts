@@ -80,6 +80,8 @@ let turnsSent: { text: string; options?: Record<string, unknown> }[] = [];
 
 vi.mock('@/codex/codexAppServerClient', () => ({
     CodexAppServerClient: class {
+        enableUsageAccountObservation = vi.fn();
+        proxyUsageForResponse = () => null;
         setCuaShadow = () => {};
         setEventHandler = vi.fn();
         setApprovalHandler = vi.fn();

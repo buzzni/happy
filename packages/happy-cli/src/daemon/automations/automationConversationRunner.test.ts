@@ -23,6 +23,17 @@ describe('ordinary conversation delivery', () => {
     expect(deps.ensureRunning).toHaveBeenCalledWith('s1', undefined); expect(deps.deliver).toHaveBeenCalledWith({ wireVersion: 1, runId: 'r1', claimToken: 'token', sessionId: 's1', expectedSeq: 4, contentCiphertext: 'ciphertext' })
     expect(deps.encryptUserMessage.mock.calls[0]?.[1]).toMatchObject({ role: 'user', content: { type: 'text', text: 'Report' }, localKey: 'happy-automation:r1', meta: { sentFrom: 'automation' } })
   })
+  // Saycode specs/automation-result-channel-delivery R9: only when the app sends the result itself.
+  it('marks the turn whose result this machine sends, and only that turn', async () => {
+    const deps = { ...setup(), machineId: 'pc-1' }
+    await deliverAutomationConversation({ ...request, resultTargetMachineId: 'pc-1' }, deps)
+    expect(deps.encryptUserMessage.mock.calls[0]?.[1]).toMatchObject({ meta: { sentFrom: 'automation', automationDelivery: true } })
+    // A target on another machine is skipped by the delivery, so the agent is not told the app sends it.
+    await deliverAutomationConversation({ ...request, resultTargetMachineId: 'pc-2' }, deps)
+    await deliverAutomationConversation(request, deps)
+    expect(deps.encryptUserMessage.mock.calls[1]?.[1]).toEqual(expect.objectContaining({ meta: { sentFrom: 'automation' } }))
+    expect(deps.encryptUserMessage.mock.calls[2]?.[1]).toEqual(expect.objectContaining({ meta: { sentFrom: 'automation' } }))
+  })
   it('resumes a stopped conversation with the connector grant the run exchanged', async () => {
     const deps = setup()
     const mcpSpawnContext = { mcpCallerGrant: 'grant', mcpConfigProjectId: 'chat:c', bindingStatus: 'BOUND' as const, connectorPolicy: 'optional' as const, requiredConnectors: [] }

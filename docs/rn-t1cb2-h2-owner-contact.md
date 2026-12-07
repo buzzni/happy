@@ -5,10 +5,13 @@
 Core의 기존 인증·세션 제어 경계이며 계약과 wire는 변경하지 않았다. 원격 Desktop main(D1),
 A+ 서버(A1), owned child contact handoff(H3)는 범위 밖이며 그 경계는 fake/주입 port로 검증한다.
 
-## 스위치 — 기본 OFF
+## 스위치 — 기본 ON(2026-12-05 배포 0단계, Windows는 `=1`일 때만), `=0`이면 OFF
 
-`HAPPY_OWNER_CONTACT_V1=1`을 daemon과 host 프로세스가 각각 읽는다. 스위치는 경로를 여는 것뿐이며
-source·owner·scope·depth의 근거가 아니다. OFF이면:
+`HAPPY_OWNER_CONTACT_V1`을 daemon과 host 프로세스가 각각 읽는다(`ownerContactSwitchOn`: `0`이 아니면 켜짐).
+처음에는 기본 OFF였으나 환경 변수로만 켜는 방식이 수동·업데이트 재시작 때마다 빠져(실기 2026-12-05) 기본 ON으로
+바꿨다. 스위치는 경로를 여는 것뿐이며 source·owner·scope·depth의 근거가 아니다. daemon이 준비하지 않은 host(launch
+capability 없음)는 스위치와 관계없이 꺼진 경로를 탄다. Windows는 추가 capability pipe가 실기 검증 전이라(MCP caller-grant
+pipe와 같은 이유) `=1`일 때만 켠다. `=0`도 환경 변수라, 그 값이 없는 환경에서 데몬을 다시 띄우면 다시 켜진다. OFF이면:
 
 - host(`startHostOwnerContact`)는 키 생성·daemon 보고·lookup·소켓·env 변경 없이 기존과 같은
   `startSessionAgentBroker(..., undefined)`만 호출한다. managed 세션도 같다.
@@ -49,6 +52,12 @@ ON이어도 trust 설정(`HAPPY_SESSION_OWNERSHIP_ENABLED/ISSUER/AUDIENCE/PUBLIC
   depth 0, scope는 daemon이 실제로 띄운 cwd의 realpath. agent grant가 있는 launch는 lineage를 daemon이
   확인할 수 없으므로 `caller-lineage-unknown`으로 소유 확장만 unavailable이다. 기존 provider env 전달은
   그대로다. depth≥1 binding은 daemon이 기록한 owned lineage(H3)에서만 생긴다.
+  - 보완(2026-12-05): 소유 생성(owned spawn) 경로의 depth 0 scope는 spawn env의 `SAYCODE_AGENT_SCOPE`(Desktop이 보내는 프로젝트
+    폴더)를 쓴다. 이 경로의 spawn 옵션은 A+가 서명한 intent의 `spawnDigest`와 같아야만 받아들여지므로 형식만 검사된 요청 값이
+    아니다. 그 값이 절대 경로이고, 실제 launch 디렉터리를 포함하며, 파일시스템 루트가 아닐 때만 쓰고 아니면 launch 디렉터리
+    realpath를 그대로 쓴다. 소유자가 프로젝트 폴더에서 직접 대화를 열 때와 같은 범위라 새 권한이 아니다. 작업트리
+    (`.aplus/worktrees/…`)에서 연 대화의 scope가 그 작업트리로 좁아져, Desktop target read가 같은 프로젝트의 다른 작업트리 대화를
+    모두 `out-of-scope`로 빼던 문제(회사 PC 실기, `lookup … returned=` 0건)를 고친다. owned spawn이 아닌 launch는 그대로다.
 - **현재 binding 확인(H2-R-03·R-06)**: host는 서명 전·전송 후·응답 채택 전 각 단계에서 daemon
   `/caller-binding/current`로 자기 callerBindingId가 아직 현재인지 확인한다. 재개로 교체되었거나 launch가
   끝났으면 만료 전 contact가 남아 있어도 서명·전송·응답 채택을 하지 않는다. 확인 실패는 "현재 아님"이다.
@@ -72,7 +81,11 @@ ON이어도 trust 설정(`HAPPY_SESSION_OWNERSHIP_ENABLED/ISSUER/AUDIENCE/PUBLIC
 - **lookup 제한**: 목적지는 daemon trust의 Studio origin뿐이고 요청 body는
   `{machineId, callerBindingId, hostEpoch}`로 고정이다(A+ `relays/lookup`). bearer는 host 프로세스의
   Happy credential이며 CLI/provider/로그로 나가지 않는다. `currentContact`는 같은 lookup이 서명된 동일
-  contact를 계속 돌려주는지로 등록·철회를 재확인한다.
+  contact를 계속 돌려주는지로 등록·철회를 재확인한다. 응답을 받은 뒤의 재확인만은 같은 Desktop instance가 그사이
+  갱신한 contact도 인정한다. 서명·만료·binding이 유효하고 `desktopInstanceId`·`ownerSubject`·`sourceAuthority`가
+  같으며 `issuedAt`이 같거나 늦어야 한다. Desktop은 약 40초마다 새 key·method·epoch로 다시 등록하므로, 동일 contact만
+  인정하면 갱신마다 처리 중이던 응답 하나를 버렸다(2026-12-07 실기, 반복 읽기 12회 중 3회). 철회, 다른 Desktop,
+  다른 owner면 여전히 버린다. 송신 전 재확인은 동일 contact만 인정한다.
 - **broker entry 정책(H2-R-04)**: main은 broker와 직접 경로를 구분할 수 없으므로 §2.3의 "broker agent
   형제 확장은 depth 0"을 host가 집행한다. depth≥1 binding의 broker IPC에서 `entry:'agent'`의 형제·부모
   조회·변경(lookup/read/prompt/resume/permission/abort)은 lookup 전에 거부한다. 자기 자식 연산

@@ -41,6 +41,30 @@ describe('resolveCodexSaycodePromptBlocks', () => {
 });
 
 describe('buildCodexDeveloperInstructions', () => {
+    it('puts the process env key facts right after the connector facts, also with Saycode instructions off (F1 R3)', () => {
+        expect(buildCodexDeveloperInstructions({
+            connectorGuidance: 'CONNECTOR FACTS',
+            envKeyGuidance: 'ENV KEY FACTS',
+            mode: { saycodeSystemPromptEnabled: false },
+        })).toBe('CONNECTOR FACTS\n\nENV KEY FACTS');
+    });
+
+    it('carries the Saycode MCP server instructions (skill catalogs) right after the connector facts', () => {
+        expect(buildCodexDeveloperInstructions({
+            connectorGuidance: 'CONNECTOR FACTS',
+            mcpServerInstructions: '# MCP Server Instructions\n\n## aplus-company\n# 사용 가능한 스킬',
+            mode: {},
+        })).toBe('CONNECTOR FACTS\n\n# MCP Server Instructions\n\n## aplus-company\n# 사용 가능한 스킬\n\n' + SAYCODE_API_GATEWAY_PROMPT);
+    });
+
+    it('leaves the Saycode skill catalogs out when Saycode instructions are off', () => {
+        expect(buildCodexDeveloperInstructions({
+            connectorGuidance: 'CONNECTOR FACTS',
+            mcpServerInstructions: '# MCP Server Instructions',
+            mode: { saycodeSystemPromptEnabled: false },
+        })).toBe('CONNECTOR FACTS');
+    });
+
     it('uses replaceable developer instructions for explicit-policy clients', () => {
         expect(buildCodexDeveloperInstructions({
             connectorGuidance: 'CONNECTOR FACTS',

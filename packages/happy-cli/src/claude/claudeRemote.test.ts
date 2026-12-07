@@ -108,6 +108,27 @@ describe('claudeRemote', () => {
         } finally { prepare.mockRestore(); }
     });
 
+    it.each(['short', 'long'])('resumes the same Claude session on the next turn under a %s workspace path', async kind => {
+        const root = mkdtempSync(join(tmpdir(), 'claude-resume-'));
+        const workspace = kind === 'long' ? join(root, 'w'.repeat(120), 'x'.repeat(120)) : join(root, 'w');
+        mkdirSync(workspace, { recursive: true });
+        const config = join(root, 'claude-config');
+        // Where Claude Code itself writes the transcript (its folder rule: 200 characters, then a hash of the path).
+        const slug = workspace.replace(/[^a-zA-Z0-9]/g, '-');
+        const hash = (() => { let h = 0; for (let i = 0; i < workspace.length; i++) h = (h << 5) - h + workspace.charCodeAt(i) | 0; return Math.abs(h).toString(36); })();
+        const folder = join(config, 'projects', slug.length <= 200 ? slug : `${slug.slice(0, 200)}-${hash}`);
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, 'first-turn-session.jsonl'), JSON.stringify({ type: 'user', uuid: 'u1' }) + '\n');
+        vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+        let count = 0;
+        await claudeRemote({ sessionId: 'first-turn-session', path: workspace, allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+            claudeEnvVars: { CLAUDE_CONFIG_DIR: config },
+            nextMessage: async () => count++ === 0 ? { message: 'what did I say first?', mode } : null,
+            onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+            onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn() });
+        expect(vi.mocked(query).mock.calls.at(-1)?.[0].options?.resume).toBe('first-turn-session');
+    });
+
     it('uses the prepared owned-session boundary for the real SDK spawn without selecting the shared UID launcher', async () => {
         const prepare = vi.spyOn(sandbox, 'prepareClaudeProcessSandbox');
         const spawn = vi.fn(), close = vi.fn();

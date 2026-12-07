@@ -3,6 +3,8 @@ import { isChromeBasicOperation, type ChromeBasicGrant } from '@/daemon/chromeBa
 import type { BridgeRequest } from '@/claude/utils/browserTools';
 import type { createProtectedToolAccess } from './protectedToolAccess';
 import { hostBinding } from './hostToolCatalog';
+import { readMcpCallerGrant } from '@/aplus/mcpCallerGrantPipe';
+import { readConfigProjectId } from '@/aplus/refreshMcpCallerGrant';
 
 /** The session MCP is the authenticated host boundary; the daemon pins the exact approved connection at dispatch. */
 export function protectedBrowserRequest(options: {
@@ -32,7 +34,12 @@ export function protectedBrowserRequest(options: {
         const connectionId = selected.connectionId;
         const chrome = viewerKey && selected.pairingId && selected.chromeBasicAccess && isChromeBasicOperation(method, args)
             ? { current: selected.chromeBasicAccess,
-                remember: (grant: ChromeBasicGrant, signal: AbortSignal) => rememberChromeBasicAccess(daemon, { viewerKey, connectionId, grant }, signal) }
+                remember: (grant: ChromeBasicGrant, signal: AbortSignal) => {
+                    const callerGrant = readMcpCallerGrant();
+                    const projectId = readConfigProjectId(process.env.HAPPY_APLUS_MCP_CONFIG_URL ?? '');
+                    const projectCaller = callerGrant && projectId ? { callerGrant, projectId } : undefined;
+                    return rememberChromeBasicAccess(daemon, { viewerKey, connectionId, grant, projectCaller }, signal);
+                } }
             : undefined;
         return access.run({ toolName: `mcp__happy__${toolName}`, binding: hostBinding([daemon, viewerKey, connectionId]),
             target: { browser: 'Chrome', profile: selected.profile, ...(typeof args.tabId === 'number' ? { tabId: args.tabId } : {}) }, args }, options.signal,

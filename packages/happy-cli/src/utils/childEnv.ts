@@ -28,7 +28,11 @@
  *    the browser task session secret (or why there is none) is read once by
  *    the runner's MCP server;
  *    HAPPY_APLUS_EXPECTED_* and HAPPY_APLUS_MCP_INITIAL_LIFECYCLE are the
- *    runner's connector config inputs.
+ *    runner's connector config inputs. HAPPY_APLUS_MCP_CALLER_GRANT is the
+ *    signed user/project grant connectors, lessons and scheduled tasks are
+ *    called with: only the runner calls with it, so no child gets it — not
+ *    even the agent CLI, whose start environment every same-user process can
+ *    read (mcpCallerGrantPipe.ts).
  *  - `session-scope`: the current session's own identity, grants and policy.
  *    Its own children (the agent CLI, its tool shells, `happy agent`) need
  *    them; a process that starts or hosts another session must not carry them.
@@ -41,11 +45,9 @@
  *    credential a session is actually spending is decided per spawn, never
  *    inherited — an un-scrubbed value would make every later session on the
  *    machine meter its tokens against somebody else's credential.
- *    HAPPY_APLUS_MCP_CALLER_GRANT is the signed user/project grant connectors,
- *    lessons and scheduled tasks are called with; the browser viewer key and
- *    the lesson owner marker belong to the same session. Left in a daemon a
- *    session child restarted, they would reach every spawn without an
- *    envelope.
+ *    The browser viewer key and the lesson owner marker belong to the same
+ *    session. Left in a daemon a session child restarted, they would reach
+ *    every spawn without an envelope.
  */
 import { ORG_ENDPOINT_OWNED_ENV_KEYS } from '@/claude/utils/orgEndpointEnvKeys'
 export type NonInheritableEnvKind = 'session-lineage' | 'spawn-seed' | 'session-scope'
@@ -72,6 +74,9 @@ export const NON_INHERITABLE_ENV: readonly NonInheritableEnvEntry[] = [
     { prefix: 'HAPPY_WORKSPACE_CONTEXT_CONTROL_', kind: 'spawn-seed' },
     { prefix: 'HAPPY_RESIDENT_MODULE_HOST', kind: 'spawn-seed' },
     { prefix: 'HAPPY_AUTOMATION_', kind: 'spawn-seed' },
+    // Which project keys the request asked for (aplus-dev-studio specs/agent-harness-f1-cli-env-key-report): the runner
+    // reads it to tell the agent where its keys are; the agent and other sessions have no use for it.
+    { prefix: 'HAPPY_ENV_KEY_REPORT', kind: 'spawn-seed' },
     { prefix: 'HAPPY_SCOPE_REPORT_', kind: 'session-scope' },
     { prefix: 'HAPPY_WRITE_SCOPE_', kind: 'session-scope' },
     { prefix: 'HAPPY_ADDITIONAL_DIRECTORIES', kind: 'session-scope' },
@@ -90,7 +95,8 @@ export const NON_INHERITABLE_ENV: readonly NonInheritableEnvEntry[] = [
     // prefix: HAPPY_APLUS_MCP_CONFIG_URL and HAPPY_APLUS_STUDIO_ORIGIN are
     // daemon configuration every session needs. injectMcpCallerGrant drops the
     // whole prefix from request env and re-adds these only from the envelope.
-    { prefix: 'HAPPY_APLUS_MCP_CALLER_GRANT', kind: 'session-scope' },
+    // The grant (and its launch pipe's descriptor) stays in the runner.
+    { prefix: 'HAPPY_APLUS_MCP_CALLER_GRANT', kind: 'spawn-seed' },
     { prefix: 'HAPPY_BROWSER_VIEWER_', kind: 'session-scope' },
     { prefix: 'HAPPY_APLUS_EXPECTED_', kind: 'spawn-seed' },
     { prefix: 'HAPPY_APLUS_MCP_INITIAL_LIFECYCLE', kind: 'spawn-seed' },

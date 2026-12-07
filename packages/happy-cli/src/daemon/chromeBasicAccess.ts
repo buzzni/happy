@@ -2,6 +2,9 @@ import { z } from 'zod'
 
 export const chromeAccessGeneration = z.string().regex(/^[A-Za-z0-9_-]{32}$/)
 export const chromePolicyRevision = z.string().regex(/^[a-f0-9]{64}$/)
+// A reserved wire revision for preapproved settings actions. The on-disk
+// policy keeps this consent separate from revision-bound approvals.
+export const SETTINGS_CHROME_APPROVAL = '0'.repeat(64)
 export const chromeBasicGrantSchema = z.object({
     generation: chromeAccessGeneration,
     policyRevision: chromePolicyRevision,

@@ -76,6 +76,8 @@ vi.mock('@/persistence', async (importOriginal) => ({
 }));
 vi.mock('@/codex/codexAppServerClient', () => ({
     CodexAppServerClient: class {
+        enableUsageAccountObservation = vi.fn();
+        proxyUsageForResponse = () => null;
         setCuaShadow = () => {};
         constructor(...args: unknown[]) { mockClientConstructed(args); }
         connect = mockConnect;

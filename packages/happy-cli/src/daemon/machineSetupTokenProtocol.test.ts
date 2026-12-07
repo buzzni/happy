@@ -29,7 +29,8 @@ describe('machine-v2 pinned Studio and device boundary', () => {
   it('does not turn an outage into unsupported or trust a discovered replacement key', async () => {
     const { protocol } = setup(vi.fn(async () => { throw new Error('offline') }) as typeof fetch)
     const req = await protocol.request({ action: 'operation', operationId: 'query', launchId: 'launch', targetOperationId: 'original' })
-    await expect(protocol.post(req)).rejects.toMatchObject({ reason: 'REQUEST_FAILED' })
+    // The start check tells an unanswered request apart from a refusal; the reason stays the same for every action.
+    await expect(protocol.post(req)).rejects.toMatchObject({ reason: 'REQUEST_FAILED', unanswered: expect.any(Error) })
     await expect(setup(vi.fn(async () => Response.json({ version: 2, algorithm: 'Ed25519', studioOrigin, happyOrigin,
       publicKey: Buffer.alloc(32).toString('base64url'), keyId: await rotationSha256(new Uint8Array(32)) })) as typeof fetch).protocol.checkPublicKey()).rejects.toThrow('BINDING_REJECTED')
   })
@@ -61,4 +62,14 @@ it('preserves the start exhaustion code from pinned Studio',async()=>{
  const {protocol}=setup(vi.fn(async()=>Response.json({error:'SETUP_TOKEN_DAEMON_START_ACCOUNT_EXHAUSTED'},{status:409})) as typeof fetch)
  const request=await protocol.request({action:'start',operationId:'start',launchId:'launch',sessionId:'session',nonce:Buffer.alloc(32,1).toString('base64url'),bindingRevision:1,requestId:'turn'})
  await expect(protocol.post(request)).rejects.toMatchObject({reason:'START_ACCOUNT_EXHAUSTED'})
+})
+it('names a start Studio failed to process apart from a refusal',async()=>{
+ const {protocol}=setup(vi.fn(async()=>Response.json({error:'SETUP_TOKEN_DAEMON_REQUEST_FAILED'},{status:503})) as typeof fetch)
+ const request=await protocol.request({action:'start',operationId:'start',launchId:'launch',sessionId:'session',nonce:Buffer.alloc(32,1).toString('base64url'),bindingRevision:1,requestId:'turn'})
+ await expect(protocol.post(request)).rejects.toMatchObject({reason:'STUDIO_FAILED'})
+})
+it('names a start whose permit Studio no longer replays apart from a refusal',async()=>{
+ const {protocol}=setup(vi.fn(async()=>Response.json({error:'SETUP_TOKEN_DAEMON_START_EXPIRED'},{status:409})) as typeof fetch)
+ const request=await protocol.request({action:'start',operationId:'start',launchId:'launch',sessionId:'session',nonce:Buffer.alloc(32,1).toString('base64url'),bindingRevision:1,requestId:'turn'})
+ await expect(protocol.post(request)).rejects.toMatchObject({reason:'START_EXPIRED'})
 })

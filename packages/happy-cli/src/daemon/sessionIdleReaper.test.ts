@@ -10,8 +10,10 @@ import {
   DEFAULT_SESSION_EMPTY_REAPER_MS,
   DEFAULT_SESSION_IDLE_REAPER_BATCH_MAX,
   DEFAULT_SESSION_TURN_END_REAPER_MS,
+  TRIAL_BUDGET_EXHAUSTED_REASON,
   buildDaemonSessionIdleReaperRequest,
   evaluateIdleStopGuard,
+  isIdleReaperIdleStop,
   isPolicyStopSource,
   readDaemonSessionIdleReaperConfig,
   readEmptySessionReaperMs,
@@ -740,6 +742,17 @@ describe('isPolicyStopSource / resolveStopSessionMode', () => {
     // Explicit mode always wins.
     expect(resolveStopSessionMode({ source: 'project-session-idle-stop', mode: 'force' })).toBe('force');
     expect(resolveStopSessionMode({ source: 'user', mode: 'if-idle' })).toBe('if-idle');
+  });
+});
+
+describe('isIdleReaperIdleStop', () => {
+  it('counts idle reaper stops but not trial budget stops', () => {
+    expect(isIdleReaperIdleStop({ source: 'session-idle-reaper', reason: 'absolute-idle-cut', mode: 'if-idle' })).toBe(true);
+    expect(isIdleReaperIdleStop({ source: 'session-idle-reaper', reason: 'turn-end', mode: 'if-idle' })).toBe(true);
+    expect(isIdleReaperIdleStop({ source: 'session-idle-reaper', reason: TRIAL_BUDGET_EXHAUSTED_REASON, mode: 'if-not-busy' })).toBe(false);
+    expect(isIdleReaperIdleStop({ source: 'session-idle-reaper', reason: TRIAL_BUDGET_EXHAUSTED_REASON })).toBe(false);
+    expect(isIdleReaperIdleStop({ source: 'mobile-app' })).toBe(false);
+    expect(isIdleReaperIdleStop()).toBe(false);
   });
 });
 

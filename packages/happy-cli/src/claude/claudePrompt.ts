@@ -15,6 +15,7 @@ export function buildClaudeSystemPromptOptions({
   orchestratorPrompt,
   workerDelegationPrompt,
   connectorGuidance,
+  envKeyGuidance,
   checkpointGuidance,
   nextStepsPrompt,
   saycodeSystemPromptEnabled,
@@ -38,6 +39,8 @@ export function buildClaudeSystemPromptOptions({
   /** Gated per-block as 'workerDelegation'. */
   workerDelegationPrompt?: string;
   connectorGuidance?: string;
+  /** Which project env keys reached the agent process (aplus F1); a fact, so not under the Saycode switch. */
+  envKeyGuidance?: string;
   checkpointGuidance?: string;
   /** Turn-card guidance (common:next-steps); only on a turn whose client draws the card. */
   nextStepsPrompt?: string;
@@ -66,6 +69,7 @@ export function buildClaudeSystemPromptOptions({
       orchestratorPrompt,
       isWorkerDelegationEnabled ? workerDelegationPrompt : undefined,
       connectorGuidance,
+      envKeyGuidance,
       checkpointGuidance,
       saycodeSystemPromptEnabled !== false ? SAYCODE_API_GATEWAY_PROMPT : undefined,
       isSaycodePromptBlockEnabled('nextSteps', saycodePromptBlocks, saycodeSystemPromptEnabled) ? nextStepsPrompt : undefined,
