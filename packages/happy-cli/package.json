@@ -118,7 +118,8 @@
     "build:mac-browser-guardian": "node scripts/build-mac-browser-guardian.cjs",
     "bundle:browser-native-runtime": "node scripts/build-native-browser-runtime.mjs",
     "build:browser-native-host": "node scripts/build-browser-host.cjs",
-    "test:browser-native-host": "vitest run --project browser-native-host"
+    "test:browser-native-host": "vitest run --project browser-native-host",
+    "test:windows-session-launcher-native": "vitest run --project windows-session-launcher-native"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.14.1",

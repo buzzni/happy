@@ -39,6 +39,31 @@ it('verifies the helper and keeps the root suspended until explicitly resumed', 
     let exited = false; void launch.exit.then(() => { exited = true; }); await Promise.resolve(); expect(exited).toBe(false);
     child.emit('close', 0, null); expect(await launch.exit).toEqual(finalFrame); expect(child.kill).not.toHaveBeenCalled();
 });
+const contactFrame = JSON.stringify({ capability: 'c'.repeat(43) });
+it('hands the owner-contact frame to the launcher before readiness and learns whether it made the pipe', async () => {
+    const launch = await launchWindowsSession({ ...options, ownerContactFrame: contactFrame });
+    expect(mocks.spawn.mock.calls[0][1].slice(0, 2)).toEqual(['--owner-contact-stdin', '--launch-id']);
+    expect(child.stdin.read()?.toString()).toBe(`owner-contact ${contactFrame}\n`);
+    frame({ ...readyFrame, ownerContact: true }); expect(await launch.ready).toBe(123);
+    expect(await launch.ownerContact).toBe(true);
+});
+it.each([[{ ownerContact: false }], [{}]])('reports no owner contact when the launcher made no pipe (%j)', async field => {
+    const launch = await launchWindowsSession({ ...options, ownerContactFrame: contactFrame });
+    frame({ ...readyFrame, ...field }); await launch.ready;
+    expect(await launch.ownerContact).toBe(false);
+});
+it('keeps a launch without owner contact exactly as before', async () => {
+    const launch = await launchWindowsSession(options);
+    expect(mocks.spawn.mock.calls[0][1][0]).toBe('--launch-id');
+    expect(child.stdin.read()).toBeNull();
+    frame(readyFrame); await launch.ready; expect(await launch.ownerContact).toBe(false);
+});
+it('refuses a malformed owner-contact frame before creating a process', async () => {
+    for (const bad of ['', `${contactFrame}\nresume`, JSON.stringify({ capability: 'short' })]) {
+        await expect(launchWindowsSession({ ...options, ownerContactFrame: bad })).rejects.toBeInstanceOf(WindowsSessionLaunchError);
+    }
+    expect(mocks.spawn).not.toHaveBeenCalled();
+});
 it('rejects wrong digest and unverified architecture before creating a process', async () => {
     await expect(launchWindowsSession({ ...options, helperSha256: '0'.repeat(64) })).rejects.toMatchObject({ processCreated: false });
     mocks.arch.mockReturnValue('arm64'); await expect(launchWindowsSession(options)).rejects.toBeInstanceOf(WindowsSessionLaunchError);
