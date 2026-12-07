@@ -80,20 +80,26 @@ export function createAgentCallerLaunches(deps: {
     const issuedIds = new Set<string>();
     /** A restart vouches again only for the very host process a binding was issued to (same pid and start time);
      * vouched() and current() still require its live daemon launch of the same session under the same identity. */
+    /** A live daemon launch of this session; unconfirmed also accepts one still waiting for its session-started webhook. */
+    function running(pid: number, sessionId: string, confirmed: boolean) {
+        try { launch(sessionId, pid, confirmed); return true; } catch { return false; }
+    }
     const restored = (async () => {
         if (!deps.enabled || !deps.store || !deps.processStartedAt) return;
         for (const record of await deps.store.load()) {
-            if (bound.has(record.caller.sessionId) || deps.processStartedAt(record.pid) !== record.processStartedAt) continue;
+            // Only a launch the daemon already recovered as running is worth a blocking `ps` (run.ts recovers them first).
+            if (bound.has(record.caller.sessionId) || !running(record.pid, record.caller.sessionId, true)
+                || deps.processStartedAt(record.pid) !== record.processStartedAt) continue;
             bound.set(record.caller.sessionId, { pid: record.pid, caller: record.caller, identity: record.identity,
                 processStartedAt: record.processStartedAt, restored: true });
         }
     })().catch(() => undefined);
     let saving: Promise<void> = Promise.resolve();
-    /** Records every binding whose host it can recognise again; a failed write only loses them on the next restart. */
+    /** Records the bindings of running launches whose host it can recognise again; a failed write only loses them on the next restart. */
     function persist(): Promise<void> {
         const store = deps.store;
         if (!store) return saving;
-        const records = [...bound.values()].flatMap(entry => entry.processStartedAt === undefined ? []
+        const records = [...bound.values()].flatMap(entry => entry.processStartedAt === undefined || !running(entry.pid, entry.caller.sessionId, false) ? []
             : [{ pid: entry.pid, processStartedAt: entry.processStartedAt, caller: entry.caller, identity: entry.identity }]);
         saving = saving.then(() => store.save(records)).catch(() => undefined);
         return saving;

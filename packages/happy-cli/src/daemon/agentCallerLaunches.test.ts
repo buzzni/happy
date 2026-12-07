@@ -170,6 +170,27 @@ describe('daemon launch caller bindings', () => {
         expect(await h.launches.current({ sessionId: 'source', callerBindingId: issued.caller.callerBindingId })).toEqual({ current: false });
         await vi.waitFor(() => expect(h.stored).toEqual([]));
     });
+    it('stores only bindings of running launches and probes only those on restart', async () => {
+        const sessions = new Map<number, TrackedSession>(), ended = new Set<number>(), probed: number[] = [];
+        let stored: StoredCallerBinding[] = [];
+        const build = () => createAgentCallerLaunches({ enabled: true, trust: () => trust, realpath: path => path,
+            identity: async () => ({ machineId: 'machine', happyAccountId: 'account', epoch: 'e1' }),
+            trackedByPid: pid => sessions.get(pid), live: session => !ended.has(session.pid),
+            store: { load: async () => stored, save: async records => { stored = records; } },
+            processStartedAt: pid => { probed.push(pid); return 1_000; } });
+        const launches = build();
+        for (const pid of [42, 43, 44]) {
+            sessions.set(pid, { startedBy: 'daemon', pid, directory: '/project', happySessionId: `s${pid}` } as TrackedSession);
+            const { capability } = await spawnHost(launches, pid);
+            await launches.issue({ sessionId: `s${pid}`, runtimeId: 'runtime', hostPid: pid, callerPublicKey: key(), capability });
+            if (pid === 42) ended.add(42);
+        }
+        // The ended host's binding was never asked about again, yet it is not kept.
+        expect(stored.map(record => record.caller.sessionId)).toEqual(['s43', 's44']);
+        ended.add(44); probed.length = 0;
+        build();
+        await vi.waitFor(() => expect(probed).toEqual([43]));
+    });
     it('does not call a binding this daemon revoked a restart loss', async () => {
         const h = harness(); await h.spawn();
         const issued = await h.launches.issue(h.report());

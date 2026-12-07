@@ -24,6 +24,14 @@ describe('agent caller binding store', () => {
         await store.save([]);
         expect(await store.load()).toEqual([]);
     });
+    it('keeps the newest bindings up to its limit, so the file always reads back', async () => {
+        const store = createAgentCallerBindingStore(join(await home(), 'owner-contact-bindings.json'));
+        const many = Array.from({ length: 1030 }, (_, index) => ({ ...record, pid: index + 1, caller: { ...record.caller, sessionId: `s${index}` } }));
+        await store.save(many);
+        const loaded = await store.load();
+        expect(loaded).toHaveLength(1024);
+        expect(loaded[0].caller.sessionId).toBe('s6');
+    });
     it('treats a file it cannot trust as empty', async () => {
         const dir = await home(), file = join(dir, 'owner-contact-bindings.json');
         const store = createAgentCallerBindingStore(file);
