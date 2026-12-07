@@ -10,6 +10,7 @@ import { createManualPersonalSpawn, MANUAL_PERSONAL_ENV } from './manualPersonal
 import { createOwnedContactIdentity, createOwnedSpawnRuntime, createOwnedStartGuard, ownedSessionAuthorship } from './ownedSpawnRuntime';
 import { ownershipHappyOrigin, ownershipTrustEnv } from './sessionOwnershipTrust';
 import { createAgentCallerLaunches, ownerContactSwitchOn, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
+import { createAgentCallerBindingStore } from './agentCallerBindingStore';
 import { drainWorktreeOperations } from './worktreeOps';
 import { drainBashRpcs } from '@/modules/common/bashRpcScheduler';
 import { createMachineSetupTokenProtocol, MachineRotationError } from './machineSetupTokenProtocol';
@@ -6291,7 +6292,9 @@ export async function startDaemon(): Promise<void> {
     const ownershipOrigin = ownershipHappyOrigin(configuration.serverUrl), ownershipEnv = ownershipTrustEnv(process.env, ownershipOrigin);
     callerLaunches = createAgentCallerLaunches({ enabled: ownerContactSwitchOn(process.env),
       identity: createOwnedContactIdentity(ownershipOrigin, ownedRegistration),
-      trust: () => readOwnerContactTrust({ HAPPY_APLUS_STUDIO_ORIGIN: process.env.HAPPY_APLUS_STUDIO_ORIGIN, ...ownershipEnv }, ownershipOrigin), trackedByPid: pid => pidToTrackedSession.get(pid), live: liveLaunch });
+      trust: () => readOwnerContactTrust({ HAPPY_APLUS_STUDIO_ORIGIN: process.env.HAPPY_APLUS_STUDIO_ORIGIN, ...ownershipEnv }, ownershipOrigin), trackedByPid: pid => pidToTrackedSession.get(pid), live: liveLaunch,
+      // Desktop #3924: a restart keeps vouching for the very host processes it vouched for. Windows has no `ps`, so it keeps forgetting.
+      ...(process.platform === 'win32' ? {} : { store: createAgentCallerBindingStore(join(configuration.happyHomeDir, 'owner-contact-bindings.json')), processStartedAt: getProcessStartedAt }) });
     const ownedSpawn = createOwnedSpawnRuntime({ home: configuration.happyHomeDir, happyOrigin: ownershipOrigin, env: ownershipEnv,
       registration: ownedRegistration,
       // The Windows trial launch carries no capability pipe, so its owned children keep the daemon-held binding.
