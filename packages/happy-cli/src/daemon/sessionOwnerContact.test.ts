@@ -41,6 +41,8 @@ function harness(enabled = true) {
         tamper: () => { tamper = true; }, race: () => { race = true; },
         renew: () => { swap = resign({}); }, replace: () => { swap = resign({ desktopInstanceId: 'other-desktop' }); },
         reown: () => { swap = resign({ ownerSubject: { ...contact.ownerSubject, userId: 'other-user' } }); },
+        reauthorize: () => { swap = resign({ sourceAuthority: { kind: 'confirmed-owner', bindingId: 'other-binding' } }); },
+        backdate: () => { swap = resign({ issuedAt: now - 1, expiresAt: now + 59999 }); },
         withdraw: () => { swap = served => ({ ...served, signature: Buffer.alloc(64).toString('base64url') }); }, stop: () => { live = false; }, corrupt: () => { contact = { ...contact, signature: Buffer.alloc(64).toString('base64url') }; } };
 }
 /** Several Desktop instances, each with its own creation journal. An exchange is recorded, then answers with
@@ -137,7 +139,7 @@ describe('host owner contact', () => {
         const h = harness(); h.renew();
         expect((await h.port.call(request)).result).toBe('allowed');
     });
-    it.each(['replace', 'reown', 'withdraw'] as const)('discards a reply after a %s of the contact meanwhile', async action => {
+    it.each(['replace', 'reown', 'reauthorize', 'backdate', 'withdraw'] as const)('discards a reply after a %s of the contact meanwhile', async action => {
         const h = harness(); h[action](); await expect(h.port.call(request)).rejects.toThrow();
         expect(h.counts().sends).toBe(1);
     });
