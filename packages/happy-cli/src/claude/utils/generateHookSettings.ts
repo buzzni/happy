@@ -80,15 +80,25 @@ export function buildHookSettings(input: {
 /**
  * The tool policy hook commands, exactly as Claude runs them. The gate must not depend on `node`
  * being on the hook shell's PATH: a hook that cannot start is a non-blocking error to Claude, i.e.
- * the call runs unchecked — so the daemon's own executable is quoted in.
+ * the call runs unchecked — so the daemon's own executable is quoted in. On Windows the hooks use
+ * exec form (no shell, Claude 2.1.276+): without Git Bash Claude runs a command line in PowerShell,
+ * which rejects one starting with a quoted path, and the blocking policy hook then refuses every call.
  */
-export function toolPolicyHookCommands(input: { execPath: string; scriptsDir: string; port: number; secretFile: string; policyFile: string; protectedDirs?: string[] }): { forwarderCommand: HookCommand; fileGuardCommand: HookCommand } {
-    const dirs = (input.protectedDirs ?? []).map((dir) => ` --dir "${dir}"`).join('');
+export function toolPolicyHookCommands(input: { execPath: string; scriptsDir: string; port: number; secretFile: string; policyFile: string; protectedDirs?: string[]; platform?: NodeJS.Platform }): { forwarderCommand: HookCommand; fileGuardCommand: HookCommand } {
+    const forwarderScript = join(input.scriptsDir, 'policy_hook_forwarder.cjs'), fileGuardScript = join(input.scriptsDir, 'tool_policy_file_guard.cjs');
     // aplus-dev-studio-desktop specs/skill-lock: the lock file sits beside the policy file Desktop writes.
-    const skillLocks = ` --skill-locks "${skillLocksFilePath(dirname(input.policyFile))}" --hook ${input.port} "${input.secretFile}"`;
+    const skillLocksFile = skillLocksFilePath(dirname(input.policyFile));
+    if ((input.platform ?? process.platform) === 'win32') {
+        return {
+            forwarderCommand: { command: input.execPath, args: [forwarderScript, String(input.port), input.secretFile] },
+            fileGuardCommand: { command: input.execPath, args: [fileGuardScript, input.policyFile, ...(input.protectedDirs ?? []).flatMap((dir) => ['--dir', dir]), '--skill-locks', skillLocksFile, '--hook', String(input.port), input.secretFile] },
+        };
+    }
+    const dirs = (input.protectedDirs ?? []).map((dir) => ` --dir "${dir}"`).join('');
+    const skillLocks = ` --skill-locks "${skillLocksFile}" --hook ${input.port} "${input.secretFile}"`;
     return {
-        forwarderCommand: { command: `"${input.execPath}" "${join(input.scriptsDir, 'policy_hook_forwarder.cjs')}" ${input.port} "${input.secretFile}"` },
-        fileGuardCommand: { command: `"${input.execPath}" "${join(input.scriptsDir, 'tool_policy_file_guard.cjs')}" "${input.policyFile}"${dirs}${skillLocks}` },
+        forwarderCommand: { command: `"${input.execPath}" "${forwarderScript}" ${input.port} "${input.secretFile}"` },
+        fileGuardCommand: { command: `"${input.execPath}" "${fileGuardScript}" "${input.policyFile}"${dirs}${skillLocks}` },
     };
 }
 
