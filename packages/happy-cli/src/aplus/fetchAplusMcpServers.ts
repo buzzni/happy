@@ -16,6 +16,7 @@ import { OrgRequirementsStatusSchema, ORG_REQUIREMENTS_VERSION_HEADER, type McpR
 import type { OrgRequirementsFetchOutcome } from '@/orgRequirements/snapshot'
 import { workMachineMcpHeaders, type WorkMachineMcpProof } from './workMachineMcpProof'
 import { readMcpCallerGrant } from './mcpCallerGrantPipe'
+import { defaultIntegrationPolicyDir, noteSaycodeMcpServerNames, recordIntegrationPolicy } from '@/integrationPolicy/rule'
 
 type McpHttpServerEntry = {
     type: 'http'
@@ -221,8 +222,14 @@ export async function fetchAplusMcpConfigSnapshot(
     context: McpFetchContext = {},
 ): Promise<AplusMcpConfigSnapshot> {
     const requirements: { outcome?: OrgRequirementsFetchOutcome } = {}
-    const fetched = await fetchConfigSnapshot(token, machineId, context, requirements)
+    const integration: { body?: Record<string, unknown> } = {}
+    const fetched = await fetchConfigSnapshot(token, machineId, context, requirements, integration)
     context.onRequirements?.(requirements.outcome ?? { kind: 'failed' })
+    // aplus-dev-studio-desktop specs/org-integration-control R8a — the account's integration rule rides on the same answer.
+    // Without a config URL or machine there is no Studio to ask: nothing is recorded.
+    const unasked = !fetched.result.ok && (fetched.result.reason === 'not-configured' || fetched.result.reason === 'missing-machine-id')
+    if (!unasked) recordIntegrationPolicy(token, integration.body ? { kind: 'response', body: integration.body } : { kind: 'failed' }, defaultIntegrationPolicyDir())
+    if (fetched.result.ok) noteSaycodeMcpServerNames(Object.keys(fetched.servers))
     return fetched
 }
 
@@ -231,6 +238,7 @@ async function fetchConfigSnapshot(
     machineId: string,
     context: McpFetchContext,
     requirements: { outcome?: OrgRequirementsFetchOutcome },
+    integration: { body?: Record<string, unknown> } = {},
 ): Promise<AplusMcpConfigSnapshot> {
     const configuredUrl = context.configUrl ?? process.env.HAPPY_APLUS_MCP_CONFIG_URL
     if (!configuredUrl) {
@@ -300,6 +308,7 @@ async function fetchConfigSnapshot(
                 requirements?: unknown
             }
             if (body && typeof body === 'object') {
+                integration.body = body as Record<string, unknown>
                 const status = OrgRequirementsStatusSchema.safeParse(body.requirementsStatus)
                 requirements.outcome = { kind: 'response', status: status.success ? status.data : undefined, requirements: body.requirements }
             }
