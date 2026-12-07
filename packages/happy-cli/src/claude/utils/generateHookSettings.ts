@@ -81,8 +81,10 @@ export function buildHookSettings(input: {
  * The tool policy hook commands, exactly as Claude runs them. The gate must not depend on `node`
  * being on the hook shell's PATH: a hook that cannot start is a non-blocking error to Claude, i.e.
  * the call runs unchecked — so the daemon's own executable is quoted in. On Windows the hooks use
- * exec form (no shell, Claude 2.1.276+): without Git Bash Claude runs a command line in PowerShell,
- * which rejects one starting with a quoted path, and the blocking policy hook then refuses every call.
+ * exec form (no shell): without Git Bash Claude runs a command line in PowerShell, which rejects one
+ * starting with a quoted path, and the blocking policy hook then refuses every call. The bundled Claude
+ * has exec form (checked on 2.1.276); the terminal launcher refuses an older Windows Claude
+ * (`execFormHooksUnsupported`), which would run the bare executable and skip the hooks.
  */
 export function toolPolicyHookCommands(input: { execPath: string; scriptsDir: string; port: number; secretFile: string; policyFile: string; protectedDirs?: string[]; platform?: NodeJS.Platform }): { forwarderCommand: HookCommand; fileGuardCommand: HookCommand } {
     const forwarderScript = join(input.scriptsDir, 'policy_hook_forwarder.cjs'), fileGuardScript = join(input.scriptsDir, 'tool_policy_file_guard.cjs');

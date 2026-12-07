@@ -11,6 +11,7 @@ import {
   getVersion,
   compareVersions,
   shouldWarnAboutGoalHookJsonValidationRisk,
+  execFormHooksUnsupported,
 } from '../scripts/claude_version_utils.cjs';
 
 describe('Claude Version Utils - Cross-Platform Detection', () => {
@@ -435,5 +436,24 @@ describe('HAPPY_CLAUDE_PATH env var', () => {
     process.env.HAPPY_CLAUDE_PATH = '/nonexistent/path/claude';
     const result = findGlobalClaudeCliPath();
     expect(result?.source).not.toBe('HAPPY_CLAUDE_PATH');
+  });
+});
+
+// Happy hands Windows hooks over in exec form (`args`); a terminal Claude that predates it would run
+// the bare executable path as a command line, so the tool policy hooks would never run.
+describe('execFormHooksUnsupported', () => {
+  const execForm = JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'x', hooks: [{ type: 'command', command: 'C:/node.exe', args: ['guard.cjs'] }] }] } });
+  const lineForm = JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'x', hooks: [{ type: 'command', command: 'node "guard.cjs"' }] }] } });
+
+  it('refuses a Windows Claude older than 2.1.276 given exec-form hooks', () => {
+    expect(execFormHooksUnsupported('2.1.275', 'win32', execForm)).toBe(true);
+    expect(execFormHooksUnsupported('2.1.276', 'win32', execForm)).toBe(false);
+  });
+
+  it('lets it run when nothing needs exec form, off Windows, or when the version is unknown', () => {
+    expect(execFormHooksUnsupported('2.1.200', 'win32', lineForm)).toBe(false);
+    expect(execFormHooksUnsupported('2.1.200', 'win32', null)).toBe(false);
+    expect(execFormHooksUnsupported('2.1.200', 'darwin', execForm)).toBe(false);
+    expect(execFormHooksUnsupported(null, 'win32', execForm)).toBe(false);
   });
 });
