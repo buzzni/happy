@@ -227,6 +227,8 @@ import { toolPolicyAdapterEnv } from '@/toolPolicy/policyClient';
 import { createToolPolicyRuntime, type ToolPolicyRuntime } from '@/toolPolicy/runtime';
 import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttendance, inputAttendanceFromMeta, TurnAttendanceState } from '@/api/turnAttendance';
 import { isDelegatedDifficultyRoutingMessage } from '@/difficultyRouting';
+import { blockedLaunchMcpServers, hostMcpEntryAllowed } from '@/integrationPolicy/identity';
+import { currentIntegrationRule } from '@/integrationPolicy/rule';
 
 /** See the Claude counterpart. */
 const CODEX_INITIAL_PROMPT_ACK_TIMEOUT_MS = 30_000;
@@ -2230,6 +2232,8 @@ export async function runCodex(opts: {
         protectedToolAccess: () => toolPolicy?.protectedAccess,
         hostToolsAllowed: accountToken !== null,
         hostMcpServers: async () => accountToken !== null ? { ...launchMcpServers, ...await client.readHostMcpServers(process.cwd()) } : {},
+        // Desktop extension servers are judged by their extension (org-integration-control R13).
+        hostIntegrationAllowed: (source, raw) => hostMcpEntryAllowed(currentIntegrationRule(), launchMcpServers, source, raw),
         linkedPullRequestTools,
         ...(agentPlanSession ? { webSearch: agentPlanSession.webSearch } : {}),
         browserClientApprover: () => permissionHandler,
@@ -2333,7 +2337,9 @@ export async function runCodex(opts: {
     };
     // Under every server this session already has: an organization server that arrives later wins the name too,
     // and http goes through the bridge organization servers use (tool policy included).
-    const sessionLaunchMcpServers = launchMcpServersBeside(launchMcpServers, Object.keys(initialAplusMcpServers));
+    // org-integration-control R13: one the organization does not allow by its extension stays out of the session.
+    const launchBlocked = blockedLaunchMcpServers(currentIntegrationRule(), launchMcpServers, launchMcpServers);
+    const sessionLaunchMcpServers = launchMcpServersBeside(launchMcpServers, [...Object.keys(initialAplusMcpServers), ...launchBlocked]);
     if (Object.keys(launchMcpServers).length > 0) {
         logger.debug(`[launch-mcp] Codex adds ${Object.keys(sessionLaunchMcpServers).join(',') || '(none)'} of ${Object.keys(launchMcpServers).length}`);
     }
@@ -2344,6 +2350,16 @@ export async function runCodex(opts: {
     // `config.toml` servers are only known through the app-server's `config/read`; the client drops these names
     // there when the user's config holds them (Codex would keep the user's env and run our command).
     if (Object.keys(sessionLaunchMcpServers).length > 0) client.setLaunchMcpServerNames(Object.keys(sessionLaunchMcpServers));
+    // aplus-dev-studio-desktop specs/org-integration-control R15 — told once, again only when what is turned off changes.
+    let noticedIntegrationBlock = '';
+    const noticeIntegrationBlock = (blocked: string[]) => {
+        const notice = `조직 정책으로 다음 연동을 사용할 수 없습니다: ${blocked.map((name) => `${name} MCP`).join(', ')}`;
+        if (notice === noticedIntegrationBlock) return;
+        noticedIntegrationBlock = notice;
+        session.sendSessionEvent({ type: 'message', message: notice });
+    };
+    client.setIntegrationNoticeHandler(noticeIntegrationBlock);
+    if (launchBlocked.length > 0) noticeIntegrationBlock(launchBlocked.map((name) => `${name} 확장`));
     const listExternalServices = (mcpServers: Record<string, unknown>) => listExpectedMcpServices({
         expectedConnectors: readExpectedConnectors(),
         expectedMcpServices: readExpectedMcpServices(),

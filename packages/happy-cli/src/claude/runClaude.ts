@@ -151,6 +151,9 @@ import { RuntimeProducerGate } from '@/sessionDrain/runtimeProducerGate';
 import { ClaudeStandaloneDrain } from './claudeStandaloneDrain';
 import { createClaudeDrainProvider } from './claudeDrainProvider';
 import { createSessionOrgRequirementsGate } from '@/orgRequirements/sessionGate';
+import { createClaudeMcpCallCheck } from '@/integrationPolicy/claudeFilter';
+import { hostMcpEntryAllowed } from '@/integrationPolicy/identity';
+import { currentIntegrationRule, isSaycodeMcpServer, noteLaunchMcpServers } from '@/integrationPolicy/rule';
 import { orgRequirementsDirectory } from '@/orgRequirements/store';
 import { createClaudeOrgRequirements, orgTitleModel, stripModelSelectionEnv, type OrgModelRequest } from './claudeOrgRequirements';
 import { messageModelOrigin } from '@/orgRequirements/resolve';
@@ -246,6 +249,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // Desktop extension MCP servers for this launch (aplus/launchMcpServers.ts): first, before anything copies
     // the environment or starts a subprocess; usually the CLI bootstrap already took them into memory.
     const launchMcpServers = consumeLaunchMcpServersSeed(process.env);
+    noteLaunchMcpServers(launchMcpServers);
     const inputEvidenceOption = consumeInputEvidenceOption(process.env);
     await initializeScopeReportSigner();
     const scopeLaunch = takeScopeLaunchBootstrap();
@@ -915,6 +919,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         hostToolsAllowed: principal.kind === 'account',
         hostMcpServers: async () => principal.kind === 'account' ? { ...claudeLaunchMcpServers(launchMcpServers),
             ...await readClaudeHostServers(process.env.CLAUDE_CONFIG_DIR || homedir(), workingDirectory, buildSkillGovernanceOptions(readSkillGovernanceConfigFromEnv(process.env)).settingSources) } : {},
+        // Desktop extension servers are judged by their extension (org-integration-control R13).
+        hostIntegrationAllowed: (source, raw) => hostMcpEntryAllowed(currentIntegrationRule(), launchMcpServers, source, raw),
         browserClientApprover: () => currentSession?.policyApprover ?? null,
         // A mandatory scope launch needs the broker most: its trust floor denies access.key (#898). The
         // agent-sbx launcher drops SAYCODE_AGENT_* from the provider env, so it gets none.
@@ -950,6 +956,13 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             unattended: () => turnAttendance.policyUnattended(),
             terminalPrompt: () => currentSession?.mode === 'local',
             ...(orgGate ? { orgRules: () => orgGate.toolRules(), orgAudit: (entry) => orgGate.auditToolRule(entry), chromeScope: () => orgGate.confirmedScope() } : {}),
+            integrationCheck: createClaudeMcpCallCheck({
+                stateDir: process.env.CLAUDE_CONFIG_DIR || homedir(),
+                cwd: workingDirectory,
+                rule: currentIntegrationRule,
+                isSaycodeServer: isSaycodeMcpServer,
+                launchServers: () => launchMcpServers,
+            }),
             grantTtlMs: REMOTE_GRANT_TTL_MS,
             rpc: session.rpcHandlerManager,
         })

@@ -85,6 +85,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         setCuaShadow = () => {};
         setEventHandler = vi.fn();
         setApprovalHandler = vi.fn();
+        setIntegrationNoticeHandler = vi.fn();
         setUserInputHandler = vi.fn();
         supportsGoalActions = () => false;
         get threadId() { return threadId; }
