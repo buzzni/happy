@@ -107,6 +107,7 @@ import { decideResumeCredentials, readStagedTokenFromHomeDir, tokensShareIdentit
 
 import { cleanupDaemonState, isDaemonRunningCurrentlyInstalledHappyVersion, stopDaemon } from './controlClient';
 import { preflightDaemonControlServer, startDaemonControlServer } from './controlServer';
+import { createAgentBrowserPhoneRelay, PHONE_RELAY_TIMEOUT_MS } from './agentBrowserPhoneRelay';
 import { createLocalCodexSkillControl } from './localCodexSkills';
 import { approvedCodexSkillDirectory, createCodexSkillListHandler } from '@/codex/codexSkillCatalog';
 import { BrowserBridge } from './browserBridge';
@@ -4771,6 +4772,8 @@ export async function startDaemon(): Promise<void> {
     // reads lazily, rather than reordering daemon startup around it.
     let deviceEnrollment: ReturnType<typeof createDeviceEnrollment> | null = null;
     let machineEncryptionForTerminalWs: { encryptionKey: Uint8Array; encryptionVariant: 'legacy' | 'dataKey'; machineId: string; strict: boolean } | null = null;
+    // Saycode app specs/mobile-webview-agent: set once the machine socket exists; the phone verifies this machine's data key.
+    let agentBrowserPhoneRelay: ReturnType<typeof createAgentBrowserPhoneRelay> | null = null;
 
     writeScopeRuntime = await createSessionWriteScopeRuntime({
       readToken: async session => session.userHomeDir ? readStagedTokenFromHomeDir(session.userHomeDir) : credentials.token,
@@ -4878,6 +4881,7 @@ export async function startDaemon(): Promise<void> {
        */
       verifyManagedReport: async (claim) => managedReportVerifier(claim),
       getMachineEncryption: () => machineEncryptionForTerminalWs,
+      getAgentBrowserPhoneRelay: () => agentBrowserPhoneRelay,
       getDeviceEnrollment: () => deviceEnrollment,
     });
 
@@ -5073,6 +5077,13 @@ export async function startDaemon(): Promise<void> {
         createFilesystemWriteAdmission({ home: configuration.happyHomeDir }), admitSubprocess, reserveLegacyDispatch)
       : api.machineSyncClient(machine, deviceKeys, deviceEnrollment ?? undefined, initialDaemonState);
     if (standaloneWindows) apiMachine.setWindowsStandaloneTrial();
+    if (!managedRuntimeActive && machine.encryptionVariant === 'dataKey') {
+      agentBrowserPhoneRelay = createAgentBrowserPhoneRelay({
+        machineId: machine.id,
+        machineKey: machine.encryptionKey,
+        rpcCall: (payload) => apiMachine.callUserRpc(payload, PHONE_RELAY_TIMEOUT_MS + 5_000),
+      });
+    }
     startDifficultyRoutingMetadataPoll({
       apiMachine,
       host: difficultyRoutingHost,
