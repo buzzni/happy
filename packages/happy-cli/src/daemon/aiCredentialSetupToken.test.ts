@@ -54,7 +54,7 @@ type Slot = { number: number; email: string; organizationUuid?: string; usageSta
 
 // A stateful stand-in for cswap. `marked` keeps managed metadata like the token runtime; an
 // unmarked build drops it, as upstream does.
-function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
+function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'unreachable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
   const kind = options.runtime ?? 'marked'
   const state = { slots: [...initial], active: activeAccountNumber }
   const calls: Array<{ command: string; args: string[] }> = []
@@ -134,7 +134,9 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
     machineSetupTokenAuthority: options.machineAuthority ?? (async () => {}),
     lockCredentialFile: (_path, work) => work(),
     homeDir: join('/home', 'operator'), platform: options.platform, machineId: options.machineId ?? 'machine-1', now: () => options.clock?.now ?? NOW, env: options.env ?? {}, execFile,
-    ...(options.binding === false ? {} : { setupTokenBinding: studioVerifier(options.machineId) }),
+    ...(options.binding === false ? {} : { setupTokenBinding: options.binding === 'unreachable'
+      ? createSetupTokenBindingVerifier({ origin: STUDIO, machineId: options.machineId ?? 'machine-1', now: () => NOW, fetch: (async () => new Response('', { status: 503 })) as typeof fetch })
+      : studioVerifier(options.machineId) }),
     ...(options.inUse ? { setupTokenAccountsInUse: options.inUse } : {}),
     ...(options.sharedChoose ? { sharedChoose: options.sharedChoose } : {}),
     ...(options.durability === 'missing' ? {} : {
@@ -1445,6 +1447,19 @@ describe('managed Claude setup-token runtime', () => {
         expect(capabilities).toMatchObject({ newSessionProfileBinding: false })
         expect(capabilities).not.toHaveProperty('setupTokenSessionBindingVersion')
       }
+    })
+
+    it.each([
+      ['a missing runtime', { runtime: 'missing' }, 'TOKEN_RUNTIME_MISSING'],
+      ['an unmarked runtime', { runtime: 'unmarked' }, 'TOKEN_RUNTIME_UNSUPPORTED'],
+      ['no Studio origin', { binding: false }, 'STUDIO_ORIGIN_MISSING'],
+      ['an unreachable Studio key', { binding: 'unreachable' }, 'BINDING_KEY_UNAVAILABLE'],
+    ] as const)('says why binding is off with %s', async (_case, options, reason) => {
+      expect(await fakeMachine([], null, options).runtime.capabilities()).toMatchObject({ newSessionProfileBinding: false, newSessionProfileBindingReason: reason })
+    })
+
+    it('gives no binding-off reason when binding is advertised', async () => {
+      expect(await fakeMachine([], null).runtime.capabilities()).not.toHaveProperty('newSessionProfileBindingReason')
     })
   })
 
