@@ -89,6 +89,9 @@ export class Session {
     /** JavaScript runtime to use for spawning Claude Code (default: 'node') */
     readonly jsRuntime: JsRuntime;
     readonly exitAfterFirstTurn: boolean;
+    /** Saycode Desktop specs/terminal-native-agent: the terminal a daemon-spawned runner lends to `scode`. Local mode runs the
+     * native screen in it; remote mode shows there how to come back. Absent for every other session. */
+    readonly terminalAttach?: import('./terminalAttach/ptyHost').ClaudePtyHost;
     /** Session-scoped structured output (specs/claude-cli-benchmark-followups R2), fixed for the process. */
     readonly outputFormat?: ClaudeOutputFormat;
     /** aplus-dev-studio specs/agent-app-api T5 — fixed for the process. */
@@ -166,6 +169,7 @@ export class Session {
          *  Defaults to 'local' (a plain interactive terminal run). */
         startingMode?: 'local' | 'remote',
         exitAfterFirstTurn?: boolean,
+        terminalAttach?: import('./terminalAttach/ptyHost').ClaudePtyHost,
         outputFormat?: ClaudeOutputFormat,
         appProfile?: ClaudeAppProfile,
         appWarm?: ClaudeAppWarmStart,
@@ -207,6 +211,7 @@ export class Session {
         this.jsRuntime = opts.jsRuntime ?? 'node';
         this.mode = opts.startingMode ?? 'local';
         this.exitAfterFirstTurn = opts.exitAfterFirstTurn === true;
+        this.terminalAttach = opts.terminalAttach;
         this.outputFormat = opts.outputFormat;
         this.appProfile = opts.appProfile;
         this.appWarm = opts.appWarm;

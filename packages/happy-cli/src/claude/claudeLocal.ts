@@ -63,6 +63,14 @@ export async function claudeLocal(opts: {
     sandboxPolicyMode?: SandboxPolicyMode,
     /** False under an organization permission ceiling (codexcli-org-requirements R10.10): the sandbox adds no bypass flag. */
     allowBypass?: boolean,
+    /**
+     * Saycode Desktop specs/terminal-native-agent: run the native screen in the terminal this daemon-spawned runner lends to
+     * `scode`, instead of the runner's own stdio (it has none). The same command, sandbox wrapping included; without fd 3,
+     * which only ever carried the JS build's fetch timings (the native binary sends none).
+     */
+    ptyHost?: import('./terminalAttach/ptyHost').ClaudePtyHost,
+    /** The screen's first message (Saycode Desktop specs/terminal-native-agent R16: a refused request continued on another account). */
+    initialPrompt?: string,
 }) {
     // Every way to the terminal's Claude, the offline fallback included (aplus specs/org-llm-endpoints r3).
     assertRemoteOnlyForOrgEndpoint(process.env, 'local');
@@ -282,6 +290,8 @@ export async function claudeLocal(opts: {
             if (opts.hookSettingsPath) {
                 args.push('--settings', opts.hookSettingsPath);
                 logger.debug(`[ClaudeLocal] Using hook settings: ${opts.hookSettingsPath}`);
+                // Last, after a single-value option: `--allowedTools`/`--mcp-config` take every word that follows them.
+                if (opts.initialPrompt) args.push(opts.initialPrompt);
             }
 
             if (!claudeCliPath || !existsSync(claudeCliPath)) {
@@ -388,25 +398,33 @@ export async function claudeLocal(opts: {
                     }
                 }
 
+                const ptyEnv = () => Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
                 // Use cross-spawn so `node` resolves to `node.exe` on Windows
                 // (issue #1082 — same root cause as #1022 at a different site).
-                const child = crossSpawn(
-                    spawnWithShell && spawnCommand ? spawnCommand : 'node',
-                    spawnWithShell ? [] : spawnArgs,
-                    {
-                        stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
-                        signal: opts.abort,
-                        cwd: opts.path,
-                        env,
-                        shell: spawnWithShell,
-                        windowsHide: true,
-                    },
-                );
+                const child = opts.ptyHost
+                    ? opts.ptyHost.spawn(
+                        spawnWithShell && spawnCommand ? '/bin/sh' : 'node',
+                        spawnWithShell && spawnCommand ? ['-c', spawnCommand] : spawnArgs,
+                        { cwd: opts.path, env: ptyEnv(), abort: opts.abort },
+                    )
+                    : crossSpawn(
+                        spawnWithShell && spawnCommand ? spawnCommand : 'node',
+                        spawnWithShell ? [] : spawnArgs,
+                        {
+                            stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
+                            signal: opts.abort,
+                            cwd: opts.path,
+                            env,
+                            shell: spawnWithShell,
+                            windowsHide: true,
+                        },
+                    );
 
-                // Listen to the custom fd (fd 3) for thinking state tracking
-                if (child.stdio[3]) {
+                // Listen to the custom fd (fd 3) for thinking state tracking (a pseudo-terminal child has none)
+                const fd3 = opts.ptyHost ? null : (child as ReturnType<typeof crossSpawn>).stdio[3];
+                if (fd3) {
                     const rl = createInterface({
-                        input: child.stdio[3] as any,
+                        input: fd3 as any,
                         crlfDelay: Infinity
                     });
 
