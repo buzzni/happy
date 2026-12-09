@@ -130,6 +130,8 @@ export async function startClaudePtyHost(input: { happyHomeDir: string; sessionI
                 const name = signal ? SIGNALS[signal] ?? null : null
                 for (const listener of exitListeners) listener(name ? null : exitCode, name)
             })
+            // Aborted before the screen started (crossSpawn's `signal` does the same): end it once the caller listens.
+            if (options.abort.aborted) queueMicrotask(onAbort)
             return { on: (event: string, listener: any) => { (event === 'exit' ? exitListeners : errorListeners).push(listener) } } as PtyChild
         },
         /** The conversation continues in the app: say so, and how to come back. */

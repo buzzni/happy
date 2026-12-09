@@ -91,6 +91,18 @@ describe('claude pty host (specs/terminal-native-agent Phase 3)', () => {
         await h.close()
     })
 
+    it('endsAScreenStartedAfterTheRunnerAlreadyAborted', async () => {
+        const fake = fakePty()
+        const { host: h } = await host(() => fake.pty)
+        const abort = new AbortController()
+        abort.abort()
+        const child = h.spawn('node', ['claude'], { cwd: '/x', env: {}, abort: abort.signal })
+        const exited = new Promise<[number | null, string | null]>((resolve) => child.on('exit', (code, signal) => resolve([code, signal])))
+        expect(await exited).toEqual([null, 'SIGTERM'])
+        expect(fake.pty.kill).toHaveBeenCalledWith('SIGTERM')
+        await h.close()
+    })
+
     it('saysHowToComeBackWhileTheAppHasTheConversationAndSwitchesOnTwoSpaces', async () => {
         const fake = fakePty()
         const { host: h } = await host(() => fake.pty)
