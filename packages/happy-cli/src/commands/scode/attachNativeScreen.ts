@@ -15,7 +15,8 @@ export async function attachNativeScreen(session: { sessionId: string; agent: Sc
         return attachCodex(session, {
             readFile: (path) => readFile(path, 'utf8'),
             runCodex: (args) => new Promise((resolve) => {
-                const child = spawn('codex', args, { stdio: 'inherit' })
+                // docs/windows-child-processes.md rule 1; the screen shares this terminal's console, so nothing is hidden.
+                const child = spawn('codex', args, { stdio: 'inherit', windowsHide: true })
                 child.on('error', () => resolve(1))
                 child.on('exit', (code, signal) => resolve(code ?? (signal ? 128 + 2 : 1)))
             }),

@@ -17,7 +17,7 @@ function askLine(question: string): Promise<string | null> {
 
 function codexVersion(): Promise<string | null> {
     return new Promise((resolve) => {
-        execFile('codex', ['--version'], { timeout: 15_000, encoding: 'utf8' }, (error, stdout) => resolve(error ? null : stdout))
+        execFile('codex', ['--version'], { timeout: 15_000, encoding: 'utf8', windowsHide: true }, (error, stdout) => resolve(error ? null : stdout))
     })
 }
 
