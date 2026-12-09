@@ -8,49 +8,20 @@
  * `scode` finds the socket through `$HAPPY_HOME_DIR/terminal-attach/<session id>.json`, written once the endpoint
  * listens and removed when it closes.
  */
-import { createHash } from 'node:crypto'
-import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { WebSocketServer, type WebSocket } from 'ws'
-import { ensurePrivateDirectory } from '@/daemon/terminalWorker/record'
-import { ownerOnlyDirectoryProblem } from '@/daemon/terminalWorker/socketPath'
+import { resolveTerminalAttachSocketPath, writeTerminalAttachRecord } from '@/utils/terminalAttachEndpoint'
 import { createTuiMediator, type TuiMediatorDeps } from './tuiMediator'
 
+export { terminalAttachDirectory, terminalAttachRecordPath } from '@/utils/terminalAttachEndpoint'
+
 export const TERMINAL_ATTACH_RECORD_VERSION = 1
-const SOCKET_PATH_BYTE_BUDGET: Partial<Record<NodeJS.Platform, number>> = { darwin: 103, linux: 107 }
-
-export function terminalAttachDirectory(happyHomeDir: string): string {
-    return join(happyHomeDir, 'terminal-attach')
-}
-
-export function terminalAttachRecordPath(happyHomeDir: string, sessionId: string): string {
-    return join(terminalAttachDirectory(happyHomeDir), `${sessionId}.json`)
-}
-
-/** Under the Happy home when it fits `sun_path`, else an owner-only directory under the temp folder. */
-function resolveSocketPath(happyHomeDir: string, sessionId: string): string {
-    const budget = SOCKET_PATH_BYTE_BUDGET[process.platform] ?? 103
-    const name = `a-${createHash('sha256').update(`${happyHomeDir}\0${sessionId}`).digest('hex').slice(0, 16)}.sock`
-    const home = join(terminalAttachDirectory(happyHomeDir), name)
-    if (Buffer.byteLength(home, 'utf8') <= budget) return home
-    const uid = process.getuid?.() ?? 0
-    for (const root of [tmpdir(), '/tmp']) {
-        const directory = join(root, `happy-${uid}`)
-        const path = join(directory, name)
-        if (Buffer.byteLength(path, 'utf8') > budget) continue
-        try { mkdirSync(directory, { mode: 0o700 }) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
-        if (!ownerOnlyDirectoryProblem(directory, uid)) return path
-    }
-    throw new Error('No owner-only directory fits a terminal attach socket path')
-}
 
 export type CodexAttachDeps = Omit<TuiMediatorDeps, 'send'>
 
 export async function startCodexAttachServer(input: { happyHomeDir: string; sessionId: string; deps: CodexAttachDeps }) {
-    ensurePrivateDirectory(terminalAttachDirectory(input.happyHomeDir))
-    const socketPath = resolveSocketPath(input.happyHomeDir, input.sessionId)
+    const socketPath = resolveTerminalAttachSocketPath(input.happyHomeDir, input.sessionId, 'a')
     if (lstatSync(socketPath, { throwIfNoEntry: false })) rmSync(socketPath, { force: true })
     const mediators = new Set<ReturnType<typeof createTuiMediator>>()
     const http = createServer((_request, response) => { response.statusCode = 404; response.end() })
@@ -67,10 +38,7 @@ export async function startCodexAttachServer(input: { happyHomeDir: string; sess
         http.listen(socketPath, () => { http.off('error', reject); resolve() })
     })
     chmodSync(socketPath, 0o600)
-    const recordPath = terminalAttachRecordPath(input.happyHomeDir, input.sessionId)
-    const temporary = `${recordPath}.${process.pid}.tmp`
-    writeFileSync(temporary, JSON.stringify({ v: TERMINAL_ATTACH_RECORD_VERSION, kind: 'codex', socketPath, threadId: input.deps.threadId(), pid: process.pid }), { mode: 0o600 })
-    renameSync(temporary, recordPath)
+    const recordPath = writeTerminalAttachRecord(input.happyHomeDir, input.sessionId, { v: TERMINAL_ATTACH_RECORD_VERSION, kind: 'codex', socketPath, threadId: input.deps.threadId(), pid: process.pid })
     return {
         socketPath,
         recordPath,
