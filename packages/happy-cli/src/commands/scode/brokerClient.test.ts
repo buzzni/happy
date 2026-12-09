@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { buildScodeRequest, parseScodeEvent, requestFromDesktop, type BrokerClientDeps } from './brokerClient'
+import { buildScodeRequest, parseScodeEvent, requestFromDesktop, SCODE_PROTOCOL_VERSION, type BrokerClientDeps } from './brokerClient'
 
 const fixture = JSON.parse(readFileSync(join(__dirname, '__fixtures__', 'terminal-broker-v1.json'), 'utf8')) as {
     validRequests: { line: string; request: unknown }[]
@@ -61,6 +61,12 @@ function deps(userData: string, overrides: Partial<BrokerClientDeps> = {}): Brok
 const OPEN = buildScodeRequest({ kind: 'open', agent: 'codex' }, { cwd: '/Users/홍길동/작업/앱', termProgram: 'iTerm.app' })
 
 describe('scode broker client (specs/terminal-native-agent T8)', () => {
+    // The Desktop offers to install `scode` only for a bundled happy-cli that declares the version it speaks.
+    it('declaresTheBrokerProtocolItSpeaksInPackageJson', () => {
+        const manifest = JSON.parse(readFileSync(join(__dirname, '..', '..', '..', 'package.json'), 'utf8')) as { saycodeTerminalBrokerProtocol?: unknown }
+        expect(manifest.saycodeTerminalBrokerProtocol).toBe(SCODE_PROTOCOL_VERSION)
+    })
+
     it('buildsRequestsTheDesktopParsesAsTheSharedFixtureRequests', () => {
         const [claude, codex, codexWithPrompt, resume] = fixture.validRequests.map((entry) => entry.request)
         expect(buildScodeRequest({ kind: 'open', agent: 'claude' }, { cwd: '/Users/홍길동/work/앱', termProgram: 'iTerm.app' })).toEqual(claude)
