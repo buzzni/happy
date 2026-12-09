@@ -33,7 +33,7 @@ function screen(socketPath: string): Promise<{ socket: WebSocket; next(): Promis
     })
 }
 
-describe('codex attach server (specs/terminal-native-agent T10)', () => {
+describe.skipIf(process.platform === 'win32')('codex attach server (specs/terminal-native-agent T10)', () => {
     it('listensInAnOwnerOnlyPlaceAndRecordsWhereScodeFindsIt', async () => {
         const home = mkdtempSync(join('/tmp', 'ta-'))
         roots.push(home)

@@ -59,6 +59,7 @@ function deps(userData: string, overrides: Partial<BrokerClientDeps> = {}): Brok
 }
 
 const OPEN = buildScodeRequest({ kind: 'open', agent: 'codex' }, { cwd: '/Users/홍길동/작업/앱', termProgram: 'iTerm.app' })
+const itUnixBroker = it.skipIf(process.platform === 'win32')
 
 describe('scode broker client (specs/terminal-native-agent T8)', () => {
     // The Desktop offers to install `scode` only for a bundled happy-cli that declares the version it speaks.
@@ -85,7 +86,7 @@ describe('scode broker client (specs/terminal-native-agent T8)', () => {
         expect(parseScodeEvent('nope')).toBe('protocol-version')
     })
 
-    it('relaysProgressAndReturnsTheSessionTheDesktopStarted', async () => {
+    itUnixBroker('relaysProgressAndReturnsTheSessionTheDesktopStarted', async () => {
         const { userData, socketPath } = setup()
         const desktop = await startDesktop(socketPath, userData, (_request, socket) => {
             socket.write('{"v":1,"type":"progress","stage":"waiting-approval"}\n')
@@ -98,19 +99,19 @@ describe('scode broker client (specs/terminal-native-agent T8)', () => {
         expect(d.launchDesktop).not.toHaveBeenCalled()
     })
 
-    it('returnsTheDesktopRefusalReason', async () => {
+    itUnixBroker('returnsTheDesktopRefusalReason', async () => {
         const { userData, socketPath } = setup()
         await startDesktop(socketPath, userData, (_request, socket) => socket.end('{"v":1,"type":"refused","reason":"denied"}\n'))
         expect(await requestFromDesktop(OPEN, deps(userData), new AbortController().signal)).toEqual({ kind: 'refused', reason: 'denied' })
     })
 
-    it('saysTheVersionsDifferWhenTheDesktopSpeaksAnotherVersion', async () => {
+    itUnixBroker('saysTheVersionsDifferWhenTheDesktopSpeaksAnotherVersion', async () => {
         const { userData, socketPath } = setup()
         await startDesktop(socketPath, userData, (_request, socket) => socket.end('{"v":2,"type":"ready"}\n'))
         expect(await requestFromDesktop(OPEN, deps(userData), new AbortController().signal)).toEqual({ kind: 'refused', reason: 'protocol-version' })
     })
 
-    it('launchesTheDesktopOnceAndWaitsForItsBrokerWhenItIsNotRunning', async () => {
+    itUnixBroker('launchesTheDesktopOnceAndWaitsForItsBrokerWhenItIsNotRunning', async () => {
         const { userData, socketPath } = setup()
         const d = deps(userData, {
             launchDesktop: vi.fn(() => {
@@ -123,12 +124,12 @@ describe('scode broker client (specs/terminal-native-agent T8)', () => {
         expect(d.onProgress).toHaveBeenCalledWith('launching')
     })
 
-    it('givesUpWhenTheDesktopNeverOpensItsBroker', async () => {
+    itUnixBroker('givesUpWhenTheDesktopNeverOpensItsBroker', async () => {
         const { userData } = setup()
         expect(await requestFromDesktop(OPEN, deps(userData, { desktopWaitMs: 150 }), new AbortController().signal)).toEqual({ kind: 'desktop-unavailable' })
     })
 
-    it('treatsAStaleEndpointFileAsTheDesktopNotRunning', async () => {
+    itUnixBroker('treatsAStaleEndpointFileAsTheDesktopNotRunning', async () => {
         const { userData, socketPath } = setup()
         writeFileSync(join(userData, 'terminal-broker', 'endpoint.json'), JSON.stringify({ v: 1, socketPath }))
         const d = deps(userData, { desktopWaitMs: 150 })
@@ -140,7 +141,7 @@ describe('scode broker client (specs/terminal-native-agent T8)', () => {
         expect(await requestFromDesktop(OPEN, deps('', { env: {} }), new AbortController().signal)).toEqual({ kind: 'not-installed' })
     })
 
-    it('closesTheConnectionWhenCancelledSoTheDesktopDropsTheApproval', async () => {
+    itUnixBroker('closesTheConnectionWhenCancelledSoTheDesktopDropsTheApproval', async () => {
         const { userData, socketPath } = setup()
         let closed = false
         await startDesktop(socketPath, userData, (_request, socket) => {

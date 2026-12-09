@@ -31,6 +31,7 @@ export async function scodeMain(args: string[]): Promise<number> {
         return await runScodeCommand(args, {
             cwd: process.cwd(),
             env: process.env,
+            platform: process.platform,
             request: (request, onProgress) => requestFromDesktop(request, { env: process.env, platform: process.platform, launchDesktop, onProgress }, controller.signal),
             // The native screen owns Ctrl+C from here on; scode only waits for it to exit.
             attach: (session) => { process.off('SIGINT', onInterrupt); process.on('SIGINT', () => {}); return attachNativeScreen(session, korean) },

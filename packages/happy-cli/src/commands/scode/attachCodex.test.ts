@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { attachCodex, codexSupportsRemote, type AttachCodexDeps } from './attachCodex'
 
@@ -35,7 +36,7 @@ describe('attachCodex (specs/terminal-native-agent T13)', () => {
     it('opensTheNativeScreenOnTheThreadTheRunnerPublishedOverItsUnixSocket', async () => {
         const { d, out } = deps()
         expect(await attachCodex(SESSION, d)).toBe(0)
-        expect(d.readFile).toHaveBeenCalledWith(`${HOME}/terminal-attach/cm-1.json`)
+        expect(d.readFile).toHaveBeenCalledWith(join(HOME, 'terminal-attach', 'cm-1.json'))
         expect(d.runCodex).toHaveBeenCalledWith(['resume', 'thread-9', '--remote', 'unix:///Users/홍길동/.happy/terminal-attach/a-1.sock'])
         expect(out.join('')).toContain('scode resume cm-1')
     })

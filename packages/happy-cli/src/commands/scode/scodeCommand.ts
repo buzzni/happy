@@ -15,6 +15,7 @@ export type ScodeArgs = { kind: 'target'; target: ScodeTarget } | { kind: 'help'
 export interface ScodeCommandDeps {
     cwd: string
     env: NodeJS.ProcessEnv
+    platform: NodeJS.Platform
     request(request: object, onProgress: (stage: ScodeProgress) => void): Promise<ScodeOutcome>
     /** Attaches the native screen; resolves to the exit code. */
     attach(session: { sessionId: string; agent: ScodeAgent; happyHomeDir: string }): Promise<number>
@@ -44,7 +45,7 @@ export function parseScodeArgs(args: string[]): ScodeArgs {
     return { kind: 'target', target: { kind: 'open', agent, ...(prompt ? { prompt } : {}) } }
 }
 
-type Messages = { usage: string; progress: Record<ScodeProgress, string>; refused: Record<ScodeRefusalReason, string>; desktopUnavailable: string; notInstalled: string; askFirstMessage: string; noFirstMessage: string; noCodex: string; oldCodex: string }
+type Messages = { usage: string; progress: Record<ScodeProgress, string>; refused: Record<ScodeRefusalReason, string>; desktopUnavailable: string; notInstalled: string; unsupportedWindows: string; askFirstMessage: string; noFirstMessage: string; noCodex: string; oldCodex: string }
 
 const KO: Messages = {
     usage: [
@@ -77,6 +78,7 @@ const KO: Messages = {
     },
     desktopUnavailable: 'Saycode 데스크톱에 연결하지 못했어요. 앱을 연 뒤 다시 실행하세요.',
     notInstalled: 'scode는 Saycode 데스크톱의 내 설정 › AI 도구에서 설치한 명령으로 실행하세요.',
+    unsupportedWindows: 'Windows에서는 scode를 지원하지 않아요. Saycode 데스크톱에서 대화를 시작하세요.',
     askFirstMessage: 'Codex는 첫 메시지로 대화를 시작해요. 첫 메시지를 입력하세요.\n› ',
     noFirstMessage: '첫 메시지가 없어 대화를 시작하지 않았어요. 예: scode codex "실패하는 테스트를 고쳐 줘"',
     noCodex: 'Codex CLI를 찾지 못했어요. Codex CLI를 설치한 뒤 다시 실행하세요.',
@@ -114,6 +116,7 @@ const EN: Messages = {
     },
     desktopUnavailable: 'Could not reach Saycode Desktop. Open the app and run it again.',
     notInstalled: 'Run scode through the command installed from Saycode Desktop (My settings › AI tools).',
+    unsupportedWindows: 'scode is unavailable on Windows. Start the conversation in Saycode Desktop.',
     askFirstMessage: 'Codex starts the conversation with its first message. Type the first message.\n› ',
     noFirstMessage: 'No first message, so no conversation was started. Example: scode codex "fix the failing test"',
     noCodex: 'Codex CLI was not found. Install the Codex CLI and run it again.',
@@ -126,6 +129,7 @@ export async function runScodeCommand(args: string[], deps: ScodeCommandDeps): P
     if (parsed.kind === 'help') { deps.write(`${text.usage}\n`); return 0 }
     if (parsed.kind === 'version') { deps.write(`scode ${deps.version}\n`); return 0 }
     if (parsed.kind === 'usage') { deps.write(`${text.usage}\n`); return 2 }
+    if (deps.platform === 'win32') { deps.write(`${text.unsupportedWindows}\n`); return 1 }
 
     /** The native Codex screen attaches with `--remote`; checked before a conversation is started that it could not open. */
     const codexReady = async (): Promise<boolean> => {

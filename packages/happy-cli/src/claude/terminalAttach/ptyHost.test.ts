@@ -40,7 +40,7 @@ function screen(socketPath: string) {
     return { socket, output, controls, opened }
 }
 
-describe('claude pty host (specs/terminal-native-agent Phase 3)', () => {
+describe.skipIf(process.platform === 'win32')('claude pty host (specs/terminal-native-agent Phase 3)', () => {
     it('lendsTheNativeScreenToScodeAndKeepsItWhenScodeDetaches', async () => {
         const fake = fakePty()
         const { home, host: h } = await host(() => fake.pty)

@@ -7,6 +7,7 @@ function deps(outcome: ScodeOutcome, overrides: Partial<ScodeCommandDeps> = {}) 
     const d: ScodeCommandDeps = {
         cwd: '/Users/홍길동/작업/앱',
         env: { LANG: 'ko_KR.UTF-8', TERM_PROGRAM: 'iTerm.app' },
+        platform: 'darwin',
         request: vi.fn(async () => outcome),
         attach: vi.fn(async () => 0),
         askLine: vi.fn(async () => '터미널에서 입력한 첫 메시지'),
@@ -41,6 +42,15 @@ describe('parseScodeArgs (specs/terminal-native-agent T8·T13)', () => {
 })
 
 describe('runScodeCommand (specs/terminal-native-agent T8·T13)', () => {
+    it('reports Windows as unsupported before checking Codex, prompting or contacting Desktop', async () => {
+        const { d, out } = deps({ kind: 'not-installed' }, { platform: 'win32', cwd: 'C:\\Users\\김검증\\한글 프로젝트 & 자료' })
+        expect(await runScodeCommand(['codex'], d)).toBe(1)
+        expect(out.join('')).toContain('Windows에서는 scode를 지원하지 않아요.')
+        expect(d.codexVersion).not.toHaveBeenCalled()
+        expect(d.askLine).not.toHaveBeenCalled()
+        expect(d.request).not.toHaveBeenCalled()
+    })
+
     it('asksTheDesktopForTheTerminalsFolderWithTheFirstMessageAndAttachesToTheSessionItStarted', async () => {
         const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: '/Users/홍길동/.happy' })
         expect(await runScodeCommand(['codex', '고쳐', '줘'], d)).toBe(0)
