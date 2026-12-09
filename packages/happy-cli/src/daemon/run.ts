@@ -1,4 +1,5 @@
 import * as moduleApi from 'node:module';
+import { TERMINAL_ATTACH_ENV } from './terminalAttachSpawn';
 import { AGENT_PLAN_DESCRIPTOR_ENV } from '@/launcher/agentPlanLaunch';
 import { bundledSeccompFilterPresent, residentModulesEnabled, startResidentModuleHost } from './residentModuleHost';
 import { bindPersonalEndpointLease, assertPersonalEndpointWorkspace, personalEndpointEnvironment, releasePersonalEndpointEnvironment, personalEndpointMarker, PERSONAL_ENDPOINT_BINDING_ENV, type PersonalEndpointSelection } from './personalLlmEndpoint';
@@ -2697,6 +2698,7 @@ export async function startDaemon(): Promise<void> {
           appWarmLaunch = { launchToken: newAppWarmLaunchToken(), projectId: mcpConfigProjectId };
           Object.assign(extraEnv, appWarmSeed());
         }
+        if (options.terminalAttach) extraEnv[TERMINAL_ATTACH_ENV] = '1';
         if (options.exitAfterFirstTurn) {
           extraEnv.HAPPY_AUTOMATION_RUN_ONCE = '1';
           // Captured into the session's agentEnvironment, so an attention resume keeps it.

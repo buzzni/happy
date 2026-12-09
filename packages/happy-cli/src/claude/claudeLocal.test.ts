@@ -231,6 +231,37 @@ describe('claudeLocal --continue handling', () => {
         expect(debugOutput).toContain('[REDACTED]');
     });
 
+    // Saycode Desktop specs/terminal-native-agent R16: a screen reopened on another account continues the refused request.
+    it('sends a first message as the last argument, after the single-value --settings', async () => {
+        mockClaudeFindLastSession.mockReturnValue(null);
+        await claudeLocal({
+            abort: new AbortController().signal,
+            sessionId: 'existing-session-123',
+            path: '/tmp',
+            onSessionFound,
+            allowedTools: ['Read'],
+            hookSettingsPath: '/tmp/hook-settings.json',
+            initialPrompt: 'continue from where you stopped.',
+        });
+        const spawnArgs = mockSpawn.mock.calls[0][1] as string[];
+        expect(spawnArgs.slice(-3)).toEqual(['--settings', '/tmp/hook-settings.json', 'continue from where you stopped.']);
+        expect(spawnArgs).toContain('--resume');
+    });
+
+    it('drops a first message it cannot place after a single-value option', async () => {
+        mockClaudeFindLastSession.mockReturnValue(null);
+        await claudeLocal({
+            abort: new AbortController().signal,
+            sessionId: 'existing-session-123',
+            path: '/tmp',
+            onSessionFound,
+            allowedTools: ['Read'],
+            initialPrompt: 'continue from where you stopped.',
+        });
+        // `--allowedTools <tools...>` would take it as another tool.
+        expect(mockSpawn.mock.calls[0][1]).not.toContain('continue from where you stopped.');
+    });
+
     it('should handle --resume with specific session ID without conflict', async () => {
         mockClaudeFindLastSession.mockReturnValue(null);
 

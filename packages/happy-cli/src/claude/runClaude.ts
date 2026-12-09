@@ -157,7 +157,9 @@ import { currentIntegrationRule, isSaycodeMcpServer, noteLaunchMcpServers } from
 import { orgRequirementsDirectory } from '@/orgRequirements/store';
 import { createClaudeOrgRequirements, orgTitleModel, stripModelSelectionEnv, type OrgModelRequest } from './claudeOrgRequirements';
 import { messageModelOrigin } from '@/orgRequirements/resolve';
-import { assertRemoteOnlyForOrgEndpoint, orgEndpointContinuationRefusal } from './utils/orgEndpointLocalMode';
+import { assertRemoteOnlyForOrgEndpoint, orgEndpointContinuationRefusal, orgEndpointLocalModeRefusal } from './utils/orgEndpointLocalMode';
+import { CLAUDE_TERMINAL_REMOTE_NOTICE, nodePtySpawner, recordTerminalAttachRefused, startClaudePtyHost, terminalAttachRefusalFor } from './terminalAttach/ptyHost';
+import { TERMINAL_ATTACH_ENV } from '@/daemon/terminalAttachSpawn';
 import { claudeFindLastSession } from './utils/claudeFindLastSession';
 
 /**
@@ -321,6 +323,19 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     let planParent = planResumeId ? readPlanMarker(planResumeId) : null;
     if (planParent && !planLaunch) throw new AgentPlanLaunchError('agent_plan_resume_requires_grant');
     if (planLaunch && (options.startingMode ?? 'local') !== 'remote') throw new AgentPlanLaunchError('agent_plan_managed_conflict', 'plan requires remote mode');
+    // Saycode Desktop specs/terminal-native-agent: a session the Desktop started for `scode` runs the native screen in a
+    // terminal it lends to `scode` — unless a policy keeps the conversation in remote mode, which `scode` is then told.
+    const terminalAttachRefusal = process.env[TERMINAL_ATTACH_ENV] === '1' && options.startedBy === 'daemon'
+        ? terminalAttachRefusalFor({
+            orgEndpoint: !!orgEndpointLocalModeRefusal(process.env),
+            agentPlan: !!planLaunch,
+            // Workspace control (automation context isolation) is no reason to stay remote: the terminal's screen holds
+            // the workspace for the person, so an automation's drain waits, and its end is the exit evidence (local launcher).
+            remoteOnly: !!scopeLaunch || !!managedStartup || !!standaloneLaunch || automationRunOnceRequested,
+        })
+        : undefined;
+    const terminalAttachLocal = terminalAttachRefusal === null;
+    if (terminalAttachLocal) options = { ...options, startingMode: 'local' };
     const workingDirectory = process.cwd();
     const sessionTag = randomUUID();
 
@@ -329,7 +344,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     logger.debug(`[START] Options: startedBy=${options.startedBy}, startingMode=${options.startingMode}`);
 
     // Validate daemon spawn requirements - fail fast on invalid config
-    if (options.startedBy === 'daemon' && options.startingMode === 'local') {
+    if (options.startedBy === 'daemon' && options.startingMode === 'local' && !terminalAttachLocal) {
         throw new Error('Daemon-spawned sessions cannot use local/interactive mode. Use --happy-starting-mode remote or spawn sessions directly from terminal.');
     }
 
@@ -2315,9 +2330,19 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         })
         : null;
     if (appWarm && !studioKeepAlive) logger.debug('[app-warm] Studio keep-alive not started: no usable MCP config URL');
+    const terminalAttach = terminalAttachLocal
+        ? await startClaudePtyHost({
+            happyHomeDir: configuration.happyHomeDir,
+            sessionId: session.sessionId,
+            spawnPty: await nodePtySpawner(),
+            remoteNotice: CLAUDE_TERMINAL_REMOTE_NOTICE,
+        })
+        : null;
+    if (terminalAttachRefusal) recordTerminalAttachRefused(configuration.happyHomeDir, session.sessionId, terminalAttachRefusal);
     let exitCode: number;
     try {
         exitCode = await loop({
+        ...(terminalAttach ? { terminalAttach } : {}),
         scopeProcessSandbox,
         turnAttendance,
         path: workingDirectory,
@@ -2450,6 +2475,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     } finally {
         // First, before any awaited cleanup: a ping still out would hold its socket, and the process, meanwhile.
         studioKeepAlive?.stop();
+        await terminalAttach?.close().catch(() => logger.debug('[terminal-attach] close failed'));
         await planSession?.close();
         stopCallerGrantRefresh();
         stopCallerGrantExpiryNotice();

@@ -410,6 +410,12 @@ export class CodexAppServerClient {
 
     // Session state
     private _threadId: string | null = null;
+    /** For a native terminal screen attached to this conversation (Saycode Desktop specs/terminal-native-agent): the
+     * server's own `initialize` answer and, for a thread this process started, its `thread/start` answer. */
+    private terminalInitializeResult: unknown = null;
+    private terminalThreadStartResult: Record<string, unknown> | null = null;
+    private readonly notificationObservers = new Set<(method: string, params: unknown) => void>();
+    private readonly serverRequestObservers = new Set<(method: string, params: unknown) => void>();
     private pendingProjectBinding: { threadId: string; cwd: string; projectRoot: string | undefined; epoch: number } | null = null;
     private _turnId: string | null = null;
     private nativeThreadMetadata: { id: string; path: string | null; modelProvider: string | undefined; epoch: number } | null = null;
@@ -617,6 +623,28 @@ export class CodexAppServerClient {
         this.agentPlanProviderArgs = agentPlanProviderArgs ?? null;
         this.markTurnDispatched = markTurnDispatched;
         this.protectedWriterTree = completeTurn ? new CheckpointWriterProcessTree() : null;
+    }
+
+    /** What a native terminal screen is answered for `initialize`, and for resuming a thread with no turn yet. */
+    get terminalAttachSeed(): { initializeResult: unknown; threadStartResult: Record<string, unknown> | null } {
+        return { initializeResult: this.terminalInitializeResult, threadStartResult: this._threadId && this.terminalThreadStartResult && (this.terminalThreadStartResult.thread as { id?: unknown } | undefined)?.id === this._threadId ? this.terminalThreadStartResult : null };
+    }
+
+    /** A request a native terminal screen is allowed to make, sent on this connection (the screen never gets its own). */
+    forwardForTerminal(method: string, params: unknown): Promise<unknown> {
+        return this.request(method, params);
+    }
+
+    /** Every notification on this connection, before this client handles it. */
+    observeNotifications(listener: (method: string, params: unknown) => void): () => void {
+        this.notificationObservers.add(listener);
+        return () => { this.notificationObservers.delete(listener); };
+    }
+
+    /** Every server request (approvals) on this connection, before this client handles it. */
+    observeServerRequests(listener: (method: string, params: unknown) => void): () => void {
+        this.serverRequestObservers.add(listener);
+        return () => { this.serverRequestObservers.delete(listener); };
     }
 
     get threadId(): string | null {
@@ -1572,7 +1600,7 @@ export class CodexAppServerClient {
             },
         };
         try {
-            await this.request('initialize', initParams);
+            this.terminalInitializeResult = await this.request('initialize', initParams);
             if (revision !== this.disconnectRevision) throw new Error('Codex connection cancelled by disconnect');
             this.notify('initialized');
             this.initializedEpoch = epoch;
@@ -2172,6 +2200,7 @@ export class CodexAppServerClient {
         const localSkillEndpoint = this.localSkillProviderCheckEnabled ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd()) : undefined;
         const result = await this.request('thread/start', params) as NewConversationResponse;
         this._threadId = result.thread.id;
+        this.terminalThreadStartResult = result as unknown as Record<string, unknown>;
         this.pointSubagentsAtMainThread();
         this.rememberNativeThreadMetadata(result.thread, result.modelProvider, params.cwd ?? process.cwd(), localSkillEndpoint);
         this.scheduleBackgroundRefresh();
@@ -3425,6 +3454,9 @@ export class CodexAppServerClient {
 
         // Server → client request (approvals)
         if (msg.id != null && msg.method) {
+            for (const observer of this.serverRequestObservers) {
+                try { observer(msg.method, msg.params); } catch { logger.debug('[CodexAppServer] server request observer failed'); }
+            }
             this.outstandingServerRequests += 1;
             this.schedulePendingTurnInactivityTimeout();
             const task = this.handleServerRequest(msg.id, msg.method, msg.params, sourceEpoch).catch((err) => {
@@ -3653,6 +3685,9 @@ export class CodexAppServerClient {
     }
 
     private handleNotification(method: string, params: any): void {
+        for (const observer of this.notificationObservers) {
+            try { observer(method, params); } catch { logger.debug('[CodexAppServer] notification observer failed'); }
+        }
         this.observeAccountPlan(method, params);
         if (method === 'serverRequest/resolved') {
             const request = this.userInputRequests.get(params?.requestId);
