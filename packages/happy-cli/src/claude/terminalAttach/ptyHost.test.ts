@@ -110,6 +110,31 @@ describe('claude pty host (specs/terminal-native-agent Phase 3)', () => {
         await h.close()
     })
 
+    it('saysWhyTheScreenReopensAboveTheReopenedScreen', async () => {
+        const first = fakePty()
+        const second = fakePty()
+        const spawned = [first.pty, second.pty]
+        const { host: h } = await host(() => spawned.shift()!)
+        const abort = new AbortController()
+        h.spawn('node', ['claude'], { cwd: '/x', env: {}, abort: abort.signal })
+        first.emit('예전 화면')
+        const client = screen(h.socketPath)
+        await client.opened
+        h.notice('[Saycode] 다른 조직 계정으로 다시 열었어요')
+        abort.abort()
+        h.spawn('node', ['claude', '--resume', 'cm-1'], { cwd: '/x', env: {}, abort: new AbortController().signal })
+        second.emit('새 화면')
+        await vi.waitFor(() => expect(client.output.join('')).toContain('[Saycode] 다른 조직 계정으로 다시 열었어요\r\n새 화면'))
+        // A screen attaching later sees it too, but not what the old screen drew.
+        const later = screen(h.socketPath)
+        await later.opened
+        await vi.waitFor(() => expect(later.output.join('')).toContain('[Saycode] 다른 조직 계정으로 다시 열었어요\r\n새 화면'))
+        expect(later.output.join('')).not.toContain('예전 화면')
+        client.socket.close()
+        later.socket.close()
+        await h.close()
+    })
+
     it('recordsWhyAConversationCannotLendANativeScreen', () => {
         const home = mkdtempSync(join('/tmp', 'ph-'))
         roots.push(home)

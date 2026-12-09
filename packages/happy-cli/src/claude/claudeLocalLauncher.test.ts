@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { requestSetupTokenStart } from '@/daemon/controlClient';
-vi.mock('@/daemon/controlClient', async original => ({ ...await original<typeof import('@/daemon/controlClient')>(), requestSetupTokenStart: vi.fn() }));
+import { reportSetupTokenUsage, requestSetupTokenRebind, requestSetupTokenStart } from '@/daemon/controlClient';
+vi.mock('@/daemon/controlClient', async original => ({ ...await original<typeof import('@/daemon/controlClient')>(), requestSetupTokenStart: vi.fn(), requestSetupTokenRebind: vi.fn(), reportSetupTokenUsage: vi.fn(async () => ({ ok: true })) }));
 
 const {
     mockClaudeLocal,
@@ -33,6 +33,7 @@ vi.mock('@/ui/logger', () => ({
 }));
 
 import { claudeLocalLauncher } from './claudeLocalLauncher';
+import { TERMINAL_ACCOUNT_SWITCHED_NOTICE } from './terminalAttach/terminalAccountSwitching';
 
 type QueueHandler = (message: string, mode: { permissionMode: 'default' }) => void;
 type ScannerOptions = {
@@ -244,6 +245,65 @@ describe('claudeLocalLauncher', () => {
         });
         localRun.resolve();
         await launcher;
+    });
+
+    // Saycode Desktop specs/terminal-native-agent R16: the native screen lent to `scode` moves accounts like the app conversation.
+    it('reopens the lent native screen on another organization account when its request is refused for the limit', async () => {
+        vi.stubEnv('HAPPY_AI_AUTH_SETUP_TOKEN_BINDING', 'binding-spent');
+        vi.mocked(requestSetupTokenStart).mockResolvedValue({ state: 'allowed', validForMs: 15000 });
+        vi.mocked(requestSetupTokenRebind).mockResolvedValue({ ok: true, environment: { HAPPY_AI_AUTH_SETUP_TOKEN_BINDING: 'binding-next' } });
+        let scannerOptions: ScannerOptions | undefined;
+        mockCreateSessionScanner.mockImplementation(async (opts: ScannerOptions) => {
+            scannerOptions = opts;
+            return { onNewSession: vi.fn(), cleanup: vi.fn(async () => {}) };
+        });
+        const launches: Array<{ abort: AbortSignal; binding: string | undefined }> = [];
+        const lastRun = createDeferred<void>();
+        mockClaudeLocal.mockImplementation(async (opts: { abort: AbortSignal }) => {
+            launches.push({ abort: opts.abort, binding: process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING });
+            if (launches.length === 2) return lastRun.promise;
+            await new Promise<void>((resolve) => opts.abort.addEventListener('abort', () => resolve(), { once: true }));
+        });
+        const handlers = new Map<string, (params: any) => Promise<any>>();
+        const terminalAttach = { notice: vi.fn() };
+        const session = {
+            sessionId: 'claude-session-1', path: '/tmp/project', terminalAttach,
+            client: {
+                sessionId: 'happy-local',
+                sendClaudeSessionMessageFromLocalTranscript: vi.fn(async () => {}),
+                closeClaudeSessionTurn: vi.fn(), sendSessionEvent: vi.fn(), setClaudeRuntimeAccount: vi.fn(),
+                rpcHandlerManager: { registerHandler: vi.fn((name: string, handler: (params: any) => Promise<any>) => { handlers.set(name, handler); }) },
+            },
+            queue: { reset: vi.fn(), setOnMessage: vi.fn(), size: vi.fn(() => 0) },
+            addSessionFoundCallback: vi.fn(), removeSessionFoundCallback: vi.fn(), onAbort: vi.fn(), onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(), consumeOneTimeFlags: vi.fn(), mcpServers: {}, allowedTools: [], hookSettingsPath: '/tmp/hook-settings.json',
+        };
+
+        const launcher = claudeLocalLauncher(session as any);
+        await vi.waitFor(() => expect(launches).toHaveLength(1));
+        // While the native screen has the conversation, the app's account requests are answered here.
+        await expect(handlers.get('personal-claude-fallback')!({ action: 'status' })).resolves.toEqual({ version: 1, supported: false });
+        scannerOptions!.onMessage({
+            type: 'assistant', uuid: 'refused-1', isApiErrorMessage: true, error: 'rate_limit',
+            apiErrorParams: { rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 86_400, rateLimitType: 'seven_day' } },
+            message: { content: [{ type: 'text', text: "You've hit your weekly limit" }] },
+        });
+
+        await vi.waitFor(() => expect(launches).toHaveLength(2));
+        expect(launches[0].abort.aborted).toBe(true);
+        expect(launches[1]).toMatchObject({ binding: 'binding-next' });
+        expect(launches[1].abort.aborted).toBe(false);
+        // The refusal is the account's usage evidence, reported and handed to the switch like the app conversation's.
+        expect(reportSetupTokenUsage).toHaveBeenCalledWith('happy-local', 'binding-spent', expect.objectContaining({ reason: 'rate-limited', windows: [expect.objectContaining({ kind: 'unified7d', pct: 100 })] }), expect.anything());
+        expect(requestSetupTokenRebind).toHaveBeenCalledWith('happy-local', 'binding-spent', expect.objectContaining({ reason: 'rate-limited' }), expect.anything());
+        expect(terminalAttach.notice).toHaveBeenCalledWith(TERMINAL_ACCOUNT_SWITCHED_NOTICE);
+        expect(session.client.setClaudeRuntimeAccount).toHaveBeenCalledWith('binding-next');
+        // A restart, not an end: no turn closes and the run keeps going on the same conversation.
+        expect(session.client.closeClaudeSessionTurn).not.toHaveBeenCalled();
+        expect(session.client.sendSessionEvent).toHaveBeenCalledWith(expect.objectContaining({ setupTokenRotation: { version: 1, state: 'switched' } }));
+
+        lastRun.resolve();
+        await expect(launcher).resolves.toEqual({ type: 'exit', code: 0 });
     });
 
     it('routes scanner messages through local transcript replay so attachments can be uploaded', async () => {

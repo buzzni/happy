@@ -50,6 +50,8 @@ export async function startClaudePtyHost(input: { happyHomeDir: string; sessionI
     let size = { cols: 120, rows: 40 }
     let current: PtyProcess | null = null
     let replay = ''
+    /** Said before the next screen starts, and kept for screens that attach later. */
+    let pendingNotice = ''
     let mode: 'local' | 'remote' = 'local'
     let lastSpace = 0
     const switchListeners = new Set<() => void>()
@@ -106,7 +108,8 @@ export async function startClaudePtyHost(input: { happyHomeDir: string; sessionI
         spawn(command: string, args: string[], options: { cwd: string; env: Record<string, string>; abort: AbortSignal }): PtyChild {
             mode = 'local'
             control({ type: 'mode', mode })
-            replay = ''
+            replay = pendingNotice
+            pendingNotice = ''
             const exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = []
             const errorListeners: Array<(error: Error) => void> = []
             let child: PtyProcess
@@ -134,6 +137,12 @@ export async function startClaudePtyHost(input: { happyHomeDir: string; sessionI
             mode = 'remote'
             control({ type: 'mode', mode })
             broadcast(`\x1b[2J\x1b[H${input.remoteNotice}`)
+        },
+        /** One line about why the screen is about to restart (an account change, R16), shown above the next screen. */
+        notice(text: string): void {
+            const line = `\r\n${text}\r\n`
+            pendingNotice += line
+            for (const client of clients) if (client.readyState === client.OPEN) client.send(Buffer.from(line, 'utf8'))
         },
         onSwitchToLocal(listener: () => void): () => void {
             switchListeners.add(listener)

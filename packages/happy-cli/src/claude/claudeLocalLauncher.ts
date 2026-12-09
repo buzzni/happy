@@ -9,6 +9,7 @@ import { SETUP_TOKEN_BINDING_ENV, sharedMachineSetupTokenAuthority } from '@/dae
 import { requestSetupTokenStart } from '@/daemon/controlClient';
 import { waitForSetupTokenStart } from './setupTokenStartBudget';
 import { describeClaudeLaunchFailure } from './utils/launchFailureMessage';
+import { terminalAccountSwitchingFor } from './terminalAttach/terminalAccountSwitching';
 
 export type LauncherResult = { type: 'switch' } | { type: 'exit', code: number };
 
@@ -22,11 +23,21 @@ export async function claudeLocalLauncher(
 
     let scannerMessageChain = Promise.resolve();
 
+    // Saycode Desktop specs/terminal-native-agent R16: on a native screen lent to `scode`, an account change (a refused
+    // request, the member's pick in the app) restarts that screen on the same conversation under the account now bound.
+    let launchAbort = new AbortController();
+    const accounts = session.terminalAttach ? terminalAccountSwitchingFor(session, (notice) => {
+        session.terminalAttach?.notice(notice);
+        session.client.setClaudeRuntimeAccount(process.env[SETUP_TOKEN_BINDING_ENV]);
+        launchAbort.abort();
+    }) : null;
+
     // Create scanner
     const scanner = await createSessionScanner({
         sessionId: session.sessionId,
         workingDirectory: session.path,
         onMessage: (message) => { 
+            accounts?.observe(message);
             // Block SDK summary messages - we generate our own
             if (message.type !== 'summary') {
                 scannerMessageChain = scannerMessageChain.then(async () => {
@@ -95,6 +106,7 @@ export async function claudeLocalLauncher(
         session.client.setInputMode?.('local');
         session.client.rpcHandlerManager.registerHandler('abort', doAbort); // Abort current process, clean queue and switch to remote mode
         session.client.rpcHandlerManager.registerHandler('switch', doSwitch); // When user wants to switch to remote mode
+        if (accounts) session.client.rpcHandlerManager.registerHandler('personal-claude-fallback', accounts.rpc);
         session.queue.setOnMessage((_message: string, _mode) => {
             // Remote messages request control from the app. Stop local Claude
             // so queued app messages can be picked up by remote mode now.
@@ -105,6 +117,9 @@ export async function claudeLocalLauncher(
         if (session.queue.size() > 0) {
             return { type: 'switch' };
         }
+
+        /** The account changed under this launch, and nothing asked the run to end or switch meanwhile. */
+        const relaunchWanted = () => launchAbort.signal.aborted && !exitReason && !switchRequested && !processAbortController.signal.aborted;
 
         // Handle session start
         const handleSessionStart = (sessionId: string) => {
@@ -121,6 +136,7 @@ export async function claudeLocalLauncher(
 
             // Launch
             logger.debug('[local]: launch');
+            launchAbort = new AbortController();
             // Recomputed per launch: the organization ceiling may have changed since the last one (R10.10).
             const orgLaunch = session.orgRequirements?.localLaunchArgs(session.claudeArgs);
             try {
@@ -130,12 +146,14 @@ export async function claudeLocalLauncher(
                     request: (requestId, signal) => requestSetupTokenStart(session.client.sessionId, binding, requestId, signal),
                     notify: () => session.client.sendSessionEvent({ type: 'message', message: '조직 AI 계정의 실행 허가를 기다리고 있습니다.' }),
                 })) { exitReason ??= { type: 'switch' }; break; }
+                // The account changed while this launch waited for its start: ask again for the one now bound.
+                if (launchAbort.signal.aborted) continue;
                 await claudeLocal({
                     path: session.path,
                     sessionId: session.sessionId,
                     onSessionFound: handleSessionStart,
                     onThinkingChange: session.onThinkingChange,
-                    abort: processAbortController.signal,
+                    abort: AbortSignal.any([processAbortController.signal, launchAbort.signal]),
                     claudeEnvVars: session.claudeEnvVars,
                     claudeArgs: orgLaunch ? orgLaunch.args : session.claudeArgs,
                     ...(orgLaunch && !orgLaunch.allowBypass ? { allowBypass: false } : {}),
@@ -152,6 +170,7 @@ export async function claudeLocalLauncher(
                 // Consume one-time Claude flags after spawn
                 // For example we don't want to pass --resume flag after first spawn
                 session.consumeOneTimeFlags();
+                if (relaunchWanted()) continue;
 
                 // Normal exit
                 if (!exitReason) {
@@ -163,6 +182,8 @@ export async function claudeLocalLauncher(
                 }
             } catch (e) {
                 logger.debug('[local]: launch error', e);
+                // The screen was ended to restart it on another account: its exit is expected.
+                if (relaunchWanted()) { session.consumeOneTimeFlags(); continue; }
                 if (e instanceof Error && /^(CAPACITY_|SETUP_TOKEN_START_)/.test(e.message)) {
                     session.client.sendSessionEvent({ type: 'message', message: describeClaudeLaunchFailure(e) });
                     session.client.closeClaudeSessionTurn('failed');
@@ -209,6 +230,10 @@ export async function claudeLocalLauncher(
         // Set handlers to no-op
         session.client.rpcHandlerManager.registerHandler('abort', async () => { });
         session.client.rpcHandlerManager.registerHandler('switch', async () => { });
+        if (accounts) {
+            session.client.rpcHandlerManager.registerHandler('personal-claude-fallback', async () => ({ version: 1, supported: false }));
+            accounts.dispose();
+        }
         session.queue.setOnMessage(null);
         
         // Remove session found callback
