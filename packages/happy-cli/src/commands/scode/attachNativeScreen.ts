@@ -1,11 +1,12 @@
 /**
  * Attaches the native Claude Code / Codex screen to a session the Desktop started (Saycode Desktop
- * specs/terminal-native-agent Phase 2·3). Codex attaches to the runner's endpoint; Claude follows in Phase 3. Until
- * then scode is not offered: the bundled CLI does not declare `saycodeTerminalBrokerProtocol`, so the Desktop does not
- * install the command.
+ * specs/terminal-native-agent Phase 2·3). Codex attaches to the runner's endpoint; Claude to the terminal the runner
+ * lends.
  */
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
+import WebSocket from 'ws'
+import { attachClaude } from './attachClaude'
 import { attachCodex } from './attachCodex'
 import type { ScodeAgent } from './brokerClient'
 
@@ -22,6 +23,21 @@ export async function attachNativeScreen(session: { sessionId: string; agent: Sc
             korean,
         })
     }
-    process.stderr.write(`scode: attaching the native ${session.agent} screen is not available in this build (session ${session.sessionId}).\n`)
-    return 1
+    return attachClaude(session, {
+        readFile: (path) => readFile(path, 'utf8'),
+        connect: (socketPath) => new WebSocket(`ws+unix://${socketPath}:/pty`) as unknown as import('./attachClaude').ScreenConnection,
+        terminal: {
+            size: () => ({ cols: process.stdout.columns || 120, rows: process.stdout.rows || 40 }),
+            onResize: (listener) => { process.stdout.on('resize', listener); return () => { process.stdout.off('resize', listener) } },
+            setRaw: (raw) => {
+                if (!process.stdin.isTTY) return
+                process.stdin.setRawMode(raw)
+                if (raw) process.stdin.resume(); else process.stdin.pause()
+            },
+            onInput: (listener) => { process.stdin.on('data', listener); return () => { process.stdin.off('data', listener) } },
+            write: (data) => { process.stdout.write(data) },
+        },
+        write: (text) => { process.stdout.write(text) },
+        korean,
+    })
 }
