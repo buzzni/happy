@@ -37,12 +37,18 @@ export function createRunnerTerminalAttach(input: RunnerTerminalAttachInput) {
     let server: CodexAttachServer | null = null
     let starting: Promise<void> | null = null
     const threadsWithTurns = new Set<string>()
-    /** Approval requests by call id, until the permission handler settles them. */
+    /** Approval requests by call id, until the permission handler settles them or their item or turn ends. */
     const prompts = new Map<string, { method: string; params: unknown }>()
 
     const offNotifications = input.client.observeNotifications((method, params) => {
         const threadId = threadIdOf(params)
         if (method === 'turn/started' && typeof threadId === 'string') threadsWithTurns.add(threadId)
+        // A request the policy decided is never raised or settled here: its record goes with its item, or its turn.
+        if (method === 'item/completed') {
+            const itemId = (params as { item?: { id?: unknown } } | null)?.item?.id
+            if (typeof itemId === 'string') prompts.delete(itemId)
+        }
+        if (method === 'turn/completed') prompts.clear()
         server?.notify(method, params)
     })
     const offRequests = input.client.observeServerRequests((method, params) => {
