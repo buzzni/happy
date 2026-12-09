@@ -5,6 +5,7 @@
  * `codex resume <thread> --remote unix://<socket>` and never talks to the app-server itself.
  */
 import { waitForAttachRecord } from './attachRecord'
+import { readTerminalAttachTransport } from '@/utils/terminalAttachEndpoint'
 
 /** `codex --remote` first shipped in this version (measured with 0.172.0). */
 const MIN_REMOTE_VERSION = [0, 172, 0] as const
@@ -12,7 +13,7 @@ const MIN_REMOTE_VERSION = [0, 172, 0] as const
 export interface AttachCodexDeps {
     readFile(path: string): Promise<string>
     /** Runs the user's `codex` with the terminal attached; resolves to its exit code. */
-    runCodex(args: string[]): Promise<number>
+    runCodex(args: string[], token?: string): Promise<number>
     write(text: string): void
     korean: boolean
     recordWaitMs?: number
@@ -29,18 +30,7 @@ export function codexSupportsRemote(versionOutput: string): boolean {
     return true
 }
 
-function readRecord(text: string): { socketPath: string; threadId: string } | null {
-    try {
-        const record = JSON.parse(text) as Record<string, unknown>
-        if (record.v !== 1 || record.kind !== 'codex') return null
-        const { socketPath, threadId } = record
-        // Passed to `codex` as arguments: an absolute path, and an id that cannot read as an option.
-        if (typeof socketPath !== 'string' || !socketPath.startsWith('/') || typeof threadId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(threadId)) return null
-        return { socketPath, threadId }
-    } catch {
-        return null
-    }
-}
+export const CODEX_ATTACH_TOKEN_ENV = 'SAYCODE_CODEX_ATTACH_TOKEN'
 
 export async function attachCodex(session: { sessionId: string; happyHomeDir: string }, deps: AttachCodexDeps): Promise<number> {
     const text = deps.korean
@@ -49,9 +39,25 @@ export async function attachCodex(session: { sessionId: string; happyHomeDir: st
     deps.write(`${text.opening}\n`)
     const raw = await waitForAttachRecord(session, deps)
     if (raw === null) { deps.write(`${text.notReady}\n`); return 1 }
-    const record = readRecord(raw)
+    const record = readCodexRecord(raw)
     if (!record) { deps.write(`${text.bad}\n`); return 1 }
-    const code = await deps.runCodex(['resume', record.threadId, '--remote', `unix://${record.socketPath}`])
+    const { threadId, transport } = record
+    const code = 'token' in transport
+        ? await deps.runCodex(['resume', threadId, '--remote', transport.url, '--remote-auth-token-env', CODEX_ATTACH_TOKEN_ENV], transport.token)
+        : await deps.runCodex(['resume', threadId, '--remote', `unix://${transport.socketPath}`])
     deps.write(`${text.again}${session.sessionId}\n`)
     return code
+}
+
+function readCodexRecord(raw: string) {
+    try {
+        const record = JSON.parse(raw) as Record<string, unknown> | null
+        if (record?.v !== 1 || record.kind !== 'codex') return null
+        const { threadId } = record
+        if (typeof threadId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(threadId)) return null
+        const transport = readTerminalAttachTransport(record)
+        return transport ? { threadId, transport } : null
+    } catch {
+        return null
+    }
 }

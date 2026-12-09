@@ -403,7 +403,7 @@ export async function claudeLocal(opts: {
                 // (issue #1082 — same root cause as #1022 at a different site).
                 const child = opts.ptyHost
                     ? opts.ptyHost.spawn(
-                        spawnWithShell && spawnCommand ? '/bin/sh' : 'node',
+                        spawnWithShell && spawnCommand ? '/bin/sh' : process.execPath,
                         spawnWithShell && spawnCommand ? ['-c', spawnCommand] : spawnArgs,
                         { cwd: opts.path, env: ptyEnv(), abort: opts.abort },
                     )

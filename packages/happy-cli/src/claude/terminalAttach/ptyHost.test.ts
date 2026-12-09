@@ -1,12 +1,40 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import WebSocket from 'ws'
-import { terminalAttachRecordPath } from '@/utils/terminalAttachEndpoint'
-import { recordTerminalAttachRefused, startClaudePtyHost, type PtyProcess, type SpawnPty } from './ptyHost'
+import { decodeTerminalAttachRecord, readTerminalAttachTransport, terminalAttachRecordPath } from '@/utils/terminalAttachEndpoint'
+import { nodePtySpawner, recordTerminalAttachRefused, startClaudePtyHost, type PtyProcess, type SpawnPty } from './ptyHost'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+it.skipIf(process.platform !== 'win32')('relays Korean input and output through a real Windows ConPTY', async () => {
+    const home = mkdtempSync(join(tmpdir(), '한글 작업 & 자료-'))
+    roots.push(home)
+    const host = await startClaudePtyHost({ happyHomeDir: home, sessionId: 'win-pty', spawnPty: await nodePtySpawner(), remoteNotice: '앱에서 이어가기' })
+    const record = decodeTerminalAttachRecord(readFileSync(host.recordPath, 'utf8'), 'win-pty')
+    const transport = record && readTerminalAttachTransport(record, '/pty')
+    let socket: WebSocket | undefined
+    try {
+        if (!transport || !('token' in transport)) throw new Error('Missing Windows PTY transport')
+        socket = new WebSocket(transport.url, { headers: { Authorization: `Bearer ${transport.token}` } })
+        const connected = socket
+        let output = ''
+        connected.on('message', (data, binary) => { if (binary) output += data.toString() })
+        await new Promise<void>((resolve, reject) => { connected.once('open', resolve); connected.once('error', reject) })
+        const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+        host.spawn(process.execPath, ['-e', 'console.log("경로=" + process.cwd()); process.stdin.setEncoding("utf8"); process.stdin.once("data", text => { console.log("입력=" + text.trim()); process.exitCode = 0; process.stdin.pause(); });'],
+            { cwd: home, env, abort: new AbortController().signal })
+        await vi.waitFor(() => expect(output).toContain('경로='), { timeout: 5_000 })
+        expect(output).toContain('한글 작업 & 자료')
+        connected.send(Buffer.from('검증 입력\r'))
+        await vi.waitFor(() => expect(output).toContain('입력=검증 입력'), { timeout: 5_000 })
+    } finally {
+        socket?.terminate()
+        await host.close()
+    }
+}, 18_000)
 
 function fakePty() {
     const writes: string[] = []

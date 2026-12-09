@@ -1,11 +1,42 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import WebSocket from 'ws'
+import { decodeTerminalAttachRecord, readTerminalAttachTransport } from '@/utils/terminalAttachEndpoint'
 import { startCodexAttachServer, terminalAttachRecordPath, type CodexAttachDeps } from './attachServer'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+it.skipIf(process.platform !== 'win32')('authenticates Codex screens from a protected record in a Korean Windows path', async () => {
+    const home = mkdtempSync(join(tmpdir(), '터미널 검수 & 공백-'))
+    roots.push(home)
+    const server = await startCodexAttachServer({ happyHomeDir: home, sessionId: 'session-win', deps: deps() })
+    try {
+        const raw = readFileSync(server.recordPath, 'utf8')
+        expect(raw).not.toMatch(/127\.0\.0\.1|thread-1|token/)
+        expect(decodeTerminalAttachRecord(raw, 'other-session')).toBeNull()
+        const record = decodeTerminalAttachRecord(raw, 'session-win')
+        const transport = record && readTerminalAttachTransport(record)
+        if (!transport || !('token' in transport)) throw new Error('Missing Windows WebSocket transport')
+        const rejected = new WebSocket(transport.url)
+        await expect(new Promise((resolve, reject) => {
+            rejected.once('open', resolve)
+            rejected.once('error', reject)
+        })).rejects.toThrow('401')
+        expect(server.screens()).toBe(0)
+        const socket = new WebSocket(transport.url, { headers: { Authorization: `Bearer ${transport.token}` } })
+        const reply = new Promise((resolve, reject) => {
+            socket.once('error', reject)
+            socket.once('open', () => socket.send(JSON.stringify({ id: 1, method: 'initialize', params: {} })))
+            socket.once('message', data => resolve(JSON.parse(data.toString())))
+        })
+        await expect(reply).resolves.toMatchObject({ id: 1, result: { userAgent: 'codex/0.172.0' } })
+    } finally {
+        await server.close()
+    }
+}, 15_000)
 
 function deps(): CodexAttachDeps {
     return {
