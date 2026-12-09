@@ -1,0 +1,93 @@
+/**
+ * Wires a Codex runner to the native-screen attach endpoint (Saycode Desktop specs/terminal-native-agent T10–T12a).
+ * Only for a session the Desktop started for `scode` (`HAPPY_TERMINAL_ATTACH=1`).
+ *
+ * The endpoint opens once the conversation has a thread (Codex starts it with the first turn). The runner's own
+ * connection feeds it: notifications as they arrive, approval requests kept until the permission handler decides
+ * whether a person is asked.
+ */
+import type { PermissionResponse } from '@/utils/BasePermissionHandler'
+import type { PermissionAck } from '@/utils/permissionResolution'
+import { startCodexAttachServer, type CodexAttachServer } from './attachServer'
+import type { PermissionDecision } from './tuiMediator'
+
+export interface RunnerTerminalAttachInput {
+    happyHomeDir: string
+    sessionId(): string
+    client: {
+        readonly threadId: string | null
+        readonly terminalAttachSeed: { initializeResult: unknown; threadStartResult: Record<string, unknown> | null }
+        forwardForTerminal(method: string, params: unknown): Promise<unknown>
+        observeNotifications(listener: (method: string, params: unknown) => void): () => void
+        observeServerRequests(listener: (method: string, params: unknown) => void): () => void
+    }
+    permissions: {
+        setTerminalObserver(observer: { raised(callId: string): void; settled(callId: string): void } | null): void
+        answerPermission(response: PermissionResponse): PermissionAck
+    }
+    submitTurn(text: string): Promise<void>
+    steer(text: string): Promise<{ ok: true } | { ok: false; error: string }>
+    interrupt(): Promise<void>
+    log(message: string): void
+}
+
+const threadIdOf = (params: unknown) => (params && typeof params === 'object' ? (params as { threadId?: unknown }).threadId : undefined)
+
+export function createRunnerTerminalAttach(input: RunnerTerminalAttachInput) {
+    let server: CodexAttachServer | null = null
+    let starting: Promise<void> | null = null
+    const threadsWithTurns = new Set<string>()
+    /** Approval requests by call id, until the permission handler settles them. */
+    const prompts = new Map<string, { method: string; params: unknown }>()
+
+    const offNotifications = input.client.observeNotifications((method, params) => {
+        const threadId = threadIdOf(params)
+        if (method === 'turn/started' && typeof threadId === 'string') threadsWithTurns.add(threadId)
+        server?.notify(method, params)
+    })
+    const offRequests = input.client.observeServerRequests((method, params) => {
+        const record = params && typeof params === 'object' ? params as { itemId?: unknown; callId?: unknown } : {}
+        const callId = record.itemId ?? record.callId
+        if (typeof callId === 'string') prompts.set(callId, { method, params })
+    })
+    input.permissions.setTerminalObserver({
+        raised: (callId) => { const request = prompts.get(callId); if (request) server?.permissionRaised(callId, request) },
+        settled: (callId) => { prompts.delete(callId); server?.permissionSettled(callId) },
+    })
+
+    return {
+        /** Opens the endpoint for this conversation's thread, once. */
+        ensureStarted(threadId: string): void {
+            if (server || starting) return
+            const currentThread = () => input.client.threadId ?? threadId
+            starting = startCodexAttachServer({
+                happyHomeDir: input.happyHomeDir,
+                sessionId: input.sessionId(),
+                deps: {
+                    threadId: currentThread,
+                    initializeResult: () => input.client.terminalAttachSeed.initializeResult,
+                    threadStartResult: () => input.client.terminalAttachSeed.threadStartResult,
+                    // A thread this process did not start (resumed after a restart) already has its history on disk.
+                    hasHistory: () => threadsWithTurns.has(currentThread()) || !input.client.terminalAttachSeed.threadStartResult,
+                    forward: (method, params) => input.client.forwardForTerminal(method, params),
+                    submitTurn: input.submitTurn,
+                    steer: input.steer,
+                    interrupt: input.interrupt,
+                    answerPermission: (callId: string, decision: PermissionDecision) => {
+                        input.permissions.answerPermission({ id: callId, approved: decision === 'approved' || decision === 'approved_for_session', decision })
+                    },
+                },
+            }).then((started) => { server = started }, (error: unknown) => {
+                input.log(`[terminal-attach] endpoint not opened: ${error instanceof Error ? error.message : 'unknown'}`)
+            }).finally(() => { starting = null })
+        },
+        async close(): Promise<void> {
+            offNotifications()
+            offRequests()
+            input.permissions.setTerminalObserver(null)
+            await starting
+            await server?.close()
+            server = null
+        },
+    }
+}

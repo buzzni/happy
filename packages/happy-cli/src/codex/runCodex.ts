@@ -44,6 +44,8 @@ import {
 } from './codexCapacityRetry';
 import type { ReasoningEffort } from './codexAppServerTypes';
 import { CodexPermissionHandler } from './utils/permissionHandler';
+import { createRunnerTerminalAttach } from './terminalAttach/runnerAttach';
+import { TERMINAL_ATTACH_ENV } from '@/daemon/terminalAttachSpawn';
 import { codexUpgradeRequired, createCodexSelfUpdater } from './codexSelfUpdate';
 import { ReasoningProcessor } from './utils/reasoningProcessor';
 import { DiffProcessor } from './utils/diffProcessor';
@@ -1683,7 +1685,7 @@ export async function runCodex(opts: {
     }));
 
     session.setInputSteerAvailable(true);
-    registerCodexSteerHandler({
+    const steerFromInput = registerCodexSteerHandler({
         protocolTurnId: () => currentTurnId,
         admit: admitRpc,
         client: {
@@ -1726,6 +1728,33 @@ export async function runCodex(opts: {
 
     permissionHandler = new CodexPermissionHandler(session);
     permissionHandler.setAttendance(turnAttendance);
+    // Saycode Desktop specs/terminal-native-agent: a native Codex screen started with `scode` attaches to this
+    // conversation. Its messages, steers and stops go through the same paths as the app's.
+    const terminalAttach = process.env[TERMINAL_ATTACH_ENV] === '1' ? createRunnerTerminalAttach({
+        happyHomeDir: configuration.happyHomeDir,
+        sessionId: () => session.sessionId,
+        client,
+        permissions: permissionHandler,
+        submitTurn: async (text) => {
+            if (runtimeGate?.isClosed()) throw new Error('this session is shutting down');
+            session.sendSessionProtocolMessage(createEnvelope('user', { t: 'text', text }), randomUUID());
+            messageQueue.push(text, {
+                permissionMode: currentPermissionMode || 'default',
+                model: currentModel,
+                appendSystemPrompt: currentAppendSystemPrompt,
+                saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
+                saycodePromptBlocks: currentSaycodePromptBlocks,
+                effort: currentEffort,
+                orgModelOrigin: currentModelOrigin,
+            }, []);
+        },
+        steer: async (text) => {
+            const result = await steerFromInput({ text });
+            return result.success ? { ok: true as const } : { ok: false as const, error: result.error };
+        },
+        interrupt: () => handleAbort({ pauseGoal: true }),
+        log: (message) => logger.debug(message),
+    }) : null;
     /*
      * Organization requirements (aplus-dev-studio-desktop specs/codexcli-org-requirements R10): read from
      * the mcp-config answers this session already gets, enforced at the turn boundary (model, clipped
@@ -2877,6 +2906,7 @@ export async function runCodex(opts: {
                             codexThreadId: startedThread.threadId,
                         }));
                     }
+                    terminalAttach?.ensureStarted(activeThreadId);
 
                     // §6.3-4: every thread a plan turn runs on is marked, however it was started, resumed or forked.
                     // A failed write does not stop the turn (the Studio refuses an envelope-less continuation too),
@@ -3446,6 +3476,7 @@ export async function runCodex(opts: {
             }
             logger.debug('[codex]: client.disconnect begin');
             offTurnTitle.cancel();
+            await terminalAttach?.close();
             await client.disconnect();
             // Closes the project store this session opened. Its own catch: memory
             // cleanup must not be the thing that fails a shutdown.

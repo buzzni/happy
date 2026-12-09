@@ -328,6 +328,8 @@ interface CopyFileResponse {
 */
 
 export interface SpawnSessionOptions {
+    /** Saycode Desktop specs/terminal-native-agent: open the native-screen attach endpoint for `scode` (Codex only for now). */
+    terminalAttach?: boolean;
     machineId?: string;
     directory: string;
     sessionId?: string;
