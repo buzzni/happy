@@ -245,6 +245,10 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
 
     session.client.setInputMode?.('remote');
     session.client.setInputSteerAvailable?.(true);
+    // Saycode Desktop specs/terminal-native-agent: the terminal lent to `scode` says the app has the conversation, and two
+    // spaces there come back to the native screen — what RemoteModeDisplay does on a runner's own terminal.
+    session.terminalAttach?.showRemote();
+    const offTerminalSwitch = session.terminalAttach?.onSwitchToLocal(() => { void doSwitch(); });
     // When to abort
     session.client.rpcHandlerManager.registerHandler('abort', doAbort); // When abort clicked
     session.client.rpcHandlerManager.registerHandler('switch', doSwitch); // When switch clicked
@@ -2025,6 +2029,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             }
         }
     } finally {
+        offTerminalSwitch?.();
         session.cancelLessonReview();
         /*
          * The verdict for this run, reported once, and only for a run that was

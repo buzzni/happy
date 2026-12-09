@@ -328,7 +328,7 @@ interface CopyFileResponse {
 */
 
 export interface SpawnSessionOptions {
-    /** Saycode Desktop specs/terminal-native-agent: open the native-screen attach endpoint for `scode` (Codex only for now). */
+    /** Saycode Desktop specs/terminal-native-agent: the runner lends its native screen to `scode` (Claude and Codex). */
     terminalAttach?: boolean;
     machineId?: string;
     directory: string;

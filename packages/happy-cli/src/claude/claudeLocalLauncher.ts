@@ -146,6 +146,7 @@ export async function claudeLocalLauncher(
                     hookSettingsPath: session.hookSettingsPath,
                     sandboxConfig: session.sandboxConfig,
                     sandboxPolicyMode: session.sandboxPolicyMode,
+                    ...(session.terminalAttach ? { ptyHost: session.terminalAttach } : {}),
                 });
 
                 // Consume one-time Claude flags after spawn

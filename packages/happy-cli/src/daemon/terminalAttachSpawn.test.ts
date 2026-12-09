@@ -7,14 +7,15 @@ describe('assertTerminalAttachSpawn (Saycode Desktop specs/terminal-native-agent
         expect(() => assertTerminalAttachSpawn({ terminalAttach: false, agent: 'gemini' })).not.toThrow()
     })
 
-    it('acceptsItForACodexSession', () => {
+    it('acceptsItForClaudeAndCodexSessions', () => {
         expect(() => assertTerminalAttachSpawn({ terminalAttach: true, agent: 'codex' })).not.toThrow()
+        expect(() => assertTerminalAttachSpawn({ terminalAttach: true, agent: 'claude' })).not.toThrow()
+        expect(() => assertTerminalAttachSpawn({ terminalAttach: true })).not.toThrow()
     })
 
     it.each([
         [{ terminalAttach: 'yes', agent: 'codex' }, 'must be a boolean'],
-        [{ terminalAttach: true }, 'only supported for Codex'],
-        [{ terminalAttach: true, agent: 'claude' }, 'only supported for Codex'],
+        [{ terminalAttach: true, agent: 'gemini' }, 'only supported for Claude and Codex'],
         [{ terminalAttach: true, agent: 'codex', exitAfterFirstTurn: true }, 'run-once session'],
     ])('refuses %j', (input, message) => {
         expect(() => assertTerminalAttachSpawn(input)).toThrow(message)
