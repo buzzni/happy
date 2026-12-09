@@ -9,6 +9,8 @@ function deps(outcome: ScodeOutcome, overrides: Partial<ScodeCommandDeps> = {}) 
         env: { LANG: 'ko_KR.UTF-8', TERM_PROGRAM: 'iTerm.app' },
         request: vi.fn(async () => outcome),
         attach: vi.fn(async () => 0),
+        askLine: vi.fn(async () => '터미널에서 입력한 첫 메시지'),
+        codexVersion: vi.fn(async () => 'codex-cli 0.172.0'),
         write: (text) => { out.push(text) },
         version: '1.1.10-aplus.459',
         signal: new AbortController().signal,
@@ -17,33 +19,70 @@ function deps(outcome: ScodeOutcome, overrides: Partial<ScodeCommandDeps> = {}) 
     return { d, out }
 }
 
-describe('parseScodeArgs (specs/terminal-native-agent T8)', () => {
+describe('parseScodeArgs (specs/terminal-native-agent T8·T13)', () => {
     it.each([
         [[], { kind: 'target', target: { kind: 'open', agent: 'claude' } }],
         [['claude'], { kind: 'target', target: { kind: 'open', agent: 'claude' } }],
         [['codex'], { kind: 'target', target: { kind: 'open', agent: 'codex' } }],
+        [['codex', '테스트를', '고쳐', '줘'], { kind: 'target', target: { kind: 'open', agent: 'codex', prompt: '테스트를 고쳐 줘' } }],
+        [['claude', 'fix it'], { kind: 'target', target: { kind: 'open', agent: 'claude', prompt: 'fix it' } }],
+        [['README 를 정리해 줘'], { kind: 'target', target: { kind: 'open', agent: 'claude', prompt: 'README 를 정리해 줘' } }],
         [['resume', 'cmabc_1-x'], { kind: 'target', target: { kind: 'resume', sessionId: 'cmabc_1-x' } }],
         [['--help'], { kind: 'help' }],
         [['-h'], { kind: 'help' }],
         [['--version'], { kind: 'version' }],
         [['resume'], { kind: 'usage' }],
         [['resume', '../x'], { kind: 'usage' }],
-        [['gemini'], { kind: 'usage' }],
-        [['codex', 'extra'], { kind: 'usage' }],
+        [['resume', 'a', 'b'], { kind: 'usage' }],
+        [['--model', 'o3'], { kind: 'usage' }],
     ] as const)('reads %j', (args, expected) => {
         expect(parseScodeArgs([...args])).toEqual(expected)
     })
 })
 
-describe('runScodeCommand (specs/terminal-native-agent T8)', () => {
-    it('asksTheDesktopForTheTerminalsFolderAndAttachesToTheSessionItStarted', async () => {
+describe('runScodeCommand (specs/terminal-native-agent T8·T13)', () => {
+    it('asksTheDesktopForTheTerminalsFolderWithTheFirstMessageAndAttachesToTheSessionItStarted', async () => {
         const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: '/Users/홍길동/.happy' })
-        expect(await runScodeCommand(['codex'], d)).toBe(0)
+        expect(await runScodeCommand(['codex', '고쳐', '줘'], d)).toBe(0)
         expect(d.request).toHaveBeenCalledWith(
-            { v: 1, type: 'open', agent: 'codex', cwd: '/Users/홍길동/작업/앱', terminal: { program: 'iTerm.app' } },
+            { v: 1, type: 'open', agent: 'codex', cwd: '/Users/홍길동/작업/앱', prompt: '고쳐 줘', terminal: { program: 'iTerm.app' } },
             expect.any(Function),
         )
+        expect(d.askLine).not.toHaveBeenCalled()
         expect(d.attach).toHaveBeenCalledWith({ sessionId: 's1', agent: 'codex', happyHomeDir: '/Users/홍길동/.happy' })
+    })
+
+    it('asksForTheFirstMessageWhenCodexIsStartedWithoutOne', async () => {
+        const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: '/h' })
+        expect(await runScodeCommand(['codex'], d)).toBe(0)
+        expect(d.askLine).toHaveBeenCalled()
+        expect(d.request).toHaveBeenCalledWith(expect.objectContaining({ prompt: '터미널에서 입력한 첫 메시지' }), expect.any(Function))
+    })
+
+    it('stopsWithoutAskingTheDesktopWhenNoFirstMessageIsGiven', async () => {
+        const { d } = deps({ kind: 'cancelled' }, { askLine: vi.fn(async () => null) })
+        expect(await runScodeCommand(['codex'], d)).toBe(2)
+        expect(d.request).not.toHaveBeenCalled()
+    })
+
+    it.each([[null, 'Codex CLI'], ['codex-cli 0.171.0', '0.172.0']])('refusesBeforeStartingAConversationWhenCodexCannotAttach (%s)', async (version, message) => {
+        const { d, out } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: '/h' }, { codexVersion: vi.fn(async () => version) })
+        expect(await runScodeCommand(['codex', 'x'], d)).toBe(1)
+        expect(d.request).not.toHaveBeenCalled()
+        expect(out.join('')).toContain(message)
+    })
+
+    it('checksTheCodexVersionBeforeAttachingToAnExistingCodexConversation', async () => {
+        const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: '/h' }, { codexVersion: vi.fn(async () => 'codex-cli 0.150.0') })
+        expect(await runScodeCommand(['resume', 's1'], d)).toBe(1)
+        expect(d.attach).not.toHaveBeenCalled()
+    })
+
+    it('needsNeitherAFirstMessageNorCodexForClaude', async () => {
+        const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'claude', happyHomeDir: '/h' }, { codexVersion: vi.fn(async () => null) })
+        expect(await runScodeCommand([], d)).toBe(0)
+        expect(d.askLine).not.toHaveBeenCalled()
+        expect(d.codexVersion).not.toHaveBeenCalled()
     })
 
     it('printsWhatToDoForARefusalAndExitsWithFailure', async () => {
@@ -74,9 +113,9 @@ describe('runScodeCommand (specs/terminal-native-agent T8)', () => {
         expect(out.join('')).toContain('내 설정 › AI 도구')
     })
 
-    it('printsUsageForUnknownArgumentsWithoutAskingTheDesktop', async () => {
+    it('printsUsageForUnknownOptionsWithoutAskingTheDesktop', async () => {
         const { d, out } = deps({ kind: 'cancelled' })
-        expect(await runScodeCommand(['gemini'], d)).toBe(2)
+        expect(await runScodeCommand(['--model', 'o3'], d)).toBe(2)
         expect(out.join('')).toContain('scode codex')
         expect(d.request).not.toHaveBeenCalled()
     })

@@ -20,7 +20,8 @@ const DEFAULT_POLL_MS = 500
 const MAX_EVENT_LINE_BYTES = 16 * 1024
 
 export type ScodeAgent = 'claude' | 'codex'
-export type ScodeTarget = { kind: 'open'; agent: ScodeAgent } | { kind: 'resume'; sessionId: string }
+/** `prompt` is the first message: Codex creates the conversation on its first turn, so the native screen needs it. */
+export type ScodeTarget = { kind: 'open'; agent: ScodeAgent; prompt?: string } | { kind: 'resume'; sessionId: string }
 export type ScodeProgress = 'launching' | 'waiting-window' | 'waiting-approval' | 'starting'
 
 const refusalReason = z.enum([
@@ -58,7 +59,7 @@ export function buildScodeRequest(target: ScodeTarget, context: { cwd: string; t
     const program = context.termProgram && /^[\x20-\x7e]{1,64}$/.test(context.termProgram) ? context.termProgram : null
     const terminal = { program }
     return target.kind === 'open'
-        ? { v: SCODE_PROTOCOL_VERSION, type: 'open' as const, agent: target.agent, cwd: context.cwd, terminal }
+        ? { v: SCODE_PROTOCOL_VERSION, type: 'open' as const, agent: target.agent, cwd: context.cwd, ...(target.prompt ? { prompt: target.prompt } : {}), terminal }
         : { v: SCODE_PROTOCOL_VERSION, type: 'resume' as const, sessionId: target.sessionId, terminal }
 }
 

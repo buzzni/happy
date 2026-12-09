@@ -62,9 +62,10 @@ const OPEN = buildScodeRequest({ kind: 'open', agent: 'codex' }, { cwd: '/Users/
 
 describe('scode broker client (specs/terminal-native-agent T8)', () => {
     it('buildsRequestsTheDesktopParsesAsTheSharedFixtureRequests', () => {
-        const [claude, codex, resume] = fixture.validRequests.map((entry) => entry.request)
+        const [claude, codex, codexWithPrompt, resume] = fixture.validRequests.map((entry) => entry.request)
         expect(buildScodeRequest({ kind: 'open', agent: 'claude' }, { cwd: '/Users/홍길동/work/앱', termProgram: 'iTerm.app' })).toEqual(claude)
         expect(buildScodeRequest({ kind: 'open', agent: 'codex' }, { cwd: '/home/dev/repo', termProgram: undefined })).toEqual(codex)
+        expect(buildScodeRequest({ kind: 'open', agent: 'codex', prompt: '실패하는 테스트를 고쳐 줘\n로그도 정리해 줘' }, { cwd: '/Users/홍길동/work/앱', termProgram: 'iTerm.app' })).toEqual(codexWithPrompt)
         expect(buildScodeRequest({ kind: 'resume', sessionId: 'cmabc123_XY-z' }, { cwd: '/x', termProgram: 'Apple_Terminal' })).toEqual(resume)
     })
 
