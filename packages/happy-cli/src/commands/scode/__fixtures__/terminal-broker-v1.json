@@ -1,0 +1,49 @@
+{
+  "comment": "specs/terminal-native-agent — `scode`(happy-cli) ↔ Desktop 로컬 통로 v1. Desktop 이 원본을 소유하고 happy-cli 테스트가 같은 파일을 복사해 쓴다.",
+  "validRequests": [
+    {
+      "line": "{\"v\":1,\"type\":\"open\",\"agent\":\"claude\",\"cwd\":\"/Users/홍길동/work/앱\",\"terminal\":{\"program\":\"iTerm.app\"}}",
+      "request": { "v": 1, "type": "open", "agent": "claude", "cwd": "/Users/홍길동/work/앱", "terminal": { "program": "iTerm.app" } }
+    },
+    {
+      "line": "{\"v\":1,\"type\":\"open\",\"agent\":\"codex\",\"cwd\":\"/home/dev/repo\",\"terminal\":{\"program\":null}}",
+      "request": { "v": 1, "type": "open", "agent": "codex", "cwd": "/home/dev/repo", "terminal": { "program": null } }
+    },
+    {
+      "line": "{\"v\":1,\"type\":\"resume\",\"sessionId\":\"cmabc123_XY-z\",\"terminal\":{\"program\":\"Apple_Terminal\"}}",
+      "request": { "v": 1, "type": "resume", "sessionId": "cmabc123_XY-z", "terminal": { "program": "Apple_Terminal" } }
+    }
+  ],
+  "invalidRequests": [
+    { "line": "{\"v\":2,\"type\":\"open\",\"agent\":\"claude\",\"cwd\":\"/tmp\",\"terminal\":{\"program\":null}}", "reason": "protocol-version" },
+    { "line": "{\"type\":\"open\",\"agent\":\"claude\",\"cwd\":\"/tmp\",\"terminal\":{\"program\":null}}", "reason": "protocol-version" },
+    { "line": "not json", "reason": "malformed" },
+    { "line": "{\"v\":1,\"type\":\"open\",\"agent\":\"gemini\",\"cwd\":\"/tmp\",\"terminal\":{\"program\":null}}", "reason": "malformed" },
+    { "line": "{\"v\":1,\"type\":\"open\",\"agent\":\"claude\",\"cwd\":\"relative/path\",\"terminal\":{\"program\":null}}", "reason": "malformed" },
+    { "line": "{\"v\":1,\"type\":\"open\",\"agent\":\"claude\",\"cwd\":\"/tmp/a\\nb\",\"terminal\":{\"program\":null}}", "reason": "malformed" },
+    { "line": "{\"v\":1,\"type\":\"open\",\"agent\":\"claude\",\"cwd\":\"/tmp\",\"terminal\":{\"program\":null},\"extra\":true}", "reason": "malformed" },
+    { "line": "{\"v\":1,\"type\":\"resume\",\"sessionId\":\"../etc\",\"terminal\":{\"program\":null}}", "reason": "malformed" },
+    { "line": "{\"v\":1,\"type\":\"open\",\"agent\":\"claude\",\"cwd\":\"/tmp\",\"terminal\":{\"program\":\"\\u001b[31m\"}}", "reason": "malformed" }
+  ],
+  "events": [
+    { "event": { "v": 1, "type": "progress", "stage": "waiting-window" }, "line": "{\"v\":1,\"type\":\"progress\",\"stage\":\"waiting-window\"}" },
+    { "event": { "v": 1, "type": "progress", "stage": "waiting-approval" }, "line": "{\"v\":1,\"type\":\"progress\",\"stage\":\"waiting-approval\"}" },
+    { "event": { "v": 1, "type": "progress", "stage": "starting" }, "line": "{\"v\":1,\"type\":\"progress\",\"stage\":\"starting\"}" },
+    { "event": { "v": 1, "type": "ready", "sessionId": "cmabc123", "agent": "codex", "happyHomeDir": "/Users/홍길동/.happy" }, "line": "{\"v\":1,\"type\":\"ready\",\"sessionId\":\"cmabc123\",\"agent\":\"codex\",\"happyHomeDir\":\"/Users/홍길동/.happy\"}" },
+    { "event": { "v": 1, "type": "refused", "reason": "denied" }, "line": "{\"v\":1,\"type\":\"refused\",\"reason\":\"denied\"}" }
+  ],
+  "refusalReasons": [
+    "protocol-version",
+    "malformed",
+    "not-signed-in",
+    "no-work-pc",
+    "work-pc-offline",
+    "folder-not-allowed",
+    "denied",
+    "approval-timeout",
+    "agent-unavailable",
+    "session-not-found",
+    "session-not-attachable",
+    "start-failed"
+  ]
+}
