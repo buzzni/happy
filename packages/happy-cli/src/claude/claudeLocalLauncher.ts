@@ -39,6 +39,9 @@ export async function claudeLocalLauncher(
     const scanner = await createSessionScanner({
         sessionId: session.sessionId,
         workingDirectory: session.path,
+        // Saycode Desktop specs/terminal-native-agent: Claude Code writes the transcript only with the person's first request,
+        // however long they wait. The screen lent to `scode` keeps waiting for it while it runs (the scanner ends with it).
+        missingFileTimeoutMs: session.terminalAttach ? Number.POSITIVE_INFINITY : undefined,
         onMessage: (message) => { 
             accounts?.observe(message);
             // Block SDK summary messages - we generate our own

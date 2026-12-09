@@ -382,6 +382,24 @@ describe('claudeLocalLauncher', () => {
         await launcher;
     });
 
+    // Saycode Desktop specs/terminal-native-agent: Claude Code writes the transcript only once the person sends the first
+    // request, so a terminal screen left idle for a minute must still reach the app when they finally type.
+    it('keeps waiting for the transcript of a terminal Claude screen the person has not typed into yet', async () => {
+        const timeouts: Array<number | undefined> = [];
+        mockCreateSessionScanner.mockImplementation(async (opts: { missingFileTimeoutMs?: number }) => { timeouts.push(opts.missingFileTimeoutMs); return { onNewSession: vi.fn(), cleanup: vi.fn(async () => {}) }; });
+        mockClaudeLocal.mockImplementation(async () => {});
+        const session = (terminalAttach?: object) => ({
+            sessionId: 'claude-session-1', path: '/tmp/project', terminalAttach,
+            client: { sendClaudeSessionMessageFromLocalTranscript: vi.fn(async () => {}), closeClaudeSessionTurn: vi.fn(), rpcHandlerManager: { registerHandler: vi.fn() } },
+            queue: { reset: vi.fn(), setOnMessage: vi.fn(), size: vi.fn(() => 0) },
+            addSessionFoundCallback: vi.fn(), removeSessionFoundCallback: vi.fn(), onAbort: vi.fn(), onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(), consumeOneTimeFlags: vi.fn(), mcpServers: {}, allowedTools: [], hookSettingsPath: '/tmp/hook-settings.json',
+        });
+        await claudeLocalLauncher(session({ notice: vi.fn(), say: vi.fn() }) as any);
+        await claudeLocalLauncher(session() as any);
+        expect(timeouts).toEqual([Number.POSITIVE_INFINITY, undefined]);
+    });
+
     it('routes scanner messages through local transcript replay so attachments can be uploaded', async () => {
         const localRun = createDeferred<void>();
         let scannerOptions: ScannerOptions | undefined;
