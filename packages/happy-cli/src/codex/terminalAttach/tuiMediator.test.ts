@@ -83,6 +83,20 @@ describe('tuiMediator (specs/terminal-native-agent T10·T11·T12·T12a)', () => 
         expect((await request(1, 'config/read', {})).result).toEqual({ config: { model: 'gpt-5.5', mcp_servers: { saycode: { url: 'https://x', http_headers: {}, env: {} } }, api_key: '[redacted]', nested: { accessToken: '[redacted]' } } })
     })
 
+    // The runner's Codex credential stays in the runner: the screen authenticates through it, never with its token.
+    it('neverHandsTheRunnersCodexTokenToTheScreen', async () => {
+        const forward = vi.fn(async (method: string) => method === 'getAuthStatus'
+            ? { authMethod: 'chatgpt', authToken: 'eyJ.runner-token', requiresOpenaiAuth: true }
+            : { account: { type: 'chatgpt', email: 'm@example.com', planType: 'pro', accessToken: 'eyJ.other' }, requiresOpenaiAuth: true })
+        const { request } = setup({ forward })
+        const status = await request(1, 'getAuthStatus', { includeToken: true, refreshToken: true })
+        expect(forward).toHaveBeenCalledWith('getAuthStatus', { includeToken: false, refreshToken: false })
+        expect(status.result).toEqual({ authMethod: 'chatgpt', authToken: null, requiresOpenaiAuth: true })
+        const account = await request(2, 'account/read', { refreshToken: true })
+        expect(JSON.stringify(account.result)).not.toContain('eyJ')
+        expect((account.result as { account: { email: string } }).account.email).toBe('m@example.com')
+    })
+
     it('runsTheScreensMessageThroughTheRunnersInputPathAndAnswersWithTheTurnItStarted', async () => {
         const { mediator, sent, deps } = setup()
         mediator.handleClientMessage(JSON.stringify({ id: 7, method: 'turn/start', params: { threadId: THREAD, input: [{ type: 'text', text: '첫 줄', text_elements: [] }, { type: 'text', text: '둘째 줄', text_elements: [] }], model: 'o3', approvalPolicy: 'never' } }))

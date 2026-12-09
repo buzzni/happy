@@ -107,7 +107,9 @@ export function createTuiMediator(deps: TuiMediatorDeps) {
 
     async function handleRequest(id: unknown, method: string, params: any): Promise<void> {
         if (method === 'initialize') return reply(id, deps.initializeResult())
-        if (GLOBAL_READS.has(method)) return forwarded(id, method, params, method === 'config/read' ? redactSecrets : undefined)
+        // The screen authenticates through the runner: it sees the runner's login state, never its credential.
+        if (method === 'getAuthStatus') return forwarded(id, method, { ...(params ?? {}), includeToken: false, refreshToken: false }, (result) => ({ ...redactSecrets(result) as object, authToken: null }))
+        if (GLOBAL_READS.has(method)) return forwarded(id, method, params, method === 'config/read' || method === 'account/read' ? redactSecrets : undefined)
         if (method === 'thread/list') return forwarded(id, method, params, (result) => ({ ...EMPTY_PAGE, data: (result?.data ?? []).filter((thread: { id?: unknown }) => thread?.id === deps.threadId()) }))
         if (method === 'thread/loaded/list') return reply(id, { data: [deps.threadId()], nextCursor: null })
         const threadScoped = THREAD_READS.has(method) || ['thread/resume', 'thread/unsubscribe', 'turn/start', 'turn/steer', 'turn/interrupt'].includes(method)
