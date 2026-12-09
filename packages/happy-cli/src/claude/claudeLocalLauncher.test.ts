@@ -349,6 +349,39 @@ describe('claudeLocalLauncher', () => {
         expect(session.automationContextExitEvidence).toMatchObject({ providerExitedCleanly: false });
     });
 
+    // Saycode Desktop specs/terminal-native-agent: Claude Code's last record of a finished answer (`turn_duration`, written
+    // after its Stop hooks) ends the app's turn — once it reached the app, so nothing reopens the turn after it.
+    it('ends the app turn after the terminal Claude screen records a finished answer', async () => {
+        let scannerOptions: ScannerOptions | undefined;
+        mockCreateSessionScanner.mockImplementation(async (opts: ScannerOptions) => { scannerOptions = opts; return { onNewSession: vi.fn(), cleanup: vi.fn(async () => {}) }; });
+        const run = createDeferred<void>();
+        mockClaudeLocal.mockImplementation(async () => { await run.promise; });
+        const sent = createDeferred<void>();
+        const sends: string[] = [];
+        const session = {
+            sessionId: 'claude-session-1', path: '/tmp/project', terminalAttach: { notice: vi.fn(), say: vi.fn() },
+            client: {
+                sendClaudeSessionMessageFromLocalTranscript: vi.fn((message: { uuid: string }) => { sends.push(message.uuid); return message.uuid === 'a-1' ? sent.promise : Promise.resolve(); }),
+                closeClaudeSessionTurn: vi.fn(), rpcHandlerManager: { registerHandler: vi.fn() },
+            },
+            queue: { reset: vi.fn(), setOnMessage: vi.fn(), size: vi.fn(() => 0) },
+            addSessionFoundCallback: vi.fn(), removeSessionFoundCallback: vi.fn(), onAbort: vi.fn(), onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(), consumeOneTimeFlags: vi.fn(), mcpServers: {}, allowedTools: [], hookSettingsPath: '/tmp/hook-settings.json',
+        };
+        const launcher = claudeLocalLauncher(session as any);
+        await vi.waitFor(() => expect(scannerOptions).toBeDefined());
+        scannerOptions!.onMessage({ type: 'assistant', uuid: 'a-1', message: { content: [{ type: 'text', text: '끝난 답' }] } });
+        scannerOptions!.onMessage({ type: 'system', subtype: 'stop_hook_summary', uuid: 's-1' });
+        scannerOptions!.onMessage({ type: 'system', subtype: 'turn_duration', uuid: 's-2', durationMs: 6958 });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(session.client.closeClaudeSessionTurn).not.toHaveBeenCalled();
+        sent.resolve();
+        await vi.waitFor(() => expect(session.client.closeClaudeSessionTurn).toHaveBeenCalledWith('completed'));
+        expect(sends).toEqual(['a-1', 's-1', 's-2']);
+        run.resolve();
+        await launcher;
+    });
+
     it('routes scanner messages through local transcript replay so attachments can be uploaded', async () => {
         const localRun = createDeferred<void>();
         let scannerOptions: ScannerOptions | undefined;

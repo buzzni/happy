@@ -49,6 +49,11 @@ export async function claudeLocalLauncher(
                     } catch (error) {
                         logger.debug('[local]: failed to send Claude transcript message', error);
                     }
+                    // Saycode Desktop specs/terminal-native-agent: the screen lent to `scode` gives no SDK result. Claude Code's last
+                    // record of a finished answer (`turn_duration`, after its Stop hooks) ends the app's turn once it reached the app.
+                    if (session.terminalAttach && message.type === 'system' && (message as { subtype?: unknown }).subtype === 'turn_duration') {
+                        session.client.closeClaudeSessionTurn('completed');
+                    }
                 });
             }
         }
