@@ -325,7 +325,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         ? terminalAttachRefusalFor({
             orgEndpoint: !!orgEndpointLocalModeRefusal(process.env),
             agentPlan: !!planLaunch,
-            remoteOnly: !!scopeLaunch || !!workspaceControl || !!managedStartup || !!standaloneLaunch || automationRunOnceRequested,
+            // Workspace control (automation context isolation) is no reason to stay remote: the terminal's screen holds
+            // the workspace for the person, so an automation's drain waits, and its end is the exit evidence (local launcher).
+            remoteOnly: !!scopeLaunch || !!managedStartup || !!standaloneLaunch || automationRunOnceRequested,
         })
         : undefined;
     const terminalAttachLocal = terminalAttachRefusal === null;

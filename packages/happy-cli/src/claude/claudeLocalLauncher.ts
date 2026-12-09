@@ -121,6 +121,21 @@ export async function claudeLocalLauncher(
             return { type: 'switch' };
         }
 
+        // Saycode Desktop specs/terminal-native-agent: while the terminal's Claude screen is up a person holds the workspace
+        // (an automation's drain waits); each end of it is the exit evidence that later frees the workspace.
+        let screenRunning = false;
+        const screenEnded = (clean: boolean) => {
+            screenRunning = false;
+            session.standaloneDrain?.setNativeScreen(false);
+            if (session.standaloneDrain?.workspaceExitObservation !== true) return;
+            const previous = session.automationContextExitEvidence;
+            session.automationContextExitEvidence = {
+                foregroundDrained: previous?.foregroundDrained ?? true,
+                backgroundDrained: previous?.backgroundDrained ?? true,
+                providerExitedCleanly: (previous?.providerExitedCleanly ?? true) && clean,
+            };
+        };
+
         /** The account changed under this launch, and nothing asked the run to end or switch meanwhile. */
         const relaunchWanted = () => launchAbort.signal.aborted && !exitReason && !switchRequested && !processAbortController.signal.aborted;
 
@@ -153,6 +168,8 @@ export async function claudeLocalLauncher(
                 if (launchAbort.signal.aborted) continue;
                 const initialPrompt = continuePrompt;
                 continuePrompt = undefined;
+                session.standaloneDrain?.setNativeScreen(true);
+                screenRunning = true;
                 await claudeLocal({
                     path: session.path,
                     sessionId: session.sessionId,
@@ -173,6 +190,8 @@ export async function claudeLocalLauncher(
                     ...(initialPrompt ? { initialPrompt } : {}),
                 });
 
+                screenEnded(true);
+
                 // Consume one-time Claude flags after spawn
                 // For example we don't want to pass --resume flag after first spawn
                 session.consumeOneTimeFlags();
@@ -188,6 +207,7 @@ export async function claudeLocalLauncher(
                 }
             } catch (e) {
                 logger.debug('[local]: launch error', e);
+                if (screenRunning) screenEnded(false);
                 // The screen was ended to restart it on another account: its exit is expected.
                 if (relaunchWanted()) { session.consumeOneTimeFlags(); continue; }
                 if (e instanceof Error && /^(CAPACITY_|SETUP_TOKEN_START_)/.test(e.message)) {

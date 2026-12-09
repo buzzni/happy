@@ -309,6 +309,46 @@ describe('claudeLocalLauncher', () => {
         await expect(launcher).resolves.toEqual({ type: 'exit', code: 0 });
     });
 
+    // Saycode Desktop specs/terminal-native-agent: a person holds the workspace while the terminal's Claude screen is up, and
+    // its end is the evidence that frees the workspace for an automation (never a hold left behind).
+    it('holds the workspace while the terminal Claude screen runs and records that it ended', async () => {
+        const run = createDeferred<void>();
+        mockClaudeLocal.mockImplementation(async () => { await run.promise; });
+        const setNativeScreen = vi.fn();
+        const session = {
+            sessionId: 'claude-session-1', path: '/tmp/project',
+            standaloneDrain: { workspaceExitObservation: true, setNativeScreen },
+            automationContextExitEvidence: null as unknown,
+            client: { sendClaudeSessionMessageFromLocalTranscript: vi.fn(async () => {}), closeClaudeSessionTurn: vi.fn(), rpcHandlerManager: { registerHandler: vi.fn() } },
+            queue: { reset: vi.fn(), setOnMessage: vi.fn(), size: vi.fn(() => 0) },
+            addSessionFoundCallback: vi.fn(), removeSessionFoundCallback: vi.fn(), onAbort: vi.fn(), onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(), consumeOneTimeFlags: vi.fn(), mcpServers: {}, allowedTools: [], hookSettingsPath: '/tmp/hook-settings.json',
+        };
+        const launcher = claudeLocalLauncher(session as any);
+        await vi.waitFor(() => expect(setNativeScreen).toHaveBeenLastCalledWith(true));
+        expect(session.automationContextExitEvidence).toBeNull();
+        run.resolve();
+        await expect(launcher).resolves.toEqual({ type: 'exit', code: 0 });
+        expect(setNativeScreen).toHaveBeenLastCalledWith(false);
+        expect(session.automationContextExitEvidence).toEqual({ foregroundDrained: true, backgroundDrained: true, providerExitedCleanly: true });
+    });
+
+    it('does not call an unclean end of the terminal Claude screen clean', async () => {
+        const { ExitCodeError } = await import('./claudeLocal');
+        mockClaudeLocal.mockRejectedValue(new (ExitCodeError as any)(3));
+        const session = {
+            sessionId: 'claude-session-1', path: '/tmp/project',
+            standaloneDrain: { workspaceExitObservation: true, setNativeScreen: vi.fn() },
+            automationContextExitEvidence: null as unknown,
+            client: { sendClaudeSessionMessageFromLocalTranscript: vi.fn(async () => {}), closeClaudeSessionTurn: vi.fn(), rpcHandlerManager: { registerHandler: vi.fn() } },
+            queue: { reset: vi.fn(), setOnMessage: vi.fn(), size: vi.fn(() => 0) },
+            addSessionFoundCallback: vi.fn(), removeSessionFoundCallback: vi.fn(), onAbort: vi.fn(), onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(), consumeOneTimeFlags: vi.fn(), mcpServers: {}, allowedTools: [], hookSettingsPath: '/tmp/hook-settings.json',
+        };
+        await expect(claudeLocalLauncher(session as any)).resolves.toEqual({ type: 'exit', code: 3 });
+        expect(session.automationContextExitEvidence).toMatchObject({ providerExitedCleanly: false });
+    });
+
     it('routes scanner messages through local transcript replay so attachments can be uploaded', async () => {
         const localRun = createDeferred<void>();
         let scannerOptions: ScannerOptions | undefined;
