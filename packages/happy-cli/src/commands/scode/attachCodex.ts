@@ -4,12 +4,10 @@
  * `$HAPPY_HOME_DIR/terminal-attach/<session>.json` once the conversation has its thread; the screen then attaches with
  * `codex resume <thread> --remote unix://<socket>` and never talks to the app-server itself.
  */
-import { join } from 'node:path'
+import { waitForAttachRecord } from './attachRecord'
 
 /** `codex --remote` first shipped in this version (measured with 0.172.0). */
 const MIN_REMOTE_VERSION = [0, 172, 0] as const
-const DEFAULT_RECORD_WAIT_MS = 120_000
-const DEFAULT_POLL_MS = 250
 
 export interface AttachCodexDeps {
     readFile(path: string): Promise<string>
@@ -49,15 +47,8 @@ export async function attachCodex(session: { sessionId: string; happyHomeDir: st
         ? { opening: 'Codex 원래 화면을 여는 중…', notReady: '원래 화면을 붙이지 못했어요. 대화는 Saycode에 남아 있으니 데스크톱에서 이어가세요.', bad: '원래 화면 연결 정보를 읽지 못했어요. 대화는 Saycode에 남아 있으니 데스크톱에서 이어가세요.', again: '대화는 Saycode에 남아 있어요. 다시 열기: scode resume ' }
         : { opening: 'Opening the native Codex screen…', notReady: 'The native screen could not attach. The conversation stays in Saycode; continue it in the Desktop.', bad: 'The attach endpoint could not be read. The conversation stays in Saycode; continue it in the Desktop.', again: 'The conversation stays in Saycode. Open it again: scode resume ' }
     deps.write(`${text.opening}\n`)
-    const path = join(session.happyHomeDir, 'terminal-attach', `${session.sessionId}.json`)
-    const deadline = Date.now() + (deps.recordWaitMs ?? DEFAULT_RECORD_WAIT_MS)
-    let raw: string | null = null
-    while (raw === null) {
-        raw = await deps.readFile(path).catch(() => null)
-        if (raw !== null) break
-        if (Date.now() >= deadline) { deps.write(`${text.notReady}\n`); return 1 }
-        await new Promise((resolve) => setTimeout(resolve, deps.pollMs ?? DEFAULT_POLL_MS))
-    }
+    const raw = await waitForAttachRecord(session, deps)
+    if (raw === null) { deps.write(`${text.notReady}\n`); return 1 }
     const record = readRecord(raw)
     if (!record) { deps.write(`${text.bad}\n`); return 1 }
     const code = await deps.runCodex(['resume', record.threadId, '--remote', `unix://${record.socketPath}`])
