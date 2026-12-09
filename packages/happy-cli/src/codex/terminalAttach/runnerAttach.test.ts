@@ -57,4 +57,15 @@ describe('runner terminal attach (specs/terminal-native-agent T12)', () => {
         expect(server.permissionRaised).not.toHaveBeenCalled()
         await r.attach.close()
     })
+
+    it('remembersWhatThePersonWroteForTheInputsItComposes', async () => {
+        const r = runner()
+        r.attach.ensureStarted('th-1')
+        await vi.waitFor(() => expect(startCodexAttachServer).toHaveBeenCalled())
+        const deps = (startCodexAttachServer.mock.calls[0] as any[])[0].deps
+        r.attach.noteTurnInput('[Saycode guidance]\n\n일본어로 써줘.', '일본어로 써줘.')
+        expect(deps.displayInput('[Saycode guidance]\n\n일본어로 써줘.')).toBe('일본어로 써줘.')
+        expect(deps.displayInput('모르는 입력')).toBe('모르는 입력')
+        await r.attach.close()
+    })
 })

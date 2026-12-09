@@ -32,6 +32,8 @@ export interface TuiMediatorDeps {
     interrupt(): Promise<void>
     answerPermission(callId: string, decision: PermissionDecision): void
     send(message: object): void
+    /** The person's own words for an input the runner composed (Saycode guidance, lessons, title request around them). */
+    displayInput?(text: string): string
     turnWaitMs?: number
 }
 
@@ -52,6 +54,11 @@ const EMPTY_PAGE = { data: [], nextCursor: null, backwardsCursor: null }
 const PROMPTS = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'])
 /** Notifications without a thread that the screen shows. */
 const GLOBAL_NOTIFICATIONS = new Set(['account/rateLimits/updated', 'account/updated'])
+
+/** Saycode guidance the app adds to a message for the model; the person did not write it. */
+const GUIDANCE_BLOCK = /<!-- saycode:client-turn-prompt:([a-z0-9]+-[a-z0-9]+):start -->\n[\s\S]*?\n<!-- saycode:client-turn-prompt:\1:end -->\n*/g
+/** Items that carry user input, wherever they appear in a notification or a history page. */
+const USER_INPUT_NOTIFICATIONS = new Set(['item/started', 'item/completed'])
 
 /** Values the screen has no use for and must not hold: MCP headers and env, tokens, keys. */
 function redactSecrets(value: unknown): unknown {
@@ -97,6 +104,22 @@ export function createTuiMediator(deps: TuiMediatorDeps) {
     const fail = (id: unknown, code: number, message: string) => { if (!closed) deps.send({ jsonrpc: '2.0', id, error: { code, message } }) }
     const ours = (params: unknown) => !!params && typeof params === 'object' && (params as { threadId?: unknown }).threadId === deps.threadId()
 
+    /** The screen shows a message as the person wrote it: what the runner added for the model stays out of it. */
+    const shownText = (text: string): string => {
+        const known = deps.displayInput?.(text)
+        if (known !== undefined && known !== text) return known
+        return text.replace(GUIDANCE_BLOCK, '').trim() || text
+    }
+    const showUserInput = (value: unknown): unknown => {
+        if (Array.isArray(value)) return value.map(showUserInput)
+        if (!value || typeof value !== 'object') return value
+        const record = value as { type?: unknown; content?: unknown }
+        if (record.type === 'userMessage' && Array.isArray(record.content)) {
+            return { ...record, content: record.content.map((part: any) => part?.type === 'text' && typeof part.text === 'string' ? { ...part, text: shownText(part.text) } : part) }
+        }
+        return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, showUserInput(entry)]))
+    }
+
     async function forwarded(id: unknown, method: string, params: unknown, transform: (result: any) => unknown = (result) => result) {
         try {
             reply(id, transform(await deps.forward(method, params)))
@@ -119,12 +142,12 @@ export function createTuiMediator(deps: TuiMediatorDeps) {
         // A conversation with no turn yet has no history: answered here from what the runner already knows.
         const fresh = !deps.hasHistory()
         if (fresh && (method === 'thread/turns/list' || method === 'thread/items/list')) return reply(id, EMPTY_PAGE)
-        if (THREAD_READS.has(method)) return forwarded(id, method, params)
+        if (THREAD_READS.has(method)) return forwarded(id, method, params, showUserInput)
         if (method === 'thread/resume') {
             const start = deps.threadStartResult()
             if (fresh && start) return reply(id, { ...start, collaborationMode: null, turnsBackwardsCursor: null, itemsBackwardsCursor: null })
             const page = params.excludeTurns === undefined ? {} : { excludeTurns: params.excludeTurns }
-            return forwarded(id, method, { threadId: deps.threadId(), ...page })
+            return forwarded(id, method, { threadId: deps.threadId(), ...page }, showUserInput)
         }
         // Leaving must not unsubscribe the runner's own connection.
         if (method === 'thread/unsubscribe') return reply(id, { status: 'unsubscribed' })
@@ -179,7 +202,7 @@ export function createTuiMediator(deps: TuiMediatorDeps) {
                     if (waiter) { clearTimeout(waiter.timer); reply(waiter.id, { turn: params.turn }) }
                 }
                 if (method === 'turn/completed') currentTurnId = null
-                deps.send({ jsonrpc: '2.0', method, params })
+                deps.send({ jsonrpc: '2.0', method, params: USER_INPUT_NOTIFICATIONS.has(method) ? showUserInput(params) : params })
                 return
             }
             if (GLOBAL_NOTIFICATIONS.has(method) && !(params && typeof params === 'object' && 'threadId' in params)) deps.send({ jsonrpc: '2.0', method, params })

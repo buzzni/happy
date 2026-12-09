@@ -37,6 +37,8 @@ export function createRunnerTerminalAttach(input: RunnerTerminalAttachInput) {
     let server: CodexAttachServer | null = null
     let starting: Promise<void> | null = null
     const threadsWithTurns = new Set<string>()
+    /** Inputs the runner composed for the model, by what the person wrote (the screen shows the latter). Bounded. */
+    const personInputs = new Map<string, string>()
     /** Approval requests by call id, until the permission handler settles them or their item or turn ends. */
     const prompts = new Map<string, { method: string; params: unknown }>()
 
@@ -79,6 +81,7 @@ export function createRunnerTerminalAttach(input: RunnerTerminalAttachInput) {
                     submitTurn: input.submitTurn,
                     steer: input.steer,
                     interrupt: input.interrupt,
+                    displayInput: (text: string) => personInputs.get(text) ?? text,
                     answerPermission: (callId: string, decision: PermissionDecision) => {
                         input.permissions.answerPermission({ id: callId, approved: decision === 'approved' || decision === 'approved_for_session', decision })
                     },
@@ -86,6 +89,12 @@ export function createRunnerTerminalAttach(input: RunnerTerminalAttachInput) {
             }).then((started) => { server = started }, (error: unknown) => {
                 input.log(`[terminal-attach] endpoint not opened: ${error instanceof Error ? error.message : 'unknown'}`)
             }).finally(() => { starting = null })
+        },
+        /** A turn's input as sent to Codex, and the person's own words in it. */
+        noteTurnInput(composed: string, written: string): void {
+            if (composed === written) return
+            personInputs.set(composed, written)
+            if (personInputs.size > 100) personInputs.delete(personInputs.keys().next().value!)
         },
         async close(): Promise<void> {
             offNotifications()

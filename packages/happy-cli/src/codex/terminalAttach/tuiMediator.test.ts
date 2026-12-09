@@ -97,6 +97,23 @@ describe('tuiMediator (specs/terminal-native-agent T10·T11·T12·T12a)', () => 
         expect((account.result as { account: { email: string } }).account.email).toBe('m@example.com')
     })
 
+    // What the runner adds to a message for the model (Saycode guidance, recalled lessons) is not the person's message.
+    it('showsTheScreenOnlyWhatThePersonWrote', async () => {
+        const block = '<!-- saycode:client-turn-prompt:9u-1170l4m:start -->\nBefore you create a DOCX, read the guide.\n<!-- saycode:client-turn-prompt:9u-1170l4m:end -->'
+        const composed = `${block}\n\n앱에서 보냄: 일본어로 써줘.`
+        const user = (text: string) => ({ type: 'userMessage', id: 'u-1', content: [{ type: 'text', text, text_elements: [] }] })
+        const displayInput = vi.fn((text: string) => text === composed ? '앱에서 보냄: 일본어로 써줘.' : text)
+        const forward = vi.fn(async () => ({ data: [{ id: 'turn-1', items: [user(composed)] }], nextCursor: null, backwardsCursor: null }))
+        const { mediator, sent, request } = setup({ displayInput, forward })
+        mediator.onRunnerNotification('item/started', { threadId: THREAD, turnId: 'turn-1', item: user(composed) })
+        expect(sent.at(-1).params.item.content[0].text).toBe('앱에서 보냄: 일본어로 써줘.')
+        const page = await request(1, 'thread/turns/list', { threadId: THREAD })
+        expect(page.result.data[0].items[0].content[0].text).toBe('앱에서 보냄: 일본어로 써줘.')
+        // A message from an earlier runner process is not known here: its Saycode guidance blocks are still left out.
+        mediator.onRunnerNotification('item/completed', { threadId: THREAD, turnId: 'turn-0', item: user(`${block}\n\n예전 메시지`) })
+        expect(sent.at(-1).params.item.content[0].text).toBe('예전 메시지')
+    })
+
     it('runsTheScreensMessageThroughTheRunnersInputPathAndAnswersWithTheTurnItStarted', async () => {
         const { mediator, sent, deps } = setup()
         mediator.handleClientMessage(JSON.stringify({ id: 7, method: 'turn/start', params: { threadId: THREAD, input: [{ type: 'text', text: '첫 줄', text_elements: [] }, { type: 'text', text: '둘째 줄', text_elements: [] }], model: 'o3', approvalPolicy: 'never' } }))

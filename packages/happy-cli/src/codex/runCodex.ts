@@ -3109,6 +3109,8 @@ export async function runCodex(opts: {
                         continue;
                     }
                     latestCodexFailure = null;
+                    // Saycode Desktop specs/terminal-native-agent: a screen attached to this conversation shows what the person wrote.
+                    terminalAttach?.noteTurnInput(turnPrompt, message.message);
                     const result = await client.sendTurnAndWait(turnPrompt, {
                         beforeDispatch: () => {
                             if (message.mode.skill && (owningForegroundSignal.aborted || skillWasStopped())) {
