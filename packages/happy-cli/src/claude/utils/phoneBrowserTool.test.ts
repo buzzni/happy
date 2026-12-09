@@ -33,6 +33,19 @@ describe('phone_browser tool', () => {
         ])
     })
 
+    // 쇼핑몰 40곳 시험: Enter 로만 검색되는 칸이 있어 fill 에 submit 을 더했다. 주지 않으면 휴대폰에도 보내지 않는다.
+    it('passes submit with fill so the phone presses Enter after typing', async () => {
+        const { request, sent } = recorder({ ok: true, value: true })
+        await runPhoneBrowserTool({ action: 'fill', snapshotId: 's-1', ref: '@e1', value: '니트', submit: true }, request)
+        await runPhoneBrowserTool({ action: 'fill', snapshotId: 's-1', ref: '@e1', value: '니트', submit: false }, request)
+        await runPhoneBrowserTool({ action: 'click', snapshotId: 's-1', ref: '@e3', submit: true }, request)
+        expect(sent).toEqual([
+            ['webview.fill', { snapshotId: 's-1', ref: '@e1', value: '니트', submit: true }],
+            ['webview.fill', { snapshotId: 's-1', ref: '@e1', value: '니트' }],
+            ['webview.click', { snapshotId: 's-1', ref: '@e3' }],
+        ])
+    })
+
     it('refuses an incomplete action before reaching the phone', async () => {
         const { request, sent } = recorder({ ok: true, value: true })
         const result = await runPhoneBrowserTool({ action: 'click', snapshotId: 's-1' }, request)

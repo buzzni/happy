@@ -17,6 +17,7 @@ export const phoneBrowserInputSchema = {
     snapshotId: z.string().max(64).optional().describe('click/fill: the snapshotId of the observe the ref came from'),
     ref: z.string().max(16).optional().describe('click/fill: an element ref such as @e3'),
     value: z.string().max(2000).optional().describe('fill: the text to type'),
+    submit: z.boolean().optional().describe('fill: press Enter after typing, for search boxes that only search on Enter. The phone checks where the form goes first.'),
     url: z.string().max(2048).optional().describe('navigate: the URL to open'),
     maxElements: z.number().int().optional().describe('observe: at most this many elements (default 120)'),
 }
@@ -26,6 +27,7 @@ export type PhoneBrowserInput = {
     snapshotId?: string
     ref?: string
     value?: string
+    submit?: boolean
     url?: string
     maxElements?: number
 }
@@ -107,7 +109,7 @@ function paramsFor(input: PhoneBrowserInput): Record<string, unknown> | string {
         case 'click':
             return needs(['snapshotId', 'ref']) ?? { snapshotId: input.snapshotId, ref: input.ref }
         case 'fill':
-            return needs(['snapshotId', 'ref', 'value']) ?? { snapshotId: input.snapshotId, ref: input.ref, value: input.value }
+            return needs(['snapshotId', 'ref', 'value']) ?? { snapshotId: input.snapshotId, ref: input.ref, value: input.value, ...(input.submit ? { submit: true } : {}) }
         case 'navigate':
             return needs(['url']) ?? { url: input.url }
     }
