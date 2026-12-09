@@ -9,7 +9,7 @@ import { SETUP_TOKEN_BINDING_ENV, sharedMachineSetupTokenAuthority } from '@/dae
 import { requestSetupTokenStart } from '@/daemon/controlClient';
 import { waitForSetupTokenStart } from './setupTokenStartBudget';
 import { describeClaudeLaunchFailure } from './utils/launchFailureMessage';
-import { terminalAccountSwitchingFor } from './terminalAttach/terminalAccountSwitching';
+import { TERMINAL_CONTINUE_PROMPT, terminalAccountSwitchingFor } from './terminalAttach/terminalAccountSwitching';
 
 export type LauncherResult = { type: 'switch' } | { type: 'exit', code: number };
 
@@ -24,13 +24,16 @@ export async function claudeLocalLauncher(
     let scannerMessageChain = Promise.resolve();
 
     // Saycode Desktop specs/terminal-native-agent R16: on a native screen lent to `scode`, an account change (a refused
-    // request, the member's pick in the app) restarts that screen on the same conversation under the account now bound.
+    // request, the member's pick in the app) restarts that screen on the same conversation under the account now bound,
+    // continuing a refused request as the app conversation does.
     let launchAbort = new AbortController();
-    const accounts = session.terminalAttach ? terminalAccountSwitchingFor(session, (notice) => {
-        session.terminalAttach?.notice(notice);
+    let continuePrompt: string | undefined;
+    const accounts = session.terminalAttach ? terminalAccountSwitchingFor(session, (move) => {
+        session.terminalAttach?.notice(move.notice);
         session.client.setClaudeRuntimeAccount(process.env[SETUP_TOKEN_BINDING_ENV]);
+        continuePrompt = move.continueRefused ? TERMINAL_CONTINUE_PROMPT : undefined;
         launchAbort.abort();
-    }) : null;
+    }, (line) => session.terminalAttach?.say(line)) : null;
 
     // Create scanner
     const scanner = await createSessionScanner({
@@ -148,6 +151,8 @@ export async function claudeLocalLauncher(
                 })) { exitReason ??= { type: 'switch' }; break; }
                 // The account changed while this launch waited for its start: ask again for the one now bound.
                 if (launchAbort.signal.aborted) continue;
+                const initialPrompt = continuePrompt;
+                continuePrompt = undefined;
                 await claudeLocal({
                     path: session.path,
                     sessionId: session.sessionId,
@@ -165,6 +170,7 @@ export async function claudeLocalLauncher(
                     sandboxConfig: session.sandboxConfig,
                     sandboxPolicyMode: session.sandboxPolicyMode,
                     ...(session.terminalAttach ? { ptyHost: session.terminalAttach } : {}),
+                    ...(initialPrompt ? { initialPrompt } : {}),
                 });
 
                 // Consume one-time Claude flags after spawn

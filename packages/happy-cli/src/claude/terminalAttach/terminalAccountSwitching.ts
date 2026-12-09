@@ -8,9 +8,12 @@
  * conversation's own (`createSetupTokenAccountSwitching`): the same daemon checks, usage reports and notices in the app.
  *
  * What differs is the evidence. The native screen sends no `rate_limit_event`; the refused request it leaves in the
- * transcript is read instead, so the move comes one refused request later than remote mode's early switch. Personal
- * accounts stay with the app conversation: their per-turn checks cannot hold a screen the member types into directly.
+ * transcript is read instead, so the move comes one refused request later than remote mode's early switch. As in the
+ * app, the refused request then goes on by itself: the reopened screen gets a first message asking to continue, and the
+ * terminal says what the switch is doing meanwhile. Personal accounts stay with the app conversation: their per-turn
+ * checks cannot hold a screen the member types into directly.
  */
+import type { SetupTokenRotationState } from '@/api/types'
 import { createSetupTokenAccountSwitching } from '../setupTokenAccountSwitching'
 import { isSetupTokenAccountRefusal } from '../setupTokenUsageTracker'
 import { isClaudeAuthenticationFailure, isClaudeRevokedTokenFailure } from '../utils/launchFailureMessage'
@@ -40,8 +43,37 @@ export type TerminalAccountSwitcher = Pick<ReturnType<typeof createSetupTokenAcc
     'onRateLimitEvent' | 'onAuthenticationFailure' | 'switchIfWanted' | 'backgroundSignal' | 'switchNow' | 'switchTo' | 'canSwitch' | 'lastFailureMayPass' | 'dispose'>
 
 /** Said in the lent terminal, one line in both languages (the runner has no locale of its own). */
-export const TERMINAL_ACCOUNT_SWITCHED_NOTICE = '[Saycode] 다른 조직 Claude 계정으로 바꿔 같은 대화를 다시 열었어요. 이어서 입력하세요. · Moved to another organization Claude account and reopened this conversation.'
+export const TERMINAL_ACCOUNT_SWITCHED_NOTICE = '[Saycode] 다른 조직 Claude 계정으로 바꿔 같은 대화를 다시 열었어요. 멈춘 요청을 이어서 진행해요. · Moved to another organization Claude account; the stopped request continues.'
+export const TERMINAL_ACCOUNT_SWITCHED_IDLE_NOTICE = '[Saycode] 다른 조직 Claude 계정으로 바꿔 같은 대화를 다시 열었어요. 이어서 입력하세요. · Moved to another organization Claude account and reopened this conversation.'
 export const TERMINAL_ACCOUNT_CHOSEN_NOTICE = '[Saycode] 앱에서 고른 조직 Claude 계정으로 같은 대화를 다시 열었어요. · Reopened this conversation on the organization Claude account chosen in the app.'
+/**
+ * The reopened screen's first message when a refused request goes on (the app conversation sends `CONTINUE_PROMPT`).
+ * ASCII only: it travels as a command-line argument, through a shell when the screen runs sandboxed.
+ */
+export const TERMINAL_CONTINUE_PROMPT = 'The previous request stopped because the organization Claude account was unavailable. The session now uses another account - continue from where you stopped.'
+
+const FAILED_LINE = '[Saycode] 조직 계정을 바꾸지 못했어요. Saycode 앱의 이 대화에서 안내를 확인하세요. · Could not switch organization accounts; see this conversation in the Saycode app.'
+const ACCOUNT_LINES: Record<SetupTokenRotationState, string | null> = {
+    'switching': '[Saycode] 조직 Claude 계정을 쓸 수 없어 다른 조직 계정으로 바꾸는 중이에요… · Switching to another organization Claude account…',
+    'apply-required': '[Saycode] 새로 배정된 조직 계정을 이 PC에 적용하는 중이에요. 준비되면 같은 대화를 다시 열어요. · Applying a newly assigned account; this conversation reopens when it is ready.',
+    'retrying': '[Saycode] 조직 계정 서비스가 잠시 응답하지 않아 다시 시도하는 중이에요. · The organization account service is busy; retrying.',
+    'exhausted': '[Saycode] 바꿀 수 있는 다른 조직 계정이 없어요. Saycode 앱에서 계정 상태를 확인하세요. · No other organization account is available.',
+    'failed': FAILED_LINE,
+    'forbidden': FAILED_LINE,
+    'unsupported': FAILED_LINE,
+    'retry-expired': FAILED_LINE,
+    // A move reopens the screen with its own notice; a resume rebound happens before any screen.
+    'switched': null,
+    'resume-rebound': null,
+}
+
+/** What the lent terminal says for a state the switcher reports to the app, or null when it says nothing. */
+export function terminalAccountLineFor(state: SetupTokenRotationState): string | null {
+    return ACCOUNT_LINES[state] ?? null
+}
+
+/** A move under the native screen: what the terminal says above the reopened screen, and whether a refused request goes on. */
+export type TerminalAccountMove = { notice: string; continueRefused: boolean }
 
 const POLL_MS = 5_000
 const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -51,18 +83,22 @@ export function createTerminalAccountSwitching(deps: {
     switching: TerminalAccountSwitcher
     /** The member's app may pick an account: what the app conversation requires (the member's own organization binding). */
     selectable: boolean
-    /** Restarts the native screen on the account now bound, the same conversation; `notice` is said in the terminal. */
-    relaunch(notice: string): void
+    /** Restarts the native screen on the account now bound, the same conversation. */
+    relaunch(move: TerminalAccountMove): void
     pollMs?: number
 }) {
     const seen = new Set<string>()
     const closed = new AbortController()
     let authenticationFailed = false
+    /** A refused request nothing has answered since: a move continues it. */
+    let refusedPending = false
     let following: Promise<void> | null = null
-    const moved = (notice: string) => {
+    const moved = (notice: string, continueRefused: boolean) => {
         authenticationFailed = false
-        if (!closed.signal.aborted) deps.relaunch(notice)
+        refusedPending = false
+        if (!closed.signal.aborted) deps.relaunch({ notice, continueRefused })
     }
+    const switched = (continueAfter: boolean) => moved(continueAfter ? TERMINAL_ACCOUNT_SWITCHED_NOTICE : TERMINAL_ACCOUNT_SWITCHED_IDLE_NOTICE, continueAfter)
     const settled = (signal: AbortSignal) => new Promise<void>((resolve) => {
         const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); closed.signal.removeEventListener('abort', done); resolve() }
         const timer = setTimeout(done, deps.pollMs ?? POLL_MS)
@@ -71,13 +107,15 @@ export function createTerminalAccountSwitching(deps: {
     })
 
     async function follow(): Promise<void> {
-        if ((await deps.switching.switchIfWanted()).switched) return moved(TERMINAL_ACCOUNT_SWITCHED_NOTICE)
+        const first = await deps.switching.switchIfWanted()
+        if (first.switched) return switched(first.continueAfter)
         // No account yet (one being applied to this PC, the service busy): the switcher keeps asking in the background.
         // Its wake fires once it has bound one; an expired window just ends the wait, so the wait is polled too.
         for (let wake = deps.switching.backgroundSignal(); wake && !closed.signal.aborted; wake = deps.switching.backgroundSignal()) {
             await settled(wake)
             if (wake.aborted && !closed.signal.aborted) {
-                if ((await deps.switching.switchIfWanted()).switched) return moved(TERMINAL_ACCOUNT_SWITCHED_NOTICE)
+                const done = await deps.switching.switchIfWanted()
+                if (done.switched) return switched(done.continueAfter)
             }
         }
     }
@@ -86,10 +124,14 @@ export function createTerminalAccountSwitching(deps: {
         /** A transcript entry of the native screen. */
         observe(entry: unknown): void {
             const refusal = accountRefusalOf(entry)
+            // Something answered after the refusal: there is no stopped request left to continue.
+            if (!refusal && (entry as { type?: unknown; isApiErrorMessage?: unknown } | null)?.type === 'assistant'
+                && (entry as { isApiErrorMessage?: unknown }).isApiErrorMessage !== true) refusedPending = false
             if (!refusal || closed.signal.aborted) return
             const uuid = (entry as { uuid?: unknown }).uuid
             if (typeof uuid !== 'string' || seen.has(uuid)) return
             seen.add(uuid)
+            refusedPending = true
             if (refusal.kind === 'rate-limit') deps.switching.onRateLimitEvent(refusal.info)
             else { authenticationFailed = true; deps.switching.onAuthenticationFailure(refusal.revoked) }
             following ??= follow()
@@ -105,7 +147,7 @@ export function createTerminalAccountSwitching(deps: {
                 if (!offered()) return { version: 1, supported: true, switched: false, reason: 'UNAVAILABLE' }
                 const result = await deps.switching.switchNow()
                 if (!result.switched) return { version: 1, supported: true, switched: false, reason: result.reason }
-                moved(TERMINAL_ACCOUNT_SWITCHED_NOTICE)
+                switched(refusedPending)
                 return { version: 1, supported: true, switched: true }
             }
             if (params.action === 'select-organization') {
@@ -114,7 +156,7 @@ export function createTerminalAccountSwitching(deps: {
                 if (!accountId(params.managedAccountId) || !Array.isArray(exclude) || exclude.length > 50 || !exclude.every(accountId)) throw new Error('CLAUDE_ORGANIZATION_SELECTION_INVALID')
                 const result = await deps.switching.switchTo(params.managedAccountId, exclude)
                 if (!result.switched) return { version: 1, supported: true, switched: false, reason: result.reason }
-                moved(TERMINAL_ACCOUNT_CHOSEN_NOTICE)
+                moved(TERMINAL_ACCOUNT_CHOSEN_NOTICE, refusedPending)
                 return { version: 1, supported: true, switched: true }
             }
             throw new Error('CLAUDE_PERSONAL_FALLBACK_INVALID_ACTION')
@@ -132,7 +174,7 @@ export type TerminalAccountSwitching = ReturnType<typeof createTerminalAccountSw
  * The app conversation's switcher and checks, for a runner lending its native screen; null when no organization
  * account is bound (nothing to move between). Built per local-mode run, as remote mode builds one per run.
  */
-export function terminalAccountSwitchingFor(session: Session, relaunch: (notice: string) => void): TerminalAccountSwitching | null {
+export function terminalAccountSwitchingFor(session: Session, relaunch: (move: TerminalAccountMove) => void, say: (line: string) => void): TerminalAccountSwitching | null {
     const binding = () => process.env.HAPPY_AI_AUTH_SOURCE === 'personal-subscription'
         ? undefined
         : process.env[SETUP_TOKEN_BINDING_ENV] ?? sharedMachineSetupTokenAuthority(process.env)
@@ -145,7 +187,11 @@ export function terminalAccountSwitchingFor(session: Session, relaunch: (notice:
         rebind: requestSetupTokenRebind,
         applyEnvironment: (environment) => { for (const [key, value] of Object.entries(environment)) process.env[key] = value },
         notify: (message) => session.client.sendSessionEvent({ type: 'message', message }),
-        notifyState: (message, state) => session.client.sendSessionEvent({ type: 'message', message, setupTokenRotation: { version: 1, state } }),
+        notifyState: (message, state) => {
+            session.client.sendSessionEvent({ type: 'message', message, setupTokenRotation: { version: 1, state } })
+            const line = terminalAccountLineFor(state)
+            if (line) say(line)
+        },
     })
     return createTerminalAccountSwitching({
         switching,

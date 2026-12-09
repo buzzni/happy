@@ -69,6 +69,8 @@ export async function claudeLocal(opts: {
      * which only ever carried the JS build's fetch timings (the native binary sends none).
      */
     ptyHost?: import('./terminalAttach/ptyHost').ClaudePtyHost,
+    /** The screen's first message (Saycode Desktop specs/terminal-native-agent R16: a refused request continued on another account). */
+    initialPrompt?: string,
 }) {
     // Every way to the terminal's Claude, the offline fallback included (aplus specs/org-llm-endpoints r3).
     assertRemoteOnlyForOrgEndpoint(process.env, 'local');
@@ -288,6 +290,8 @@ export async function claudeLocal(opts: {
             if (opts.hookSettingsPath) {
                 args.push('--settings', opts.hookSettingsPath);
                 logger.debug(`[ClaudeLocal] Using hook settings: ${opts.hookSettingsPath}`);
+                // Last, after a single-value option: `--allowedTools`/`--mcp-config` take every word that follows them.
+                if (opts.initialPrompt) args.push(opts.initialPrompt);
             }
 
             if (!claudeCliPath || !existsSync(claudeCliPath)) {

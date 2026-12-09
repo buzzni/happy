@@ -144,6 +144,10 @@ export async function startClaudePtyHost(input: { happyHomeDir: string; sessionI
             pendingNotice += line
             for (const client of clients) if (client.readyState === client.OPEN) client.send(Buffer.from(line, 'utf8'))
         },
+        /** One line on the screen running now (what an account switch is doing); the next screen starts without it. */
+        say(text: string): void {
+            broadcast(`\r\n${text}\r\n`)
+        },
         onSwitchToLocal(listener: () => void): () => void {
             switchListeners.add(listener)
             return () => { switchListeners.delete(listener) }

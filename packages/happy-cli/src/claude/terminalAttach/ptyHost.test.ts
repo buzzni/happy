@@ -135,6 +135,29 @@ describe('claude pty host (specs/terminal-native-agent Phase 3)', () => {
         await h.close()
     })
 
+    it('saysALineOnTheRunningScreenWithoutKeepingItForTheNextOne', async () => {
+        const first = fakePty()
+        const second = fakePty()
+        const spawned = [first.pty, second.pty]
+        const { host: h } = await host(() => spawned.shift()!)
+        const abort = new AbortController()
+        h.spawn('node', ['claude'], { cwd: '/x', env: {}, abort: abort.signal })
+        const client = screen(h.socketPath)
+        await client.opened
+        h.say('[Saycode] 바꾸는 중이에요')
+        await vi.waitFor(() => expect(client.output.join('')).toContain('\r\n[Saycode] 바꾸는 중이에요\r\n'))
+        abort.abort()
+        h.spawn('node', ['claude'], { cwd: '/x', env: {}, abort: new AbortController().signal })
+        second.emit('새 화면')
+        const later = screen(h.socketPath)
+        await later.opened
+        await vi.waitFor(() => expect(later.output.join('')).toContain('새 화면'))
+        expect(later.output.join('')).not.toContain('바꾸는 중')
+        client.socket.close()
+        later.socket.close()
+        await h.close()
+    })
+
     it('recordsWhyAConversationCannotLendANativeScreen', () => {
         const home = mkdtempSync(join('/tmp', 'ph-'))
         roots.push(home)

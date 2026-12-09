@@ -33,7 +33,7 @@ vi.mock('@/ui/logger', () => ({
 }));
 
 import { claudeLocalLauncher } from './claudeLocalLauncher';
-import { TERMINAL_ACCOUNT_SWITCHED_NOTICE } from './terminalAttach/terminalAccountSwitching';
+import { TERMINAL_ACCOUNT_SWITCHED_NOTICE, TERMINAL_CONTINUE_PROMPT, terminalAccountLineFor } from './terminalAttach/terminalAccountSwitching';
 
 type QueueHandler = (message: string, mode: { permissionMode: 'default' }) => void;
 type ScannerOptions = {
@@ -257,15 +257,15 @@ describe('claudeLocalLauncher', () => {
             scannerOptions = opts;
             return { onNewSession: vi.fn(), cleanup: vi.fn(async () => {}) };
         });
-        const launches: Array<{ abort: AbortSignal; binding: string | undefined }> = [];
+        const launches: Array<{ abort: AbortSignal; binding: string | undefined; initialPrompt?: string }> = [];
         const lastRun = createDeferred<void>();
-        mockClaudeLocal.mockImplementation(async (opts: { abort: AbortSignal }) => {
-            launches.push({ abort: opts.abort, binding: process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING });
+        mockClaudeLocal.mockImplementation(async (opts: { abort: AbortSignal; initialPrompt?: string }) => {
+            launches.push({ abort: opts.abort, binding: process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING, initialPrompt: opts.initialPrompt });
             if (launches.length === 2) return lastRun.promise;
             await new Promise<void>((resolve) => opts.abort.addEventListener('abort', () => resolve(), { once: true }));
         });
         const handlers = new Map<string, (params: any) => Promise<any>>();
-        const terminalAttach = { notice: vi.fn() };
+        const terminalAttach = { notice: vi.fn(), say: vi.fn() };
         const session = {
             sessionId: 'claude-session-1', path: '/tmp/project', terminalAttach,
             client: {
@@ -291,7 +291,10 @@ describe('claudeLocalLauncher', () => {
 
         await vi.waitFor(() => expect(launches).toHaveLength(2));
         expect(launches[0].abort.aborted).toBe(true);
-        expect(launches[1]).toMatchObject({ binding: 'binding-next' });
+        // The reopened screen continues the refused request, as the app conversation does.
+        expect(launches[0].initialPrompt).toBeUndefined();
+        expect(launches[1]).toMatchObject({ binding: 'binding-next', initialPrompt: TERMINAL_CONTINUE_PROMPT });
+        expect(terminalAttach.say).toHaveBeenCalledWith(terminalAccountLineFor('switching'));
         expect(launches[1].abort.aborted).toBe(false);
         // The refusal is the account's usage evidence, reported and handed to the switch like the app conversation's.
         expect(reportSetupTokenUsage).toHaveBeenCalledWith('happy-local', 'binding-spent', expect.objectContaining({ reason: 'rate-limited', windows: [expect.objectContaining({ kind: 'unified7d', pct: 100 })] }), expect.anything());

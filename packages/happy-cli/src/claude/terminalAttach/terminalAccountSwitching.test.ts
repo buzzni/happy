@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { accountRefusalOf, createTerminalAccountSwitching, TERMINAL_ACCOUNT_CHOSEN_NOTICE, TERMINAL_ACCOUNT_SWITCHED_NOTICE, type TerminalAccountSwitcher } from './terminalAccountSwitching'
+import { accountRefusalOf, createTerminalAccountSwitching, terminalAccountLineFor, TERMINAL_ACCOUNT_CHOSEN_NOTICE, TERMINAL_ACCOUNT_SWITCHED_IDLE_NOTICE, TERMINAL_ACCOUNT_SWITCHED_NOTICE, type TerminalAccountSwitcher } from './terminalAccountSwitching'
 
 // Entries Claude Code writes to its transcript for a refused request (2.1.221–2.1.319 on a Saycode PC; text abbreviated).
 const weeklyLimit = {
@@ -63,7 +63,8 @@ describe('createTerminalAccountSwitching (specs/terminal-native-agent R16)', () 
         const switching = fakeSwitching()
         const { relaunch, accounts } = terminal(switching)
         accounts.observe(weeklyLimit)
-        await vi.waitFor(() => expect(relaunch).toHaveBeenCalledWith(TERMINAL_ACCOUNT_SWITCHED_NOTICE))
+        // The refused request goes on by itself, as the app conversation's does.
+        await vi.waitFor(() => expect(relaunch).toHaveBeenCalledWith({ notice: TERMINAL_ACCOUNT_SWITCHED_NOTICE, continueRefused: true }))
         expect(switching.onRateLimitEvent).toHaveBeenCalledWith(weeklyLimit.apiErrorParams.rate_limit_info)
         // The scanner can hand the same entry over again (a resumed transcript): one refusal, one move.
         accounts.observe(weeklyLimit)
@@ -102,7 +103,7 @@ describe('createTerminalAccountSwitching (specs/terminal-native-agent R16)', () 
         expect(relaunch).not.toHaveBeenCalled()
         waiting = false
         wake.abort()
-        await vi.waitFor(() => expect(relaunch).toHaveBeenCalledWith(TERMINAL_ACCOUNT_SWITCHED_NOTICE))
+        await vi.waitFor(() => expect(relaunch).toHaveBeenCalledWith({ notice: TERMINAL_ACCOUNT_SWITCHED_NOTICE, continueRefused: true }))
     })
 
     it('stopsWaitingWhenTheBackgroundRetryRunsOutOrTheScreenCloses', async () => {
@@ -130,7 +131,8 @@ describe('createTerminalAccountSwitching (specs/terminal-native-agent R16)', () 
         await expect(accounts.rpc({ action: 'select-organization', managedAccountId: ACCOUNT, excludeManagedAccountIds: [OTHER] }))
             .resolves.toEqual({ version: 1, supported: true, switched: true })
         expect(switching.switchTo).toHaveBeenCalledWith(ACCOUNT, [OTHER])
-        expect(relaunch).toHaveBeenCalledWith(TERMINAL_ACCOUNT_CHOSEN_NOTICE)
+        // Nothing was refused: the screen reopens on the chosen account without sending anything.
+        expect(relaunch).toHaveBeenCalledWith({ notice: TERMINAL_ACCOUNT_CHOSEN_NOTICE, continueRefused: false })
     })
 
     it('answersAPickThatCannotBeMadeWithoutReopening', async () => {
@@ -150,8 +152,44 @@ describe('createTerminalAccountSwitching (specs/terminal-native-agent R16)', () 
         await vi.waitFor(() => expect(switching.switchIfWanted).toHaveBeenCalledTimes(1))
         await expect(accounts.rpc({ action: 'status' })).resolves.toEqual({ version: 1, supported: true, offer: { state: 'organization-offer' } })
         await expect(accounts.rpc({ action: 'switch-organization' })).resolves.toEqual({ version: 1, supported: true, switched: true })
-        expect(relaunch).toHaveBeenCalledWith(TERMINAL_ACCOUNT_SWITCHED_NOTICE)
+        expect(relaunch).toHaveBeenCalledWith({ notice: TERMINAL_ACCOUNT_SWITCHED_NOTICE, continueRefused: true })
         await expect(accounts.rpc({ action: 'status' })).resolves.toEqual({ version: 1, supported: true, offer: null })
+    })
+
+    it('reopensWithoutContinuingWhenTheSwitchHasNoRefusedRequestToContinue', async () => {
+        const switching = fakeSwitching({ switchIfWanted: vi.fn(async () => ({ switched: true, continueAfter: false })) })
+        const { relaunch, accounts } = terminal(switching)
+        accounts.observe(weeklyLimit)
+        await vi.waitFor(() => expect(relaunch).toHaveBeenCalledWith({ notice: TERMINAL_ACCOUNT_SWITCHED_IDLE_NOTICE, continueRefused: false }))
+    })
+
+    it('continuesARefusedRequestOnTheAccountTheMemberPicksUnlessSomethingAnsweredSince', async () => {
+        const waiting = fakeSwitching({ switchIfWanted: vi.fn(async () => ({ switched: false, continueAfter: false })) })
+        const first = terminal(waiting)
+        first.accounts.observe(weeklyLimit)
+        await vi.waitFor(() => expect(waiting.switchIfWanted).toHaveBeenCalled())
+        await first.accounts.rpc({ action: 'select-organization', managedAccountId: ACCOUNT })
+        expect(first.relaunch).toHaveBeenCalledWith({ notice: TERMINAL_ACCOUNT_CHOSEN_NOTICE, continueRefused: true })
+
+        const answered = fakeSwitching({ switchIfWanted: vi.fn(async () => ({ switched: false, continueAfter: false })) })
+        const second = terminal(answered)
+        second.accounts.observe(weeklyLimit)
+        await vi.waitFor(() => expect(answered.switchIfWanted).toHaveBeenCalled())
+        second.accounts.observe({ type: 'assistant', uuid: 'later', message: { content: [{ type: 'text', text: '다른 요청은 끝났어요' }] } })
+        await second.accounts.rpc({ action: 'select-organization', managedAccountId: ACCOUNT })
+        expect(second.relaunch).toHaveBeenCalledWith({ notice: TERMINAL_ACCOUNT_CHOSEN_NOTICE, continueRefused: false })
+    })
+
+    it('saysInTheTerminalWhatTheSwitchIsDoing', () => {
+        expect(terminalAccountLineFor('switching')).toContain('바꾸는 중')
+        expect(terminalAccountLineFor('apply-required')).toContain('적용하는 중')
+        expect(terminalAccountLineFor('retrying')).toContain('다시 시도')
+        expect(terminalAccountLineFor('exhausted')).toContain('다른 조직 계정이 없어요')
+        for (const state of ['failed', 'forbidden', 'unsupported', 'retry-expired'] as const) expect(terminalAccountLineFor(state)).toContain('바꾸지 못했어요')
+        // A move reopens the screen with its own notice; a resume rebound happens before any screen.
+        expect(terminalAccountLineFor('switched')).toBeNull()
+        expect(terminalAccountLineFor('resume-rebound')).toBeNull()
+        for (const state of ['switching', 'apply-required', 'retrying', 'exhausted', 'failed'] as const) expect(terminalAccountLineFor(state)).toMatch(/^\[Saycode\] .+ · .+$/)
     })
 
     it('leavesPersonalAccountsAndUnassignedSessionsToTheAppConversation', async () => {
