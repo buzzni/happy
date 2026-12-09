@@ -4,6 +4,7 @@
  * owns; this side relays keys, output and size over the owner-only socket. Ctrl+] detaches without ending anything.
  */
 import { waitForAttachRecord } from './attachRecord'
+import { readTerminalAttachTransport, type TerminalAttachTransport } from '@/utils/terminalAttachEndpoint'
 
 const DETACH_KEY = 0x1d
 
@@ -17,7 +18,7 @@ export interface ScreenConnection {
 
 export interface AttachClaudeDeps {
     readFile(path: string): Promise<string>
-    connect(socketPath: string): ScreenConnection
+    connect(socketPathOrUrl: string, token?: string): ScreenConnection
     terminal: {
         size(): { cols: number; rows: number }
         onResize(listener: () => void): () => void
@@ -31,15 +32,15 @@ export interface AttachClaudeDeps {
     pollMs?: number
 }
 
-type Record = { kind: 'pty'; socketPath: string } | { kind: 'refused'; reason: 'org-endpoint' | 'agent-plan' | 'remote-only' }
+type AttachRecord = { kind: 'pty'; transport: TerminalAttachTransport } | { kind: 'refused'; reason: 'org-endpoint' | 'agent-plan' | 'remote-only' }
 
-function readRecord(text: string): Record | null {
+function readRecord(text: string): AttachRecord | null {
     try {
-        const record = JSON.parse(text) as { v?: unknown; kind?: unknown; socketPath?: unknown; reason?: unknown }
-        if (record.v !== 1) return null
+        const record = JSON.parse(text) as Record<string, unknown> | null
+        if (record?.v !== 1) return null
         if (record.kind === 'refused' && (record.reason === 'org-endpoint' || record.reason === 'agent-plan' || record.reason === 'remote-only')) return { kind: 'refused', reason: record.reason }
-        if (record.kind === 'claude-pty' && typeof record.socketPath === 'string' && record.socketPath.startsWith('/')) return { kind: 'pty', socketPath: record.socketPath }
-        return null
+        const transport = record.kind === 'claude-pty' ? readTerminalAttachTransport(record, '/pty') : null
+        return transport ? { kind: 'pty', transport } : null
     } catch {
         return null
     }
@@ -75,7 +76,8 @@ export async function attachClaude(session: { sessionId: string; happyHomeDir: s
     if (record.kind === 'refused') { deps.write(`${text.refused[record.reason]}\n`); return 1 }
 
     return new Promise((resolve) => {
-        const connection = deps.connect(record.socketPath)
+        const { transport } = record
+        const connection = 'token' in transport ? deps.connect(transport.url, transport.token) : deps.connect(transport.socketPath)
         const cleanups: Array<() => void> = []
         let opened = false
         let settled = false

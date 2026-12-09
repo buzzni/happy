@@ -42,13 +42,14 @@ describe('parseScodeArgs (specs/terminal-native-agent T8·T13)', () => {
 })
 
 describe('runScodeCommand (specs/terminal-native-agent T8·T13)', () => {
-    it('reports Windows as unsupported before checking Codex, prompting or contacting Desktop', async () => {
-        const { d, out } = deps({ kind: 'not-installed' }, { platform: 'win32', cwd: 'C:\\Users\\김검증\\한글 프로젝트 & 자료' })
-        expect(await runScodeCommand(['codex'], d)).toBe(1)
-        expect(out.join('')).toContain('Windows에서는 scode를 지원하지 않아요.')
+    it('lets Windows Desktop prepare Codex and uses the CLI it verified from a Korean path', async () => {
+        const cwd = 'C:\\Users\\김검증\\한글 프로젝트 & 자료'
+        const cliPath = cwd + '\\codex.mjs'
+        const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: cwd, cliPath }, { platform: 'win32', cwd })
+        expect(await runScodeCommand(['codex', '안녕'], d)).toBe(0)
         expect(d.codexVersion).not.toHaveBeenCalled()
-        expect(d.askLine).not.toHaveBeenCalled()
-        expect(d.request).not.toHaveBeenCalled()
+        expect(d.request).toHaveBeenCalledWith(expect.objectContaining({ cwd, prompt: '안녕' }), expect.any(Function))
+        expect(d.attach).toHaveBeenCalledWith({ sessionId: 's1', agent: 'codex', happyHomeDir: cwd, cliPath })
     })
 
     it('asksTheDesktopForTheTerminalsFolderWithTheFirstMessageAndAttachesToTheSessionItStarted', async () => {

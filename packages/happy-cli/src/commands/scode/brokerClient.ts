@@ -18,6 +18,7 @@ export const SCODE_PROTOCOL_VERSION = 1
 const DEFAULT_DESKTOP_WAIT_MS = 60_000
 const DEFAULT_POLL_MS = 500
 const MAX_EVENT_LINE_BYTES = 16 * 1024
+const absolutePath = z.string().max(4096).refine(path => /^(?:\/|[A-Za-z]:[\\/])/.test(path) && !/[\u0000-\u001f\u007f]/.test(path))
 
 export type ScodeAgent = 'claude' | 'codex'
 /** `prompt` is the first message: Codex creates the conversation on its first turn, so the native screen needs it. */
@@ -26,18 +27,18 @@ export type ScodeProgress = 'launching' | 'waiting-window' | 'waiting-approval' 
 
 const refusalReason = z.enum([
     'protocol-version', 'malformed', 'not-signed-in', 'no-work-pc', 'work-pc-offline', 'folder-not-allowed',
-    'denied', 'approval-timeout', 'agent-unavailable', 'session-not-found', 'session-not-attachable', 'start-failed',
+    'denied', 'approval-timeout', 'agent-unavailable', 'cli-install-failed', 'session-not-found', 'session-not-attachable', 'start-failed',
 ])
 export type ScodeRefusalReason = z.output<typeof refusalReason>
 const eventSchema = z.discriminatedUnion('type', [
     z.object({ v: z.literal(1), type: z.literal('progress'), stage: z.enum(['waiting-window', 'waiting-approval', 'starting']) }),
-    z.object({ v: z.literal(1), type: z.literal('ready'), sessionId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), agent: z.enum(['claude', 'codex']), happyHomeDir: z.string().startsWith('/') }),
+    z.object({ v: z.literal(1), type: z.literal('ready'), sessionId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), agent: z.enum(['claude', 'codex']), happyHomeDir: absolutePath, cliPath: absolutePath.optional() }),
     z.object({ v: z.literal(1), type: z.literal('refused'), reason: refusalReason }),
 ])
 export type ScodeEvent = z.output<typeof eventSchema>
 
 export type ScodeOutcome =
-    | { kind: 'ready'; sessionId: string; agent: ScodeAgent; happyHomeDir: string }
+    | { kind: 'ready'; sessionId: string; agent: ScodeAgent; happyHomeDir: string; cliPath?: string }
     | { kind: 'refused'; reason: ScodeRefusalReason }
     /** The Desktop never opened its broker, or closed the connection without an answer. */
     | { kind: 'desktop-unavailable' }
@@ -74,11 +75,12 @@ export function parseScodeEvent(line: string): ScodeEvent | 'protocol-version' {
 }
 
 /** The broker socket of a running Desktop, or null when it is not running (no endpoint, or nothing listening). */
-async function connectToDesktop(userDataDir: string): Promise<Socket | null> {
+async function connectToDesktop(userDataDir: string, platform: string): Promise<Socket | null> {
     const endpoint = await readFile(join(userDataDir, 'terminal-broker', 'endpoint.json'), 'utf8')
-        .then((text) => JSON.parse(text) as { v?: unknown; socketPath?: unknown }, () => null)
+        .then((text) => JSON.parse(text) as { v?: unknown; socketPath?: unknown }).catch(() => null)
     if (endpoint?.v !== SCODE_PROTOCOL_VERSION || typeof endpoint.socketPath !== 'string') return null
     const socketPath = endpoint.socketPath
+    if (platform === 'win32' && !/^\\\\\.\\pipe\\saycode-terminal-broker-[a-f0-9]{64}$/.test(socketPath)) return null
     return new Promise((resolve) => {
         const socket = connect(socketPath)
         socket.once('connect', () => { socket.removeAllListeners('error'); resolve(socket) })
@@ -112,7 +114,7 @@ function exchange(socket: Socket, request: object, deps: BrokerClientDeps, signa
                 if (event === 'protocol-version') finish({ kind: 'refused', reason: 'protocol-version' })
                 else if (event.type === 'progress') deps.onProgress(event.stage)
                 else if (event.type === 'refused') finish({ kind: 'refused', reason: event.reason })
-                else finish({ kind: 'ready', sessionId: event.sessionId, agent: event.agent, happyHomeDir: event.happyHomeDir })
+                else finish({ kind: 'ready', sessionId: event.sessionId, agent: event.agent, happyHomeDir: event.happyHomeDir, ...(event.cliPath ? { cliPath: event.cliPath } : {}) })
             }
         })
         if (signal.aborted) { cancel(); return }
@@ -123,7 +125,7 @@ function exchange(socket: Socket, request: object, deps: BrokerClientDeps, signa
 export async function requestFromDesktop(request: object, deps: BrokerClientDeps, signal: AbortSignal): Promise<ScodeOutcome> {
     const userDataDir = deps.env.SAYCODE_DESKTOP_USER_DATA
     if (!userDataDir) return { kind: 'not-installed' }
-    let socket = await connectToDesktop(userDataDir)
+    let socket = await connectToDesktop(userDataDir, deps.platform)
     if (!socket) {
         const execPath = deps.env.SAYCODE_DESKTOP_EXEC
         if (!execPath) return { kind: 'not-installed' }
@@ -133,7 +135,7 @@ export async function requestFromDesktop(request: object, deps: BrokerClientDeps
         while (!socket && Date.now() < deadline) {
             if (signal.aborted) return { kind: 'cancelled' }
             await new Promise((resolve) => setTimeout(resolve, deps.pollMs ?? DEFAULT_POLL_MS))
-            socket = await connectToDesktop(userDataDir)
+            socket = await connectToDesktop(userDataDir, deps.platform)
         }
         if (!socket) return { kind: 'desktop-unavailable' }
     }
@@ -143,9 +145,11 @@ export async function requestFromDesktop(request: object, deps: BrokerClientDeps
 /** Opens the Desktop without taking focus from the terminal (macOS), or starts its executable (Linux). */
 export function launchDesktop(execPath: string, platform: NodeJS.Platform | string): void {
     const bundle = platform === 'darwin' ? /^(.*?\.app)(?:\/|$)/.exec(execPath)?.[1] : undefined
+    const env = { ...process.env }
+    delete env.ELECTRON_RUN_AS_NODE
     const child = bundle
-        ? spawn('open', ['-g', '-a', bundle], { detached: true, stdio: 'ignore' })
-        : spawn(execPath, [], { detached: true, stdio: 'ignore' })
+        ? spawn('open', ['-g', '-a', bundle], { detached: true, stdio: 'ignore', env })
+        : spawn(execPath, [], { detached: true, stdio: 'ignore', env })
     child.on('error', () => {})
     child.unref()
 }

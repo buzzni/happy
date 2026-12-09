@@ -8,11 +8,9 @@
  * running when `scode` detaches. While the conversation continues in the app (remote mode) the terminal shows how to
  * come back; two spaces switch back, as in Happy's own terminal.
  */
-import { chmodSync, lstatSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { StringDecoder } from 'node:string_decoder'
-import { WebSocketServer, type WebSocket } from 'ws'
-import { resolveTerminalAttachSocketPath, writeTerminalAttachRecord } from '@/utils/terminalAttachEndpoint'
+import type { WebSocket } from 'ws'
+import { startTerminalAttachEndpoint, writeTerminalAttachRecord } from '@/utils/terminalAttachEndpoint'
 
 const REPLAY_BYTES = 256 * 1024
 const DOUBLE_SPACE_MS = 1_000
@@ -42,10 +40,9 @@ export function recordTerminalAttachRefused(happyHomeDir: string, sessionId: str
 }
 
 const SIGNALS: Record<number, NodeJS.Signals> = { 1: 'SIGHUP', 2: 'SIGINT', 9: 'SIGKILL', 15: 'SIGTERM' }
+const terminatePty = (child: PtyProcess) => process.platform === 'win32' ? child.kill() : child.kill('SIGTERM')
 
 export async function startClaudePtyHost(input: { happyHomeDir: string; sessionId: string; spawnPty: SpawnPty; remoteNotice: string }) {
-    const socketPath = resolveTerminalAttachSocketPath(input.happyHomeDir, input.sessionId, 'p')
-    if (lstatSync(socketPath, { throwIfNoEntry: false })) rmSync(socketPath, { force: true })
     const clients = new Set<WebSocket>()
     let size = { cols: 120, rows: 40 }
     let current: PtyProcess | null = null
@@ -62,9 +59,7 @@ export async function startClaudePtyHost(input: { happyHomeDir: string; sessionI
     }
     const control = (message: object) => { for (const client of clients) if (client.readyState === client.OPEN) client.send(JSON.stringify(message)) }
 
-    const http = createServer((_request, response) => { response.statusCode = 404; response.end() })
-    const sockets = new WebSocketServer({ server: http, path: '/pty' })
-    sockets.on('connection', (client: WebSocket) => {
+    function connect(client: WebSocket): void {
         clients.add(client)
         // A character's bytes can arrive in separate frames (one key at a time, a paste, an input method); decoding each
         // frame alone would turn a split Korean character into U+FFFD.
@@ -93,17 +88,15 @@ export async function startClaudePtyHost(input: { happyHomeDir: string; sessionI
         })
         client.on('close', () => clients.delete(client))
         client.on('error', () => client.close())
+    }
+    const endpoint = await startTerminalAttachEndpoint({
+        happyHomeDir: input.happyHomeDir, sessionId: input.sessionId, prefix: 'p', path: '/pty', connect,
+        record: { v: 1, kind: 'claude-pty', pid: process.pid },
     })
-    await new Promise<void>((resolve, reject) => {
-        http.once('error', reject)
-        http.listen(socketPath, () => { http.off('error', reject); resolve() })
-    })
-    chmodSync(socketPath, 0o600)
-    const recordPath = writeTerminalAttachRecord(input.happyHomeDir, input.sessionId, { v: 1, kind: 'claude-pty', socketPath, pid: process.pid })
 
     return {
-        socketPath,
-        recordPath,
+        socketPath: endpoint.socketPath,
+        recordPath: endpoint.recordPath,
         /** Runs the native screen in this terminal; the caller kills it through `abort`. */
         spawn(command: string, args: string[], options: { cwd: string; env: Record<string, string>; abort: AbortSignal }): PtyChild {
             mode = 'local'
@@ -121,7 +114,7 @@ export async function startClaudePtyHost(input: { happyHomeDir: string; sessionI
             }
             current = child
             const data = child.onData(broadcast)
-            const onAbort = () => child.kill('SIGTERM')
+            const onAbort = () => terminatePty(child)
             options.abort.addEventListener('abort', onAbort, { once: true })
             child.onExit(({ exitCode, signal }) => {
                 data.dispose()
@@ -156,12 +149,10 @@ export async function startClaudePtyHost(input: { happyHomeDir: string; sessionI
         },
         screens: () => clients.size,
         close: async (): Promise<void> => {
-            rmSync(recordPath, { force: true })
-            current?.kill('SIGTERM')
+            if (current) terminatePty(current)
             control({ type: 'closed' })
             for (const client of clients) client.close()
-            await new Promise<void>((resolve) => sockets.close(() => http.close(() => resolve())))
-            rmSync(socketPath, { force: true })
+            await endpoint.close()
         },
     }
 }
@@ -178,7 +169,7 @@ export function terminalAttachRefusalFor(input: { orgEndpoint: boolean; agentPla
 /** node-pty, loaded only by a runner that lends a terminal (it is a native module). */
 export async function nodePtySpawner(): Promise<SpawnPty> {
     const pty = await import('node-pty')
-    return (command, args, options) => pty.spawn(command, args, { name: 'xterm-256color', cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows })
+    return (command, args, options) => pty.spawn(command, args, { name: 'xterm-256color', cwd: options.cwd, env: { ...options.env, TERM: 'xterm-256color' }, cols: options.cols, rows: options.rows })
 }
 
 /** Shown in the lent terminal while the conversation continues in the app (both languages: the runner has no locale of its own). */

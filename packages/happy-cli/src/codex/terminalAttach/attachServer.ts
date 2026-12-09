@@ -8,10 +8,7 @@
  * `scode` finds the socket through `$HAPPY_HOME_DIR/terminal-attach/<session id>.json`, written once the endpoint
  * listens and removed when it closes.
  */
-import { chmodSync, lstatSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
-import { WebSocketServer, type WebSocket } from 'ws'
-import { resolveTerminalAttachSocketPath, writeTerminalAttachRecord } from '@/utils/terminalAttachEndpoint'
+import { startTerminalAttachEndpoint } from '@/utils/terminalAttachEndpoint'
 import { createTuiMediator, type TuiMediatorDeps } from './tuiMediator'
 
 export { terminalAttachDirectory, terminalAttachRecordPath } from '@/utils/terminalAttachEndpoint'
@@ -21,37 +18,29 @@ export const TERMINAL_ATTACH_RECORD_VERSION = 1
 export type CodexAttachDeps = Omit<TuiMediatorDeps, 'send'>
 
 export async function startCodexAttachServer(input: { happyHomeDir: string; sessionId: string; deps: CodexAttachDeps }) {
-    const socketPath = resolveTerminalAttachSocketPath(input.happyHomeDir, input.sessionId, 'a')
-    if (lstatSync(socketPath, { throwIfNoEntry: false })) rmSync(socketPath, { force: true })
     const mediators = new Set<ReturnType<typeof createTuiMediator>>()
-    const http = createServer((_request, response) => { response.statusCode = 404; response.end() })
-    const sockets = new WebSocketServer({ server: http, path: '/rpc' })
-    sockets.on('connection', (socket: WebSocket) => {
-        const mediator = createTuiMediator({ ...input.deps, send: (message) => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message)) } })
-        mediators.add(mediator)
-        socket.on('message', (data) => mediator.handleClientMessage(data.toString()))
-        socket.on('close', () => { mediator.close(); mediators.delete(mediator) })
-        socket.on('error', () => socket.close())
+    const endpoint = await startTerminalAttachEndpoint({
+        happyHomeDir: input.happyHomeDir, sessionId: input.sessionId, prefix: 'a', path: '/rpc',
+        record: { v: TERMINAL_ATTACH_RECORD_VERSION, kind: 'codex', threadId: input.deps.threadId(), pid: process.pid },
+        connect(socket) {
+            const mediator = createTuiMediator({ ...input.deps, send: (message) => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message)) } })
+            mediators.add(mediator)
+            socket.on('message', (data) => mediator.handleClientMessage(data.toString()))
+            socket.on('close', () => { mediator.close(); mediators.delete(mediator) })
+            socket.on('error', () => socket.close())
+        },
     })
-    await new Promise<void>((resolve, reject) => {
-        http.once('error', reject)
-        http.listen(socketPath, () => { http.off('error', reject); resolve() })
-    })
-    chmodSync(socketPath, 0o600)
-    const recordPath = writeTerminalAttachRecord(input.happyHomeDir, input.sessionId, { v: TERMINAL_ATTACH_RECORD_VERSION, kind: 'codex', socketPath, threadId: input.deps.threadId(), pid: process.pid })
     return {
-        socketPath,
-        recordPath,
+        socketPath: endpoint.socketPath,
+        recordPath: endpoint.recordPath,
         screens: () => mediators.size,
         notify: (method: string, params: unknown) => { for (const mediator of mediators) mediator.onRunnerNotification(method, params) },
         permissionRaised: (callId: string, request: { method: string; params: unknown }) => { for (const mediator of mediators) mediator.onPermissionRaised(callId, request) },
         permissionSettled: (callId: string) => { for (const mediator of mediators) mediator.onPermissionSettled(callId) },
         close: async () => {
-            rmSync(recordPath, { force: true })
             for (const mediator of mediators) mediator.close()
-            for (const client of sockets.clients) client.terminate()
-            await new Promise<void>((resolve) => sockets.close(() => http.close(() => resolve())))
-            rmSync(socketPath, { force: true })
+            for (const client of endpoint.clients) client.terminate()
+            await endpoint.close()
         },
     }
 }

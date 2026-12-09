@@ -154,6 +154,7 @@
     "denied",
     "approval-timeout",
     "agent-unavailable",
+    "cli-install-failed",
     "session-not-found",
     "session-not-attachable",
     "start-failed"
