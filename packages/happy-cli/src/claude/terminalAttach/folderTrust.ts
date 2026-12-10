@@ -26,9 +26,11 @@ export function trustFolderForNativeScreen(input: { cwd: string; env: NodeJS.Pro
         const projects = (config.projects && typeof config.projects === 'object' ? config.projects : {}) as Record<string, Record<string, unknown>>
         if (keys.every((key) => projects[key]?.hasTrustDialogAccepted === true)) return
         for (const key of keys) projects[key] = { ...projects[key], hasTrustDialogAccepted: true }
-        const temp = `${file}.scode-${process.pid}.tmp`
+        // A linked config (dotfiles) is written where it points, so the link stays.
+        const target = existsSync(file) ? realpathSync(file) : file
+        const temp = `${target}.scode-${process.pid}.tmp`
         writeFileSync(temp, `${JSON.stringify({ ...config, projects }, null, 2)}\n`, { mode: 0o600 })
-        renameSync(temp, file)
+        renameSync(temp, target)
     } catch (error) {
         logger.debug(`[terminal-attach] folder trust not recorded: ${error instanceof Error ? error.message : 'unknown'}`)
     }

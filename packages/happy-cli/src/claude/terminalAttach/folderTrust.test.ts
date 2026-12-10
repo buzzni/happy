@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -56,6 +56,16 @@ describe('trustFolderForNativeScreen', () => {
     it('trustsBothDriveLetterSpellingsOfAWindowsFolder', () => {
         expect(claudeConfigKeys('C:\\Users\\검수 계정\\작업 & 자료', 'win32')).toEqual(['C:/Users/검수 계정/작업 & 자료', 'c:/Users/검수 계정/작업 & 자료'])
         expect(claudeConfigKeys('/Users/홍길동/작업', 'darwin')).toEqual(['/Users/홍길동/작업'])
+    })
+
+    // A dotfiles setup links ~/.claude.json elsewhere: the trust goes into the linked file and the link stays.
+    it('writesThroughASymlinkedConfigWithoutReplacingTheLink', () => {
+        const home = tempDir(), dotfiles = tempDir(), folder = tempDir()
+        writeFileSync(join(dotfiles, 'claude.json'), JSON.stringify({ hasCompletedOnboarding: true }))
+        symlinkSync(join(dotfiles, 'claude.json'), join(home, '.claude.json'))
+        trustFolderForNativeScreen({ cwd: folder, env: {}, homeDir: home })
+        expect(lstatSync(join(home, '.claude.json')).isSymbolicLink()).toBe(true)
+        expect(projects(join(dotfiles, 'claude.json'))[folder]).toEqual({ hasTrustDialogAccepted: true })
     })
 
     it('leavesAConfigItCannotReadAlone', () => {
