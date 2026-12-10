@@ -1,7 +1,6 @@
 ALTER TABLE "Account" ADD COLUMN "relaySubject" TEXT,
   ADD COLUMN "relayDisabledAt" TIMESTAMP(3),
   ADD COLUMN "relayTokenEpoch" INTEGER NOT NULL DEFAULT 0;
-CREATE UNIQUE INDEX "Account_relaySubject_key" ON "Account"("relaySubject");
 
 CREATE TABLE "RelaySubject" (
   "id" TEXT PRIMARY KEY,
