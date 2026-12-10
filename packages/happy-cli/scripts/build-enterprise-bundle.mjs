@@ -168,7 +168,13 @@ async function stageLauncher(payload, target) {
         await writeFile(join(payload, 'bin', 'happy'), [
             '#!/bin/sh',
             'set -eu',
-            'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)',
+            // Follow links first: an installer may put a symlink to this launcher on PATH.
+            'self=$0',
+            'while [ -L "$self" ]; do',
+            '    link=$(readlink -- "$self")',
+            '    case $link in /*) self=$link ;; *) self=$(dirname -- "$self")/$link ;; esac',
+            'done',
+            'root=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)',
             'export NODE_USE_SYSTEM_CA=1',
             'export PATH="$root/node-runtime/bin:$PATH"',
             'exec "$root/node-runtime/bin/node" --use-system-ca --no-warnings --no-deprecation "$root/app/packages/happy-cli/bin/happy.mjs" "$@"',
@@ -219,7 +225,26 @@ async function sha256(path) {
     return hash.digest('hex');
 }
 
-async function build(output) {
+// The archive name carries only the version, so its contents must come from a committed tree.
+// Build outputs (made by the build step below) are the only untracked files allowed in.
+const buildOutputs = new Set(['dist', 'browser-extension', 'package.json', 'tools/archives']);
+
+async function sourceCommit(allowDirty) {
+    const git = args => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+    const { files } = JSON.parse(await readFile(join(cliDir, 'package.json'), 'utf8'));
+    const copied = files.filter(path => !buildOutputs.has(path)).map(path => `${cliPath}/${path}`);
+    const dirty = [
+        git(['status', '--porcelain', '--untracked-files=all', '--', 'LICENSE', 'package.json', 'pnpm-lock.yaml', cliPath, wirePath]),
+        git(['ls-files', '--others', '--ignored', '--exclude-standard', '--', ...copied, `${wirePath}/README.md`]),
+    ].filter(Boolean).join('\n');
+    if (dirty && !allowDirty) {
+        throw new Error(`Uncommitted or ignored files would enter the bundle (pass --allow-dirty for a local test build):\n${dirty}`);
+    }
+    return git(['rev-parse', 'HEAD']) + (dirty ? '-dirty' : '');
+}
+
+async function build(output, allowDirty) {
+    const commit = await sourceCommit(allowDirty);
     await mkdir(output, { recursive: true });
     const work = await mkdtemp(join(output, '.enterprise-bundle-'));
     try {
@@ -252,7 +277,7 @@ async function build(output) {
             }
         }
         const manifest = 'cli-bundles.json';
-        await writeFile(join(work, manifest), JSON.stringify({ schemaVersion: 1, bundles }, null, 2) + '\n');
+        await writeFile(join(work, manifest), JSON.stringify({ schemaVersion: 1, sourceCommit: commit, bundles }, null, 2) + '\n');
         await rename(join(work, manifest), join(output, manifest));
         console.log(`Wrote ${join(output, manifest)}`);
     } finally {
@@ -261,10 +286,10 @@ async function build(output) {
 }
 
 try {
-    const { values } = parseArgs({ options: { out: { type: 'string' } } });
-    if (!values.out) throw new Error('Usage: node scripts/build-enterprise-bundle.mjs --out <directory>');
+    const { values } = parseArgs({ options: { out: { type: 'string' }, 'allow-dirty': { type: 'boolean' } } });
+    if (!values.out) throw new Error('Usage: node scripts/build-enterprise-bundle.mjs --out <directory> [--allow-dirty]');
     if (!['darwin', 'linux'].includes(process.platform)) throw new Error('Build on macOS or Linux with bsdtar and Info-ZIP');
-    await build(resolve(values.out));
+    await build(resolve(values.out), values['allow-dirty'] === true);
 } catch (error) {
     console.error(error);
     process.exitCode = 1;

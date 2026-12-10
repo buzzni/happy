@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -87,6 +87,11 @@ test('macOS bundle runs CLI and native tools without an installed Node or reacha
         const launcher = join(root, 'bin', 'happy');
         assert.equal(execFileSync(launcher, ['--version'], options).trim(), `happy version: ${version}`);
         assert.match(execFileSync(launcher, ['--help'], options), /usage:/i);
+        // Installers may link the launcher onto PATH; it must still find its own runtime.
+        const linked = join(home, 'linked bin', 'happy');
+        await mkdir(dirname(linked));
+        await symlink(launcher, linked);
+        assert.equal(execFileSync(linked, ['--version'], options).trim(), `happy version: ${version}`);
         const node = join(root, 'node-runtime', 'bin', 'node');
         assert.equal(execFileSync(node, ['--use-system-ca', '-p', 'process.version + " " + process.arch'], options).trim(),
             'v22.23.1 arm64');
