@@ -1460,6 +1460,8 @@ export async function startDaemon(): Promise<void> {
             // A live shared-PC session keeps switching accounts after the daemon restarts.
             ...(persisted.sharedSetupTokenAccount ? { sharedSetupTokenAccount: persisted.sharedSetupTokenAccount } : {}),
             ...(persisted.sharedSetupTokenAccountsLeft ? { sharedSetupTokenAccountsLeft: persisted.sharedSetupTokenAccountsLeft } : {}),
+            // A recovered native screen a person may sit at keeps the idle guard's local protection (specs/terminal-native-agent).
+            ...(persisted.terminalAttach ? { terminalAttach: true } : {}),
           };
           pidToTrackedSession.set(persisted.pid, recovered);
           if (!persisted.happySessionId) {
@@ -1686,6 +1688,7 @@ export async function startDaemon(): Promise<void> {
         deferredContinuationContextFile: s.deferredContinuationContextFile,
         sharedSetupTokenAccount: s.sharedSetupTokenAccount,
         sharedSetupTokenAccountsLeft: s.sharedSetupTokenAccountsLeft,
+        ...(s.terminalAttach ? { terminalAttach: true } : {}),
       }));
     };
 
