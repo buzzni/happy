@@ -1,19 +1,19 @@
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { createServer } from "node:http";
 import { PGlite } from "@electric-sql/pglite";
+import { runPGliteMigration } from "@/storage/pgliteLoader";
 import { PrismaPGlite } from "pglite-prisma-adapter";
 import { PrismaClient } from "@prisma/client";
 import fastify from "fastify";
 import { serializerCompiler, validatorCompiler, type ZodTypeProvider } from "fastify-type-provider-zod";
-import { Server } from "socket.io";
 import { io as connect } from "socket.io-client";
 import nacl from "tweetnacl";
 import { expect, it, vi } from "vitest";
 import { auth } from "@/app/auth/auth";
 import { authRoutes } from "./authRoutes";
 import { enterpriseRelayAccessRoutes } from "./enterpriseRelayAccessRoutes";
-import { installEnterpriseRelaySockets, relaySubjectRoom } from "../socket/enterpriseRelaySockets";
+import { startSocket } from "../socket";
+import { relayAccountRoom, relaySubjectRoom } from "../socket/enterpriseRelaySockets";
 import type { Fastify } from "../types";
 
 const sql = vi.hoisted(() => ({ db: null as PrismaClient | null }));
@@ -29,6 +29,7 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
       "firstName" TEXT, "lastName" TEXT, "username" TEXT, "avatar" JSONB
     )`);
     await pg.exec(await readFile("prisma/migrations/20261211000000_enterprise_relay_access/migration.sql", "utf8"));
+    await runPGliteMigration(pg, await readFile("prisma/migrations/20261211000100_enterprise_relay_subject_index/migration.sql", "utf8"));
     const db = new PrismaClient({ adapter: new PrismaPGlite(pg) });
     sql.db = db;
 
@@ -45,9 +46,25 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
     authRoutes(app);
     enterpriseRelayAccessRoutes(app);
 
-    const http = createServer();
-    const io = new Server(http);
-    const stop = installEnterpriseRelaySockets(io, false);
+    const { io, close } = startSocket(app);
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    expect(io).not.toHaveProperty("opts.connectionStateRecovery");
+    const socket = (token: string) => connect(address, {
+        path: "/v1/updates", forceNew: true, reconnection: false, autoConnect: false,
+        auth: { token, clientType: "user-scoped" }, transports: ["websocket"],
+    });
+    const clients: ReturnType<typeof connect>[] = [];
+    const open = async (token: string) => {
+        const client = socket(token);
+        clients.push(client);
+        await new Promise<void>((resolve, reject) => {
+            client.once("connect", resolve);
+            client.once("connect_error", reject);
+            client.connect();
+        });
+        expect(await client.timeout(4_000).emitWithAck("ping")).toEqual({});
+        return client;
+    };
     const subject = "user:구성원";
     const base = "/v1/internal/relay-access";
     function request(purpose: string, subject: string, path: string, value: object) {
@@ -76,7 +93,8 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
         const login = await app.inject(personal);
         expect(login.statusCode, login.body).toBe(200);
         expect((await app.inject(personal)).statusCode).toBe(403);
-        const service = await app.inject(register("service:organization"));
+        const serviceSubject = "service:" + "ab".repeat(32);
+        const service = await app.inject(register(serviceSubject));
         expect(service.statusCode, service.body).toBe(200);
         const serviceToken = service.json().token as string;
         const accountId = (await auth.verifyToken(serviceToken))!.userId;
@@ -87,22 +105,21 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
         const browser = await auth.createBrowserSyncToken(accountId, Date.now(), 60_000, false, binding);
         expect((await auth.browserSyncIssuer!.verify(browser!.token, Date.now())).ok).toBe(true);
 
-        await new Promise<void>(resolve => http.listen(0, "127.0.0.1", resolve));
-        io.on("connection", socket => {
-            void socket.join(relaySubjectRoom(binding.subject));
-            socket.emit("ready");
-        });
-        const address = http.address() as { port: number };
-        const client = connect(`http://127.0.0.1:${address.port}`, { forceNew: true });
-        try {
-            await new Promise<void>(resolve => client.once("ready", resolve));
-            const disconnected = new Promise(resolve => client.once("disconnect", resolve));
-            const revoked = await app.inject(request("revoke", subject, `${base}/revoke`, {}));
-            expect(revoked.json()).toEqual({ revoked: true });
-            expect(await disconnected).toBe("io server disconnect");
-        } finally {
-            client.close();
-        }
+        const client = await open(bearer);
+        expect((await io.in(relaySubjectRoom(subject)).fetchSockets()).map(peer => peer.id)).toContain(client.id);
+        expect((await io.in(relayAccountRoom(accountId)).fetchSockets()).map(peer => peer.id)).toContain(client.id);
+        const disconnected = new Promise(resolve => client.once("disconnect", resolve));
+        const revoked = await app.inject(request("revoke", subject, `${base}/revoke`, {}));
+        expect(revoked.json()).toEqual({ revoked: true });
+        expect(await disconnected).toBe("io server disconnect");
+
+        const denied = socket(bearer);
+        clients.push(denied);
+        await expect(new Promise<void>((resolve, reject) => {
+            denied.once("connect", resolve);
+            denied.once("connect_error", reject);
+            denied.connect();
+        })).rejects.toThrow("Invalid authentication token");
 
         expect(await auth.verifyToken(bearer)).toBeNull();
         auth.invalidateToken(bearer);
@@ -113,9 +130,29 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
         expect(await auth.verifyToken(serviceToken)).toMatchObject({ userId: accountId });
         expect((await app.inject(request("revoke", subject, `${base}/revoke`, {}))).json()).toEqual({ revoked: true });
         expect((await db.relaySubject.findUnique({ where: { id: subject } }))?.relayTokenEpoch).toBe(1);
+        const machineSubject = "service:machine:12345678-1234-1234-1234-123456789abc";
+        const machine = await app.inject(request("issue-service-token", machineSubject, `${base}/issue-service-token`, { accountId }));
+        expect(machine.statusCode).toBe(200);
+        expect((await app.inject(request("revoke", machineSubject, `${base}/revoke`, {}))).statusCode).toBe(200);
+        expect(await auth.verifyToken(machine.json().token)).toBeNull();
+        expect(await auth.verifyToken(serviceToken)).not.toBeNull();
+        const watched = await open(serviceToken);
+        const watchedClosed = new Promise(resolve => watched.once("disconnect", resolve));
+        // Change authority without the Redis notification to exercise the actual socket sweep.
+        await db.relaySubject.update({ where: { id: serviceSubject }, data: { relayDisabledAt: new Date() } });
+        expect(await watchedClosed).toBe("io server disconnect");
+        const other = "user:organization-member";
+        expect((await app.inject(register(other))).statusCode).toBe(200);
+        const otherIssue = await app.inject(request("issue-member-token", other, `${base}/issue-member-token`, { accountId }));
+        const otherSocket = await open(otherIssue.json().token);
+        const otherClosed = new Promise(resolve => otherSocket.once("disconnect", resolve));
+        expect((await app.inject(request("revoke", serviceSubject, `${base}/revoke`, {}))).statusCode).toBe(200);
+        expect(await otherClosed).toBe("io server disconnect");
+        expect(await auth.verifyToken(otherIssue.json().token)).toBeNull();
+        expect((await db.relaySubject.findUnique({ where: { id: subject } }))?.relayTokenEpoch).toBe(1);
     } finally {
-        stop();
-        await io.close();
+        for (const client of clients) client.close();
+        await close();
         await app.close();
         await db.$disconnect();
         await pg.close();

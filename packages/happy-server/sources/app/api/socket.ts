@@ -1,5 +1,5 @@
 import { enterpriseRelayEnabled, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
-import { checkRelayConnection, installEnterpriseRelaySockets, relaySubjectRoom } from "./socket/enterpriseRelaySockets";
+import { checkRelayConnection, installEnterpriseRelaySockets, relayAccountRoom, relaySubjectRoom } from "./socket/enterpriseRelaySockets";
 import { onShutdown } from "@/utils/shutdown";
 import { Fastify } from "./types";
 import { buildMachineActivityEphemeral, ClientConnection, eventRouter } from "@/app/events/eventRouter";
@@ -444,14 +444,17 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
         if (enterprise) {
             const binding = socket.data.relayBinding as RelayBinding | undefined;
             if (!binding) { socket.disconnect(true); return; }
-            const authorized = Promise.resolve(socket.join(relaySubjectRoom(binding.subject)))
+            const authorized = Promise.resolve(socket.join([relaySubjectRoom(binding.subject), relayAccountRoom(socket.data.userId)]))
                 .then(() => checkRelayConnection(socket.data.userId, binding))
-                .catch(() => false);
+                .catch(() => "unknown" as const);
             socket.use(async (_packet, next) => {
-                if (await authorized && await checkRelayConnection(socket.data.userId, binding) && socket.connected) next();
-                else socket.disconnect(true);
+                const decision = await authorized === "revoked" ? "revoked" : await checkRelayConnection(socket.data.userId, binding);
+                if (!socket.connected) return;
+                if (decision === "revoked") socket.disconnect(true);
+                else if (decision === "unknown") next(new Error("Relay authorization temporarily unavailable"));
+                else next();
             });
-            if (!await authorized) { socket.disconnect(true); return; }
+            if (await authorized === "revoked") { socket.disconnect(true); return; }
             if (!socket.connected) return;
         }
         // 새 연결과 복구된 연결이 같이 지나는 유일한 지점이다. 자격이 이미
@@ -637,8 +640,11 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
         log({ module: 'websocket' }, `User connected: ${userId}`);
     });
 
-    onShutdown('api', async () => {
+    const close = async () => {
+        unregisterShutdown();
         stopEnterpriseSockets?.();
         await Promise.all([io.close(), managedIo?.close()]);
-    });
+    };
+    const unregisterShutdown = onShutdown('api', close);
+    return { io, close };
 }

@@ -57,21 +57,35 @@ export function enterpriseRelayAccessRoutes(app: Fastify) {
         schema: { body: z.strictObject({}) },
     }, async (request, reply) => {
         const proof = verifyRelayProof(request, "revoke");
-        if (!proof?.subject.startsWith("user:")) return reply.code(401).send({ error: "Invalid Studio proof" });
-        const committed = await db.$transaction(async tx => {
-            if (!await consumeRelayProof(tx, proof)) return false;
+        const subject = proof?.subject;
+        const organizationKey = subject?.match(/^service:([a-f0-9]{64})$/)?.[1];
+        if (!proof || !subject || !(organizationKey || subject.startsWith("user:") || /^service:machine:[a-f0-9-]{36}$/.test(subject))) {
+            return reply.code(401).send({ error: "Invalid Studio proof" });
+        }
+        const accountIds = await db.$transaction(async tx => {
+            if (!await consumeRelayProof(tx, proof)) return null;
             const disabled = { relayDisabledAt: new Date(), relayTokenEpoch: 1 };
-            // A tombstone also fences a registration request that has not reached this DB yet.
+            // A tombstone also fences registration that has not reached this DB.
             await tx.relaySubject.upsert({
-                where: { id: proof.subject }, update: {}, create: { id: proof.subject, ...disabled },
+                where: { id: subject }, update: {}, create: { id: subject, ...disabled },
             });
             const data = { relayDisabledAt: disabled.relayDisabledAt, relayTokenEpoch: { increment: 1 } };
-            await tx.relaySubject.updateMany({ where: { id: proof.subject, relayDisabledAt: null }, data });
-            await tx.account.updateMany({ where: { relaySubject: proof.subject, relayDisabledAt: null }, data });
-            return true;
+            await tx.relaySubject.updateMany({ where: { id: subject, relayDisabledAt: null }, data });
+            const accounts = await tx.account.findMany({
+                where: { OR: [{ relaySubject: subject }, ...(organizationKey ? [{ publicKey: organizationKey, relaySubject: null }] : [])] },
+                select: { id: true },
+            });
+            const ids = accounts.map(account => account.id);
+            if (ids.length > 0) {
+                await tx.account.updateMany({ where: { id: { in: ids }, relayDisabledAt: null }, data });
+                if (organizationKey) {
+                    await tx.relaySubject.updateMany({ where: { serviceAccountId: { in: ids }, relayDisabledAt: null }, data });
+                }
+            }
+            return ids;
         });
-        if (!committed) return reply.code(401).send({ error: "Invalid Studio proof" });
-        if (!await disconnectRelaySubject(proof.subject)) {
+        if (accountIds === null) return reply.code(401).send({ error: "Invalid Studio proof" });
+        if (!await disconnectRelaySubject(subject, accountIds)) {
             return reply.code(503).send({ error: "Relay disconnect pending" });
         }
         return reply.send({ revoked: true });

@@ -1,82 +1,148 @@
 import type { Server } from "socket.io";
-import { isRelayBindingActive, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
+import { activeRelayBinding, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
 
 const disconnectEvent = "enterprise-relay:disconnect";
-const subjectRoom = (subject: string) => `enterprise-relay:subject:${subject}`;
+const recheckMs = 2_000;
+const maxQueries = 8;
+const maxCacheSize = 10_000;
+
+export const relaySubjectRoom = (subject: string) => `enterprise-relay:subject:${subject}`;
+export const relayAccountRoom = (accountId: string) => `enterprise-relay:account:${accountId}`;
+
+type Decision = "active" | "revoked" | "unknown";
+type Check = { accountId: string; binding: RelayBinding };
+const checks = new Map<string, Check & { until: number; decision: Decision }>();
+const inFlight = new Map<string, Check & { result: Promise<Decision>; revoked?: true }>();
+const keyOf = ({ accountId, binding }: Check) => JSON.stringify([accountId, binding.subject, binding.subjectEpoch, binding.accountEpoch]);
+
+type Revocation = { subject: string; accountIds: string[] };
 const relayTunnels = new Map<string, Set<() => void>>();
 let server: { io: Server; clustered: boolean } | undefined;
 
-function disconnectLocal(io: Server, subject: string): void {
-    io.local.in(subjectRoom(subject)).disconnectSockets(true);
-    for (const close of relayTunnels.get(subject) ?? []) close();
+function disconnectLocal(io: Server, revocation: Revocation): void {
+    const { subject, accountIds } = revocation;
+    const includes = (check: Check) => check.binding.subject === subject || accountIds.includes(check.accountId);
+    for (const [key, check] of checks) {
+        if (includes(check)) checks.delete(key);
+    }
+    for (const check of inFlight.values()) {
+        if (includes(check)) check.revoked = true;
+    }
+    for (const room of [relaySubjectRoom(subject), ...accountIds.map(relayAccountRoom)]) {
+        io.local.in(room).disconnectSockets(true);
+        for (const close of relayTunnels.get(room) ?? []) close();
+    }
 }
 
 export function installEnterpriseRelaySockets(io: Server, clustered: boolean): () => void {
     server = { io, clustered };
-    io.on(disconnectEvent, (subject: string, done: (value: boolean) => void) => {
-        disconnectLocal(io, subject);
+    io.on(disconnectEvent, (revocation: Revocation, done: (value: boolean) => void) => {
+        disconnectLocal(io, revocation);
         done(true);
     });
-    // A replica cut off from Redis still enforces the authority of the DB.
+    // Sweep unique bindings in bounded batches. During a slow or unreachable
+    // DB, existing sockets stay open and unknown packets wait for retry.
     let running = false;
+    let cursor = 0;
     const timer = setInterval(async () => {
         if (running) return;
         running = true;
         try {
-            await Promise.all([...io.of("/").sockets.values()].map(async socket => {
+            const groups = new Map<string, { check: Check; disconnect: Array<() => void> }>();
+            for (const socket of io.of("/").sockets.values()) {
                 const binding = socket.data.relayBinding as RelayBinding | undefined;
-                if (binding && !await checkRelayConnection(socket.data.userId, binding)) socket.disconnect(true);
-            }));
+                if (!binding) continue;
+                const check = { accountId: socket.data.userId, binding };
+                const key = keyOf(check);
+                const group = groups.get(key) ?? { check, disconnect: [] as Array<() => void> };
+                group.disconnect.push(() => socket.disconnect(true));
+                groups.set(key, group);
+            }
+            const ordered = [...groups.values()];
+            if (ordered.length === 0) return;
+            const start = cursor % ordered.length;
+            for (let i = 0; i < ordered.length; i += maxQueries) {
+                await Promise.all(Array.from({ length: Math.min(maxQueries, ordered.length - i) }, async (_, index) => {
+                    const { check, disconnect } = ordered[(start + i + index) % ordered.length];
+                    if (await checkRelayConnection(check.accountId, check.binding) === "revoked") {
+                        for (const close of disconnect) close();
+                    }
+                }));
+                cursor = (start + i + maxQueries) % ordered.length;
+                if (inFlight.size >= maxQueries) break;
+            }
         } finally {
             running = false;
         }
-    }, 2_000);
+    }, recheckMs);
     timer.unref();
-    return () => { clearInterval(timer); server = undefined; };
+    return () => { clearInterval(timer); server = undefined; checks.clear(); };
 }
 
-export async function checkRelayConnection(accountId: string, binding: RelayBinding) {
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    try {
-        return await Promise.race([
-            isRelayBindingActive(accountId, binding),
-            new Promise<false>(resolve => { timeout = setTimeout(() => resolve(false), 2_000); }),
-        ]);
-    } finally {
+export function checkRelayConnection(accountId: string, binding: RelayBinding): Promise<Decision> {
+    const key = keyOf({ accountId, binding });
+    const cached = checks.get(key);
+    if (cached && cached.until > Date.now()) return Promise.resolve(cached.decision);
+    const pending = inFlight.get(key);
+    if (pending) return pending.result;
+    if (inFlight.size >= maxQueries) return Promise.resolve("unknown");
+
+    let settle!: (result: Decision) => void;
+    const result = new Promise<Decision>(resolve => { settle = resolve; });
+    const check: Check & { result: Promise<Decision>; revoked?: true } = { accountId, binding, result };
+    inFlight.set(key, check);
+    const timeout = setTimeout(() => settle("unknown"), recheckMs);
+    void Promise.resolve().then(() => activeRelayBinding(accountId, binding.subject)).then(current => {
+        const decision = check.revoked || !current || current.subjectEpoch !== binding.subjectEpoch || current.accountEpoch !== binding.accountEpoch
+            ? "revoked" : "active";
+        if (checks.size >= maxCacheSize) checks.delete(checks.keys().next().value!);
+        checks.set(key, { accountId, binding, until: Date.now() + recheckMs, decision });
+        settle(decision);
+    }, () => settle(check.revoked ? "revoked" : "unknown")).finally(() => {
+        // A deadline does not cancel Prisma. Keep the occupied slot until the
+        // query really ends so a stalled pool cannot accumulate new queries.
         clearTimeout(timeout);
-    }
+        inFlight.delete(key);
+    });
+    return result;
 }
 
-export async function disconnectRelaySubject(subject: string): Promise<boolean> {
+export async function disconnectRelaySubject(subject: string, accountIds: string[] = []): Promise<boolean> {
     if (!server) return false;
     try {
         const { io, clustered } = server;
-        disconnectLocal(io, subject);
-        const peers = clustered ? await io.serverSideEmitWithAck(disconnectEvent, subject) : [];
-        return peers.every(ack => ack === true) && (await io.in(subjectRoom(subject)).fetchSockets()).length === 0;
+        const revocation = { subject, accountIds };
+        disconnectLocal(io, revocation);
+        const peers = clustered ? await io.serverSideEmitWithAck(disconnectEvent, revocation) : [];
+        const room = io.in([relaySubjectRoom(subject), ...accountIds.map(relayAccountRoom)]);
+        return peers.every(ack => ack === true) && (await room.fetchSockets()).length === 0;
     } catch {
         return false;
     }
 }
 
-export { subjectRoom as relaySubjectRoom };
-
 export async function authorizeRelayTunnel(accountId: string, binding: RelayBinding, close: () => void): Promise<(() => void) | null> {
-    const peers = relayTunnels.get(binding.subject) ?? new Set<() => void>();
-    peers.add(close);
-    relayTunnels.set(binding.subject, peers);
+    const rooms = [relaySubjectRoom(binding.subject), relayAccountRoom(accountId)];
+    for (const room of rooms) {
+        const peers = relayTunnels.get(room) ?? new Set<() => void>();
+        peers.add(close);
+        relayTunnels.set(room, peers);
+    }
     const remove = () => {
-        peers.delete(close);
-        if (peers.size === 0) relayTunnels.delete(binding.subject);
+        for (const room of rooms) {
+            const peers = relayTunnels.get(room);
+            peers?.delete(close);
+            if (peers?.size === 0) relayTunnels.delete(room);
+        }
     };
-    if (!await checkRelayConnection(accountId, binding)) { remove(); return null; }
+    if (await checkRelayConnection(accountId, binding) !== "active") { remove(); return null; }
     let checking = false;
     const timer = setInterval(async () => {
         if (checking) return;
         checking = true;
-        if (!await checkRelayConnection(accountId, binding)) close();
+        if (await checkRelayConnection(accountId, binding) === "revoked") close();
         checking = false;
-    }, 2_000);
+    }, recheckMs);
     timer.unref();
     return () => { clearInterval(timer); remove(); };
 }
