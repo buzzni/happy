@@ -309,6 +309,9 @@ export function evaluateIdleStopGuard(input: {
    *  call site fails to compile, instead of silently reverting to treating
    *  every daemon-spawned session as protectable local state. */
   startedBy: TrackedSession['startedBy'];
+  /** Saycode Desktop specs/terminal-native-agent: spawned to lend its native screen to `scode` — the daemon-spawned
+   *  session that does run local with a person at the terminal, so its local report is protected. */
+  terminalAttach?: boolean;
   /** When this daemon adopted the session from a previous daemon, if it did. */
   adoptedAt?: number;
   now: number;
@@ -362,7 +365,7 @@ export function evaluateIdleStopGuard(input: {
   if (sessionAgeMs !== undefined && sessionAgeMs < config.minSessionAgeMs) {
     return deny('min-session-age');
   }
-  if (config.protectLocalSessions && activity.mode === 'local' && startedBy !== 'daemon') {
+  if (config.protectLocalSessions && activity.mode === 'local' && (startedBy !== 'daemon' || input.terminalAttach === true)) {
     return deny('local-session');
   }
   // Unknown or stale runtime within the hard cap is treated as not-idle: absence
