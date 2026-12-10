@@ -22,6 +22,9 @@ datasource db {
 model Account {
     id              String      @id @default(cuid())
     publicKey       String      @unique
+    relaySubject    String?     @unique
+    relayDisabledAt DateTime?
+    relayTokenEpoch Int         @default(0)
     seq             Int         @default(0)
     feedSeq         BigInt      @default(0)
     createdAt       DateTime    @default(now())
@@ -1352,4 +1355,20 @@ model ReservationCheckpoint {
     revision Int
     ciphertext Bytes
     updatedAt DateTime @updatedAt
+}
+
+model RelaySubject {
+    id              String    @id
+    serviceAccountId String?
+    relayDisabledAt DateTime?
+    relayTokenEpoch Int       @default(0)
+}
+
+model RelayRequestNonce {
+    keyId     String
+    nonce     String
+    expiresAt DateTime
+
+    @@id([keyId, nonce])
+    @@index([expiresAt])
 }

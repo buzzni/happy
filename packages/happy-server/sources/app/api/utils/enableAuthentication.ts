@@ -48,6 +48,7 @@ export function enableAuthentication(app: Fastify) {
             if (verified) {
                 debug({ module: 'auth-decorator' }, `Auth success - user: ${verified.userId}`);
                 request.userId = verified.userId;
+                if (verified.relayBinding) request.relayBinding = verified.relayBinding;
                 request.principal = {
                     kind: 'account',
                     accountId: verified.userId,

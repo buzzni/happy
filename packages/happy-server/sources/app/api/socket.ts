@@ -1,3 +1,5 @@
+import { enterpriseRelayEnabled, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
+import { checkRelayConnection, installEnterpriseRelaySockets, relaySubjectRoom } from "./socket/enterpriseRelaySockets";
 import { onShutdown } from "@/utils/shutdown";
 import { Fastify } from "./types";
 import { buildMachineActivityEphemeral, ClientConnection, eventRouter } from "@/app/events/eventRouter";
@@ -51,6 +53,7 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
     // other path already is (Fastify's rewriteUrl, api.ts). Wrapping the
     // server object here makes engine.io's own attach() behave as if those
     // specific requests never matched its path. See previewEngineIoGuard.ts.
+    const enterprise = enterpriseRelayEnabled();
     const io = new Server(wrapServerForPreviewSubdomainBypass(app.server), {
         cors: {
             origin: socketCorsOrigin,
@@ -89,9 +92,9 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
         // specs/connection-state-recovery/smoke-recovery.mjs (100-round
         // XRANGE cap under sustained write load during recovery not hit at
         // the tested load — see spec for the caveat).
-        connectionStateRecovery: {
+        ...(!enterprise && { connectionStateRecovery: {
             maxDisconnectionDuration: 2 * 60 * 1000,
-        },
+        } }),
     });
 
     // Multi-process support: attach Redis streams adapter when Redis is configured
@@ -200,6 +203,7 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
     eventRouter.init(io);
     // specs/org-ip-access-control — a pushed policy change drops this account's sockets cluster-wide.
     setIpAccessSocketServer(io);
+    const stopEnterpriseSockets = enterprise ? installEnterpriseRelaySockets(io, isRedisConfigured(process.env)) : undefined;
 
     // Preview WS frames whose browser socket is owned by a peer replica arrive
     // here via serverSideEmit. Registered once per process.
@@ -337,6 +341,7 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             socket.data.piiProtectionVersion = socket.handshake.auth.piiProtectionVersion === 1
             || socket.handshake.headers['x-happy-pii-protection'] === '1' ? 1 : undefined;
         socket.data.userId = browserSync.accountId;
+            if (enterprise) socket.data.relayBinding = browserSync.relayBinding;
             socket.data.clientType = clientType;
             socket.data.sessionId = sessionId;
             socket.data.machineId = machineId;
@@ -383,6 +388,7 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
         socket.data.piiProtectionVersion = socket.handshake.auth.piiProtectionVersion === 1
             || socket.handshake.headers['x-happy-pii-protection'] === '1' ? 1 : undefined;
         socket.data.userId = verified.userId;
+        if (enterprise) socket.data.relayBinding = verified.relayBinding;
         socket.data.clientType = clientType;
         socket.data.sessionId = sessionId;
         socket.data.machineId = machineId;
@@ -434,7 +440,20 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
         throw new Error('Managed control is configured but the managed socket server did not start');
     }
 
-    io.on("connection", (socket) => {
+    io.on("connection", async (socket) => {
+        if (enterprise) {
+            const binding = socket.data.relayBinding as RelayBinding | undefined;
+            if (!binding) { socket.disconnect(true); return; }
+            const authorized = Promise.resolve(socket.join(relaySubjectRoom(binding.subject)))
+                .then(() => checkRelayConnection(socket.data.userId, binding))
+                .catch(() => false);
+            socket.use(async (_packet, next) => {
+                if (await authorized && await checkRelayConnection(socket.data.userId, binding) && socket.connected) next();
+                else socket.disconnect(true);
+            });
+            if (!await authorized) { socket.disconnect(true); return; }
+            if (!socket.connected) return;
+        }
         // 새 연결과 복구된 연결이 같이 지나는 유일한 지점이다. 자격이 이미
         // 만료됐으면 여기서 끝난다.
         if (armBrowserSyncDeadline(socket as never, Date.now()) === 'expired') return;
@@ -619,6 +638,7 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
     });
 
     onShutdown('api', async () => {
+        stopEnterpriseSockets?.();
         await Promise.all([io.close(), managedIo?.close()]);
     });
 }
