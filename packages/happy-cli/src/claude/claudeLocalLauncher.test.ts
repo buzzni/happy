@@ -26,6 +26,9 @@ vi.mock('./utils/sessionScanner', () => ({
     createSessionScanner: mockCreateSessionScanner,
 }));
 
+const { mockTrustFolder } = vi.hoisted(() => ({ mockTrustFolder: vi.fn() }));
+vi.mock('./terminalAttach/folderTrust', () => ({ trustFolderForNativeScreen: mockTrustFolder }));
+
 vi.mock('@/ui/logger', () => ({
     logger: {
         debug: vi.fn(),
@@ -398,6 +401,26 @@ describe('claudeLocalLauncher', () => {
         await claudeLocalLauncher(session({ notice: vi.fn(), say: vi.fn() }) as any);
         await claudeLocalLauncher(session() as any);
         expect(timeouts).toEqual([Number.POSITIVE_INFINITY, undefined]);
+    });
+
+    // Saycode Desktop specs/terminal-native-agent: the folder was allowed in Saycode, so the terminal screen does not ask
+    // Claude Code's "trust this folder?" again (a sandboxed screen could not record its own answer).
+    it('records the folder as trusted before each terminal Claude screen, and only for that screen', async () => {
+        mockCreateSessionScanner.mockImplementation(async () => ({ onNewSession: vi.fn(), cleanup: vi.fn(async () => {}) }));
+        mockClaudeLocal.mockImplementation(async () => { expect(mockTrustFolder).toHaveBeenCalledTimes(1); });
+        const session = (terminalAttach?: object) => ({
+            sessionId: 'claude-session-1', path: '/tmp/검수 폴더', terminalAttach, claudeEnvVars: { CLAUDE_CONFIG_DIR: '/tmp/claude-config' },
+            client: { sendClaudeSessionMessageFromLocalTranscript: vi.fn(async () => {}), closeClaudeSessionTurn: vi.fn(), rpcHandlerManager: { registerHandler: vi.fn() } },
+            queue: { reset: vi.fn(), setOnMessage: vi.fn(), size: vi.fn(() => 0) },
+            addSessionFoundCallback: vi.fn(), removeSessionFoundCallback: vi.fn(), onAbort: vi.fn(), onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(), consumeOneTimeFlags: vi.fn(), mcpServers: {}, allowedTools: [], hookSettingsPath: '/tmp/hook-settings.json',
+        });
+        await claudeLocalLauncher(session({ notice: vi.fn(), say: vi.fn() }) as any);
+        expect(mockTrustFolder).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/tmp/검수 폴더', env: expect.objectContaining({ CLAUDE_CONFIG_DIR: '/tmp/claude-config' }) }));
+        mockTrustFolder.mockClear();
+        mockClaudeLocal.mockImplementation(async () => {});
+        await claudeLocalLauncher(session() as any);
+        expect(mockTrustFolder).not.toHaveBeenCalled();
     });
 
     it('routes scanner messages through local transcript replay so attachments can be uploaded', async () => {

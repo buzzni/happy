@@ -1460,6 +1460,8 @@ export async function startDaemon(): Promise<void> {
             // A live shared-PC session keeps switching accounts after the daemon restarts.
             ...(persisted.sharedSetupTokenAccount ? { sharedSetupTokenAccount: persisted.sharedSetupTokenAccount } : {}),
             ...(persisted.sharedSetupTokenAccountsLeft ? { sharedSetupTokenAccountsLeft: persisted.sharedSetupTokenAccountsLeft } : {}),
+            // A recovered native screen a person may sit at keeps the idle guard's local protection (specs/terminal-native-agent).
+            ...(persisted.terminalAttach ? { terminalAttach: true } : {}),
           };
           pidToTrackedSession.set(persisted.pid, recovered);
           if (!persisted.happySessionId) {
@@ -1686,6 +1688,7 @@ export async function startDaemon(): Promise<void> {
         deferredContinuationContextFile: s.deferredContinuationContextFile,
         sharedSetupTokenAccount: s.sharedSetupTokenAccount,
         sharedSetupTokenAccountsLeft: s.sharedSetupTokenAccountsLeft,
+        ...(s.terminalAttach ? { terminalAttach: true } : {}),
       }));
     };
 
@@ -2858,6 +2861,7 @@ export async function startDaemon(): Promise<void> {
               ...(tmuxEnv.HAPPY_RECONNECT_SESSION_ID ? { resumeTargetSessionId: tmuxEnv.HAPPY_RECONNECT_SESSION_ID } : {}),
               ...(agentEnvironment ? { agentEnvironment } : {}),
               ...(deferredContinuationContextFile ? { deferredContinuationContextFile } : {}),
+              ...(tmuxEnv[TERMINAL_ATTACH_ENV] === '1' ? { terminalAttach: true } : {}),
               ...(sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) ? { sharedSetupTokenAccount: sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) } : {}),
               message: directoryCreated
                 ? `The path '${directory}' did not exist. We created a new folder and spawned a new session in tmux session '${tmuxSessionName}'. Use 'tmux attach -t ${tmuxSessionName}' to view the session.`
@@ -3148,6 +3152,7 @@ export async function startDaemon(): Promise<void> {
         ...((resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID) ? { resumeTargetSessionId: resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID } : {}),
         ...(agentEnvironment ? { agentEnvironment } : {}),
         ...(deferredContinuationContextFile ? { deferredContinuationContextFile } : {}),
+        ...(env[TERMINAL_ATTACH_ENV] === '1' ? { terminalAttach: true } : {}),
         // What an account switch of this session must name (Saycode specs/shared-pc-session-account-continuation).
         ...(sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) ? { sharedSetupTokenAccount: sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) } : {}),
       };
@@ -4317,6 +4322,7 @@ export async function startDaemon(): Promise<void> {
               sessionStartedAt: sessionStartTimes.get(pid),
               daemonStartedAt,
               startedBy: session.startedBy,
+              ...(session.terminalAttach ? { terminalAttach: true } : {}),
               adoptedAt: pidToAdoptedAt.get(pid),
               now: Date.now(),
               config: idleStopGuardConfig,

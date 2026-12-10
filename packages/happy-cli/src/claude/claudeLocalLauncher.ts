@@ -10,6 +10,7 @@ import { requestSetupTokenStart } from '@/daemon/controlClient';
 import { waitForSetupTokenStart } from './setupTokenStartBudget';
 import { describeClaudeLaunchFailure } from './utils/launchFailureMessage';
 import { TERMINAL_CONTINUE_PROMPT, terminalAccountSwitchingFor } from './terminalAttach/terminalAccountSwitching';
+import { trustFolderForNativeScreen } from './terminalAttach/folderTrust';
 
 export type LauncherResult = { type: 'switch' } | { type: 'exit', code: number };
 
@@ -176,6 +177,9 @@ export async function claudeLocalLauncher(
                 if (launchAbort.signal.aborted) continue;
                 const initialPrompt = continuePrompt;
                 continuePrompt = undefined;
+                // Saycode Desktop specs/terminal-native-agent: the person allowed this folder in Saycode, so the screen does not ask
+                // Claude Code's "trust this folder?" again (a sandboxed screen cannot record its own answer).
+                if (session.terminalAttach) trustFolderForNativeScreen({ cwd: session.path, env: { ...process.env, ...session.claudeEnvVars } });
                 session.standaloneDrain?.setNativeScreen(true);
                 screenRunning = true;
                 await claudeLocal({
