@@ -1236,7 +1236,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         currentAllowedTools = undefined;
         currentDisallowedTools = initialDisallowedTools;
         currentEffort = initialEffortSeed;
-        sessionModelPinPublisher.reset();
+        // The advertised pin stays: stop is not the user going back to Auto, and the
+        // devices that follow the pin send it explicitly on the next turn.
         logger.debug('[loop] Reset turn-scoped options after abort');
     };
     const currentEnhancedMode = (): EnhancedMode => ({

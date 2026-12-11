@@ -713,7 +713,7 @@ export async function runCodex(opts: {
         currentModel = explicitInitialModel;
         currentModelOrigin = initialModelOrigin;
         currentEffort = initialEffortSeed;
-        sessionModelPinPublisher.reset();
+        // The advertised pin stays: stop is not the user going back to Auto.
         // Cached append prompt and account preference survive turn-scoped abort resets.
         logger.debug('[Codex] Reset turn-scoped options after abort');
     };
