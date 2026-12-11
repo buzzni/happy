@@ -9,6 +9,7 @@ import { authorizeManagedSessionRequest } from "@/app/managed/managedSessionAcce
 import { resolveBrowserSyncRestPrincipal } from "./browserSyncRestAuth";
 import { ipAccessDenial, requestClientIp } from "@/app/ipAccess/accountIpAccessRuntime";
 import { isInClusterServiceCall } from "@/app/ipAccess/accountIpAccess";
+import { refuseRelayMachineOutsideScope } from "@/app/auth/enterpriseRelayMachineScope";
 
 /**
  * specs/org-ip-access-control — an organization's sync account answers only from the addresses it
@@ -55,6 +56,7 @@ export function enableAuthentication(app: Fastify) {
                     ...(verified.extras !== undefined ? { extras: verified.extras } : {}),
                 };
                 if (refuseOutsideAllowedIps(request, reply, verified.userId)) return reply;
+                if (await refuseRelayMachineOutsideScope(request, reply, verified.relayBinding)) return reply;
                 return;
             }
 
@@ -168,6 +170,13 @@ export function enableSessionScopeAuthentication(
             request.userId = principal.accountId;
             request.principal = principal;
             if (refuseOutsideAllowedIps(request, reply, principal.accountId)) return reply;
+            if (principal.kind === 'account' && principal.relayBinding) {
+                try {
+                    if (await refuseRelayMachineOutsideScope(request, reply, principal.relayBinding)) return reply;
+                } catch (error) {
+                    return replyAuthorizationUnavailable(reply, error);
+                }
+            }
             return;
         }
 

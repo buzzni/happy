@@ -212,6 +212,7 @@ class AuthModule {
                 kind: 'account',
                 accountId: account.userId,
                 ...(account.extras !== undefined ? { extras: account.extras } : {}),
+                ...(account.relayBinding && { relayBinding: account.relayBinding }),
             };
         }
         if (enterpriseRelayEnabled() || !options.scopedIssuer) return null;

@@ -1,5 +1,6 @@
 import { enterpriseRelayEnabled, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
 import { checkRelayConnection, installEnterpriseRelaySockets, relayAccountRoom, relaySubjectRoom } from "./socket/enterpriseRelaySockets";
+import { relayMachineOf, relayMachineSocketAllowed, relayMachineSocketMayAct, type RelayMachineSocket } from "@/app/auth/enterpriseRelayMachineScope";
 import { onShutdown } from "@/utils/shutdown";
 import { Fastify } from "./types";
 import { buildMachineActivityEphemeral, ClientConnection, eventRouter } from "@/app/events/eventRouter";
@@ -387,8 +388,17 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
 
         socket.data.piiProtectionVersion = socket.handshake.auth.piiProtectionVersion === 1
             || socket.handshake.headers['x-happy-pii-protection'] === '1' ? 1 : undefined;
+        // A service PC's bearer connects only as its daemon or one of its own sessions.
+        const relayMachine = enterprise ? relayMachineOf(verified.relayBinding) : undefined;
+        if (relayMachine && !await relayMachineSocketAllowed({
+            accountId: verified.userId, machineId: relayMachine, clientType, socketMachineId: machineId, socketSessionId: sessionId,
+        })) {
+            next(new Error('Invalid connection scope'));
+            return;
+        }
         socket.data.userId = verified.userId;
         if (enterprise) socket.data.relayBinding = verified.relayBinding;
+        if (relayMachine) socket.data.relayMachineId = relayMachine;
         socket.data.clientType = clientType;
         socket.data.sessionId = sessionId;
         socket.data.machineId = machineId;
@@ -444,6 +454,19 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
         if (enterprise) {
             const binding = socket.data.relayBinding as RelayBinding | undefined;
             if (!binding) { socket.disconnect(true); return; }
+            const relayMachineId = socket.data.relayMachineId as string | undefined;
+            if (relayMachineId) {
+                const scope: RelayMachineSocket = {
+                    accountId: socket.data.userId, machineId: relayMachineId, clientType: socket.data.clientType,
+                    socketMachineId: socket.data.machineId, socketSessionId: socket.data.sessionId,
+                };
+                socket.use((packet, next) => {
+                    if (relayMachineSocketMayAct(scope, packet[0], packet[1])) return next();
+                    const ack = packet[packet.length - 1];
+                    if (packet[0] === 'rpc-call' && typeof ack === 'function') ack({ ok: false, error: 'relay-machine-scope' });
+                    next(new Error('Relay machine scope'));
+                });
+            }
             const authorized = Promise.resolve(socket.join([relaySubjectRoom(binding.subject), relayAccountRoom(socket.data.userId)]))
                 .then(() => checkRelayConnection(socket.data.userId, binding))
                 .catch(() => "unknown" as const);

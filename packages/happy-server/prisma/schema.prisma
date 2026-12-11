@@ -155,6 +155,7 @@ model Session {
     executionBinding SessionExecutionBinding?
     ownershipBinding SessionOwnershipBinding?
     reservationLease ReservationConversationLease?
+    relayMachineSession RelayMachineSession?
     workMachineId       String?
     workMachineExecution WorkMachineExecution? @relation(fields: [workMachineId, accountId], references: [machineId, accountId], onDelete: Restrict, onUpdate: Restrict)
 
@@ -1362,6 +1363,17 @@ model RelaySubject {
     serviceAccountId String?
     relayDisabledAt DateTime?
     relayTokenEpoch Int       @default(0)
+}
+
+/// Enterprise relay: the service PC (`service:machine:<id>` subject) whose bearer created
+/// this session. That bearer reaches only sessions recorded here for its machine.
+model RelayMachineSession {
+    sessionId String  @id
+    session   Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+    accountId String
+    machineId String
+
+    @@index([accountId, machineId])
 }
 
 model RelayRequestNonce {

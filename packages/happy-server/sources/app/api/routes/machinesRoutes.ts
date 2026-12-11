@@ -486,7 +486,8 @@ export function machinesRoutes(
         const userId = request.userId;
 
         const machines = await db.machine.findMany({
-            where: { accountId: userId },
+            // A service PC lists only itself.
+            where: { accountId: userId, ...(request.relayMachineId && { id: request.relayMachineId }) },
             orderBy: { lastActiveAt: 'desc' }
         });
 
