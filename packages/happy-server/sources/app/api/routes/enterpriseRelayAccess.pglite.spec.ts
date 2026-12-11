@@ -67,9 +67,8 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
     };
     const subject = "user:구성원";
     const base = "/v1/internal/relay-access";
-    function request(purpose: string, subject: string, path: string, value: object) {
+    function request(purpose: string, subject: string, path: string, value: object, iat = Date.now()) {
         const payload = JSON.stringify(value);
-        const iat = Date.now();
         const wire = Buffer.from(JSON.stringify({
             v: 1, kid: "test", aud: "https://studio.example", purpose, method: "POST", path, subject,
             sha256: createHash("sha256").update(payload).digest("hex"),
@@ -80,12 +79,12 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
         } };
     }
     const b64 = (value: Uint8Array) => Buffer.from(value).toString("base64");
-    const register = (subject: string) => {
+    const register = (subject: string, iat?: number) => {
         const pair = nacl.sign.keyPair();
         const challenge = randomBytes(32);
         return request("auth", subject, "/v1/auth", {
             publicKey: b64(pair.publicKey), challenge: b64(challenge), signature: b64(nacl.sign.detached(challenge, pair.secretKey)),
-        });
+        }, iat);
     };
     try {
         const personal = register(subject);
@@ -97,6 +96,9 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
         const service = await app.inject(register(serviceSubject));
         expect(service.statusCode, service.body).toBe(200);
         const serviceToken = service.json().token as string;
+        // Studio's clock may run a little ahead of this server's.
+        expect((await app.inject(register("user:clock-ahead", Date.now() + 4_000))).statusCode).toBe(200);
+        expect((await app.inject(register("user:clock-too-far-ahead", Date.now() + 10_000))).statusCode).toBe(401);
         const accountId = (await auth.verifyToken(serviceToken))!.userId;
         const issued = await app.inject(request("issue-member-token", subject, `${base}/issue-member-token`, { accountId }));
         expect(issued.statusCode, issued.body).toBe(200);

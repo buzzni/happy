@@ -26,6 +26,9 @@ const proofSchema = z.strictObject({
 });
 type RelayProof = z.infer<typeof proofSchema>;
 
+/** Tolerance for Studio's clock running ahead of this server's; exp and the nonce table still bound replay. */
+const CLOCK_SKEW_MS = 5_000;
+
 function readVerifier() {
     const { HAPPY_RELAY_ACCESS_KID: kid, HAPPY_RELAY_ACCESS_AUDIENCE: aud, HAPPY_RELAY_ACCESS_PUBLIC_KEY: publicKey } = process.env;
     if (!kid || !aud || !publicKey) throw new Error("Enterprise relay verifier configuration is incomplete");
@@ -77,7 +80,7 @@ export function verifyRelayProof(request: FastifyRequest, purpose: RelayProof["p
         const proof = parsed.data;
         if (proof.kid !== kid || proof.aud !== aud || proof.purpose !== purpose || proof.method !== request.method
             || proof.path !== request.url || proof.sha256 !== requestDigests.get(request)
-            || proof.iat > now || proof.exp <= now || proof.exp - proof.iat !== 60_000) return null;
+            || proof.iat > now + CLOCK_SKEW_MS || proof.exp <= now || proof.exp - proof.iat !== 60_000) return null;
         return proof;
     } catch {
         return null;
