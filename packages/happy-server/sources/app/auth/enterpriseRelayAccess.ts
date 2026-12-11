@@ -123,14 +123,20 @@ export async function activeRelayBinding(accountId: string, subject: string): Pr
     return { subject, subjectEpoch: principal.relayTokenEpoch, accountEpoch: account.relayTokenEpoch };
 }
 
-export async function isRelayBindingActive(accountId: string, binding: RelayBinding | undefined): Promise<boolean> {
-    if (!binding) return false;
+/** Whether a bearer's binding is still current; "unknown" when the database could not answer. */
+export async function relayBindingState(accountId: string, binding: RelayBinding | undefined): Promise<"active" | "revoked" | "unknown"> {
+    if (!binding) return "revoked";
     try {
         const current = await activeRelayBinding(accountId, binding.subject);
-        return current !== null && current.subjectEpoch === binding.subjectEpoch && current.accountEpoch === binding.accountEpoch;
+        return current !== null && current.subjectEpoch === binding.subjectEpoch && current.accountEpoch === binding.accountEpoch
+            ? "active" : "revoked";
     } catch {
-        return false;
+        return "unknown";
     }
+}
+
+export async function isRelayBindingActive(accountId: string, binding: RelayBinding | undefined): Promise<boolean> {
+    return await relayBindingState(accountId, binding) === "active";
 }
 
 export async function bindRelayAccount(publicKey: string, proof: RelayProof): Promise<string | null> {
