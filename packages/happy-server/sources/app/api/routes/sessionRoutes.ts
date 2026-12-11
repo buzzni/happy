@@ -13,12 +13,19 @@ import { sessionDelete } from "@/app/session/sessionDelete";
 import { sessionArchive } from "@/app/session/sessionArchive";
 import { requireSessionScopeAuth, requireAccountPrincipal, requireWorkMachineSessionScopeAuth, verifyWorkMachineDaemonBearer } from "@/app/api/utils/enableAuthentication";
 import { sessionCreateOnWorkMachine } from "@/app/session/sessionCreateOnWorkMachine";
-import { createExecutionBoundSession, ExecutionBindingError, sessionCreateExecutionBoundOnWorkMachine } from "@/app/session/sessionExecutionBinding";
-import { createOwnershipBoundSession, OwnershipError } from "@/app/session/sessionOwnershipBinding";
+import { createExecutionBoundSession, ExecutionBindingError, sessionCreateExecutionBoundOnWorkMachine, verifySessionExecutionCreate } from "@/app/session/sessionExecutionBinding";
+import { createOwnershipBoundSession, OwnershipError, verifyOwnershipAssertion } from "@/app/session/sessionOwnershipBinding";
+import { SessionOwnershipProofSchema } from "@session-ownership";
 import { claimRelayMachineSession, relayMachineSessionScope } from "@/app/auth/enterpriseRelayMachineScope";
 
 function visibleSessionScope(accountId: string): Prisma.SessionWhereInput {
     return { accountId, NOT: { id: { startsWith: AUTOMATION_EXECUTION_SESSION_PREFIX } } };
+}
+
+/** The machine a verified Studio proof launches the session on. With both proofs, creation checks they agree. */
+async function provenMachineId(accountId: string, body: unknown, ownershipProof: unknown, executionProof: unknown, hasOwnership: boolean) {
+    if (hasOwnership) return verifyOwnershipAssertion(SessionOwnershipProofSchema, ownershipProof).machineId;
+    return (await verifySessionExecutionCreate(accountId, body, executionProof)).proof.ticket.body.machineId;
 }
 
 export function sessionRoutes(app: Fastify) {
@@ -579,6 +586,10 @@ export function sessionRoutes(app: Fastify) {
             if (request.principal?.kind !== 'account') return requireAccountPrincipal(request, reply);
             const { executionProof, ownershipProof, ...createBody } = request.body;
             try {
+                // A service PC may claim only a session its proof launches on its own machine.
+                if (request.relayMachineId && await provenMachineId(userId, createBody, ownershipProof, executionProof, hasOwnership) !== request.relayMachineId) {
+                    return reply.code(403).send({ error: 'Forbidden', reason: 'relay-machine-scope' });
+                }
                 const owned = hasOwnership ? await createOwnershipBoundSession(userId, createBody, ownershipProof, executionProof) : null;
                 const session = owned?.session ?? await createExecutionBoundSession(userId, createBody, executionProof);
                 if (session.piiProtection) return reply.code(409).send({ error: 'pii-protection-not-ready' });
