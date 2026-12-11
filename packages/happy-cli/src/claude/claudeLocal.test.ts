@@ -482,9 +482,9 @@ describe('claudeLocal --continue handling', () => {
         ['keeps the credential the daemon chose for the session', 'org-bundle', 'sk-ant-oat01-org'],
         ['still filters a token the daemon did not choose', undefined, undefined],
     ])('%s through the sandbox credential filter', async (_label, source, expected) => {
-        const injected: Record<string, string> = { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-org', AWS_SECRET_ACCESS_KEY: 'machine-secret' }
-        if (source) injected.HAPPY_AI_AUTH_SOURCE = source
-        Object.assign(process.env, injected)
+        vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'sk-ant-oat01-org')
+        vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'machine-secret')
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', source)
         try {
             await claudeLocal({
                 abort: new AbortController().signal,
@@ -510,7 +510,7 @@ describe('claudeLocal --continue handling', () => {
             expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe(expected);
             expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
         } finally {
-            for (const key of Object.keys(injected)) delete process.env[key]
+            vi.unstubAllEnvs()
         }
     });
 
