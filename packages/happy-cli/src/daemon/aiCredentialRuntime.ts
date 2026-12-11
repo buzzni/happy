@@ -3156,11 +3156,13 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
   return { orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined)), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
     // One fresh runtime observation per RPC: launching cswap repeatedly can block a secured Windows host.
-    let stdout = ''
-    try { stdout = (await deps.execFile('cswap', ['token-runtime', 'capabilities'], { maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })).stdout } catch {}
+    let stdout = '', runtimeMissing = false
+    try { stdout = (await deps.execFile('cswap', ['token-runtime', 'capabilities'], { maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })).stdout } catch (error) { runtimeMissing = isObject(error) && error.kind === 'COMMAND_NOT_AVAILABLE' }
     let metadata: Record<string, unknown> = {}
     try { const value: unknown = JSON.parse(stdout); if (isObject(value)) metadata = value } catch {}
     const setupToken = supportsManagedSetupTokens(stdout), personal = personalProbeSupported(metadata), origin = collectorOrigin()
+    const bindingReason = !setupToken ? (runtimeMissing ? 'TOKEN_RUNTIME_MISSING' : 'TOKEN_RUNTIME_UNSUPPORTED')
+      : !deps.setupTokenBinding ? 'STUDIO_ORIGIN_MISSING' : await deps.setupTokenBinding.available() ? null : 'BINDING_KEY_UNAVAILABLE'
     let collector = false
     if (machineId && origin && metadata.artifact === 'saycode-setup-token-runtime-v1' && metadata.organizationCollectorVersion === 1) {
       try { collector = await collectorVerificationReady(origin) } catch {}
@@ -3169,9 +3171,9 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     return { version: 1, codexRecoveryVersion: 1, codexRefreshOwnerVersion: 1, claudeRefreshOwnerVersion: 1, orgLlmEndpointVersion: 1, orgLlmEndpointModelBindingVersion: 1, personalLlmEndpointVersion: 1, credentialDeliveryVersion: 1, ...(personal ? { tokenProbeVersion: 1 } : {}), ...(collector ? { collectorProbeVersion: 1, collectorMachinePrincipalVersion: 1 } : {}), groupAssignmentVersion: 1, sharedMachineAssignmentVersion: 1, setupTokenResumeRequirementVersion: 1, activeSelectionVersion: 1, verificationVersion: 1, verificationScopes: ['accounts', 'active'], applyModes: ['merge', 'replace', 'repair'],
     // Managed setup-token import with metadata verification, only on the marked cswap token runtime.
     ...(setupToken ? { setupTokenVersion: 1, setupTokenStatusVersion: 1 } : {}),
-    // Advertised only when a server-signed binding proof can actually be verified here.
-    ...(setupToken && deps.setupTokenBinding && await deps.setupTokenBinding.available()
-      ? { newSessionProfileBinding: true, setupTokenSessionBindingVersion: 1, setupTokenCredentialProofVersion: 1 } : { newSessionProfileBinding: false }) } } }
+    // Advertised only when a server-signed binding proof can actually be verified here; otherwise Desktop is told why.
+    ...(bindingReason ? { newSessionProfileBinding: false, newSessionProfileBindingReason: bindingReason }
+      : { newSessionProfileBinding: true, setupTokenSessionBindingVersion: 1, setupTokenCredentialProofVersion: 1 }) } } }
 }
 
 type ClaudeListDetails = {
