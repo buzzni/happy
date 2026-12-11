@@ -202,6 +202,26 @@ describe("enterprise service PC bearer", () => {
         }
     }, 20_000);
 
+    it("answers 503, not 401, while the database cannot say whether a bearer is still bound", async () => {
+        enterprise();
+        const member = await bearer(MEMBER);
+        const own = (await createSession(member, "outage")).json().session.id as string;
+        state.client = new Proxy(db, {
+            get(target, key, receiver) {
+                if (key === "relaySubject") return { findUnique: async () => { throw new Error("database unavailable"); } };
+                return Reflect.get(target, key, receiver);
+            },
+        });
+        try {
+            for (const url of ["/v1/account/profile", `/v3/sessions/${own}/messages`]) {
+                expect((await app.inject({ url, headers: as(member) })).statusCode, url).toBe(503);
+            }
+        } finally {
+            state.client = db;
+        }
+        expect((await app.inject({ url: "/v1/account/profile", headers: as(member) })).statusCode).toBe(200);
+    });
+
     it("leaves a cloud account bearer the whole account when the flag is off", async () => {
         enterprise();
         const a = await bearer(`service:machine:${MACHINE_A}`);

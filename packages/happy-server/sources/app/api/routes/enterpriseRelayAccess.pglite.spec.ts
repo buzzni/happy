@@ -122,6 +122,14 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
             await new Promise(resolve => setTimeout(resolve, 2_100));
             await expect(client.timeout(250).emitWithAck("ping")).rejects.toThrow();
             expect(client.connected).toBe(true);
+            // A new connection is told to retry, not that its bearer is invalid.
+            const retry = socket(bearer);
+            clients.push(retry);
+            await expect(new Promise<void>((resolve, reject) => {
+                retry.once("connect", resolve);
+                retry.once("connect_error", reject);
+                retry.connect();
+            })).rejects.toThrow("Authorization unavailable");
         } finally {
             sql.db = db;
         }

@@ -1,4 +1,4 @@
-import { enterpriseRelayEnabled, isRelayBindingActive, parseRelayBinding, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
+import { enterpriseRelayEnabled, isRelayBindingActive, isRelayBindingActiveOrUnavailable, parseRelayBinding, RelayAuthorizationUnavailable, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
 import * as privacyKit from "privacy-kit";
 import { log } from "@/utils/log";
 import type { Principal, SessionScopedTokenIssuer } from "@/app/auth/sessionScopedToken";
@@ -140,7 +140,7 @@ class AuthModule {
             if (Date.now() - cached.cachedAt > TOKEN_CACHE_TTL) {
                 this.tokenCache.delete(token);
             } else {
-                if (enterpriseRelayEnabled() && !await isRelayBindingActive(cached.userId, cached.relayBinding)) return null;
+                if (enterpriseRelayEnabled() && !await isRelayBindingActiveOrUnavailable(cached.userId, cached.relayBinding)) return null;
                 return {
                     userId: cached.userId,
                     extras: cached.extras,
@@ -163,7 +163,7 @@ class AuthModule {
             const userId = verified.user as string;
             const extras = verified.extras;
             const relayBinding = enterpriseRelayEnabled() ? parseRelayBinding(extras?.relayBinding) : undefined;
-            if (enterpriseRelayEnabled() && !await isRelayBindingActive(userId, relayBinding)) return null;
+            if (enterpriseRelayEnabled() && !await isRelayBindingActiveOrUnavailable(userId, relayBinding)) return null;
             
             // Evict oldest entries if cache is at capacity
             if (this.tokenCache.size >= MAX_CACHE_SIZE) {
@@ -185,6 +185,7 @@ class AuthModule {
             return { userId, extras, ...(relayBinding && { relayBinding }) };
             
         } catch (error) {
+            if (error instanceof RelayAuthorizationUnavailable) throw error;
             log({ module: 'auth', level: 'error' }, `Token verification failed: ${error}`);
             return null;
         }

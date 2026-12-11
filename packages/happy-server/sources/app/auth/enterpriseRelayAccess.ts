@@ -139,6 +139,18 @@ export async function isRelayBindingActive(accountId: string, binding: RelayBind
     return await relayBindingState(accountId, binding) === "active";
 }
 
+/** The database could not say whether a relay bearer is still bound: answer "retry", not "invalid". */
+export class RelayAuthorizationUnavailable extends Error {
+    constructor() { super("Relay authorization unavailable"); }
+}
+
+/** Like isRelayBindingActive, but an unknown answer throws RelayAuthorizationUnavailable. */
+export async function isRelayBindingActiveOrUnavailable(accountId: string, binding: RelayBinding | undefined): Promise<boolean> {
+    const state = await relayBindingState(accountId, binding);
+    if (state === "unknown") throw new RelayAuthorizationUnavailable();
+    return state === "active";
+}
+
 export async function bindRelayAccount(publicKey: string, proof: RelayProof): Promise<string | null> {
     return db.$transaction(async tx => {
         if (!await consumeRelayProof(tx, proof)) return null;

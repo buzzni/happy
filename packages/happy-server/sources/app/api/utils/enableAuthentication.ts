@@ -10,6 +10,7 @@ import { resolveBrowserSyncRestPrincipal } from "./browserSyncRestAuth";
 import { ipAccessDenial, requestClientIp } from "@/app/ipAccess/accountIpAccessRuntime";
 import { isInClusterServiceCall } from "@/app/ipAccess/accountIpAccess";
 import { refuseRelayMachineOutsideScope } from "@/app/auth/enterpriseRelayMachineScope";
+import { RelayAuthorizationUnavailable } from "@/app/auth/enterpriseRelayAccess";
 
 /**
  * specs/org-ip-access-control — an organization's sync account answers only from the addresses it
@@ -97,6 +98,7 @@ export function enableAuthentication(app: Fastify) {
             };
             if (refuseOutsideAllowedIps(request, reply, browserSync.userId)) return reply;
         } catch (error) {
+            if (error instanceof RelayAuthorizationUnavailable) return replyAuthorizationUnavailable(reply, error);
             return reply.code(401).send({ error: 'Authentication failed' });
         }
     });

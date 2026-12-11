@@ -1,4 +1,4 @@
-import { enterpriseRelayEnabled, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
+import { enterpriseRelayEnabled, RelayAuthorizationUnavailable, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
 import { checkRelayConnection, installEnterpriseRelaySockets, relayAccountRoom, relaySubjectRoom } from "./socket/enterpriseRelaySockets";
 import { relayMachineOf, relayMachineSocketAllowed, relayMachineSocketMayAct, type RelayMachineSocket } from "@/app/auth/enterpriseRelayMachineScope";
 import { onShutdown } from "@/utils/shutdown";
@@ -365,7 +365,15 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             return;
         }
 
-        const verified = await auth.verifyToken(token);
+        let verified;
+        try {
+            verified = await auth.verifyToken(token);
+        } catch (error) {
+            if (!(error instanceof RelayAuthorizationUnavailable)) throw error;
+            // The database could not say whether the relay binding is current; the client retries.
+            next(new Error('Authorization unavailable'));
+            return;
+        }
         if (!verified) {
             // One message for every way authentication can fail. A caller
             // learning *which* way would learn whether a given credential or
