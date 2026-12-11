@@ -92,6 +92,8 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
         const login = await app.inject(personal);
         expect(login.statusCode, login.body).toBe(200);
         expect((await app.inject(personal)).statusCode).toBe(403);
+        // The subject already belongs to that key pair; another one is refused, not a server error.
+        expect((await app.inject(register(subject))).statusCode).toBe(403);
         const serviceSubject = "service:" + "ab".repeat(32);
         const service = await app.inject(register(serviceSubject));
         expect(service.statusCode, service.body).toBe(200);

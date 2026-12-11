@@ -150,5 +150,9 @@ export async function bindRelayAccount(publicKey: string, proof: RelayProof): Pr
             if (bound.count !== 1) return null;
         }
         return account.id;
+    }).catch(error => {
+        // The subject already belongs to another key pair's account: a refusal, not a server error.
+        if ((error as { code?: string }).code === "P2002") return null;
+        throw error;
     });
 }
