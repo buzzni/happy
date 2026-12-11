@@ -108,6 +108,21 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
         const client = await open(bearer);
         expect((await io.in(relaySubjectRoom(subject)).fetchSockets()).map(peer => peer.id)).toContain(client.id);
         expect((await io.in(relayAccountRoom(accountId)).fetchSockets()).map(peer => peer.id)).toContain(client.id);
+        sql.db = new Proxy(db, {
+            get(target, key, receiver) {
+                if (key === "relaySubject") return { findUnique: async () => { throw new Error("database unavailable"); } };
+                return Reflect.get(target, key, receiver);
+            },
+        });
+        try {
+            await new Promise(resolve => setTimeout(resolve, 2_100));
+            await expect(client.timeout(250).emitWithAck("ping")).rejects.toThrow();
+            expect(client.connected).toBe(true);
+        } finally {
+            sql.db = db;
+        }
+        expect(await auth.verifyToken(bearer)).toMatchObject({ userId: accountId });
+        expect(await client.timeout(4_000).emitWithAck("ping")).toEqual({});
         const disconnected = new Promise(resolve => client.once("disconnect", resolve));
         const revoked = await app.inject(request("revoke", subject, `${base}/revoke`, {}));
         expect(revoked.json()).toEqual({ revoked: true });
@@ -149,6 +164,13 @@ it("keeps service access while revoking cached, uncached and browser tokens plus
         expect((await app.inject(request("revoke", serviceSubject, `${base}/revoke`, {}))).statusCode).toBe(200);
         expect(await otherClosed).toBe("io server disconnect");
         expect(await auth.verifyToken(otherIssue.json().token)).toBeNull();
+        const legacyPublicKey = "cd".repeat(32);
+        const legacyOrganization = await db.account.create({ data: { publicKey: legacyPublicKey } });
+        const legacyRevoke = await app.inject(request("revoke", `service:${legacyPublicKey}`, `${base}/revoke`, {}));
+        expect(legacyRevoke.statusCode).toBe(200);
+        expect(await db.account.findUnique({ where: { id: legacyOrganization.id } })).toMatchObject({
+            relayDisabledAt: expect.any(Date), relayTokenEpoch: 1,
+        });
         expect((await db.relaySubject.findUnique({ where: { id: subject } }))?.relayTokenEpoch).toBe(1);
     } finally {
         for (const client of clients) client.close();
