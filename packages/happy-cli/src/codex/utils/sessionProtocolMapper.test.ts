@@ -112,6 +112,15 @@ describe('Codex turn-end failure reason', () => {
         }
     });
 
+    it('calls a connection failure an outage only when the server failed, not when it refused the request', () => {
+        for (const httpStatusCode of [400, 401, 404, 429]) {
+            expect(end({ type: 'task_complete', status: 'failed', error: { message: 'private', codexErrorInfo: { httpConnectionFailed: { httpStatusCode } } } }))
+                .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1' });
+        }
+        expect(end({ type: 'task_complete', status: 'failed', error: { message: 'private', codexErrorInfo: { responseStreamConnectionFailed: { httpStatusCode: 503 } } } }))
+            .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1', failureReason: 'provider_unavailable' });
+    });
+
     it('carries the reason the runtime gave a dispatch failure, on an open turn and on one it opens', () => {
         expect(end({ type: 'turn_aborted', status: 'failed', failureReason: 'runtime_crashed' }))
             .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1', failureReason: 'runtime_crashed' });

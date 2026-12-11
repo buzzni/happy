@@ -479,6 +479,9 @@ function turnEndFailure(message: Record<string, unknown>, status: TurnEndStatus)
     if (given.success) return { failureReason: given.data };
     const info = (message.error as { codexErrorInfo?: unknown } | null | undefined)?.codexErrorInfo;
     const key = typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] : undefined;
+    // A keyed failure that carries an HTTP status is an outage only when the server failed: a 4xx is the request refused.
+    const httpStatus = key && info && typeof info === 'object' ? (info as Record<string, { httpStatusCode?: unknown } | null>)[key]?.httpStatusCode : undefined;
+    if (typeof httpStatus === 'number' && httpStatus < 500) return {};
     const failureReason = key ? CODEX_ERROR_REASONS.get(key) : undefined;
     return failureReason ? { failureReason } : {};
 }
