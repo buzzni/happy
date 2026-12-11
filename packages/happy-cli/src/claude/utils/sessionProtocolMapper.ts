@@ -8,6 +8,7 @@ import {
     createEnvelope,
     type SessionEnvelope,
     type SessionTurnEndStatus,
+    type SessionTurnFailure,
 } from '@slopus/happy-wire';
 import {
     setActiveBashStreamCall,
@@ -724,6 +725,7 @@ function closeTurn(
     state: ClaudeSessionProtocolState,
     status: SessionTurnEndStatus,
     envelopes: SessionEnvelope[],
+    failure?: SessionTurnFailure,
 ): void {
     if (!state.currentTurnId) {
         // A turn only opens on mapped activity, so a run that produced no assistant text — an
@@ -741,7 +743,8 @@ function closeTurn(
     envelopes.push(...missingStructuredOutputBeforeClose(state, turnId, status));
     envelopes.push(createEnvelope(
         'agent',
-        { t: 'turn-end', status, ...(requestId ? { requestId } : {}) },
+        // Only a failed turn names a cause (Saycode specs/channel-turn-failure-reasons — R2).
+        { t: 'turn-end', status, ...(requestId ? { requestId } : {}), ...(status === 'failed' ? failure : undefined) },
         { turn: turnId },
     ));
     forgetToolCallTurns(state, turnId);
@@ -834,10 +837,11 @@ export function closeClaudeTurnWithStatus(
     state: ClaudeSessionProtocolState,
     status: SessionTurnEndStatus,
     opensTurn = false,
+    failure?: SessionTurnFailure,
 ): ClaudeMapperResult {
     const envelopes: SessionEnvelope[] = [];
     if (opensTurn) ensureTurn(state, envelopes);
-    closeTurn(state, status, envelopes);
+    closeTurn(state, status, envelopes, failure);
     return {
         currentTurnId: state.currentTurnId,
         envelopes,
@@ -850,10 +854,10 @@ export function closeClaudeTurnWithStatus(
  * specs/headless-standalone-server R21). Only the launch-failure path uses this; an empty
  * completion still closes nothing.
  */
-export function failClaudeLaunchTurn(state: ClaudeSessionProtocolState): ClaudeMapperResult {
+export function failClaudeLaunchTurn(state: ClaudeSessionProtocolState, failure?: SessionTurnFailure): ClaudeMapperResult {
     const envelopes: SessionEnvelope[] = [];
     ensureTurn(state, envelopes);
-    closeTurn(state, 'failed', envelopes);
+    closeTurn(state, 'failed', envelopes, failure);
     return { currentTurnId: state.currentTurnId, envelopes };
 }
 

@@ -1,4 +1,5 @@
 import type { SetupTokenRotationState } from '@/api/types'
+import type { SessionTurnFailureReason } from '@slopus/happy-wire'
 /**
  * Moves a setup-token-bound Claude session off a used-up organization account (Saycode
  * specs/claude-setup-token-account-selection, stage 3).
@@ -328,6 +329,8 @@ export function createSetupTokenAccountSwitching(deps: SetupTokenAccountSwitchin
     hasAccountRefusal() { return refused && !paused && !disposed },
     /** Why the refused turn stopped: an authentication failure, or else a provider usage-limit refusal. */
     refusalNotice: () => authenticationFailed ? AUTHENTICATION_STOPPED_NOTICE : USAGE_LIMIT_STOPPED_NOTICE,
+    /** The same verdict as the closed turn-end reason (Saycode specs/channel-turn-failure-reasons). */
+    refusalReason: (): SessionTurnFailureReason => authenticationFailed ? 'auth_required' : 'usage_limit',
     cancelForStop() { cancellation.abort(); paused = true; cancelEpoch++; userEpoch++; wanted = false; refused = false; authenticationFailed = false; lastFailure = null; latestObservation = undefined; retryDeadline = null; endBackground() },
     /** The session ended: terminal, including for an attempt still in flight. */
     dispose() {

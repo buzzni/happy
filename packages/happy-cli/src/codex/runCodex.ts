@@ -10,7 +10,7 @@ import { createLessonProposalTurn } from '@/utils/lessonProposalTurn';
 import { reportAutomationContextExit, type AutomationContextExitEvidence } from '@/utils/automationContextExit';
 import { createFilesystemWriteAdmission, createSubprocessWriteAdmission } from '@/utils/workspaceTurnAdmission';
 import { takeWorkspaceContextControl } from '@/utils/workspaceContextControl';
-import { CodexAuthRecovery, describeCodexAuthRecoveryFailure } from './codexAuthRecovery';
+import { CodexAuthRecovery, codexDispatchFailureReason, describeCodexAuthRecoveryFailure } from './codexAuthRecovery';
 import { render } from "ink";
 import {
     createManagedGracefulStop,
@@ -3267,7 +3267,8 @@ export async function runCodex(opts: {
                     // would have produced from a real turn_aborted, reusing its guard logic
                     // (harmless no-op if currentTurnId is already null).
                     logger.warn('Error in codex session:', error);
-                    const failureMessage = describeCheckpointFailure(error) ?? describeCodexAuthRecoveryFailure(error) ?? 'Process exited unexpectedly';
+                    const checkpointFailure = describeCheckpointFailure(error);
+                    const failureMessage = checkpointFailure ?? describeCodexAuthRecoveryFailure(error) ?? 'Process exited unexpectedly';
                     messageBuffer.addMessage(failureMessage, 'status');
                     session.sendSessionEvent({ type: 'message', message: failureMessage });
                     // Carries the correlation in and reads it back, like the normal event path. A
@@ -3284,7 +3285,8 @@ export async function runCodex(opts: {
                         providerTurnToProtocol: codexProviderTurnToProtocol,
                     };
                     const closed = mapCodexMcpMessageToSessionEnvelopes(
-                        { type: 'turn_aborted', status: 'failed' },
+                        // A checkpoint failure is Saycode's own, not a cause a messenger can explain (specs/channel-turn-failure-reasons).
+                        { type: 'turn_aborted', status: 'failed', failureReason: checkpointFailure ? undefined : codexDispatchFailureReason(error) },
                         failureState,
                     );
                     if (dispatchedWithoutStart && !closed.envelopes.length) {

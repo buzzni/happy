@@ -1,4 +1,5 @@
 import { constants as osConstants } from 'node:os';
+import type { SessionTurnFailureReason } from '@slopus/happy-wire';
 import { PluginDirArgumentError } from './pluginsFromArgs';
 
 export const PERSONAL_CLAUDE_AUTH_FAILURE = 'CLAUDE_PERSONAL_AUTH_NOT_VERIFIED';
@@ -90,6 +91,20 @@ export function describeClaudeLaunchFailure(error: unknown): string {
         return `Claude Code could not start: it stopped unexpectedly (${signal}). Check this machine's daemon log.`;
     }
     return 'Claude Code could not start on this machine. Check this machine\'s daemon log for details.';
+}
+
+/**
+ * The closed turn-end reason for a launch failure (Saycode specs/channel-turn-failure-reasons — R2): sign-in when the
+ * error says so, a crash only when the provider process itself stopped. A refusal with its own cause (root, a missing
+ * executable, an account hold, organization and capacity checks, startup timeouts) is not guessed at and gets none.
+ */
+export function claudeLaunchFailureReason(error: unknown): SessionTurnFailureReason | undefined {
+    if (error instanceof ClaudeAuthNotVerifiedError) return undefined;
+    const text = error instanceof Error ? error.message : String(error);
+    if (isClaudeAuthenticationFailure({ is_error: true, result: text })) return 'auth_required';
+    if ((error as { code?: unknown } | null)?.code === 'ENOENT'
+        || /ENOENT|cannot be used with root\/sudo privileges|your account is on hold/i.test(text)) return undefined;
+    return /\bprocess (?:terminated by signal|exited with code \d+)/i.test(text) ? 'runtime_crashed' : undefined;
 }
 
 /** The SDK reports a child killed by signal N as "exited with code 128+N" (SIGTERM → 143). */

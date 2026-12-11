@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { CODEX_AUTH_BLOCKED_NOTICES, CodexAuthRecovery, CodexAuthRecoveryError, describeCodexAuthRecoveryFailure } from './codexAuthRecovery';
+import { CODEX_AUTH_BLOCKED_NOTICES, CodexAuthRecovery, CodexAuthRecoveryError, codexDispatchFailureReason, describeCodexAuthRecoveryFailure } from './codexAuthRecovery';
 
 function fixture(reconnect = vi.fn(async () => 'authenticated' as const)) {
     const client = { authRecoverySource: 'cli-login' as const, authRecoveryBusy: false, threadId: 'thread-a', reconnectForAuth: reconnect };
@@ -86,6 +86,16 @@ describe('CodexAuthRecovery session contract', () => {
         expect(describeCodexAuthRecoveryFailure(new CodexAuthRecoveryError('authentication-required'))).toBe(CODEX_AUTH_BLOCKED_NOTICES.signInRequired);
         expect(describeCodexAuthRecoveryFailure(new CodexAuthRecoveryError('resume-failed'))).toBe(CODEX_AUTH_BLOCKED_NOTICES.reconnectFailed);
         expect(describeCodexAuthRecoveryFailure(new Error('spawn failed'))).toBeNull();
+    });
+
+    // Saycode specs/channel-turn-failure-reasons — R8: the same blocking reason, as the closed turn-end code.
+    it('gives a dispatch failure the closed reason a messenger explains', () => {
+        expect(codexDispatchFailureReason(new CodexAuthRecoveryError('limit-reached'))).toBe('usage_limit');
+        expect(codexDispatchFailureReason(new CodexAuthRecoveryError('authentication-required'))).toBe('auth_required');
+        expect(codexDispatchFailureReason(new Error('Codex process exited (code=1) while waiting for turn/start'))).toBe('runtime_crashed');
+        // Anything else has its own cause or none we can name: no code is guessed (R2).
+        expect(codexDispatchFailureReason(new CodexAuthRecoveryError('resume-failed'))).toBeUndefined();
+        expect(codexDispatchFailureReason(new Error('Codex turn admission aborted'))).toBeUndefined();
     });
 
     it('refuses stale runtime and generation, and running provider approvals', async () => {

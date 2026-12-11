@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { SessionTurnFailureReason } from '@slopus/happy-wire';
 
 export type CodexAuthSource = 'cli-login' | 'custom-home' | 'multi-auth' | 'managed' | 'unknown';
 export type CodexAuthCheck = 'authenticated' | 'unverified';
@@ -23,6 +24,17 @@ export function describeCodexAuthRecoveryFailure(error: unknown): string | null 
     if (error.reason === 'limit-reached') return CODEX_AUTH_BLOCKED_NOTICES.limitReached;
     if (error.reason === 'authentication-required') return CODEX_AUTH_BLOCKED_NOTICES.signInRequired;
     return CODEX_AUTH_BLOCKED_NOTICES.reconnectFailed;
+}
+
+/**
+ * The closed `turn-end` reason for a turn whose dispatch failed (Saycode specs/channel-turn-failure-reasons — R2·R8):
+ * the blocking reason when the recovery refused it, a crash only when the app-server process itself exited, and
+ * nothing for any other failure.
+ */
+export function codexDispatchFailureReason(error: unknown): SessionTurnFailureReason | undefined {
+    if (error instanceof CodexAuthRecoveryError && error.reason === 'limit-reached') return 'usage_limit';
+    if (error instanceof CodexAuthRecoveryError && error.reason === 'authentication-required') return 'auth_required';
+    return error instanceof Error && /^Codex process exited\b/.test(error.message) ? 'runtime_crashed' : undefined;
 }
 
 type RecoveryClient = {
