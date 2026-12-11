@@ -21,6 +21,8 @@ import { filterCredentialsFromEnv } from "@/sandbox/config";
 import { MandatorySandboxError, resolveSandboxInitFailureAction, type SandboxPolicyMode } from "@/sandbox/sandboxPolicy";
 import { describeSandboxCapabilityFailure, verifySandboxExecutionCapability } from "@/sandbox/executionCapability";
 import { sanitizeChildEnv } from "@/utils/childEnv";
+import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from "./utils/claudeAuthOverrideEnv";
+import { HAPPY_AI_AUTH_SOURCE_ENV, normalizeAiAuthSource } from "@/usage/aiAuthSource";
 
 /**
  * Error thrown when the Claude process exits with a non-zero exit code.
@@ -38,6 +40,20 @@ export class ExitCodeError extends Error {
 
 // Get Claude CLI path from project root
 export const claudeCliPath = resolve(join(projectPath(), 'scripts', 'claude_local_launcher.cjs'))
+
+/**
+ * The sandbox keeps the machine's secrets away from the agent, but the credential the daemon chose for this session is
+ * Claude's own login. Filtered out, Claude falls back to the machine's login and spends another account than the one
+ * the session reports (Saycode Desktop specs/terminal-native-agent S5). Remote runs pass it the same way (sdk/credentialPin.ts).
+ */
+function keepSessionCredential(filtered: Record<string, string>, inherited: Record<string, string>): Record<string, string> {
+    if (normalizeAiAuthSource(inherited[HAPPY_AI_AUTH_SOURCE_ENV]) === 'unknown') return filtered;
+    const env = { ...filtered };
+    for (const key of CLAUDE_AUTH_OVERRIDE_ENV_KEYS) {
+        if (inherited[key] !== undefined) env[key] = inherited[key];
+    }
+    return env;
+}
 
 function quoteShellArg(value: string): string {
     return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -301,7 +317,9 @@ export async function claudeLocal(opts: {
             // Prepare environment variables
             // When sandbox is enabled, filter out credentials to prevent exposure
             const inheritedEnv = { ...sanitizeChildEnv(process.env, { boundary: 'in-session' }), ...opts.claudeEnvVars };
-            const baseEnv = opts.sandboxConfig?.enabled ? filterCredentialsFromEnv(inheritedEnv) : inheritedEnv;
+            const baseEnv = opts.sandboxConfig?.enabled
+                ? keepSessionCredential(filterCredentialsFromEnv(inheritedEnv), inheritedEnv)
+                : inheritedEnv;
             const env = baseEnv;
 
             if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0) {
