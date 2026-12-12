@@ -204,6 +204,40 @@ node scripts/prepare-publish-package.cjs --out "$tmp/package"
 node scripts/guard-publish-artifact.cjs "$tmp/package" --install-smoke
 ```
 
+### Offline enterprise CLI bundles
+
+Use a macOS or Linux build host with Node 22, Corepack, libarchive's
+`bsdtar` and Info-ZIP `zip`. The workspace postinstall also needs a `pnpm`
+shim on PATH. Run these commands from the repository root.
+
+```bash
+corepack pnpm install --frozen-lockfile
+corepack pnpm --filter @buzzni/happy-cli run bundle:enterprise --out /absolute/output
+BUNDLE_TEST_OUT=/absolute/output node --test packages/happy-cli/scripts/build-enterprise-bundle.test.mjs
+```
+
+The builder needs access to the npm registry, nodejs.org and the Node.js
+release-keys repository. It checks the pinned release signer's fingerprint,
+verifies the detached signature on `SHASUMS256.txt` and checks each Node
+archive's SHA-256 before extraction. It builds the CLI and happy-wire and stages
+lockfile-pinned production dependencies with install scripts disabled. The
+archives omit workspace install metadata and generated TypeScript declarations. The
+output directory gets the macOS arm64 tarball, the Windows x64 ZIP and
+`cli-bundles.json` describing both archive hashes and versions.
+
+On the customer PC, verify the archive against the manifest's `sha256`, then
+extract it and run `bin/happy` on macOS or `happy.cmd` on Windows. Both launchers
+use the bundled Node and enable system certificate trust for the CLI and its
+Node child processes. The archives already contain the target's node-pty
+prebuilds, ripgrep and difftastic. Optional account management tools
+(`codex-multi-auth` and `claude-swap`), separately managed provider executables
+and model weights follow their own provisioning paths.
+
+The artifact tests check Windows PE x64 binaries and run the macOS CLI,
+ripgrep, difftastic and a PTY when run on macOS arm64. Windows runtime,
+ConPTY and connectivity through a customer-installed CA need target-host
+verification.
+
 ### Remote terminal — `posix_spawnp failed.` on macOS
 
 Symptom (web-ui "터미널" tab 또는 daemon log):
