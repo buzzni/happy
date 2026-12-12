@@ -16,7 +16,7 @@ import {
     observeClaudeBackgroundInput,
     type ClaudeSessionProtocolState,
 } from '@/claude/utils/sessionProtocolMapper';
-import { createEnvelope, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
+import { createEnvelope, type SessionEnvelope, type SessionTurnEndStatus, type SessionTurnFailure } from '@slopus/happy-wire';
 import {
     createOrderedTurnDispatcher,
     finalAnswerItem,
@@ -60,8 +60,8 @@ function harness(witnessed = false) {
         sendStructuredOutput: (envelope: Parameters<typeof mapClaudeStructuredOutput>[1]) => {
             append(mapClaudeStructuredOutput(state, envelope).envelopes);
         },
-        closeClaudeSessionTurn: (status: SessionTurnEndStatus) => {
-            const mapped = closeClaudeTurnWithStatus(state, status).envelopes;
+        closeClaudeSessionTurn: (status: SessionTurnEndStatus, options?: { opensTurn?: true; failure?: SessionTurnFailure }) => {
+            const mapped = closeClaudeTurnWithStatus(state, status, options?.opensTurn, options?.failure).envelopes;
             if (!mapped.length) evidence.setPending(null);
             append(mapped);
         },
@@ -645,4 +645,29 @@ describe('merge-base background routing with additive evidence', () => {
             await rm(project, { recursive: true, force: true }); await rm(directory, { recursive: true, force: true });
         }
     }, 15_000);
+});
+
+// Saycode specs/channel-turn-failure-reasons — R8: the cause rides on the terminal's own queue item.
+describe('turn-end failure reason through the dispatcher', () => {
+    it('hands a failed turn’s reason to the close, and nothing extra to any other close', () => {
+        const close = vi.fn();
+        const dispatch = createOrderedTurnDispatcher({
+            setPendingTurnRequestId: () => {}, sendFinalAnswerForChannelTurn: () => {}, sendStructuredOutput: () => {},
+            closeClaudeSessionTurn: close, bindChannelPermission: () => {}, sendClaudeSessionMessage: () => {},
+        });
+        dispatch(turnEndItem('failed', false, { failureReason: 'usage_limit', resetsAt: 1765000000 }));
+        expect(close).toHaveBeenLastCalledWith('failed', { failure: { failureReason: 'usage_limit', resetsAt: 1765000000 } });
+        dispatch(turnEndItem('completed', true));
+        expect(close).toHaveBeenLastCalledWith('completed', { opensTurn: true });
+        dispatch(turnEndItem('failed'));
+        expect(close).toHaveBeenLastCalledWith('failed');
+    });
+
+    it('writes the reason on the turn-end the real mapper emits', async () => {
+        const h = harness();
+        h.queue.enqueue(pendingRequestItem('core-req-1'));
+        h.queue.enqueue(turnEndItem('failed', false, { failureReason: 'auth_required' }));
+        await h.queue.flush();
+        expect(h.envelopes.at(-1)?.ev).toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1', failureReason: 'auth_required' });
+    });
 });

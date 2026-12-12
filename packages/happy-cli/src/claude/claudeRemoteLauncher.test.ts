@@ -398,6 +398,8 @@ describe('Claude model changes across provider restarts', () => {
         await running;
         expect(order).toEqual([expect.stringMatching(/^event:Claude Code could not start: .*root/), 'fail-turn']);
         expect(client.closeClaudeSessionTurn).not.toHaveBeenCalledWith('failed');
+        // Saycode specs/channel-turn-failure-reasons — R2: refusing to run as root has its own cause, not a crash.
+        expect(client.failClaudeLaunchTurn).toHaveBeenCalledWith(undefined);
     });
 
     it('fails one turn for a malformed --plugin-dir and then waits for the next message (specs/cli-plugin-dir-and-env-scrub R5-a)', async () => {

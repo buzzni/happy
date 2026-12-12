@@ -54,7 +54,8 @@ import { mergeUsageLimits } from "./utils/usageLimits";
 import { getAskUserQuestionToolCallIds } from "./utils/questionNotification";
 import { cleanupStdinAfterInk } from "@/utils/terminalStdinCleanup";
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources';
-import { createEnvelope, isAutomationExecutionSessionId, type McpRuntimeServerStatus } from '@slopus/happy-wire';
+import { createEnvelope, isAutomationExecutionSessionId, type McpRuntimeServerStatus, type SessionTurnFailure, type SessionTurnFailureReason } from '@slopus/happy-wire';
+import { createClaudeTurnFailureReasons } from './claudeTurnFailureReason';
 import type { McpRuntimeRecovery } from './mcpRuntimeRecovery';
 import { registerMcpReconnectHandler } from './registerMcpReconnectHandler';
 import { createClaudeBackgroundTaskDetails } from './claudeBackgroundTaskDetails';
@@ -63,7 +64,7 @@ import { publishClaudePromptSuggestion } from './promptSuggestionMetadata';
 import { createStreamDeltaRelay } from './streamDeltaRelay';
 import { contextUsageBreakdownRequestItem, contextUsageSignalItem, withContextUsageSignals, type ClaudeControlRequest } from './claudeContextUsage';
 import { describeCheckpointFailure } from '@/checkpoint/checkpointFailure';
-import { claudeNotSignedInNotice, isClaudeAuthenticationFailure, isClaudeRevokedTokenFailure, isClaudeTokenRefreshFailure, describeClaudeLaunchFailure,
+import { claudeLaunchFailureReason, claudeNotSignedInNotice, isClaudeAuthenticationFailure, isClaudeRevokedTokenFailure, isClaudeTokenRefreshFailure, describeClaudeLaunchFailure,
     isHeldOrganizationRefusal, ORGANIZATION_CLAUDE_AUTH_RESTART_NOTICE, isProcessBoundCapacityRefusal, CAPACITY_RESTART_NOTICE } from './utils/launchFailureMessage';
 import { buildMandatoryRemoteDenyRules, resolveClaudeRemoteSandbox } from '@/sandbox/claudeSdkSandbox';
 
@@ -152,6 +153,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     let exitReason: 'switch' | 'exit' | null = null;
     let abortController: AbortController | null = null;
     let launchFailure: string | null = null;
+    /** The closed cause of `launchFailure`, when one is known (Saycode specs/channel-turn-failure-reasons — R8). */
+    let launchFailureReason: SessionTurnFailureReason | undefined;
     /** Capacity refused the authority this process holds; the generation's end decides whether the process ends. */
     let capacityRestartWanted = false;
     let abortFuture: Future<void> | null = null;
@@ -477,6 +480,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
      * would relay whatever text happened to be standing (Saycode specs/desktop-messenger-channels).
      */
     let lastResultSucceeded = true, lastOrganizationAuthenticationFailed = false;
+    /** Why the last turn failed, from structured signals only (Saycode specs/channel-turn-failure-reasons — R8). */
+    const turnFailureReasons = createClaudeTurnFailureReasons();
+    let lastTurnFailure: SessionTurnFailure | undefined;
     /**
      * Saycode specs/org-auth-failure-account-switch — the switch after an organization authentication failure runs by
      * itself; aborted when the member took another account now or asked to retry a first turn, so the waiting provider
@@ -744,6 +750,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         }
         sideQuestion.noteMainMessage(message);
         transientRetry.observe(message);
+        turnFailureReasons.observe(message);
         // A provider still on the account the session switched away from (e.g. the member's choice mid-turn) speaks for
         // that account: its quota must not move the session off the one it now runs on.
         if (!personalFallback?.identity() && !providerStale() && (message as { type?: unknown }).type === 'rate_limit_event') {
@@ -810,6 +817,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             const result = message as unknown as { subtype?: unknown; is_error?: unknown; result?: unknown };
             lastResultSucceeded = result.subtype === 'success' && result.is_error !== true;
             lastResultInterrupted = result.subtype === 'error_during_execution';
+            lastTurnFailure = turnFailureReasons.settle(message);
             dispatchedTurnAnswered = lastResultSucceeded;
             const notSignedIn = claudeNotSignedInNotice(result);
             if (lastResultSucceeded) { lastOrganizationAuthenticationFailed = false; personalFallback?.noteOrganizationAuthentication(false); }
@@ -1039,7 +1047,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
          * to a provider. A generation that ends before then (a held-back message) starts warm again.
          */
         let warmStart = session.appWarm ?? null;
-        const dispatchTurn = () => { lastResultInterrupted = false; dispatchedTurnAnswered = false; transientRetry.turnStarted(); drain?.dispatched(); warmStart = null; };
+        const dispatchTurn = () => { lastResultInterrupted = false; dispatchedTurnAnswered = false; transientRetry.turnStarted(); turnFailureReasons.turnStarted(); lastTurnFailure = undefined; drain?.dispatched(); warmStart = null; };
 
         // Track session ID to detect when it actually changes
         // This prevents context loss when mode changes (permission mode, model, etc.)
@@ -1862,7 +1870,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         if (retry?.kind === 'scheduled' || accountRetry) messageQueue.enqueue({
                             __inputContinuation: accountRetry ? 'claude-account-switch' : 'claude-transient',
                         });
-                        messageQueue.enqueue(turnEndItem(lastResultSucceeded ? 'completed' : 'failed', lastTurnCompact));
+                        messageQueue.enqueue(turnEndItem(lastResultSucceeded ? 'completed' : 'failed', lastTurnCompact, lastResultSucceeded ? undefined : lastTurnFailure));
+                        lastTurnFailure = undefined;
                         if (retry) {
                             const notice = retry.kind === 'scheduled'
                                 ? `Temporary API error${retry.state.status === null ? '' : ` (${retry.state.status})`} — retrying automatically in ${Math.round((retry.state.retryAt - retry.state.scheduledAt) / 1000)}s (${retry.state.attempt}/${retry.state.maxAttempts}). Send a message or stop to cancel.`
@@ -1953,12 +1962,19 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         }
                         // Read before the switch: a stop meanwhile forgets why the account refused.
                         const refusalNotice = setupTokenSwitching.refusalNotice();
+                        const refusalReason = setupTokenSwitching.refusalReason();
                         const switched = await setupTokenSwitching.switchIfWanted();
                         if (!dispatchedTurnAnswered && switched.switched && switched.continueAfter && !lastTurnChannel && !controller.signal.aborted) continuation = mode ?? lastTurnMode;
                         // The provider exited because the account refused, not because Claude Code could not start here.
                         // An answered turn already closed; the switch's own notice says why later turns may fail.
-                        launchFailure = switched.switched ? null : describeCheckpointFailure(e) ?? (dispatchedTurnAnswered ? null : refusalNotice);
-                    } else launchFailure = describeCheckpointFailure(e) ?? describeClaudeLaunchFailure(e);
+                        const checkpointFailure = switched.switched ? null : describeCheckpointFailure(e);
+                        launchFailure = switched.switched ? null : checkpointFailure ?? (dispatchedTurnAnswered ? null : refusalNotice);
+                        if (!switched.switched && !checkpointFailure && !dispatchedTurnAnswered) launchFailureReason = refusalReason;
+                    } else {
+                        const checkpointFailure = describeCheckpointFailure(e);
+                        launchFailure = checkpointFailure ?? describeClaudeLaunchFailure(e);
+                        if (!checkpointFailure) launchFailureReason = claudeLaunchFailureReason(e);
+                    }
                     continue;
                 }
             } finally {
@@ -2021,8 +2037,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                 if (launchFailure) {
                     session.client.sendSessionEvent({ type: 'message', message: launchFailure, isError: true });
                     // A launch that died before its first message opened no turn; this opens one if needed.
-                    session.client.failClaudeLaunchTurn();
+                    session.client.failClaudeLaunchTurn(launchFailureReason ? { failureReason: launchFailureReason } : undefined);
                     launchFailure = null;
+                    launchFailureReason = undefined;
                 }
 
                 // A batch this generation left uncommitted (stopped, refused) was dropped, not held back.
