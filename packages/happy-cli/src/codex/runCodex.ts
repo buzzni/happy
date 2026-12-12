@@ -710,10 +710,7 @@ export async function runCodex(opts: {
     const resetTurnScopedOptions = () => {
         currentPermissionMode = DEFAULT_CODEX_PERMISSION_MODE;
         permissionModePublisher.publish(currentPermissionMode);
-        currentModel = explicitInitialModel;
-        currentModelOrigin = initialModelOrigin;
-        currentEffort = initialEffortSeed;
-        // The advertised pin stays: stop is not the user going back to Auto.
+        // The model, effort and the pin they advertise stay: stop is not the user changing the model.
         // Cached append prompt and account preference survive turn-scoped abort resets.
         logger.debug('[Codex] Reset turn-scoped options after abort');
     };

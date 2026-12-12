@@ -62,4 +62,11 @@ describe('runClaude session model pin wiring', () => {
         expect(reset).not.toBeNull();
         expect(reset![1]).not.toContain('sessionModelPinPublisher');
     });
+
+    // The model and effort the pin advertises keep running after a stop, so a turn
+    // that names no model (happy-app omits the key) runs the advertised model.
+    it('keeps the running model and effort when a turn is aborted', () => {
+        const reset = source.match(/const resetTurnScopedOptions = \(\) => \{([\s\S]*?)\n    \};/);
+        expect(reset![1]).not.toMatch(/\bcurrent(Model|OrgModel|ModelOrigin|Effort) =/);
+    });
 });
