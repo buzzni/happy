@@ -216,6 +216,11 @@ corepack pnpm --filter @buzzni/happy-cli run bundle:enterprise --out /absolute/o
 BUNDLE_TEST_OUT=/absolute/output node --test packages/happy-cli/scripts/build-enterprise-bundle.test.mjs
 ```
 
+Each `happy-cli-v*` release tag also runs the `Enterprise CLI Bundle` workflow. It
+builds on Linux, runs the macOS arm64 bundle on a macOS runner and uploads the
+output as the `enterprise-cli-<version>` artifact. A+ Dev Studio's enterprise
+release downloads that artifact by run ID.
+
 The builder needs access to the npm registry, nodejs.org and the Node.js
 release-keys repository. It checks the pinned release signer's fingerprint,
 verifies the detached signature on `SHASUMS256.txt` and checks each Node
