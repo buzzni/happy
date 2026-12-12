@@ -89,6 +89,9 @@ beforeEach(async () => {
     if (typeof account !== 'string') return reply.code(401).send({ error: 'Unauthorized' });
     request.userId = account;
     request.principal = { kind: request.headers['x-test-principal'] ?? 'account', accountId: account };
+    // What the enterprise authenticate decorator records for a service PC's bearer.
+    const relayMachine = request.headers['x-test-relay-machine'];
+    if (typeof relayMachine === 'string') request.relayMachineId = relayMachine;
   };
   app.decorate('authenticate', authenticate); app.decorate('authenticateSessionScope', authenticate);
   sessionRoutes(app); machineSessionOwnerRoutes(app); sessionOwnershipRoutes(app); await app.ready();
@@ -329,6 +332,25 @@ describe('T4o creation ownership at the HTTP and SQL boundary', () => {
     }
     expect(await client.session.count()).toBe(before);
     expect(await client.sessionOwnershipBinding.count()).toBe(0);
+  });
+
+  it('lets a service PC claim a proof-backed session only when the proof names its own machine', async () => {
+    const asMachine = (machine: string, payload: object) => app.inject({ method: 'POST', url: '/v1/sessions',
+      headers: { 'x-test-account': 'personal-account', 'x-test-relay-machine': machine }, payload });
+    const owned = { ...createBody, ownershipProof: await proof() };
+    const executed = { ...fixture.createBody, executionProof: await signed() };
+    for (const payload of [owned, executed]) {
+      const refused = await asMachine('machine-2', payload);
+      expect(refused.statusCode, refused.body).toBe(403);
+      expect(refused.json()).toMatchObject({ reason: 'relay-machine-scope' });
+    }
+    await empty();
+    for (const payload of [owned, executed]) {
+      const created = await asMachine('machine-1', payload);
+      expect(created.statusCode, created.body).toBe(200);
+      expect(await client.relayMachineSession.findUnique({ where: { sessionId: created.json().session.id } }))
+        .toMatchObject({ machineId: 'machine-1' });
+    }
   });
 });
 

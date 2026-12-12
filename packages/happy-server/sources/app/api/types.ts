@@ -56,6 +56,9 @@ import type { LiveGrant } from '@/app/managed/managedSessionGrant';
 declare module 'fastify' {
     interface FastifyRequest {
         userId: string;
+        relayBinding?: import("@/app/auth/enterpriseRelayAccess").RelayBinding;
+        /** A service PC's own machine; set only for a `service:machine:<id>` relay bearer. */
+        relayMachineId?: string;
         /**
          * Which kind of bearer made this request, as `auth.resolvePrincipal`
          * reported it.

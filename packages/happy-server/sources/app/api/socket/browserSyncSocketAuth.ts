@@ -1,3 +1,4 @@
+import type { RelayBinding } from '@/app/auth/enterpriseRelayAccess';
 /**
  * The socket handshake for a browser that no longer carries the account bearer.
  *
@@ -21,6 +22,7 @@ export type BrowserSyncSocketIdentity = {
     accountId: string;
     expiresAt: number;
     workMachineIngress?: true;
+    relayBinding?: RelayBinding;
 };
 
 export async function authenticateBrowserSyncSocket(input: {
@@ -40,6 +42,7 @@ export async function authenticateBrowserSyncSocket(input: {
     return {
         accountId: verified.claims.accountId,
         expiresAt: verified.claims.expiresAt,
+        ...(verified.claims.relayBinding && { relayBinding: verified.claims.relayBinding }),
         ...(verified.claims.workMachineIngress ? { workMachineIngress: true } : {}),
     };
 }

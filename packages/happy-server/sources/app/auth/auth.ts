@@ -1,3 +1,4 @@
+import { enterpriseRelayEnabled, isRelayBindingActive, isRelayBindingActiveOrUnavailable, parseRelayBinding, RelayAuthorizationUnavailable, type RelayBinding } from "@/app/auth/enterpriseRelayAccess";
 import * as privacyKit from "privacy-kit";
 import { log } from "@/utils/log";
 import type { Principal, SessionScopedTokenIssuer } from "@/app/auth/sessionScopedToken";
@@ -18,6 +19,7 @@ const CLEANUP_INTERVAL = 10 * 60 * 1000;
 interface TokenCacheEntry {
     userId: string;
     extras?: any;
+    relayBinding?: RelayBinding;
     cachedAt: number;
 }
 
@@ -46,7 +48,7 @@ class AuthModule {
     }
     private workMachineExecution: Awaited<ReturnType<typeof createWorkMachineExecutionTokenIssuer>> | null = null;
     get workMachineExecutionIssuer() {
-        return this.workMachineExecution;
+        return enterpriseRelayEnabled() ? null : this.workMachineExecution;
     }
     private tokens: AuthTokens | null = null;
     private cleanupTimer: ReturnType<typeof setInterval> | null = null;
@@ -83,9 +85,20 @@ class AuthModule {
 
         this.workMachineExecution = await createWorkMachineExecutionTokenIssuer(process.env.HANDY_MASTER_SECRET!);
         this.tokens = { generator, verifier, githubVerifier, githubGenerator };
-        this.browserSync = await createBrowserSyncTokenIssuer({
+        const browserSync = await createBrowserSyncTokenIssuer({
             seed: process.env.HANDY_MASTER_SECRET!,
         });
+
+        this.browserSync = enterpriseRelayEnabled() ? {
+            mint: browserSync.mint,
+            async verify(token, now) {
+                const verified = await browserSync.verify(token, now);
+                if (verified.ok && !await isRelayBindingActive(verified.claims.accountId, verified.claims.relayBinding)) {
+                    return { ok: false, reason: 'malformed' };
+                }
+                return verified;
+            },
+        } : browserSync;
 
         // Start periodic cleanup of expired cache entries
         this.cleanupTimer = setInterval(() => this.cleanup(), CLEANUP_INTERVAL);
@@ -93,7 +106,7 @@ class AuthModule {
         log({ module: 'auth' }, 'Auth module initialized');
     }
     
-    async createToken(userId: string, extras?: any): Promise<string> {
+    async createToken(userId: string, extras?: any, relayBinding?: RelayBinding): Promise<string> {
         if (!this.tokens) {
             throw new Error('Auth module not initialized');
         }
@@ -103,28 +116,35 @@ class AuthModule {
             payload.extras = extras;
         }
         
+        if (enterpriseRelayEnabled()) {
+            if (!await isRelayBindingActive(userId, relayBinding)) throw new Error('Relay access denied');
+            payload.extras = { ...extras, relayBinding };
+        }
         const token = await this.tokens.generator.new(payload);
         
         // Cache the token immediately
         this.tokenCache.set(token, {
             userId,
             extras,
+            ...(relayBinding && { relayBinding }),
             cachedAt: Date.now()
         });
         
         return token;
     }
     
-    async verifyToken(token: string): Promise<{ userId: string; extras?: any } | null> {
+    async verifyToken(token: string): Promise<{ userId: string; extras?: any; relayBinding?: RelayBinding } | null> {
         // Check cache first (with TTL)
         const cached = this.tokenCache.get(token);
         if (cached) {
             if (Date.now() - cached.cachedAt > TOKEN_CACHE_TTL) {
                 this.tokenCache.delete(token);
             } else {
+                if (enterpriseRelayEnabled() && !await isRelayBindingActiveOrUnavailable(cached.userId, cached.relayBinding)) return null;
                 return {
                     userId: cached.userId,
-                    extras: cached.extras
+                    extras: cached.extras,
+                    ...(cached.relayBinding && { relayBinding: cached.relayBinding }),
                 };
             }
         }
@@ -142,6 +162,8 @@ class AuthModule {
             
             const userId = verified.user as string;
             const extras = verified.extras;
+            const relayBinding = enterpriseRelayEnabled() ? parseRelayBinding(extras?.relayBinding) : undefined;
+            if (enterpriseRelayEnabled() && !await isRelayBindingActiveOrUnavailable(userId, relayBinding)) return null;
             
             // Evict oldest entries if cache is at capacity
             if (this.tokenCache.size >= MAX_CACHE_SIZE) {
@@ -156,12 +178,14 @@ class AuthModule {
             this.tokenCache.set(token, {
                 userId,
                 extras,
+                ...(relayBinding && { relayBinding }),
                 cachedAt: Date.now()
             });
             
-            return { userId, extras };
+            return { userId, extras, ...(relayBinding && { relayBinding }) };
             
         } catch (error) {
+            if (error instanceof RelayAuthorizationUnavailable) throw error;
             log({ module: 'auth', level: 'error' }, `Token verification failed: ${error}`);
             return null;
         }
@@ -189,9 +213,10 @@ class AuthModule {
                 kind: 'account',
                 accountId: account.userId,
                 ...(account.extras !== undefined ? { extras: account.extras } : {}),
+                ...(account.relayBinding && { relayBinding: account.relayBinding }),
             };
         }
-        if (!options.scopedIssuer) return null;
+        if (enterpriseRelayEnabled() || !options.scopedIssuer) return null;
 
         const scoped = await options.scopedIssuer.verify(token, options.now ?? Date.now());
         return scoped.ok ? { kind: 'managed-session', claims: scoped.claims } : null;
@@ -244,6 +269,7 @@ class AuthModule {
         now: number,
         ttlMs: number = BROWSER_SYNC_MAX_TTL_MS,
         workMachineIngress = false,
+        relayBinding?: RelayBinding,
     ): Promise<{ token: string; expiresAt: number } | null> {
         if (!this.browserSync) {
             throw new Error('Auth module not initialized');
@@ -251,6 +277,7 @@ class AuthModule {
         const expiresAt = now + ttlMs;
         const minted = await this.browserSync.mint({
             v: 1, accountId, expiresAt, ...(workMachineIngress ? { workMachineIngress: true } : {}),
+            ...(relayBinding && { relayBinding }),
         }, now);
         if (!minted.ok) {
             log({ module: 'auth', level: 'error' }, `Browser sync mint refused: ${minted.reason}`);
@@ -273,6 +300,7 @@ class AuthModule {
     }
 
     async verifyGithubToken(token: string): Promise<{ userId: string } | null> {
+        if (enterpriseRelayEnabled()) return null;
         if (!this.tokens) {
             throw new Error('Auth module not initialized');
         }
