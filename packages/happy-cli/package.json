@@ -1,6 +1,6 @@
 {
   "name": "@buzzni/happy-cli",
-  "version": "1.1.10-aplus.469",
+  "version": "1.1.10-aplus.470",
   "happyTerminalWorkerProtocol": 1,
   "saycodeTerminalBrokerProtocol": 1,
   "saycodeTerminalBrokerWindowsProtocol": 1,
