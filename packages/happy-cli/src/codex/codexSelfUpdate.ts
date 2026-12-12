@@ -22,6 +22,7 @@ type SpawnLike = typeof nodeSpawn;
 const CHATGPT_MODEL_MINIMUM_CODEX: Readonly<Record<string, CodexVersion['parts']>> = {
     'gpt-6.2-sol': [0, 166, 0],
     'gpt-6.2-astra': [0, 166, 0],
+    'gpt-6.3-astra': [0, 177, 1],
 };
 const CHATGPT_MODEL_REFUSAL = /\bthe\s+['"‘’`]([^'"‘’`\s]{1,128})['"‘’`]\s+model\s+is\s+not\s+supported\s+when\s+using\s+codex\s+with\s+a\s+chatgpt\s+account\b/i;
 
