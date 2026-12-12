@@ -137,9 +137,13 @@ changed list.
 
 An explicit instruction to release (for example "릴리즈 진행해" or "release it")
 is the approval for pushing the prepared version's release tag (user decision
-2026-12-12). Do not ask again before the tag push; report the exact version, tag
-and `Publish @buzzni/happy-cli` run instead. dist-tag and deprecation changes are
-not covered unless the instruction names them.
+2026-12-12). That approval also covers what the tag push makes CI do: the
+`Publish @buzzni/happy-cli` run, its `npm publish`, and its `--tag latest` move
+to the released version. Do not ask again before the tag push; report the exact
+version, tag and `Publish @buzzni/happy-cli` run instead. Any other version, and
+dist-tag or deprecation changes made apart from that publish (for example
+rolling `latest` back or an `npm dist-tag add`), are not covered unless the
+instruction names them.
 
 ## Publish Artifact Rule
 
