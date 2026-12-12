@@ -29,7 +29,7 @@ export const OWNER_CONTACT_FD = 'HAPPY_OWNER_CONTACT_FD';
 export const OWNER_CONTACT_SWITCH = 'HAPPY_OWNER_CONTACT_V1';
 /** On unless this machine opted out: the daemon only vouches for its own launches and grants no authority by itself,
  * while an env-only opt-in was lost on every manual or update restart (2026-12-05 real-device test). Windows stays opt-in
- * ('1') until the extra capability pipe is verified there, like the MCP caller-grant pipe. '0' is env-only, so it holds
+ * ('1') until its launcher's owner-contact pipe (native()) is accepted on a real PC (Desktop specs/windows-owner-contact-pipe). '0' is env-only, so it holds
  * only while the daemon is started from an environment that sets it. */
 export function ownerContactSwitchOn(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): boolean {
     const value = env[OWNER_CONTACT_SWITCH];
@@ -157,6 +157,11 @@ export function createAgentCallerLaunches(deps: {
             const requestedGrant = input.agentEnvironment?.SAYCODE_AGENT_ENV === '1'
                 && input.agentEnvironment[DAEMON_AGENT_GRANT_STATE_ENV] !== 'root';
             const depth = owned ? owned.depth : input.owned === 'unknown' || requestedGrant ? null : 0;
+            /** Keeps the capability for the host pid it was handed to; the returned forget ends it with that process. */
+            const remember = (pid: number) => {
+                launches.set(pid, { capability, cwd: owned?.scope ?? input.cwd, depth, ...(owned ? { owned } : {}) });
+                return () => { if (launches.get(pid)?.capability === capability) launches.delete(pid); };
+            };
             let index = -1;
             return {
                 stdio(base: StdioOptions) {
@@ -168,10 +173,18 @@ export function createAgentCallerLaunches(deps: {
                 attach(child: ChildProcess) {
                     const pipe = child.stdio[index] as Writable | null | undefined, pid = child.pid;
                     if (!pid || index < 3 || !pipe) return;
-                    launches.set(pid, { capability, cwd: owned?.scope ?? input.cwd, depth, ...(owned ? { owned } : {}) });
-                    const forget = () => { if (launches.get(pid)?.capability === capability) launches.delete(pid); };
+                    const forget = remember(pid);
                     child.once('exit', forget); child.once('error', forget); pipe.on('error', forget);
                     pipe.end(JSON.stringify({ capability: capability.toString('base64url') }));
+                },
+                /** The Windows launcher instead: it gets the frame on its private stdin and hands the root an anonymous
+                 * pipe as CRT fd 3 (specs/windows-owner-contact-pipe). Bind only a root it reported that pipe for. */
+                native() {
+                    return {
+                        environment: { [OWNER_CONTACT_FD]: '3' },
+                        frame: JSON.stringify({ capability: capability.toString('base64url') }),
+                        bind(pid: number, exited: Promise<unknown>) { const forget = remember(pid); void exited.then(forget, forget); },
+                    };
                 },
             };
         },

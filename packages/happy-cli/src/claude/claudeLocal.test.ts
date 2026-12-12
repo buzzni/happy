@@ -231,6 +231,37 @@ describe('claudeLocal --continue handling', () => {
         expect(debugOutput).toContain('[REDACTED]');
     });
 
+    // Saycode Desktop specs/terminal-native-agent R16: a screen reopened on another account continues the refused request.
+    it('sends a first message as the last argument, after the single-value --settings', async () => {
+        mockClaudeFindLastSession.mockReturnValue(null);
+        await claudeLocal({
+            abort: new AbortController().signal,
+            sessionId: 'existing-session-123',
+            path: '/tmp',
+            onSessionFound,
+            allowedTools: ['Read'],
+            hookSettingsPath: '/tmp/hook-settings.json',
+            initialPrompt: 'continue from where you stopped.',
+        });
+        const spawnArgs = mockSpawn.mock.calls[0][1] as string[];
+        expect(spawnArgs.slice(-3)).toEqual(['--settings', '/tmp/hook-settings.json', 'continue from where you stopped.']);
+        expect(spawnArgs).toContain('--resume');
+    });
+
+    it('drops a first message it cannot place after a single-value option', async () => {
+        mockClaudeFindLastSession.mockReturnValue(null);
+        await claudeLocal({
+            abort: new AbortController().signal,
+            sessionId: 'existing-session-123',
+            path: '/tmp',
+            onSessionFound,
+            allowedTools: ['Read'],
+            initialPrompt: 'continue from where you stopped.',
+        });
+        // `--allowedTools <tools...>` would take it as another tool.
+        expect(mockSpawn.mock.calls[0][1]).not.toContain('continue from where you stopped.');
+    });
+
     it('should handle --resume with specific session ID without conflict', async () => {
         mockClaudeFindLastSession.mockReturnValue(null);
 
@@ -443,6 +474,44 @@ describe('claudeLocal --continue handling', () => {
             expect.objectContaining({ shell: true, cwd: '/tmp/workspace' }),
         );
         expect(mockSandboxCleanup).toHaveBeenCalledTimes(1);
+    });
+
+    // Saycode Desktop specs/terminal-native-agent S5: without the session's own login the sandboxed Claude fell back
+    // to the machine's personal login while usage was reported against the organization account.
+    it.each([
+        ['keeps the credential the daemon chose for the session', 'org-bundle', 'sk-ant-oat01-org'],
+        ['still filters a token the daemon did not choose', undefined, undefined],
+    ])('%s through the sandbox credential filter', async (_label, source, expected) => {
+        vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'sk-ant-oat01-org')
+        vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'machine-secret')
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', source)
+        try {
+            await claudeLocal({
+                abort: new AbortController().signal,
+                sessionId: null,
+                path: '/tmp/workspace',
+                onSessionFound,
+                claudeArgs: [],
+                sandboxConfig: {
+                    enabled: true,
+                    workspaceRoot: '~/projects',
+                    sessionIsolation: 'workspace',
+                    customWritePaths: [],
+                    denyReadPaths: ['~/.ssh'],
+                    extraWritePaths: ['/tmp'],
+                    denyWritePaths: ['.env'],
+                    networkMode: 'allowed',
+                    allowedDomains: [],
+                    deniedDomains: [],
+                    allowLocalBinding: true,
+                },
+            });
+            const env = mockSpawn.mock.calls[0][2].env as Record<string, string>;
+            expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe(expected);
+            expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+        } finally {
+            vi.unstubAllEnvs()
+        }
     });
 
     // codexcli-org-requirements R10.10: under an organization ceiling the sandbox no longer adds bypass.

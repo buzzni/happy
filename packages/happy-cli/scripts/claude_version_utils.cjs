@@ -464,6 +464,18 @@ function findLatestVersionBinary(versionsDir, binaryName = null) {
  * @returns {{path: string, source: string}|null} Path and source, or null if not found
  */
 function findGlobalClaudeCliPath() {
+    // Desktop installs this CLI after approval, without changing the existing daemon's PATH.
+    if (process.platform === 'win32' && process.env.HAPPY_TERMINAL_ATTACH === '1') {
+        const root = path.join(require('node:os').homedir(), '.aplus', 'tools', 'terminal-cli', 'claude', 'node_modules', '@anthropic-ai', 'claude-code');
+        try {
+            const { bin } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+            const entry = typeof bin === 'string' ? bin : bin?.claude;
+            if (typeof entry === 'string') {
+                const executable = path.join(root, entry);
+                if (fs.statSync(executable).isFile()) return { path: executable, source: 'Saycode terminal CLI' };
+            }
+        } catch { /* No managed CLI installed. */ }
+    }
     // 1. Environment variable (explicit override)
     const envPath = process.env.HAPPY_CLAUDE_PATH;
     if (envPath && fs.existsSync(envPath)) {

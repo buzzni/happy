@@ -112,6 +112,7 @@ interface LoopOptions {
     /** JavaScript runtime to use for spawning Claude Code (default: 'node') */
     jsRuntime?: JsRuntime
     exitAfterFirstTurn?: boolean
+    terminalAttach?: import('./terminalAttach/ptyHost').ClaudePtyHost
     /** Session-scoped structured output from the spawn seed (specs/claude-cli-benchmark-followups R2). */
     outputFormat?: ClaudeOutputFormat
     /** aplus-dev-studio specs/agent-app-api T5 — the app profile from the spawn seed, fixed for the process. */
@@ -161,6 +162,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
         jsRuntime: opts.jsRuntime,
         startingMode: opts.startingMode,
         exitAfterFirstTurn: opts.exitAfterFirstTurn,
+        terminalAttach: opts.terminalAttach,
         outputFormat: opts.outputFormat,
         appProfile: opts.appProfile,
         appWarm: opts.appWarm,

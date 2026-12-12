@@ -280,15 +280,6 @@ describe('createSessionModelPinPublisher', () => {
         expect('currentThoughtLevelCode' in latest()).toBe(false);
     });
 
-    it('restores the spawn-time pin after an abort reset', () => {
-        const { publisher, latest } = harness({ model: 'opus' }, { model: 'opus' });
-        publisher.publish({ specifiesModel: true, model: 'claude-haiku-4-5', specifiesEffort: false });
-        expect(latest().currentModelCode).toBe('claude-haiku-4-5');
-        publisher.reset();
-        publisher.publish({ specifiesModel: false, specifiesEffort: false });
-        expect(latest().currentModelCode).toBe('opus');
-    });
-
     it('reports each published patch to the caller', () => {
         const seen: unknown[] = [];
         const publisher = createSessionModelPinPublisher({
@@ -302,7 +293,7 @@ describe('createSessionModelPinPublisher', () => {
     });
 });
 
-describe('createSessionModelPinPublisher restart and reset convergence', () => {
+describe('createSessionModelPinPublisher restart convergence', () => {
     const metadata: Metadata = {
         path: '/tmp/p',
         host: 'h',
@@ -350,17 +341,6 @@ describe('createSessionModelPinPublisher restart and reset convergence', () => {
         const { publisher, latest } = harness({ model: 'claude-haiku-4-5' }, { model: 'claude-opus-5' });
         publisher.publish({ specifiesModel: false, specifiesEffort: false });
         expect(latest().currentModelCode).toBe('claude-haiku-4-5');
-    });
-
-    // reset() restores the spawn-time pin in memory; leaving the advertised
-    // value stale lets another device read the old pin and send it straight
-    // back as a user pin, silently undoing the reset.
-    it('converges the advertised pin when an abort resets it', () => {
-        const { publisher, latest } = harness({}, {});
-        publisher.publish({ specifiesModel: true, model: 'claude-opus-5', specifiesEffort: false });
-        expect(latest().currentModelCode).toBe('claude-opus-5');
-        publisher.reset();
-        expect('currentModelCode' in latest()).toBe(false);
     });
 });
 

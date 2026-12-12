@@ -118,8 +118,6 @@ export function createSessionModelPinPublisher(input: {
     onPublish?: (patch: SessionModelPinPatch) => void;
 }): {
     publish: (turn: SessionModelPinTurn) => void;
-    /** Restores the spawn-time pin, mirroring the loops' turn-scoped abort reset. */
-    reset: () => void;
 } {
     // A restart or daemon reconnect spawns without --model, and the runtime
     // knowing nothing is not the user clearing their choice. Adopt whatever the
@@ -148,14 +146,5 @@ export function createSessionModelPinPublisher(input: {
         input.onPublish?.(result.patch);
     };
 
-    return {
-        publish,
-        reset: () => {
-            pin = spawnPin;
-            // Converge what the session advertises too. Leaving the old value up
-            // lets another device read the stale pin and send it right back as a
-            // user pin, silently undoing the reset.
-            publish({ specifiesModel: false, specifiesEffort: false });
-        },
-    };
+    return { publish };
 }

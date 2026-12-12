@@ -50,6 +50,10 @@ CLI 진입점(`src/index.ts`)은 가장 먼저 `src/utils/windowsHiddenConsoleIn
    libuv의 kill-on-close job에서도 벗어나 부모가 끝나도 계속 돈다.
 6. **네이티브 실행기**(C#·C 등)에서 콘솔 프로그램을 만들 때는 `CREATE_NO_WINDOW`(`0x08000000`)를 준다.
    `native/windowsSessionLauncher.cs`가 그렇게 한다. ConPTY로 붙이는 경우는 예외다.
+7. **네이티브 실행기가 대화 프로세스에 물려주는 핸들**은 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`로 정한다.
+   `native/windowsSessionLauncher.cs`는 NUL만 물려준다. 예외는 owner contact(`--owner-contact-stdin`)다.
+   이때 실행기가 직접 만든 익명 파이프의 읽기 끝 하나를 CRT fd 3으로 더 물려준다(`lpReserved2`). 쓰기 끝은 실행기 밖으로 나가지 않는다.
+   그 밖의 핸들은 더하지 않는다. 실제 Windows 확인은 `windows-session-launcher` 워크플로가 한다.
 
 ## 확인 방법
 

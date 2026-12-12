@@ -126,6 +126,11 @@ export function createToolPolicyGate(deps: {
     orgRules?: () => OrgToolRules | null;
     /** Organization verdicts, for the organization audit as well (R17). */
     orgAudit?: (entry: { tool: string; decision: string; reasonCode: string; ruleId: string }) => void;
+    /**
+     * aplus-dev-studio-desktop specs/org-integration-control R12c — a refusal message when the call's server is one of
+     * the person's own the organization does not allow, else null. Read on every call.
+     */
+    integrationCheck?: (serverName: string) => Promise<string | null>;
     platform?: NodeJS.Platform;
     tables?: ToolPolicyTables;
     now?: () => number;
@@ -172,6 +177,9 @@ export function createToolPolicyGate(deps: {
     return {
         decide: async (call, signal) => {
             if (isPolicyExcludedTool(call.toolName, tables)) return { kind: 'pass' };
+            const server = parseMcpToolName(call.toolName)?.server;
+            const integrationRefusal = server && deps.integrationCheck ? await deps.integrationCheck(server) : null;
+            if (integrationRefusal) return { kind: 'deny', reasonCode: 'organization_integration', reason: integrationRefusal };
             const args = isRecord(call.toolInput) ? call.toolInput : {};
             // Read before the grants are: a revoke from here on keeps this answer from granting (R18).
             const askedAt = deps.grants.revision();

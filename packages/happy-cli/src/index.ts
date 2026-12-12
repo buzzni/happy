@@ -34,6 +34,14 @@ if (args[0] === 'browser-client') {
     console.error('Error:', error instanceof Error ? error.message : 'Unknown error')
     process.exit(1)
   }
+} else if (args[0] === 'scode') {
+  // Saycode Desktop specs/terminal-native-agent: the Desktop starts the conversation; scode only asks and attaches.
+  void import('./commands/scode/scodeMain').then(({ scodeMain }) => scodeMain(args.slice(1))).then((code) => {
+    process.exitCode = code
+  }, () => {
+    console.error('scode failed')
+    process.exitCode = 1
+  })
 } else if (args[0] === 'terminal-worker') {
   // aplus specs/terminal-survive-runner-restart: a detached PTY owner that outlives the daemon.
   void import('./daemon/terminalWorker/workerMain')
