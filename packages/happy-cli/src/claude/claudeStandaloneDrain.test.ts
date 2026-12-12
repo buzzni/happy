@@ -106,3 +106,14 @@ it.each([false, true])('observes workspace readiness only for an owned idle nati
     drain.setWorkspaceReadiness(null); expect(drain.canDrainWorkspace()).toBe(false)
     drain.setWorkspaceReadiness(() => true); drain.markLoopFinished(); expect(drain.canDrainWorkspace()).toBe(false)
 })
+
+// Saycode Desktop specs/terminal-native-agent: the terminal's Claude Code screen runs its own tools, so a person holds the
+// workspace while it is up — an automation's drain waits instead of stopping the person's work.
+it('refusesAWorkspaceDrainWhileTheTerminalClaudeScreenRuns', () => {
+    const drain = new ClaudeStandaloneDrain(gate(), true), running = launcher()
+    drain.setWorkspaceReadiness(() => true)
+    drain.attachLauncher(running.port)
+    expect(drain.canDrainWorkspace()).toBe(true)
+    drain.setNativeScreen(true); expect(drain.canDrainWorkspace()).toBe(false)
+    drain.setNativeScreen(false); expect(drain.canDrainWorkspace()).toBe(true)
+})

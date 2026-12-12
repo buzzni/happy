@@ -1,7 +1,9 @@
 {
   "name": "@buzzni/happy-cli",
-    "version": "1.1.10-aplus.458",
+  "version": "1.1.10-aplus.469",
   "happyTerminalWorkerProtocol": 1,
+  "saycodeTerminalBrokerProtocol": 1,
+  "saycodeTerminalBrokerWindowsProtocol": 1,
   "description": "A+ Dev Studio fork of slopus/happy. Mobile and Web client for Claude Code and Codex.",
   "author": "Kirill Dubovitskiy (upstream), justinbuzzni (aplus fork)",
   "license": "MIT",
@@ -119,14 +121,15 @@
     "build:mac-browser-guardian": "node scripts/build-mac-browser-guardian.cjs",
     "bundle:browser-native-runtime": "node scripts/build-native-browser-runtime.mjs",
     "build:browser-native-host": "node scripts/build-browser-host.cjs",
-    "test:browser-native-host": "vitest run --project browser-native-host"
+    "test:browser-native-host": "vitest run --project browser-native-host",
+    "test:windows-session-launcher-native": "vitest run --project windows-session-launcher-native"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.14.1",
     "@anthropic-ai/claude-agent-sdk": "0.3.308",
     "@anthropic-ai/sandbox-runtime": "0.0.37",
     "@anthropic-ai/sdk": "0.96.0",
-    "@buzzni/saycode-cli": "0.9.19",
+    "@buzzni/saycode-cli": "0.9.23",
     "@modelcontextprotocol/sdk": "1.29.0",
     "@noble/ed25519": "^3.0.0",
     "@noble/hashes": "^2.0.1",

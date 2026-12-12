@@ -78,13 +78,16 @@ export function policyHookMatcher(tables: ToolPolicyTables = BUILTIN_TABLES): st
     return `^mcp__(?!${excluded}).*`;
 }
 
-export function buildToolPolicyHookEntries(input: { forwarderCommand: string; fileGuardCommand: string }): Array<Record<string, unknown>> {
+/** A Claude `command` hook: a shell command line, or with `args` an executable Claude spawns without a shell. */
+export type HookCommand = { command: string; args?: string[] };
+
+export function buildToolPolicyHookEntries(input: { forwarderCommand: HookCommand; fileGuardCommand: HookCommand }): Array<Record<string, unknown>> {
     return [
         {
             matcher: policyHookMatcher(),
             hooks: [{
                 type: 'command',
-                command: input.forwarderCommand,
+                ...input.forwarderCommand,
                 timeout: POLICY_HOOK_TIMEOUT_SECONDS,
                 // Blocks a forwarder that cannot start, times out or dies (Claude 2.1.295+; older
                 // builds ignore it). Once running, the forwarder fails closed on its own.
@@ -93,7 +96,7 @@ export function buildToolPolicyHookEntries(input: { forwarderCommand: string; fi
         },
         {
             matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash',
-            hooks: [{ type: 'command', command: input.fileGuardCommand }],
+            hooks: [{ type: 'command', ...input.fileGuardCommand }],
         },
     ];
 }

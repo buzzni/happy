@@ -21,6 +21,8 @@ import { filterCredentialsFromEnv } from "@/sandbox/config";
 import { MandatorySandboxError, resolveSandboxInitFailureAction, type SandboxPolicyMode } from "@/sandbox/sandboxPolicy";
 import { describeSandboxCapabilityFailure, verifySandboxExecutionCapability } from "@/sandbox/executionCapability";
 import { sanitizeChildEnv } from "@/utils/childEnv";
+import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from "./utils/claudeAuthOverrideEnv";
+import { HAPPY_AI_AUTH_SOURCE_ENV, normalizeAiAuthSource } from "@/usage/aiAuthSource";
 
 /**
  * Error thrown when the Claude process exits with a non-zero exit code.
@@ -38,6 +40,20 @@ export class ExitCodeError extends Error {
 
 // Get Claude CLI path from project root
 export const claudeCliPath = resolve(join(projectPath(), 'scripts', 'claude_local_launcher.cjs'))
+
+/**
+ * The sandbox keeps the machine's secrets away from the agent, but the credential the daemon chose for this session is
+ * Claude's own login. Filtered out, Claude falls back to the machine's login and spends another account than the one
+ * the session reports (Saycode Desktop specs/terminal-native-agent S5). Remote runs pass it the same way (sdk/credentialPin.ts).
+ */
+function keepSessionCredential(filtered: Record<string, string>, inherited: Record<string, string>): Record<string, string> {
+    if (normalizeAiAuthSource(inherited[HAPPY_AI_AUTH_SOURCE_ENV]) === 'unknown') return filtered;
+    const env = { ...filtered };
+    for (const key of CLAUDE_AUTH_OVERRIDE_ENV_KEYS) {
+        if (inherited[key] !== undefined) env[key] = inherited[key];
+    }
+    return env;
+}
 
 function quoteShellArg(value: string): string {
     return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -63,6 +79,14 @@ export async function claudeLocal(opts: {
     sandboxPolicyMode?: SandboxPolicyMode,
     /** False under an organization permission ceiling (codexcli-org-requirements R10.10): the sandbox adds no bypass flag. */
     allowBypass?: boolean,
+    /**
+     * Saycode Desktop specs/terminal-native-agent: run the native screen in the terminal this daemon-spawned runner lends to
+     * `scode`, instead of the runner's own stdio (it has none). The same command, sandbox wrapping included; without fd 3,
+     * which only ever carried the JS build's fetch timings (the native binary sends none).
+     */
+    ptyHost?: import('./terminalAttach/ptyHost').ClaudePtyHost,
+    /** The screen's first message (Saycode Desktop specs/terminal-native-agent R16: a refused request continued on another account). */
+    initialPrompt?: string,
 }) {
     // Every way to the terminal's Claude, the offline fallback included (aplus specs/org-llm-endpoints r3).
     assertRemoteOnlyForOrgEndpoint(process.env, 'local');
@@ -282,6 +306,8 @@ export async function claudeLocal(opts: {
             if (opts.hookSettingsPath) {
                 args.push('--settings', opts.hookSettingsPath);
                 logger.debug(`[ClaudeLocal] Using hook settings: ${opts.hookSettingsPath}`);
+                // Last, after a single-value option: `--allowedTools`/`--mcp-config` take every word that follows them.
+                if (opts.initialPrompt) args.push(opts.initialPrompt);
             }
 
             if (!claudeCliPath || !existsSync(claudeCliPath)) {
@@ -291,7 +317,9 @@ export async function claudeLocal(opts: {
             // Prepare environment variables
             // When sandbox is enabled, filter out credentials to prevent exposure
             const inheritedEnv = { ...sanitizeChildEnv(process.env, { boundary: 'in-session' }), ...opts.claudeEnvVars };
-            const baseEnv = opts.sandboxConfig?.enabled ? filterCredentialsFromEnv(inheritedEnv) : inheritedEnv;
+            const baseEnv = opts.sandboxConfig?.enabled
+                ? keepSessionCredential(filterCredentialsFromEnv(inheritedEnv), inheritedEnv)
+                : inheritedEnv;
             const env = baseEnv;
 
             if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0) {
@@ -388,25 +416,33 @@ export async function claudeLocal(opts: {
                     }
                 }
 
+                const ptyEnv = () => Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
                 // Use cross-spawn so `node` resolves to `node.exe` on Windows
                 // (issue #1082 — same root cause as #1022 at a different site).
-                const child = crossSpawn(
-                    spawnWithShell && spawnCommand ? spawnCommand : 'node',
-                    spawnWithShell ? [] : spawnArgs,
-                    {
-                        stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
-                        signal: opts.abort,
-                        cwd: opts.path,
-                        env,
-                        shell: spawnWithShell,
-                        windowsHide: true,
-                    },
-                );
+                const child = opts.ptyHost
+                    ? opts.ptyHost.spawn(
+                        spawnWithShell && spawnCommand ? '/bin/sh' : process.execPath,
+                        spawnWithShell && spawnCommand ? ['-c', spawnCommand] : spawnArgs,
+                        { cwd: opts.path, env: ptyEnv(), abort: opts.abort },
+                    )
+                    : crossSpawn(
+                        spawnWithShell && spawnCommand ? spawnCommand : 'node',
+                        spawnWithShell ? [] : spawnArgs,
+                        {
+                            stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
+                            signal: opts.abort,
+                            cwd: opts.path,
+                            env,
+                            shell: spawnWithShell,
+                            windowsHide: true,
+                        },
+                    );
 
-                // Listen to the custom fd (fd 3) for thinking state tracking
-                if (child.stdio[3]) {
+                // Listen to the custom fd (fd 3) for thinking state tracking (a pseudo-terminal child has none)
+                const fd3 = opts.ptyHost ? null : (child as ReturnType<typeof crossSpawn>).stdio[3];
+                if (fd3) {
                     const rl = createInterface({
-                        input: child.stdio[3] as any,
+                        input: fd3 as any,
                         crlfDelay: Infinity
                     });
 

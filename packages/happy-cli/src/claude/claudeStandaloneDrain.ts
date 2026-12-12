@@ -26,6 +26,8 @@ export class ClaudeStandaloneDrain {
     private query: { interrupt: () => Promise<unknown> } | null = null;
     private turnRunning = false;
     private workspaceReadiness: (() => boolean) | null = null;
+    /** Saycode Desktop specs/terminal-native-agent: the terminal's Claude Code screen runs (local mode lent to `scode`). */
+    private nativeScreen = false;
     private finished = false;
     private settleLoop!: () => void;
     private readonly loopFinished = new Promise<void>((resolve) => { this.settleLoop = resolve; });
@@ -33,8 +35,10 @@ export class ClaudeStandaloneDrain {
     constructor(readonly gate: RuntimeProducerGate, readonly workspaceExitObservation = false) {}
 
     setWorkspaceReadiness(reader: (() => boolean) | null): void { this.workspaceReadiness = reader; }
+    /** That screen runs its own tools: while it is up a person holds the workspace, and an automation's drain waits. */
+    setNativeScreen(active: boolean): void { this.nativeScreen = active; }
     canDrainWorkspace(): boolean {
-        return this.workspaceExitObservation && this.launcher !== null && !this.finished && !this.turnRunning
+        return this.workspaceExitObservation && !this.nativeScreen && this.launcher !== null && !this.finished && !this.turnRunning
             && !this.hasHeldBackInput() && this.gate.isWorkspaceIdle() && this.workspaceReadiness?.() === true;
     }
 

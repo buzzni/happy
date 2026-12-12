@@ -77,6 +77,16 @@ describe('parseLaunchMcpServers', () => {
         })
     })
 
+    it('keeps the extension that added an entry, and reads a malformed one as none (org-integration-control R13)', () => {
+        expect(parseLaunchMcpServers({
+            files: stdio({ extensionId: 'acme.tools' }),
+            docs: http({ extensionId: 'Not An Id' }),
+        })?.servers).toEqual({
+            files: { transport: 'stdio', command: 'node', args: ['server.js'], env: { A: 'b' }, extensionId: 'acme.tools' },
+            docs: { transport: 'http', url: 'https://mcp.example.com/mcp', headers: { Authorization: 'Bearer x' } },
+        })
+    })
+
     it('accepts at most 8 entries and drops the rest as invalid', () => {
         const raw = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`s${i}`, stdio()]))
         const parsed = parseLaunchMcpServers(raw)!

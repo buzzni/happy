@@ -92,3 +92,34 @@ describe('tool policy gate with organization rules', () => {
         expect(grants.view().grantRevision?.('tool:mcp__gmail__send_email')).toBe(7);
     });
 });
+
+describe('tool policy gate with organization integration control', () => {
+    function integrationSetup(check: (server: string) => Promise<string | null>) {
+        const dir = mkdtempSync(join(tmpdir(), 'policy-integration-'));
+        const asked: string[] = [];
+        const gate = createToolPolicyGate({
+            loadMachinePolicy: () => ABSENT_MACHINE_POLICY,
+            resolver: { resolve: async () => ({ status: 'unresolved' }) },
+            grants: createPolicyGrantStore(),
+            audit: createToolPolicyAuditLog({ path: join(dir, 'audit.jsonl'), sessionId: () => 's1' }),
+            approver: () => ({ requestPolicyApproval: async (request) => { asked.push(request.toolName); return { approved: true, policyGrant: 'session' }; } }),
+            unattended: () => false,
+            platform: 'darwin',
+            integrationCheck: check,
+        });
+        return { asked, call: (toolName: string) => gate.decide({ toolName, toolInput: {}, toolUseId: 'toolu' }, new AbortController().signal) };
+    }
+
+    it('refuses a call to a server the organization does not allow, before asking anyone (desktop specs/org-integration-control R12c)', async () => {
+        const { call, asked } = integrationSetup(async (server) => server === 'docs' ? '조직에서 허용하지 않은 연동입니다: docs' : null);
+
+        await expect(call('mcp__docs__search')).resolves.toEqual({ kind: 'deny', reasonCode: 'organization_integration', reason: '조직에서 허용하지 않은 연동입니다: docs' });
+        expect(asked).toEqual([]);
+    });
+
+    it('leaves an allowed server to the usual rules', async () => {
+        const { call } = integrationSetup(async () => null);
+
+        await expect(call('mcp__github__list_issues')).resolves.not.toMatchObject({ reasonCode: 'organization_integration' });
+    });
+});

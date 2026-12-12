@@ -11,6 +11,7 @@ import { OwnershipCallerBindingSchema, ownershipId } from '@slopus/happy-wire';
 import type { TrackedSession } from './types';
 import { readTrustedStudioOrigin } from './setupTokenBindingProof';
 import { DAEMON_AGENT_GRANT_STATE_ENV } from './sessionEnv';
+import type { AgentCallerBindingStore } from './agentCallerBindingStore';
 
 type Caller = z.infer<typeof OwnershipCallerBindingSchema>;
 type Identity = { machineId: string; happyAccountId: string; epoch: string };
@@ -28,13 +29,13 @@ export const OWNER_CONTACT_FD = 'HAPPY_OWNER_CONTACT_FD';
 export const OWNER_CONTACT_SWITCH = 'HAPPY_OWNER_CONTACT_V1';
 /** On unless this machine opted out: the daemon only vouches for its own launches and grants no authority by itself,
  * while an env-only opt-in was lost on every manual or update restart (2026-12-05 real-device test). Windows stays opt-in
- * ('1') until the extra capability pipe is verified there, like the MCP caller-grant pipe. '0' is env-only, so it holds
+ * ('1') until its launcher's owner-contact pipe (native()) is accepted on a real PC (Desktop specs/windows-owner-contact-pipe). '0' is env-only, so it holds
  * only while the daemon is started from an environment that sets it. */
 export function ownerContactSwitchOn(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): boolean {
     const value = env[OWNER_CONTACT_SWITCH];
     return value === '1' || value !== '0' && platform !== 'win32';
 }
-/** A binding an earlier daemon run issued: never vouched for again, only named so the user learns why (Desktop #3924). */
+/** A binding an earlier daemon run issued that this run cannot vouch for again; named so the user learns why (Desktop #3924). */
 export const CALLER_LOST_ON_RESTART = 'caller-lost-on-restart';
 /** The host's reading of a `/caller-binding/current` answer: true only when vouched for; any other reply is false. */
 export function callerBindingCurrentAnswer(result: unknown): boolean | typeof CALLER_LOST_ON_RESTART {
@@ -68,11 +69,51 @@ export function createAgentCallerLaunches(deps: {
     trackedByPid(pid: number): TrackedSession | undefined;
     live(session: TrackedSession): boolean;
     realpath?(path: string): string;
+    /** Bindings kept across a restart (Desktop #3924). Absent: a restart forgets every binding. */
+    store?: AgentCallerBindingStore;
+    /** OS start time of a process (getProcessStartedAt); undefined cannot tell the host from a process reusing its pid. */
+    processStartedAt?(pid: number): number | undefined;
 }) {
-    const bound = new Map<string, { pid: number; caller: Caller; identity: Identity }>();
+    type Bound = { pid: number; caller: Caller; identity: Identity; processStartedAt?: number; restored?: true };
+    const bound = new Map<string, Bound>();
     /** Every binding this daemon run issued. Only a reason label: an id outside it was issued before a restart. */
     const issuedIds = new Set<string>();
-    /** In memory only: a daemon restart forgets them, so a recovered host gets no binding. */
+    /** A restart vouches again only for the very host process a binding was issued to (same pid and start time);
+     * vouched() and current() still require its live daemon launch of the same session under the same identity. */
+    /** A live daemon launch of this session; unconfirmed also accepts one still waiting for its session-started webhook. */
+    function running(pid: number, sessionId: string, confirmed: boolean) {
+        try { launch(sessionId, pid, confirmed); return true; } catch { return false; }
+    }
+    const restored = (async () => {
+        if (!deps.enabled || !deps.store || !deps.processStartedAt) return;
+        for (const record of await deps.store.load()) {
+            // Only a launch the daemon already recovered as running is worth a blocking `ps` (run.ts recovers them first).
+            if (bound.has(record.caller.sessionId) || !running(record.pid, record.caller.sessionId, true)
+                || deps.processStartedAt(record.pid) !== record.processStartedAt) continue;
+            bound.set(record.caller.sessionId, { pid: record.pid, caller: record.caller, identity: record.identity,
+                processStartedAt: record.processStartedAt, restored: true });
+        }
+    })().catch(() => undefined);
+    let saving: Promise<void> = Promise.resolve();
+    /** Records the bindings of running launches whose host it can recognise again; a failed write only loses them on the next restart. */
+    function persist(): Promise<void> {
+        const store = deps.store;
+        if (!store) return saving;
+        const records = [...bound.values()].flatMap(entry => entry.processStartedAt === undefined || !running(entry.pid, entry.caller.sessionId, false) ? []
+            : [{ pid: entry.pid, processStartedAt: entry.processStartedAt, caller: entry.caller, identity: entry.identity }]);
+        saving = saving.then(() => store.save(records)).catch(() => undefined);
+        return saving;
+    }
+    function revoke(sessionId: string) { bound.delete(sessionId); void persist(); }
+    /** The identity epoch is the daemon's own pid, so a restored binding carries the earlier run's. It takes this run's
+     * once machine and account match, and from then on is held to it like any binding this run issued. */
+    function sameOwner(entry: Bound, identity: Identity | null) {
+        if (!entry.restored) return sameIdentity(identity, entry.identity);
+        if (identity?.machineId !== entry.identity.machineId || identity.happyAccountId !== entry.identity.happyAccountId) return false;
+        entry.identity = identity; delete entry.restored;
+        return true;
+    }
+    /** In memory only: a daemon restart forgets them, so a recovered host gets no new binding. */
     const launches = new Map<number, { capability: Buffer; cwd: string; depth: number | null; owned?: OwnedLaunchLineage }>();
     const realpath = deps.realpath ?? realpathSync;
     /** Before the session-started webhook the launch may not know its session yet; it must never name another one. */
@@ -92,15 +133,16 @@ export function createAgentCallerLaunches(deps: {
     }
     /** The binding the daemon still vouches for: a confirmed live launch under the identity it was issued to. */
     async function vouched(sessionId: string): Promise<Caller> {
+        await restored;
         const entry = bound.get(sessionId);
         if (!deps.enabled || !entry) throw new Error('caller-unavailable');
         // Main may ask before the session-started webhook; that is pending, not a stale launch.
         const pending = deps.trackedByPid(entry.pid);
         if (pending?.pid === entry.pid && pending.happySessionId === undefined && deps.live(pending)) throw new Error('caller-pending');
-        try { launch(sessionId, entry.pid, true); } catch (error) { bound.delete(sessionId); throw error; }
+        try { launch(sessionId, entry.pid, true); } catch (error) { revoke(sessionId); throw error; }
         const identity = await deps.identity().catch(() => null);
         if (bound.get(sessionId) !== entry) throw new Error('caller-changed');
-        if (!sameIdentity(identity, entry.identity)) { bound.delete(sessionId); throw new Error('identity-changed'); }
+        if (!sameOwner(entry, identity)) { revoke(sessionId); throw new Error('identity-changed'); }
         return { ...entry.caller };
     }
     return {
@@ -115,6 +157,11 @@ export function createAgentCallerLaunches(deps: {
             const requestedGrant = input.agentEnvironment?.SAYCODE_AGENT_ENV === '1'
                 && input.agentEnvironment[DAEMON_AGENT_GRANT_STATE_ENV] !== 'root';
             const depth = owned ? owned.depth : input.owned === 'unknown' || requestedGrant ? null : 0;
+            /** Keeps the capability for the host pid it was handed to; the returned forget ends it with that process. */
+            const remember = (pid: number) => {
+                launches.set(pid, { capability, cwd: owned?.scope ?? input.cwd, depth, ...(owned ? { owned } : {}) });
+                return () => { if (launches.get(pid)?.capability === capability) launches.delete(pid); };
+            };
             let index = -1;
             return {
                 stdio(base: StdioOptions) {
@@ -126,16 +173,25 @@ export function createAgentCallerLaunches(deps: {
                 attach(child: ChildProcess) {
                     const pipe = child.stdio[index] as Writable | null | undefined, pid = child.pid;
                     if (!pid || index < 3 || !pipe) return;
-                    launches.set(pid, { capability, cwd: owned?.scope ?? input.cwd, depth, ...(owned ? { owned } : {}) });
-                    const forget = () => { if (launches.get(pid)?.capability === capability) launches.delete(pid); };
+                    const forget = remember(pid);
                     child.once('exit', forget); child.once('error', forget); pipe.on('error', forget);
                     pipe.end(JSON.stringify({ capability: capability.toString('base64url') }));
+                },
+                /** The Windows launcher instead: it gets the frame on its private stdin and hands the root an anonymous
+                 * pipe as CRT fd 3 (specs/windows-owner-contact-pipe). Bind only a root it reported that pipe for. */
+                native() {
+                    return {
+                        environment: { [OWNER_CONTACT_FD]: '3' },
+                        frame: JSON.stringify({ capability: capability.toString('base64url') }),
+                        bind(pid: number, exited: Promise<unknown>) { const forget = remember(pid); void exited.then(forget, forget); },
+                    };
                 },
             };
         },
         /** Host bootstrap before provider start. The capability is single-use and bound to its launch pid. */
         async issue(raw: unknown): Promise<{ caller: Caller; trust: OwnerContactTrust }> {
             if (!deps.enabled) throw new Error('owner-contact-disabled');
+            await restored;
             const report = reportSchema.parse(raw);
             const record = launches.get(report.hostPid), offered = Buffer.from(report.capability, 'base64url');
             if (!record || offered.length !== record.capability.length || !timingSafeEqual(offered, record.capability)) throw new Error('caller-capability-invalid');
@@ -154,27 +210,31 @@ export function createAgentCallerLaunches(deps: {
             const caller = OwnershipCallerBindingSchema.parse({ callerBindingId: randomUUID(), sessionId: report.sessionId,
                 runtimeId: report.runtimeId, machineId: identity.machineId, happyAccountId: identity.happyAccountId,
                 scope: realpath(record.cwd), depth: record.depth, hostEpoch: randomUUID(), callerPublicKey: report.callerPublicKey });
-            bound.set(report.sessionId, { pid: report.hostPid, caller, identity }); issuedIds.add(caller.callerBindingId);
+            const processStartedAt = deps.processStartedAt?.(report.hostPid);
+            bound.set(report.sessionId, { pid: report.hostPid, caller, identity, ...(processStartedAt === undefined ? {} : { processStartedAt }) });
+            issuedIds.add(caller.callerBindingId);
+            await persist();
             return { caller: { ...caller }, trust };
         },
         /** Lets a host check, before each signature and reply, that the daemon still vouches for its binding.
          * Same fences as query(): an ended launch or a changed/unknown identity revokes the binding. */
         async current(raw: unknown): Promise<{ current: boolean; reason?: typeof CALLER_LOST_ON_RESTART }> {
             const input = z.object({ sessionId: ownershipId, callerBindingId: ownershipId }).strict().parse(raw);
-            const entry = bound.get(input.sessionId);
             if (!deps.enabled) return { current: false };
-            // Never vouched for again; the reason only tells the host why (Desktop #3924).
-            if (!entry || entry.caller.callerBindingId !== input.callerBindingId) {
-                return issuedIds.has(input.callerBindingId) ? { current: false } : { current: false, reason: CALLER_LOST_ON_RESTART };
-            }
+            await restored;
+            const entry = bound.get(input.sessionId);
+            // Not vouched for (again); the reason only tells the host why (Desktop #3924).
+            const refused = (): { current: false; reason?: typeof CALLER_LOST_ON_RESTART } =>
+                issuedIds.has(input.callerBindingId) ? { current: false } : { current: false, reason: CALLER_LOST_ON_RESTART };
+            if (!entry || entry.caller.callerBindingId !== input.callerBindingId) return refused();
             const session = deps.trackedByPid(entry.pid);
             if (!session || session.pid !== entry.pid || session.startedBy !== 'daemon' || !deps.live(session)
                 || (session.happySessionId !== undefined && session.happySessionId !== input.sessionId)) {
-                bound.delete(input.sessionId); return { current: false };
+                revoke(input.sessionId); return refused();
             }
             const identity = await deps.identity().catch(() => null);
-            if (bound.get(input.sessionId) !== entry) return { current: false };
-            if (!sameIdentity(identity, entry.identity)) { bound.delete(input.sessionId); return { current: false }; }
+            if (bound.get(input.sessionId) !== entry) return refused();
+            if (!sameOwner(entry, identity)) { revoke(input.sessionId); return refused(); }
             return { current: true };
         },
         /** Owner contact is served only with the switch on and the daemon's trust configured. */

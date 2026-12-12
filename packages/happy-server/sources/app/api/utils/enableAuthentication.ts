@@ -9,6 +9,8 @@ import { authorizeManagedSessionRequest } from "@/app/managed/managedSessionAcce
 import { resolveBrowserSyncRestPrincipal } from "./browserSyncRestAuth";
 import { ipAccessDenial, requestClientIp } from "@/app/ipAccess/accountIpAccessRuntime";
 import { isInClusterServiceCall } from "@/app/ipAccess/accountIpAccess";
+import { refuseRelayMachineOutsideScope } from "@/app/auth/enterpriseRelayMachineScope";
+import { RelayAuthorizationUnavailable } from "@/app/auth/enterpriseRelayAccess";
 
 /**
  * specs/org-ip-access-control — an organization's sync account answers only from the addresses it
@@ -48,12 +50,14 @@ export function enableAuthentication(app: Fastify) {
             if (verified) {
                 debug({ module: 'auth-decorator' }, `Auth success - user: ${verified.userId}`);
                 request.userId = verified.userId;
+                if (verified.relayBinding) request.relayBinding = verified.relayBinding;
                 request.principal = {
                     kind: 'account',
                     accountId: verified.userId,
                     ...(verified.extras !== undefined ? { extras: verified.extras } : {}),
                 };
                 if (refuseOutsideAllowedIps(request, reply, verified.userId)) return reply;
+                if (await refuseRelayMachineOutsideScope(request, reply, verified.relayBinding)) return reply;
                 return;
             }
 
@@ -94,6 +98,7 @@ export function enableAuthentication(app: Fastify) {
             };
             if (refuseOutsideAllowedIps(request, reply, browserSync.userId)) return reply;
         } catch (error) {
+            if (error instanceof RelayAuthorizationUnavailable) return replyAuthorizationUnavailable(reply, error);
             return reply.code(401).send({ error: 'Authentication failed' });
         }
     });
@@ -167,6 +172,13 @@ export function enableSessionScopeAuthentication(
             request.userId = principal.accountId;
             request.principal = principal;
             if (refuseOutsideAllowedIps(request, reply, principal.accountId)) return reply;
+            if (principal.kind === 'account' && principal.relayBinding) {
+                try {
+                    if (await refuseRelayMachineOutsideScope(request, reply, principal.relayBinding)) return reply;
+                } catch (error) {
+                    return replyAuthorizationUnavailable(reply, error);
+                }
+            }
             return;
         }
 

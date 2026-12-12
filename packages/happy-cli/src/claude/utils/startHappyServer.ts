@@ -671,6 +671,8 @@ export async function startHappyServer(
         protectedToolAccess?: HappyServerHandlers['protectedToolAccess'];
         hostMcpServers?: () => Promise<Record<string, unknown>>;
         hostToolsAllowed?: boolean;
+        /** aplus-dev-studio-desktop specs/org-integration-control R12b — read on every `host_tool` use. */
+        hostIntegrationAllowed?: (source: string, raw: unknown) => boolean;
         browserClientApprover?: () => PolicyApprover | null;
         checkpointReader?: CheckpointAgentReader;
         exitAfterFirstTurn?: boolean;
@@ -721,7 +723,8 @@ export async function startHappyServer(
     const chromeAvailable = !managedBrowserHost && (!browserTaskRuntime || !!options.protectedToolAccess);
     const hostedTools = options.hostMcpServers ? createHostedTools({ access: () => options.protectedToolAccess?.(),
         servers: options.hostMcpServers, cwd: client.getMetadata?.()?.path ?? process.cwd(),
-        allowed: () => options.hostToolsAllowed === true && !managedBrowserHost, admit: options.admitTool }) : undefined;
+        allowed: () => options.hostToolsAllowed === true && !managedBrowserHost, admit: options.admitTool,
+        ...(options.hostIntegrationAllowed ? { integrationAllowed: options.hostIntegrationAllowed } : {}) }) : undefined;
     const computerAvailable = async () => {
         if (managedBrowserHost) return false;
         if (protectedSession) return true;

@@ -1,4 +1,5 @@
 import * as moduleApi from 'node:module';
+import { TERMINAL_ATTACH_ENV } from './terminalAttachSpawn';
 import { AGENT_PLAN_DESCRIPTOR_ENV } from '@/launcher/agentPlanLaunch';
 import { bundledSeccompFilterPresent, residentModulesEnabled, startResidentModuleHost } from './residentModuleHost';
 import { bindPersonalEndpointLease, assertPersonalEndpointWorkspace, personalEndpointEnvironment, releasePersonalEndpointEnvironment, personalEndpointMarker, PERSONAL_ENDPOINT_BINDING_ENV, type PersonalEndpointSelection } from './personalLlmEndpoint';
@@ -10,6 +11,7 @@ import { createManualPersonalSpawn, MANUAL_PERSONAL_ENV } from './manualPersonal
 import { createOwnedContactIdentity, createOwnedSpawnRuntime, createOwnedStartGuard, ownedSessionAuthorship } from './ownedSpawnRuntime';
 import { ownershipHappyOrigin, ownershipTrustEnv } from './sessionOwnershipTrust';
 import { createAgentCallerLaunches, ownerContactSwitchOn, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
+import { createAgentCallerBindingStore } from './agentCallerBindingStore';
 import { drainWorktreeOperations } from './worktreeOps';
 import { drainBashRpcs } from '@/modules/common/bashRpcScheduler';
 import { createMachineSetupTokenProtocol, MachineRotationError } from './machineSetupTokenProtocol';
@@ -1458,6 +1460,8 @@ export async function startDaemon(): Promise<void> {
             // A live shared-PC session keeps switching accounts after the daemon restarts.
             ...(persisted.sharedSetupTokenAccount ? { sharedSetupTokenAccount: persisted.sharedSetupTokenAccount } : {}),
             ...(persisted.sharedSetupTokenAccountsLeft ? { sharedSetupTokenAccountsLeft: persisted.sharedSetupTokenAccountsLeft } : {}),
+            // A recovered native screen a person may sit at keeps the idle guard's local protection (specs/terminal-native-agent).
+            ...(persisted.terminalAttach ? { terminalAttach: true } : {}),
           };
           pidToTrackedSession.set(persisted.pid, recovered);
           if (!persisted.happySessionId) {
@@ -1684,6 +1688,7 @@ export async function startDaemon(): Promise<void> {
         deferredContinuationContextFile: s.deferredContinuationContextFile,
         sharedSetupTokenAccount: s.sharedSetupTokenAccount,
         sharedSetupTokenAccountsLeft: s.sharedSetupTokenAccountsLeft,
+        ...(s.terminalAttach ? { terminalAttach: true } : {}),
       }));
     };
 
@@ -2696,6 +2701,7 @@ export async function startDaemon(): Promise<void> {
           appWarmLaunch = { launchToken: newAppWarmLaunchToken(), projectId: mcpConfigProjectId };
           Object.assign(extraEnv, appWarmSeed());
         }
+        if (options.terminalAttach) extraEnv[TERMINAL_ATTACH_ENV] = '1';
         if (options.exitAfterFirstTurn) {
           extraEnv.HAPPY_AUTOMATION_RUN_ONCE = '1';
           // Captured into the session's agentEnvironment, so an attention resume keeps it.
@@ -2855,6 +2861,7 @@ export async function startDaemon(): Promise<void> {
               ...(tmuxEnv.HAPPY_RECONNECT_SESSION_ID ? { resumeTargetSessionId: tmuxEnv.HAPPY_RECONNECT_SESSION_ID } : {}),
               ...(agentEnvironment ? { agentEnvironment } : {}),
               ...(deferredContinuationContextFile ? { deferredContinuationContextFile } : {}),
+              ...(tmuxEnv[TERMINAL_ATTACH_ENV] === '1' ? { terminalAttach: true } : {}),
               ...(sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) ? { sharedSetupTokenAccount: sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) } : {}),
               message: directoryCreated
                 ? `The path '${directory}' did not exist. We created a new folder and spawned a new session in tmux session '${tmuxSessionName}'. Use 'tmux attach -t ${tmuxSessionName}' to view the session.`
@@ -3043,10 +3050,18 @@ export async function startDaemon(): Promise<void> {
       try {
       const residentDescriptor = ['claude', 'codex'].includes(args[0]) ? residentModules?.descriptor() : undefined;
       if (residentDescriptor) env = { ...env, [RESIDENT_MODULE_HOST_ENV]: residentDescriptor };
+      // Owner contact (ownerContactSwitchOn): a one-time capability on one more private pipe; null leaves the launch unchanged.
+      // The Windows launcher hands the root that pipe itself (specs/windows-owner-contact-pipe), so it is prepared first.
+      const ownedSessionId = resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID;
+      const owned = !ownedSessionId || !ownedLaunchLineage ? null
+        : await ownedLaunchLineage(ownedSessionId).catch(() => 'unknown' as const);
+      const ownerLaunch = callerLaunches?.prepareLaunch({ cwd, agentEnvironment: captureSaycodeAgentEnvironment(env), owned }) ?? null;
+      const nativeOwnerLaunch = standaloneWindows ? ownerLaunch?.native() : undefined;
       // Native preparation creates a suspended root; authorize execution at resume below.
       const prepareStartedAt = Date.now();
       if (standaloneWindows) { workspaceLaunch.submitted = true; onProcessSubmission?.(); }
-      const prepared = standaloneWindows ? await standaloneWindows.owner.prepare({ args, cwd, env }) : undefined;
+      const prepared = standaloneWindows ? await standaloneWindows.owner.prepare({ args, cwd,
+        env: nativeOwnerLaunch ? { ...env, ...nativeOwnerLaunch.environment } : env, ownerContactFrame: nativeOwnerLaunch?.frame }) : undefined;
       if (prepared) logger.debug(`[timing] spawn windows-prepare ${Date.now() - prepareStartedAt}ms`);
       const scopeReports = env.HAPPY_WRITE_SCOPE_SESSION === '1' ? writeScopeRuntime?.prepareReports(resumeTargetSessionId) : undefined;
       // Protected/other providers keep their existing path; unknown writers retain custody.
@@ -3054,11 +3069,6 @@ export async function startDaemon(): Promise<void> {
       try { standardWorkspace = !JSON.parse(env.HAPPY_PROJECT_SANDBOX_CONFIG ?? '{}').checkpointProtection; } catch { /* Existing startup validates malformed config. */ }
       const workspaceControlId = workspaceReservation?.acquired && !prepared && !scopeReports && (args[0] === 'codex' || args[0] === 'claude') && standardWorkspace
         ? randomUUID() : null;
-      // Owner contact (ownerContactSwitchOn): a one-time capability on one more private pipe; null leaves the launch unchanged.
-      const ownedSessionId = resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID;
-      const owned = prepared || !ownedSessionId || !ownedLaunchLineage ? null
-        : await ownedLaunchLineage(ownedSessionId).catch(() => 'unknown' as const);
-      const ownerLaunch = prepared ? null : callerLaunches?.prepareLaunch({ cwd, agentEnvironment: captureSaycodeAgentEnvironment(env), owned }) ?? null;
       const appWarmPipe = appWarmLaunchToken ? appWarmLaunchPipe(appWarmLaunchToken) : null;
       const withLaunchPipes = (base: import('child_process').SpawnOptions['stdio']) => {
         const owner = ownerLaunch?.stdio(base ?? 'ignore') ?? { stdio: base, environment: {} };
@@ -3112,7 +3122,9 @@ export async function startDaemon(): Promise<void> {
           finally { closeCapturedSpawnOutputStdio(stdio); }
         });
       scopeReports?.attach(happyProcess);
-      ownerLaunch?.attach(happyProcess);
+      // A suspended native root is bound before resume; its host reports only after it runs.
+      if (!prepared) ownerLaunch?.attach(happyProcess);
+      else if (prepared.ownerContact) nativeOwnerLaunch?.bind(prepared.pid, prepared.exit);
       if (appWarmPipe) {
         try { appWarmPipe.attach(happyProcess); }
         catch (error) { happyProcess.kill('SIGTERM'); throw error; }
@@ -3140,6 +3152,7 @@ export async function startDaemon(): Promise<void> {
         ...((resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID) ? { resumeTargetSessionId: resumeTargetSessionId ?? env.HAPPY_RECONNECT_SESSION_ID } : {}),
         ...(agentEnvironment ? { agentEnvironment } : {}),
         ...(deferredContinuationContextFile ? { deferredContinuationContextFile } : {}),
+        ...(env[TERMINAL_ATTACH_ENV] === '1' ? { terminalAttach: true } : {}),
         // What an account switch of this session must name (Saycode specs/shared-pc-session-account-continuation).
         ...(sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) ? { sharedSetupTokenAccount: sharedMachineSetupTokenAccount(managedAiCredentialEnvironment) } : {}),
       };
@@ -4309,6 +4322,7 @@ export async function startDaemon(): Promise<void> {
               sessionStartedAt: sessionStartTimes.get(pid),
               daemonStartedAt,
               startedBy: session.startedBy,
+              ...(session.terminalAttach ? { terminalAttach: true } : {}),
               adoptedAt: pidToAdoptedAt.get(pid),
               now: Date.now(),
               config: idleStopGuardConfig,
@@ -6291,10 +6305,13 @@ export async function startDaemon(): Promise<void> {
     const ownershipOrigin = ownershipHappyOrigin(configuration.serverUrl), ownershipEnv = ownershipTrustEnv(process.env, ownershipOrigin);
     callerLaunches = createAgentCallerLaunches({ enabled: ownerContactSwitchOn(process.env),
       identity: createOwnedContactIdentity(ownershipOrigin, ownedRegistration),
-      trust: () => readOwnerContactTrust({ HAPPY_APLUS_STUDIO_ORIGIN: process.env.HAPPY_APLUS_STUDIO_ORIGIN, ...ownershipEnv }, ownershipOrigin), trackedByPid: pid => pidToTrackedSession.get(pid), live: liveLaunch });
+      trust: () => readOwnerContactTrust({ HAPPY_APLUS_STUDIO_ORIGIN: process.env.HAPPY_APLUS_STUDIO_ORIGIN, ...ownershipEnv }, ownershipOrigin), trackedByPid: pid => pidToTrackedSession.get(pid), live: liveLaunch,
+      // Desktop #3924: a restart keeps vouching for the very host processes it vouched for. Windows has no `ps`, so it keeps forgetting.
+      ...(process.platform === 'win32' ? {} : { store: createAgentCallerBindingStore(join(configuration.happyHomeDir, 'owner-contact-bindings.json')), processStartedAt: getProcessStartedAt }) });
     const ownedSpawn = createOwnedSpawnRuntime({ home: configuration.happyHomeDir, happyOrigin: ownershipOrigin, env: ownershipEnv,
       registration: ownedRegistration,
-      // The Windows trial launch carries no capability pipe, so its owned children keep the daemon-held binding.
+      // Owned children on the Windows launcher keep the daemon-held binding until its owner-contact pipe is accepted
+      // on a real PC (Desktop specs/windows-owner-contact-pipe R7).
       launchCallers: { query: raw => callerLaunches!.query(raw), currentCaller: sessionId => callerLaunches!.currentCaller(sessionId),
         available: () => !standaloneWindows && callerLaunches!.available() },
       metadata: daemonCreatedSessionMetadata,

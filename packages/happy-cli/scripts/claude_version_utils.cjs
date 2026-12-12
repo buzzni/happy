@@ -464,6 +464,18 @@ function findLatestVersionBinary(versionsDir, binaryName = null) {
  * @returns {{path: string, source: string}|null} Path and source, or null if not found
  */
 function findGlobalClaudeCliPath() {
+    // Desktop installs this CLI after approval, without changing the existing daemon's PATH.
+    if (process.platform === 'win32' && process.env.HAPPY_TERMINAL_ATTACH === '1') {
+        const root = path.join(require('node:os').homedir(), '.aplus', 'tools', 'terminal-cli', 'claude', 'node_modules', '@anthropic-ai', 'claude-code');
+        try {
+            const { bin } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+            const entry = typeof bin === 'string' ? bin : bin?.claude;
+            if (typeof entry === 'string') {
+                const executable = path.join(root, entry);
+                if (fs.statSync(executable).isFile()) return { path: executable, source: 'Saycode terminal CLI' };
+            }
+        } catch { /* No managed CLI installed. */ }
+    }
     // 1. Environment variable (explicit override)
     const envPath = process.env.HAPPY_CLAUDE_PATH;
     if (envPath && fs.existsSync(envPath)) {
@@ -565,6 +577,38 @@ function formatGoalHookJsonValidationWarning(version) {
     ].join(' ');
 }
 
+const EXEC_FORM_HOOKS_VERSION = '2.1.276';
+
+/**
+ * Happy writes Windows hooks in exec form (`command` + `args`, no shell). A Claude that predates exec
+ * form runs `command` alone as a shell line — the bare executable — so the tool policy hooks never
+ * run and every call goes unchecked. Such a Claude is refused rather than run without the gate.
+ * @param {string|null} version
+ * @param {string} platform
+ * @param {string|null} settingsText - the `--settings` file Happy passes, if any
+ * @returns {boolean}
+ */
+function execFormHooksUnsupported(version, platform, settingsText) {
+    if (platform !== 'win32' || !version || !settingsText) return false;
+    if (compareVersions(version, EXEC_FORM_HOOKS_VERSION) >= 0) return false;
+    try {
+        const hooks = Object.values(JSON.parse(settingsText).hooks ?? {}).flat().flatMap((entry) => entry.hooks ?? []);
+        return hooks.some((hook) => Array.isArray(hook.args));
+    } catch (e) {
+        return false;
+    }
+}
+
+function readSettingsArg(argv) {
+    const index = argv.indexOf('--settings');
+    if (index < 0 || !argv[index + 1]) return null;
+    try {
+        return fs.readFileSync(argv[index + 1], 'utf8');
+    } catch (e) {
+        return null;
+    }
+}
+
 /**
  * Get the CLI path to use (global installation)
  * @returns {string} Path to cli.js
@@ -592,6 +636,11 @@ function getClaudeCliPath() {
     console.error(`\x1b[90mUsing Claude Code${versionStr} from ${result.source}\x1b[0m`);
     if (shouldWarnAboutGoalHookJsonValidationRisk(version)) {
         console.error(formatGoalHookJsonValidationWarning(version));
+    }
+    if (execFormHooksUnsupported(version, process.platform, readSettingsArg(process.argv))) {
+        console.error(`\n\x1b[1m\x1b[33mClaude Code v${version} is too old for Happy on Windows.\x1b[0m`);
+        console.error(`Update Claude Code to ${EXEC_FORM_HOOKS_VERSION} or newer (\x1b[36mclaude update\x1b[0m), then start again.\n`);
+        process.exit(1);
     }
 
     return result.path;
@@ -692,6 +741,7 @@ module.exports = {
     shouldWarnAboutGoalHookJsonValidationRisk,
     formatGoalHookJsonValidationWarning,
     GOAL_HOOK_JSON_VALIDATION_FIXED_VERSION,
+    execFormHooksUnsupported,
     getClaudeCliPath,
     runClaudeCli
 };
