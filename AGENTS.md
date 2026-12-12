@@ -56,3 +56,8 @@ immediately before it is performed. Planning approval or approval to implement
 release hardening does not authorize tag pushes, `npm publish`, npm dist-tag
 changes, or npm deprecation changes. Present the exact version and external
 commands/actions, wait for approval, and only then perform the approved subset.
+A user instruction that explicitly asks for the release itself (for example
+"릴리즈 진행해" or "release it") is that approval for pushing the prepared
+version's release tag (user decision 2026-12-12): do not ask again, and report the
+exact version, tag and workflow run. Anything the instruction did not name — a
+different version, a dist-tag move, a deprecation — still needs its own approval.

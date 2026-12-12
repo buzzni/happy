@@ -135,6 +135,12 @@ Approval of a plan or of the implementation work is not publish approval. If
 the external action list changes after approval, stop and ask again for the
 changed list.
 
+An explicit instruction to release (for example "릴리즈 진행해" or "release it")
+is the approval for pushing the prepared version's release tag (user decision
+2026-12-12). Do not ask again before the tag push; report the exact version, tag
+and `Publish @buzzni/happy-cli` run instead. dist-tag and deprecation changes are
+not covered unless the instruction names them.
+
 ## Publish Artifact Rule
 
 Do not publish directly from the raw pnpm workspace package.
