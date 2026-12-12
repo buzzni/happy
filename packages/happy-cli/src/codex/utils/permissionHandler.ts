@@ -77,6 +77,17 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
     private readonly channelBindings = new Map<string, ChannelPermissionBinding>();
 
     /**
+     * A native terminal screen attached to this conversation (Saycode Desktop specs/terminal-native-agent T12): told when
+     * the policy has decided to ask a person, and when that prompt leaves by any path. Its answer comes back through
+     * `answerPermission`, the same path as the app's, so the first answer wins.
+     */
+    private terminalObserver: { raised(callId: string): void; settled(callId: string): void } | null = null;
+
+    setTerminalObserver(observer: { raised(callId: string): void; settled(callId: string): void } | null): void {
+        this.terminalObserver = observer;
+    }
+
+    /**
      * Publishes the wait for a prompt whose turn Core could name.
      *
      * Called from inside `handleToolCall`, immediately after the pending request is registered.
@@ -125,6 +136,7 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
      * unanswered one.
      */
     protected override onPendingSettled(permissionId: string, reason: PendingSettlementReason): void {
+        try { this.terminalObserver?.settled(permissionId); } catch { logger.debug(`${this.getLogPrefix()} terminal observer failed for ${permissionId}`); }
         const binding = this.channelBindings.get(permissionId);
         if (!binding) return;
         this.channelBindings.delete(permissionId);
@@ -278,6 +290,9 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
 
             // Update agent state with pending request
             const raised = this.addPendingRequestToState(toolCallId, toolName, input);
+            if (raised) {
+                try { this.terminalObserver?.raised(toolCallId); } catch { logger.debug(`${this.getLogPrefix()} terminal observer failed for ${toolCallId}`); }
+            }
 
             // After the pending request exists, and swallowing anything thrown: a channel
             // publisher that fails must not stop the Desktop user from being asked at all.

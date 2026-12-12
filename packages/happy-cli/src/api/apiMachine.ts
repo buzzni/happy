@@ -1,4 +1,5 @@
 import { testPersonalEndpoint } from '@/daemon/personalEndpointProbe';
+import { assertTerminalAttachSpawn } from '@/daemon/terminalAttachSpawn';
 import { callPersonalEndpointBroker, parsePersonalEndpointSelection, type PersonalEndpointSelection } from '@/daemon/personalLlmEndpoint';
 import { readPersonalClaudeCredentials } from '@/claude/personalClaudeCredential';
 import { registerOwnedSpawnRpc, type OwnedSpawnRpc } from '@/daemon/ownedSpawnRpc';
@@ -1557,6 +1558,7 @@ export class ApiMachineClient {
                 appWarm,
                 launchMcpServers,
                 returnSessionKey,
+                terminalAttach,
             } = params || {};
             logger.debug(`[API MACHINE] Spawning session: dir=${directory}, hasUserCreds=${!!(happyToken && happySecret)}`);
 
@@ -1650,6 +1652,7 @@ export class ApiMachineClient {
             if (browserContinuation !== undefined && typeof browserContinuation !== 'boolean') {
                 throw new Error('Browser continuation must be a boolean');
             }
+            assertTerminalAttachSpawn({ terminalAttach, agent, exitAfterFirstTurn });
             if (returnSessionKey !== undefined && typeof returnSessionKey !== 'boolean') {
                 throw new Error('Return-session-key must be a boolean');
             }
@@ -1705,6 +1708,7 @@ export class ApiMachineClient {
                 ...(validAppProfile ? { appProfile: validAppProfile } : {}),
                 ...(validAppWarm ? { appWarm: validAppWarm } : {}),
                 ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
+                ...(terminalAttach ? { terminalAttach: true } : {}),
             });
 
             switch (result.type) {

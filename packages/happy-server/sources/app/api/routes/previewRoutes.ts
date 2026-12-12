@@ -1,3 +1,4 @@
+import { activeRelayBinding, enterpriseRelayEnabled, isRelayBindingActive } from "@/app/auth/enterpriseRelayAccess";
 /**
  * Remote preview relay routes.
  *
@@ -963,7 +964,11 @@ export function previewRoutes(app: Fastify) {
             );
             return reply.code(bearer.status).send({ error: bearer.message, code: bearer.code });
         }
-        const signed = signPreviewToken({ userId, machineId, port });
+        const relayBinding = request.relayBinding;
+        if (enterpriseRelayEnabled() && !relayBinding?.subject.startsWith('user:')) {
+            return reply.code(403).send({ error: 'Member relay credential required' });
+        }
+        const signed = signPreviewToken({ userId, machineId, port, ...(relayBinding && { relayBinding }) });
         log({ module: 'preview', userId, machineId, port }, 'Minted preview token (unbound)');
         return reply.send({ token: signed.token, expiresAt: signed.expiresAt, binding: 'unbound' });
     });
@@ -1021,6 +1026,13 @@ export function previewRoutes(app: Fastify) {
             return reply.code(404).send({ error: 'Machine not found' });
         }
 
+        const relayBinding = enterpriseRelayEnabled() && studioUserId
+            ? await activeRelayBinding(machine.accountId, `user:${studioUserId}`)
+            : null;
+        if (enterpriseRelayEnabled() && !relayBinding) {
+            return reply.code(403).send({ error: 'Active relay subject required' });
+        }
+
         // A viewer request carries its identity inside `viewer`, so the
         // project fields stay empty and `planTrustedMint` can treat a request
         // that fills both as the ambiguity it is.
@@ -1060,7 +1072,7 @@ export function previewRoutes(app: Fastify) {
             return reply.code(plan.status).send({ error: plan.message, code: plan.code });
         }
         if (plan.kind === 'unbound') {
-            const signed = signPreviewToken({ userId: machine.accountId, machineId, port });
+            const signed = signPreviewToken({ userId: machine.accountId, machineId, port, ...(relayBinding && { relayBinding }) });
             log(
                 { module: 'preview', trusted: true, userId: machine.accountId, machineId, port },
                 `Minted preview token (trusted, unbound: ${plan.reason})`,
@@ -1086,7 +1098,7 @@ export function previewRoutes(app: Fastify) {
         if (bound.kind === 'reject') {
             return reply.code(bound.status).send(bound.body);
         }
-        const signed = signPreviewToken({ userId: machine.accountId, machineId, port, bind: bound.bind });
+        const signed = signPreviewToken({ userId: machine.accountId, machineId, port, bind: bound.bind, ...(relayBinding && { relayBinding }) });
         log(
             { module: 'preview', trusted: true, userId: machine.accountId, machineId, port, projectId, purpose: plan.kind === 'bind-viewer' ? 'viewer' : 'project', recovered: plan.forced },
             'Minted preview token (trusted, bound)',
@@ -1182,6 +1194,9 @@ export function previewRoutes(app: Fastify) {
                             }));
                     }
                     return reply.code(401).send({ error: 'Invalid or expired ptoken' });
+                }
+                if (enterpriseRelayEnabled() && !await isRelayBindingActive(claims.userId, claims.relayBinding)) {
+                    return reply.code(401).send({ error: 'Relay access denied' });
                 }
                 if (claims.machineId !== params.machineId || claims.port !== portNum) {
                     return reply.code(403).send({ error: 'Token does not match requested machine/port' });

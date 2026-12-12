@@ -375,3 +375,20 @@ describe.each([
         for (const call of calls) expect((await app.inject(call)).statusCode, call.url).toBe(400);
     });
 });
+
+it('refuses seed-only authentication in enterprise relay mode', async () => {
+    vi.stubEnv('HAPPY_ENTERPRISE_RELAY_ACCESS', '1');
+    const app = await createApp();
+    try {
+        const challenge = new Uint8Array(32).fill(12);
+        const response = await app.inject({
+            method: 'POST', url: '/v1/auth',
+            payload: { publicKey: b64(owner.publicKey), challenge: b64(challenge), signature: b64(tweetnacl.sign.detached(challenge, owner.secretKey)) },
+        });
+        expect(response.statusCode).toBe(401);
+        expect(state.accounts.size).toBe(0);
+    } finally {
+        await app.close();
+        vi.unstubAllEnvs();
+    }
+});

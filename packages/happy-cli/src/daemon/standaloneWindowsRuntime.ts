@@ -138,7 +138,7 @@ export async function createStandaloneWindowsRuntime(options: {
         const native = await launchWindowsSession({ helperPath, helperSha256: digest,
           executable: process.execPath, args: command.args, cwd: input.cwd, env: input.env,
           instanceId: input.instanceId, launchId: input.launchId,
-          receiptPath: join(nativeDirectory, `${input.launchId}.json`),
+          receiptPath: join(nativeDirectory, `${input.launchId}.json`), ownerContactFrame: input.ownerContactFrame,
         });
         let pid: number;
         try { pid = await native.ready; }
@@ -150,7 +150,7 @@ export async function createStandaloneWindowsRuntime(options: {
           if (!receipt.launched) throw new WindowsSessionLaunchError('Native child was not created');
           throw new StandaloneLaunchFailure(receipt);
         }
-        return { pid, childProcess: native.child, resume: native.resume,
+        return { pid, childProcess: native.child, resume: native.resume, ownerContact: await native.ownerContact,
           cancelBeforeResume: native.cancelBeforeResume, terminate: native.terminate, exit: native.exit };
       },
     });

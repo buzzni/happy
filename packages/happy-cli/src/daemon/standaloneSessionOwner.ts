@@ -7,8 +7,10 @@ import { STANDALONE_LAUNCH_ENV } from './standaloneLaunchProtocol';
 type Budget = { remainingMs(): number };
 export type NativeReceipt = { launchId: string; instanceId: string; launched: boolean; resumed: boolean;
   rootExit: number | null; jobEmpty: boolean; forced: boolean; nativeError: number; ownerTerminated: boolean };
-type Prepared = { pid: number; childProcess: ChildProcess; resume(): void | Promise<void>; cancelBeforeResume?(): void; terminate?(): Promise<void>; exit: Promise<NativeReceipt> };
-type LaunchInput = { args: string[]; cwd: string; env: NodeJS.ProcessEnv };
+type Prepared = { pid: number; childProcess: ChildProcess; resume(): void | Promise<void>; cancelBeforeResume?(): void; terminate?(): Promise<void>; exit: Promise<NativeReceipt>;
+  /** The root inherited the owner-contact pipe the frame asked for (windowsSessionLauncher). */
+  ownerContact?: boolean };
+type LaunchInput = { args: string[]; cwd: string; env: NodeJS.ProcessEnv; ownerContactFrame?: string };
 type Proof = { stored: boolean; releaseAcknowledged: boolean };
 type Evidence = { stored: boolean; runtimeExited: boolean; jobEmpty: boolean };
 const blocked: Evidence = { stored: false, runtimeExited: false, jobEmpty: false };

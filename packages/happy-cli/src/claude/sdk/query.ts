@@ -146,11 +146,12 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
 
 function resolveSettings(opts: QueryOptions | undefined, endpointRouting?: Record<string, string>): string | undefined {
     const denyRules = opts?.permissionsDeny ?? []
-    const emptyPluginServers = findEmptySyncedPluginServers().filter(name => !opts?.mcpServers?.[name])
+    // A name Saycode supplies in `mcpServers` keeps its server: only the user's own entry of that name is denied.
+    const deniedServers = [...new Set([...findEmptySyncedPluginServers(), ...(opts?.deniedMcpServers ?? [])])].filter(name => !opts?.mcpServers?.[name])
     // SDK 는 settings 파일 경로와 sandbox 옵션의 동시 사용을 거부한다. 우리 규칙을
     // 경로로 넘기면 CLI 가 그 파일만 읽고 여기서 더한 것은 사라지므로, 합쳐야 할
     // 것이 하나라도 있으면 인라인한다.
-    if (!opts?.isolatedAutomationContext && !opts?.disabledPlugins?.length && !endpointRouting && emptyPluginServers.length === 0 && (!opts?.settingsPath || (!opts.sandbox && denyRules.length === 0))) return opts?.settingsPath
+    if (!opts?.isolatedAutomationContext && !opts?.disabledPlugins?.length && !endpointRouting && deniedServers.length === 0 && (!opts?.settingsPath || (!opts.sandbox && denyRules.length === 0))) return opts?.settingsPath
     const rawSettings = opts?.settingsPath ? readFileSync(opts.settingsPath, 'utf8') : '{}'
     let parsedSettings: unknown
     try {
@@ -183,12 +184,12 @@ function resolveSettings(opts: QueryOptions | undefined, endpointRouting?: Recor
         if (typeof settingsEnv !== 'object' || Array.isArray(settingsEnv)) throw new Error('Claude hook environment must be a JSON object')
         settings.env = { ...settingsEnv, ...endpointRouting }
     }
-    if (emptyPluginServers.length > 0) {
+    if (deniedServers.length > 0) {
         const settings = parsedSettings as { deniedMcpServers?: { serverName?: string }[] }
         const existing = settings.deniedMcpServers ?? []
         settings.deniedMcpServers = [
             ...existing,
-            ...emptyPluginServers.filter(name => !existing.some(rule => rule.serverName === name))
+            ...deniedServers.filter(name => !existing.some(rule => rule.serverName === name))
                 .map(serverName => ({ serverName })),
         ]
     }
