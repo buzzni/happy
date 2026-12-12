@@ -1228,15 +1228,13 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const resetTurnScopedOptions = () => {
         currentPermissionMode = initialPermissionMode;
         permissionModePublisher.publish(currentPermissionMode);
-        currentModel = initialModelSeed;
-        currentOrgModel = initialOrgModel;
         currentFallbackModel = undefined;
         currentCustomSystemPrompt = undefined;
         // Cached append prompt and account preference survive turn-scoped abort resets.
         currentAllowedTools = undefined;
         currentDisallowedTools = initialDisallowedTools;
-        currentEffort = initialEffortSeed;
-        sessionModelPinPublisher.reset();
+        // The model, effort and the pin they advertise stay: stop is not the user
+        // changing the model, and a turn that names none keeps running what the pin says.
         logger.debug('[loop] Reset turn-scoped options after abort');
     };
     const currentEnhancedMode = (): EnhancedMode => ({
