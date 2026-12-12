@@ -63,6 +63,7 @@ import { runScriptAutomationTool, scriptAutomationToolRequestSchema } from './sc
 import { runScheduledTaskTool, scheduledTaskToolRequestSchema } from './scheduledTaskTools';
 import { registerTurnCardTools, TURN_CARD_TOOL_NAMES, type TurnCards } from './turnCardTools';
 import { LINKED_PULL_REQUEST_TOOL_NAMES, registerLinkedPullRequestTools, withLinkedPullRequestCapability } from './linkedPullRequestTools';
+import { registerStrictArtifactTool, type StrictArtifactDeps } from './strictArtifactTool';
 
 export const BASH_STREAM_AGENT_TOOL_NAME = 'mcp__happy__bash_stream';
 
@@ -95,6 +96,8 @@ export interface HappyServerHandlers {
     browserHostContinues?: boolean;
     mandatorySandbox?: boolean;
     linkedPullRequestTools?: boolean;
+    /** Strict machines only (specs/desktop-strict-machine-readiness C): reads the file on this PC and registers it. */
+    strictArtifact?: StrictArtifactDeps;
     /** Saycode plan sessions only: hosted search through the plan gateway (Codex sends none for plan models). */
     webSearch?: (query: string) => Promise<AgentPlanWebSearchResult>;
 }
@@ -180,6 +183,8 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
     if (!handlers.mandatorySandbox) registerTurnCardTools(mcp, { client: handlers.client, turnCards: handlers.turnCards, runTool });
 
     if (handlers.linkedPullRequestTools) registerLinkedPullRequestTools(mcp, { client: handlers.client, runTool });
+
+    if (handlers.strictArtifact && !handlers.mandatorySandbox && !scopedSession) registerStrictArtifactTool(mcp, { ...handlers.strictArtifact, runTool });
 
     // Not in a mandatory sandbox: that boundary keeps its fixed minimal tool set.
     if (handlers.webSearch && !handlers.mandatorySandbox) {
@@ -700,6 +705,8 @@ export async function startHappyServer(
          * attachment, existing tag). Absent: no tools and no write.
          */
         linkedPullRequestTools?: boolean;
+        /** The runner gives it only on a strict machine's account session. */
+        strictArtifact?: StrictArtifactDeps;
     } = {},
 ) {
     logger.debug(`[happyMCP] server:start sessionId=${client.sessionId}`);
@@ -805,6 +812,7 @@ export async function startHappyServer(
             client,
             mandatorySandbox: options.mandatorySandbox,
             linkedPullRequestTools,
+            strictArtifact: options.strictArtifact,
             webSearch: options.webSearch,
             proposeLesson: options.proposeLesson,
             turnCards: options.turnCards,
@@ -894,7 +902,7 @@ export async function startHappyServer(
         socketPath,
         mcpConfig,
         bridgeEnv,
-        toolNames: [...(hostedTools ? ['host_tool'] : []), ...(chromeAvailable ? BROWSER_TOOL_NAMES : []), ...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(linkedPullRequestTools ? LINKED_PULL_REQUEST_TOOL_NAMES : []), ...(options.webSearch && !options.mandatorySandbox ? ['web_search'] : []), ...(initialComputerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(initialBrowserLoginAvailable ? [BROWSER_LOGIN_TOOL_NAME] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
+        toolNames: [...(options.strictArtifact && !options.mandatorySandbox && process.env.HAPPY_WRITE_SCOPE_SESSION !== '1' ? ['register_artifact'] : []), ...(hostedTools ? ['host_tool'] : []), ...(chromeAvailable ? BROWSER_TOOL_NAMES : []), ...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(linkedPullRequestTools ? LINKED_PULL_REQUEST_TOOL_NAMES : []), ...(options.webSearch && !options.mandatorySandbox ? ['web_search'] : []), ...(initialComputerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(initialBrowserLoginAvailable ? [BROWSER_LOGIN_TOOL_NAME] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
             ? ['change_title', ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])]
             : [...(options.proposeLesson ? ['propose_lesson'] : []), 'change_title', ...(process.env.HAPPY_WRITE_SCOPE_SESSION === '1' ? [] : ['bash_stream', 'script_automations', 'scheduled_tasks']), ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])])],
         stop: () => {
