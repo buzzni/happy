@@ -29,7 +29,7 @@ export const AGENT_PLAN_CAPABILITY = {
         'google/gemini-3.5-flash-lite',
         'google/gemini-2.5-flash-lite',
     ],
-    codexModels: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.2-astra'],
+    codexModels: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'],
 }
 
 /** Spawn seeds: read and deleted by the runner, never inherited (childEnv `HAPPY_INITIAL_`). */
@@ -49,7 +49,8 @@ export const AGENT_PLAN_DESCRIPTOR_VERSION = 1
 /**
  * Provider API context (1,050,000) for every GPT plan model, verified 2026-11-10:
  * https://developers.openai.com/api/docs/models/gpt-6.1-sol (also Luna, Terra and Astra), and 2026-11-19 for
- * https://developers.openai.com/api/docs/models/gpt-6.2-sol and gpt-6.2-astra.
+ * https://developers.openai.com/api/docs/models/gpt-6.2-sol and gpt-6.2-astra, and 2026-12-12 for
+ * https://developers.openai.com/api/docs/models/gpt-6.3-astra (same context and output limits as 6.2 Astra).
  * Compaction leaves the provider's 128k output budget plus 22k for framing/tool definitions.
  */
 const AGENT_PLAN_MODEL_CONTEXT = {
@@ -64,6 +65,7 @@ const AGENT_PLAN_MODEL_CONTEXT = {
     'gpt-6-astra': { contextWindow: 1050000, autoCompactTokenLimit: 900000 },
     'gpt-6.2-sol': { contextWindow: 1050000, autoCompactTokenLimit: 900000 },
     'gpt-6.2-astra': { contextWindow: 1050000, autoCompactTokenLimit: 900000 },
+    'gpt-6.3-astra': { contextWindow: 1050000, autoCompactTokenLimit: 900000 },
 } as const
 
 // Read compatibility only: saved sessions are validated here, then upgraded to provider settings.
