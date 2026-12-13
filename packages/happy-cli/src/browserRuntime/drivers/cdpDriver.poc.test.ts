@@ -195,7 +195,16 @@ describe.skipIf(!chromePath)('CdpDriver (real Chrome)', () => {
             <button id="pay" name="op" value="pay" style="width:120px;height:40px"
                 onmousedown="const d = new DataTransfer(); d.items.add(new File(['synthetic'], 'a.txt')); document.querySelector('[name=doc]').files = d.files">Pay</button></form>
             <script>for (const type of ['submit', 'formdata']) window.addEventListener(type, (e) => e.stopImmediatePropagation(), true)</script></body>`)
-        a.route('/beforeunload', `${HIT_SCRIPT}<body><script>addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = '' })</script><button onclick="hit('bu')">Touch</button></body>`)
+        // Fields that hold a password without being type=password right now (aplus-dev-studio-app#470 U3).
+        a.route('/secret-fields', `<body>
+            <label>Shown password <input type="password" id="shown"></label>
+            <label>Current password <input autocomplete="current-password" value="canary-current-77"></label>
+            <label>New password <input autocomplete="new-password" value="canary-new-77"></label>
+            <label>One-time code <input autocomplete="one-time-code" value="canary-otp-77"></label>
+            <label>Masked <input style="-webkit-text-security: disc" value="canary-masked-77"></label>
+            <label>Nickname <input autocomplete="nickname" value="plain-nickname"></label>
+            <script>document.getElementById('shown').value = 'canary-shown-77'</script></body>`)
+        a.route('/beforeunload',`${HIT_SCRIPT}<body><script>addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = '' })</script><button onclick="hit('bu')">Touch</button></body>`)
         a.route('/many', `<body>${Array.from({ length: 5 }, (_, i) => `<button>First ${i}</button>`).join('')}
             <section aria-label="Second list">${Array.from({ length: 30 }, (_, i) => `<button>Second ${i}</button>`).join('')}</section></body>`)
         // A storefront-shaped page: navigation, a hidden mobile menu, a product grid, a same-origin
@@ -513,6 +522,20 @@ describe.skipIf(!chromePath)('CdpDriver (real Chrome)', () => {
             expect(password).toBeDefined()
             expect(password?.value).toBeUndefined()
             expect(JSON.stringify(obs)).not.toContain('synthetic-pass-canary')
+        })
+
+        it('never reads a field that holds a password, even after "show password" turns it into text', async () => {
+            const tab = await open('/secret-fields', [a.origin])
+            await driver.observe(tab.tabId, [a.origin], OPTS)
+            await harness.evaluate(tab.targetId, "document.getElementById('shown').type = 'text'")
+            const obs = await driver.observe(tab.tabId, [a.origin], OPTS)
+            for (const name of ['Shown password', 'Current password', 'New password', 'One-time code', 'Masked']) {
+                const field = obs.elements.find((e) => e.name === name)
+                expect(field, name).toBeDefined()
+                expect(field?.value, name).toBeUndefined()
+            }
+            expect(obs.elements.find((e) => e.name === 'Nickname')?.value).toBe('plain-nickname')
+            expect(JSON.stringify(obs)).not.toContain('canary-')
         })
 
         it('returns no text or refs from a frame whose origin is not allowed', async () => {

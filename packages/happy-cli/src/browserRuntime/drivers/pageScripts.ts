@@ -144,6 +144,24 @@ ${ELEMENT_NAMING}
         const rect = element.getBoundingClientRect()
         return rect.width > 0 && rect.height > 0
     }
+    // A password can sit in a field that is not type=password right now: "show password" turned it into text, the site
+    // masks it with CSS, or its autocomplete names a secret. Fields seen as passwords are remembered for the document, and
+    // the Say Browser login vault marks the fields it filled (both sets live only in this isolated world).
+    const SECRET_AUTOCOMPLETE = ['current-password', 'new-password', 'one-time-code']
+    const seenPasswords = globalThis.sayBrowserPasswordFields || (globalThis.sayBrowserPasswordFields = new WeakSet())
+    const vaultFilled = globalThis.sayBrowserVaultFilledFields
+    const holdsSecret = (input) => {
+        if ((input.type || '').toLowerCase() === 'password') {
+            seenPasswords.add(input)
+            return true
+        }
+        if (seenPasswords.has(input) || (vaultFilled && vaultFilled.has(input))) return true
+        const autocomplete = (input.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/)
+        if (autocomplete.some((token) => SECRET_AUTOCOMPLETE.includes(token))) return true
+        const style = styleOf(input)
+        const security = style.webkitTextSecurity || style.getPropertyValue('-webkit-text-security')
+        return !!security && security !== 'none'
+    }
     const elements = []
     const nodes = []
     let truncated = false
@@ -154,10 +172,9 @@ ${ELEMENT_NAMING}
         }
         const tag = element.tagName.toLowerCase()
         const entry = { tag, role: roleOf(element), name: nameOf(element), visible: isVisible(element) }
-        const isPassword = tag === 'input' && ((element).type || '').toLowerCase() === 'password'
         const value = (element).value
         // Password values are never read out, not even redacted-length hints.
-        if (!isPassword && !isContainer(element) && typeof value === 'string' && value !== '') entry.value = value.slice(0, 200)
+        if (!(tag === 'input' && holdsSecret(element)) && !isContainer(element) && typeof value === 'string' && value !== '') entry.value = value.slice(0, 200)
         if ((element).disabled === true || element.getAttribute('aria-disabled') === 'true') entry.disabled = true
         elements.push(entry)
         nodes.push(element)
