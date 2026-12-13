@@ -7,7 +7,7 @@ import { COLLECT_FRAME } from './pageScripts'
 // happy-cli is type-checked without the DOM lib (see pageScripts.ts), so the jsdom document is reached untyped.
 const document = (globalThis as unknown as { document: any }).document
 const collectFrame = new Function(`return (${COLLECT_FRAME})`)() as (limits: { maxElements: number; maxTextChars: number }, scope: null) => { json: string }
-const values = () => (JSON.parse(collectFrame({ maxElements: 50, maxTextChars: 1000 }, null).json).elements as Array<{ name: string; value?: string }>)
+const values = (maxElements = 50) => (JSON.parse(collectFrame({ maxElements, maxTextChars: 1000 }, null).json).elements as Array<{ name: string; value?: string }>)
     .reduce<Record<string, string | undefined>>((out, element) => ({ ...out, [element.name]: element.value }), {})
 
 afterEach(() => {
@@ -28,5 +28,25 @@ describe('COLLECT_FRAME secret fields', () => {
         expect(values()).toEqual({ Secret: undefined })
         document.querySelector('input').type = 'text'
         expect(values()).toEqual({ Secret: undefined })
+    })
+
+    // Many "show password" toggles render a new text input instead of changing type on the same element.
+    it('hides a text field that replaced a remembered password field of the same name or id', () => {
+        document.body.innerHTML = '<input aria-label="Secret" type="password" name="pw" value="pw-2"><input aria-label="Pin" type="password" id="pin" value="9">'
+        values()
+        document.body.innerHTML = '<input aria-label="Secret" type="text" name="pw" value="pw-2"><input aria-label="Pin" id="pin" value="9"><input aria-label="Nick" name="nick" value="me">'
+        expect(values()).toEqual({ Secret: undefined, Pin: undefined, Nick: 'me' })
+    })
+
+    it('remembers password fields even when the element limit cuts them off', () => {
+        document.body.innerHTML = '<input aria-label="First" value="a"><input aria-label="Secret" type="password" value="pw-3">'
+        values(1)
+        document.querySelectorAll('input')[1].type = 'text'
+        expect(values()).toEqual({ First: 'a', Secret: undefined })
+    })
+
+    it('applies the same rules to a textarea', () => {
+        document.body.innerHTML = '<textarea aria-label="Code" autocomplete="one-time-code">123456</textarea><textarea aria-label="Note">hi</textarea>'
+        expect(values()).toEqual({ Code: undefined, Note: 'hi' })
     })
 })

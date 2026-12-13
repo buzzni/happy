@@ -144,21 +144,37 @@ ${ELEMENT_NAMING}
         const rect = element.getBoundingClientRect()
         return rect.width > 0 && rect.height > 0
     }
-    // A password can sit in a field that is not type=password right now: "show password" turned it into text, the site
-    // masks it with CSS, or its autocomplete names a secret. Fields seen as passwords are remembered for the document, and
-    // the Say Browser login vault marks the fields it filled (both sets live only in this isolated world).
+    // A password can sit in a field that is not type=password right now: "show password" turned it into text (or rendered a
+    // new text input with the same name or id), the site masks it with CSS, or its autocomplete names a secret. Password
+    // fields are remembered for the document (all of them, before any limit or scope), and the Say Browser login vault on
+    // the phone marks the fields it filled. Both live on this isolated world's global; the CLI driver never sets the vault
+    // set. Only an own WeakSet counts: a page element with that id also shows up as a window property (DOM clobbering).
     const SECRET_AUTOCOMPLETE = ['current-password', 'new-password', 'one-time-code']
-    const seenPasswords = globalThis.sayBrowserPasswordFields || (globalThis.sayBrowserPasswordFields = new WeakSet())
-    const vaultFilled = globalThis.sayBrowserVaultFilledFields
-    const holdsSecret = (input) => {
-        if ((input.type || '').toLowerCase() === 'password') {
-            seenPasswords.add(input)
+    const ownSet = (key, Kind) => {
+        const own = Object.getOwnPropertyDescriptor(globalThis, key)
+        return own && own.value instanceof Kind ? own.value : null
+    }
+    const seenPasswords = ownSet('sayBrowserPasswordFields', WeakSet) || (globalThis.sayBrowserPasswordFields = new WeakSet())
+    const seenKeys = ownSet('sayBrowserPasswordKeys', Set) || (globalThis.sayBrowserPasswordKeys = new Set())
+    const vaultFilled = ownSet('sayBrowserVaultFilledFields', WeakSet)
+    const keysOf = (field) => [field.getAttribute('name'), field.id].filter(Boolean).map((key, index) => (index ? '#' : 'name:') + key)
+    const rememberPassword = (field) => {
+        seenPasswords.add(field)
+        for (const key of keysOf(field)) seenKeys.add(key)
+    }
+    for (const field of Array.from(document.querySelectorAll('input'))) {
+        if ((field.type || '').toLowerCase() === 'password') rememberPassword(field)
+    }
+    const holdsSecret = (field) => {
+        if ((field.type || '').toLowerCase() === 'password') {
+            rememberPassword(field)
             return true
         }
-        if (seenPasswords.has(input) || (vaultFilled && vaultFilled.has(input))) return true
-        const autocomplete = (input.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/)
+        if (seenPasswords.has(field) || (vaultFilled && vaultFilled.has(field))) return true
+        if (keysOf(field).some((key) => seenKeys.has(key))) return true
+        const autocomplete = (field.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/)
         if (autocomplete.some((token) => SECRET_AUTOCOMPLETE.includes(token))) return true
-        const style = styleOf(input)
+        const style = styleOf(field)
         const security = style.webkitTextSecurity || style.getPropertyValue('-webkit-text-security')
         return !!security && security !== 'none'
     }
@@ -174,7 +190,7 @@ ${ELEMENT_NAMING}
         const entry = { tag, role: roleOf(element), name: nameOf(element), visible: isVisible(element) }
         const value = (element).value
         // Password values are never read out, not even redacted-length hints.
-        if (!(tag === 'input' && holdsSecret(element)) && !isContainer(element) && typeof value === 'string' && value !== '') entry.value = value.slice(0, 200)
+        if (!((tag === 'input' || tag === 'textarea') && holdsSecret(element)) && !isContainer(element) && typeof value === 'string' && value !== '') entry.value = value.slice(0, 200)
         if ((element).disabled === true || element.getAttribute('aria-disabled') === 'true') entry.disabled = true
         elements.push(entry)
         nodes.push(element)

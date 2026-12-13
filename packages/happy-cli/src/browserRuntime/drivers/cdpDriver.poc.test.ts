@@ -196,7 +196,8 @@ describe.skipIf(!chromePath)('CdpDriver (real Chrome)', () => {
                 onmousedown="const d = new DataTransfer(); d.items.add(new File(['synthetic'], 'a.txt')); document.querySelector('[name=doc]').files = d.files">Pay</button></form>
             <script>for (const type of ['submit', 'formdata']) window.addEventListener(type, (e) => e.stopImmediatePropagation(), true)</script></body>`)
         // Fields that hold a password without being type=password right now (aplus-dev-studio-app#470 U3).
-        a.route('/secret-fields', `<body>
+        // Elements named like the collector's sets show up as window properties in every world (DOM clobbering).
+        a.route('/secret-fields', `<body><div id="sayBrowserVaultFilledFields"></div><div id="sayBrowserPasswordFields"></div>
             <label>Shown password <input type="password" id="shown"></label>
             <label>Current password <input autocomplete="current-password" value="canary-current-77"></label>
             <label>New password <input autocomplete="new-password" value="canary-new-77"></label>
@@ -204,7 +205,7 @@ describe.skipIf(!chromePath)('CdpDriver (real Chrome)', () => {
             <label>Masked <input style="-webkit-text-security: disc" value="canary-masked-77"></label>
             <label>Nickname <input autocomplete="nickname" value="plain-nickname"></label>
             <script>document.getElementById('shown').value = 'canary-shown-77'</script></body>`)
-        a.route('/beforeunload',`${HIT_SCRIPT}<body><script>addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = '' })</script><button onclick="hit('bu')">Touch</button></body>`)
+        a.route('/beforeunload', `${HIT_SCRIPT}<body><script>addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = '' })</script><button onclick="hit('bu')">Touch</button></body>`)
         a.route('/many', `<body>${Array.from({ length: 5 }, (_, i) => `<button>First ${i}</button>`).join('')}
             <section aria-label="Second list">${Array.from({ length: 30 }, (_, i) => `<button>Second ${i}</button>`).join('')}</section></body>`)
         // A storefront-shaped page: navigation, a hidden mobile menu, a product grid, a same-origin
