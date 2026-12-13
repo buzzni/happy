@@ -1,62 +1,72 @@
-# Stage 1: install dependencies with workspace context
-FROM node:20 AS deps
+# Self-host server image (also shipped in the enterprise bundle, which blocks on
+# fixable High/Critical findings): build only the workspaces the server runs and
+# keep build tools, devDependencies and npm out of the runtime image.
 
-# Install build dependencies
-RUN apt-get update && apt-get install -y python3 ffmpeg make g++ build-essential && rm -rf /var/lib/apt/lists/*
+# Stage 1: install dependencies with a reduced workspace graph
+FROM node:22-bookworm AS deps
+
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
 RUN corepack enable && corepack prepare pnpm@10.11.0 --activate
+RUN npm install -g bun@1.3.14
 
 WORKDIR /repo
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
-COPY scripts ./scripts
 COPY patches ./patches
 
-RUN mkdir -p packages/happy-app packages/happy-server packages/happy-cli packages/happy-wire
+# Resolve only happy-server + happy-wire from the checked-in lockfile (see Dockerfile.server.slim).
+RUN node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); pkg.workspaces = { packages: ['packages/happy-server', 'packages/happy-wire'] }; pkg.scripts = {}; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2)); fs.writeFileSync('pnpm-workspace.yaml', 'packages:\\n  - \"packages/happy-server\"\\n  - \"packages/happy-wire\"\\n');"
 
-COPY packages/happy-app/package.json packages/happy-app/
+RUN mkdir -p packages/happy-server packages/happy-wire
+
 COPY packages/happy-server/package.json packages/happy-server/
-COPY packages/happy-cli/package.json packages/happy-cli/
 COPY packages/happy-wire/package.json packages/happy-wire/
-
-# Workspace postinstall requirements
-COPY packages/happy-app/patches packages/happy-app/patches
 COPY packages/happy-server/prisma packages/happy-server/prisma
-COPY packages/happy-cli/scripts packages/happy-cli/scripts
-COPY packages/happy-cli/tools packages/happy-cli/tools
 
-RUN SKIP_HAPPY_WIRE_BUILD=1 pnpm install --frozen-lockfile
+RUN SKIP_HAPPY_WIRE_BUILD=1 pnpm install --frozen-lockfile && node patches/fix-pglite-prisma-bytes.cjs
 
-# Stage 2: build the server
+# Stage 2: build the server and shared wire package
 FROM deps AS builder
 
 COPY packages/happy-wire ./packages/happy-wire
 COPY packages/happy-server ./packages/happy-server
 
 RUN pnpm --filter @slopus/happy-wire build
-RUN pnpm --filter happy-server build
+RUN pnpm --filter happy-server-self-host build:runtime
+
+# The server runs from sources with tsx, so the runtime needs production dependencies only.
+# A fresh install is needed: an in-place --prod install leaves devDependencies in the store.
+RUN rm -rf node_modules packages/happy-server/node_modules packages/happy-wire/node_modules \
+    && SKIP_HAPPY_WIRE_BUILD=1 CI=1 pnpm install --frozen-lockfile --prod --offline \
+    && node patches/fix-pglite-prisma-bytes.cjs
 
 # Stage 3: runtime
-FROM node:20 AS runner
+FROM node:22-bookworm-slim AS runner
+
+# Pick up Debian security updates newer than the base image. Prisma's engine needs OpenSSL.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends openssl \
+    && rm -rf /var/lib/apt/lists/*
+# Compose and saycodectl run the server and its migrations through pnpm. pnpm 11
+# bundles patched archive libraries; npm itself is not needed at runtime.
+RUN npm install -g pnpm@11.29.1 \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx /root/.npm
 
 WORKDIR /repo
 
-# Runtime dependencies
-RUN apt-get update && apt-get install -y python3 ffmpeg && rm -rf /var/lib/apt/lists/*
-RUN corepack enable && corepack prepare pnpm@10.11.0 --activate
-
-# Set environment to production
 ENV NODE_ENV=production
 
-# Copy necessary files from the builder stage
 COPY --from=builder /repo/node_modules /repo/node_modules
 COPY --from=builder /repo/packages/happy-wire /repo/packages/happy-wire
 COPY --from=builder /repo/packages/happy-server /repo/packages/happy-server
+COPY --from=builder /repo/package.json /repo/pnpm-workspace.yaml /repo/
+# pnpm 11 would otherwise download the pinned pnpm 10, or reinstall node_modules built by pnpm 10,
+# before every command. The image ships its dependencies, so neither may happen at runtime.
+RUN node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); delete pkg.packageManager; delete pkg.pnpm; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));" \
+    && printf 'verifyDepsBeforeRun: false\n' >> pnpm-workspace.yaml
 
-# Expose the port the app will run on
 EXPOSE 3000
 
 # Command to run the application.
 # Runs pending migrations first, then starts the server. Without this step
 # a fresh DB will be missing every table and Prisma queries 500 with P2021.
-COPY --from=builder /repo/package.json /repo/pnpm-workspace.yaml /repo/
 CMD ["sh", "-c", "pnpm --filter happy-server-self-host exec prisma migrate deploy --schema=/repo/packages/happy-server/prisma/schema.prisma && exec pnpm --filter happy-server-self-host start"]
