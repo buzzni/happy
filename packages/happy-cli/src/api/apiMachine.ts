@@ -1,4 +1,5 @@
 import { testPersonalEndpoint } from '@/daemon/personalEndpointProbe';
+import { assertTerminalAttachSpawn } from '@/daemon/terminalAttachSpawn';
 import { callPersonalEndpointBroker, parsePersonalEndpointSelection, type PersonalEndpointSelection } from '@/daemon/personalLlmEndpoint';
 import { readPersonalClaudeCredentials } from '@/claude/personalClaudeCredential';
 import { registerOwnedSpawnRpc, type OwnedSpawnRpc } from '@/daemon/ownedSpawnRpc';
@@ -564,7 +565,7 @@ interface DaemonToServerEvents {
 
     'rpc-register': (data: { method: string }) => void;
     'rpc-unregister': (data: { method: string }) => void;
-    'rpc-call': (data: { method: string, params: any }, callback: (response: {
+    'rpc-call': (data: { method: string, params: any, timeoutMs?: number }, callback: (response: {
         ok: boolean
         result?: any
         error?: string
@@ -1557,6 +1558,7 @@ export class ApiMachineClient {
                 appWarm,
                 launchMcpServers,
                 returnSessionKey,
+                terminalAttach,
             } = params || {};
             logger.debug(`[API MACHINE] Spawning session: dir=${directory}, hasUserCreds=${!!(happyToken && happySecret)}`);
 
@@ -1650,6 +1652,7 @@ export class ApiMachineClient {
             if (browserContinuation !== undefined && typeof browserContinuation !== 'boolean') {
                 throw new Error('Browser continuation must be a boolean');
             }
+            assertTerminalAttachSpawn({ terminalAttach, agent, exitAfterFirstTurn });
             if (returnSessionKey !== undefined && typeof returnSessionKey !== 'boolean') {
                 throw new Error('Return-session-key must be a boolean');
             }
@@ -1705,6 +1708,7 @@ export class ApiMachineClient {
                 ...(validAppProfile ? { appProfile: validAppProfile } : {}),
                 ...(validAppWarm ? { appWarm: validAppWarm } : {}),
                 ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
+                ...(terminalAttach ? { terminalAttach: true } : {}),
             });
 
             switch (result.type) {
@@ -2982,6 +2986,14 @@ export class ApiMachineClient {
             logger.debug(`[API MACHINE] ${event} ack timed out after ${AUTOMATION_ACK_TIMEOUT_MS}ms: ${error instanceof Error ? error.message : String(error)}`);
             return { ok: false, error: 'ack-timeout' };
         });
+    }
+
+    /**
+     * Saycode app specs/mobile-webview-agent — an rpc-call to another client of this user (the phone's AI browser).
+     * The caller seals the params with this machine's data key; the server only routes them.
+     */
+    callUserRpc(payload: { method: string; params: unknown; timeoutMs: number }, ackTimeoutMs: number): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+        return this.socket.timeout(ackTimeoutMs).emitWithAck('rpc-call', payload);
     }
 
     deliverAutomationConversation(input: AutomationConversationDeliverRequest): Promise<{ ok: boolean; value?: unknown; error?: string }> {

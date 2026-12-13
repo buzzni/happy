@@ -206,6 +206,15 @@ describe('Claude transient API failure retry in the remote launcher (specs/claud
         await switching; await harness.run;
         expect(harness.prompts).toEqual([]);
     });
+    // Saycode specs/channel-turn-failure-reasons — R8: the failed turn names its structured cause.
+    it('closes a turn a 503 failed with the provider-unavailable reason, and a turn that answered with none', async () => {
+        const harness = await runLauncher(async (_prompt, index) => index < 1 ? 'fail' : 'answer', (prompts) => prompts.length === 2);
+        await harness.run;
+        expect(harness.client.closeClaudeSessionTurn.mock.calls).toEqual([
+            ['failed', { failure: { failureReason: 'provider_unavailable' } }],
+            ['completed'],
+        ]);
+    });
     it('asks the same conversation again after a 503 that produced nothing, without resending the request', async () => {
         const harness = await runLauncher(async (_prompt, index) => index < 2 ? 'fail' : 'answer', (prompts) => prompts.length === 3);
         await harness.run;

@@ -18,13 +18,19 @@ export const windowsSessionReceiptSchema = z.object({
 });
 export type WindowsSessionReceipt = z.infer<typeof windowsSessionReceiptSchema>;
 const readySchema = z.object({ version: z.literal(1), type: z.literal('ready'), launchId: identity,
-    instanceId: identity, rootPid: uint.refine(value => value > 0) }).strict();
+    instanceId: identity, rootPid: uint.refine(value => value > 0), ownerContact: z.boolean().optional() }).strict();
+/** The only frame the launcher forwards to the root's fd 3 pipe (agentCallerLaunches native()). */
+const ownerContactFrame = /^\{"capability":"[A-Za-z0-9_-]{43}"\}$/;
 export type WindowsSessionLaunchOptions = {
     helperPath: string; helperSha256: string; executable: string; args: string[];
     cwd: string; env: NodeJS.ProcessEnv; instanceId: string; launchId: string; receiptPath: string;
+    /** Owner-contact capability frame; the launcher writes it to a pipe the root inherits as CRT fd 3. */
+    ownerContactFrame?: string;
 };
 export type WindowsSessionLaunch = {
-    child: ChildProcess; ready: Promise<number>; resume(): Promise<void>; terminate(): Promise<void>; cancelBeforeResume(): void; exit: Promise<WindowsSessionReceipt>;
+    child: ChildProcess; ready: Promise<number>;
+    /** True only when the launcher reported the root inherited the owner-contact pipe; false on any failure. */
+    ownerContact: Promise<boolean>; resume(): Promise<void>; terminate(): Promise<void>; cancelBeforeResume(): void; exit: Promise<WindowsSessionReceipt>;
 };
 function absolute(value: string): boolean {
     return /^[a-z]:\\/i.test(value) && !value.includes('\0') && !value.slice(2).includes(':') &&
@@ -116,20 +122,26 @@ export async function probeWindowsProcessIdentity(options: Pick<WindowsSessionLa
 async function prepareWindowsSession(options: WindowsSessionLaunchOptions, markCreated: () => void): Promise<WindowsSessionLaunch> {
     identity.parse(options.instanceId); identity.parse(options.launchId);
     if (![options.executable, options.cwd, options.receiptPath].every(absolute) ||
-        !/\.exe$/i.test(options.executable) || options.args.some(arg => arg.includes('\0'))) throw new Error('Invalid native launch configuration');
+        !/\.exe$/i.test(options.executable) || options.args.some(arg => arg.includes('\0')) ||
+        (options.ownerContactFrame !== undefined && !ownerContactFrame.test(options.ownerContactFrame))) throw new Error('Invalid native launch configuration');
     await verifyWindowsSessionLauncher(options);
     for (const file of [options.receiptPath, options.receiptPath + '.pending']) {
         try { await lstat(file); throw new Error('Native receipt path already exists'); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
-    const child = spawn(options.helperPath, ['--launch-id', options.launchId, '--instance-id', options.instanceId,
+    const contact = options.ownerContactFrame !== undefined;
+    const child = spawn(options.helperPath, [...(contact ? ['--owner-contact-stdin'] : []), '--launch-id', options.launchId, '--instance-id', options.instanceId,
         '--receipt', options.receiptPath, '--', options.executable, ...options.args],
     // libuv otherwise puts this observer in its parent's kill-on-close Job on Windows.
     { cwd: options.cwd, env: options.env, shell: false, detached: true, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     markCreated();
+    // Before anything else: the launcher reads this one line before it creates the root.
+    if (contact) child.stdin?.write(`owner-contact ${options.ownerContactFrame}\n`);
     let resolveReady!: (pid: number) => void, rejectReady!: (error: Error) => void;
     let resolveExit!: (receipt: WindowsSessionReceipt) => void, rejectExit!: (error: Error) => void;
     const ready = new Promise<number>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+    let ownerContactReported = false;
+    const ownerContact = ready.then(() => ownerContactReported, () => false);
     const exit = new Promise<WindowsSessionReceipt>((resolve, reject) => { resolveExit = resolve; rejectExit = reject; });
     // The owner may await readiness first; retain exit rejection until it installs its observer.
     void ready.catch(() => {}); void exit.catch(() => {});
@@ -169,7 +181,8 @@ async function prepareWindowsSession(options: WindowsSessionLaunchOptions, markC
                 if (readyFrame.success) {
                     const frame = readyFrame.data;
                     if (rootPid !== undefined || final || frame.launchId !== options.launchId || frame.instanceId !== options.instanceId) throw new Error();
-                    rootPid = frame.rootPid; clearTimeout(startupTimer); resolveReady(rootPid);
+                    rootPid = frame.rootPid; ownerContactReported = contact && frame.ownerContact === true;
+                    clearTimeout(startupTimer); resolveReady(rootPid);
                 } else {
                     const frame = windowsSessionReceiptSchema.parse(value);
                     if (final || frame.launchId !== options.launchId || frame.instanceId !== options.instanceId ||
@@ -193,7 +206,7 @@ async function prepareWindowsSession(options: WindowsSessionLaunchOptions, markC
             resolveExit(receipt);
         })().catch(error => fail(error instanceof Error ? error : new Error('Invalid native evidence')));
     });
-    return { child, ready, exit, terminate: () => {
+    return { child, ready, ownerContact, exit, terminate: () => {
         if (termination) return termination;
         if (broken || !resumed || final || !child.stdin?.writable) return Promise.reject(new Error('Native root cannot terminate'));
         termination = new Promise<void>((resolve, reject) => child.stdin!.write('terminate\n', error => {

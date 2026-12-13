@@ -68,6 +68,8 @@ export interface SessionRuntimeState {
  */
 export interface TrackedSession {
   startedBy: 'daemon' | string;
+  /** Saycode Desktop specs/terminal-native-agent: spawned to lend a native screen to `scode` (runs local with a person at it). */
+  terminalAttach?: boolean;
   /** Absolute launch cwd, persisted before the session-start webhook arrives. */
   directory?: string;
   happySessionId?: string;

@@ -52,4 +52,21 @@ describe('runClaude session model pin wiring', () => {
             'messageFallbackModel = resolveClaudeModelForRuntime(',
         );
     });
+
+    // Stop is not the user going back to Auto. Clearing the pin here sent the
+    // phone — which follows the pin once its own pick is superseded — to Auto
+    // on the next turn, switching a pinned Opus conversation to Sonnet and
+    // rewriting the whole prompt cache (2026-12-11 log, session d0c674b9).
+    it('keeps the advertised pin when a turn is aborted', () => {
+        const reset = source.match(/const resetTurnScopedOptions = \(\) => \{([\s\S]*?)\n    \};/);
+        expect(reset).not.toBeNull();
+        expect(reset![1]).not.toContain('sessionModelPinPublisher');
+    });
+
+    // The model and effort the pin advertises keep running after a stop, so a turn
+    // that names no model (happy-app omits the key) runs the advertised model.
+    it('keeps the running model and effort when a turn is aborted', () => {
+        const reset = source.match(/const resetTurnScopedOptions = \(\) => \{([\s\S]*?)\n    \};/);
+        expect(reset![1]).not.toMatch(/\bcurrent(Model|OrgModel|ModelOrigin|Effort) =/);
+    });
 });

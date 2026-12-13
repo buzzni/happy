@@ -350,6 +350,9 @@ it('primary review: proactive warning failure does not consume a later refused-t
   const unauthenticated = setup().switching;
   unauthenticated.onAuthenticationFailure(false);
   expect(unauthenticated.refusalNotice()).toBe(AUTHENTICATION_STOPPED_NOTICE);
+  // Saycode specs/channel-turn-failure-reasons — the same verdict as the closed turn-end reason.
+  expect(limited.refusalReason()).toBe('usage_limit');
+  expect(unauthenticated.refusalReason()).toBe('auth_required');
  });
  it('never resumes an authentication refusal after user stop', async () => {
   const { switching, deps } = setup();

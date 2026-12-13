@@ -316,6 +316,6 @@ export async function createSessionScopedTokenIssuer(input: {
  * route says so.
  */
 export type Principal =
-    | { kind: 'account'; accountId: string; extras?: unknown }
+    | { kind: 'account'; accountId: string; extras?: unknown; relayBinding?: import('@/app/auth/enterpriseRelayAccess').RelayBinding }
     | { kind: 'browser-sync'; accountId: string; workMachineIngress?: true }
     | { kind: 'managed-session'; claims: SessionScopedClaims };

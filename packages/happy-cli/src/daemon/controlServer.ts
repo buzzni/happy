@@ -104,6 +104,15 @@ export type ManagedReportClaim =
 import type { ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
 import { codexStartupHealth } from './codexStartupHealth';
+import type { PhoneRelayFailure, PhoneRelayResult } from './agentBrowserPhoneRelay';
+
+const PHONE_RELAY_STATUS: Record<PhoneRelayFailure, number> = {
+  METHOD_NOT_ALLOWED: 400,
+  PHONE_NOT_CONNECTED: 503,
+  PHONE_UNREACHABLE: 504,
+  PHONE_REFUSED: 502,
+  PHONE_RESPONSE_INVALID: 502,
+};
 
 export function startDaemonControlServer({
   sessionRetention,
@@ -120,6 +129,7 @@ export function startDaemonControlServer({
   allowedRoot = homedir(),
   approvedRoots,
   getMachineEncryption = () => null,
+  getAgentBrowserPhoneRelay = () => null,
   managedRuntime = false,
   verifyManagedReport,
   standaloneDrain,
@@ -192,6 +202,8 @@ export function startDaemonControlServer({
    *  callers that don't wire this up (most tests, `preflightDaemonControlServer`)
    *  don't have to. */
   getMachineEncryption?: () => TerminalMachineEncryption | null;
+  /** Saycode app specs/mobile-webview-agent — null until this machine has a data key the phone can verify. */
+  getAgentBrowserPhoneRelay?: () => { call(method: string, params: unknown): Promise<PhoneRelayResult> } | null;
   /** True on a verified managed runtime — closes the loopback spawn path. */
   managedRuntime?: boolean;
   /**
@@ -1188,6 +1200,18 @@ export function startDaemonControlServer({
         catch { return reply.code(403).send({ error: 'DESKTOP_BROWSER_LOGIN_REQUIRED' }); }
       });
       attachBrowserCookieImportRoutes(app, desktopBrowserLogin);
+    }
+    // The session's phone_browser tool: this daemon seals with its machine key and relays to the phone's AI browser.
+    if (!managedRuntime) {
+      typed.post('/agent-browser/phone', {
+        schema: { body: z.object({ method: z.string().min(1).max(64), params: z.unknown().optional() }) }
+      }, async (request, reply) => {
+        const relay = getAgentBrowserPhoneRelay();
+        if (!relay) return reply.code(503).send({ code: 'PHONE_RELAY_UNAVAILABLE', error: 'This machine has no data key the phone can verify' });
+        const answer = await relay.call(request.body.method, request.body.params ?? {});
+        if (answer.ok) return { result: answer.result };
+        return reply.code(PHONE_RELAY_STATUS[answer.code]).send({ code: answer.code, ...(answer.detail ? { detail: answer.detail } : {}), error: `Phone browser request failed: ${answer.code}` });
+      });
     }
     attachLocalToolAgentRelayRoutes(app);
     if (browserLocalSetup && browserBridge) attachBrowserLocalSetupRoutes(app, browserLocalSetup, browserBridge);

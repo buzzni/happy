@@ -77,6 +77,9 @@ describe.skipIf(process.platform === 'win32')('Codex CLI self-update', () => {
         const version = (text: string) => ({ text, parts: text.split('.').map(Number) as [number, number, number], prerelease: false });
         expect(codexUpgradeRequired(refusal, version('0.163.0'))).toBe(true);
         expect(codexUpgradeRequired(refusal.replace('gpt-6.2-sol', 'gpt-6.2-astra'), version('0.165.9'))).toBe(true);
+        // gpt-6.3-astra first appears in 0.177.1; 0.177.0 still refuses it (2026-12-12).
+        expect(codexUpgradeRequired(refusal.replace('gpt-6.2-sol', 'gpt-6.3-astra'), version('0.177.0'))).toBe(true);
+        expect(codexUpgradeRequired(refusal.replace('gpt-6.2-sol', 'gpt-6.3-astra'), version('0.177.1'))).toBe(false);
         // A plan that does not include the model: a newer codex would not change the answer.
         expect(codexUpgradeRequired(refusal, version('0.166.0'))).toBe(false);
         expect(codexUpgradeRequired(refusal.replace('gpt-6.2-sol', 'gpt-6.1-sol'), version('0.163.0'))).toBe(false);

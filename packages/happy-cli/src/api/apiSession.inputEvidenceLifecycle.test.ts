@@ -54,7 +54,16 @@ it.each([false, true])('preserves merge-base turns/consumers with evidence opt-i
                     : original[field];
                 // Saycode specs/chat-tool-result-output R16 adds the optional tool-call-end `result`; the
                 // merge-base CLI never sent it. Compare everything else and check the added field's shape.
-                const received = field === 'wire' ? actual?.[field]?.map((event: any) => {
+                // Saycode specs/channel-turn-failure-reasons R8 adds the optional failed turn-end `failureReason`/`resetsAt`;
+                // the merge-base CLI never sent them. Check the added fields and compare the rest.
+                const withoutFailureReason = (event: any) => {
+                    if (event?.ev?.t !== 'turn-end' || event.ev.failureReason === undefined) return event;
+                    expect.soft(event.ev, `${original.name}: turn-end failure reason`).toMatchObject({ status: 'failed', failureReason: expect.any(String) });
+                    const { failureReason: _reason, resetsAt: _resetsAt, ...ev } = event.ev;
+                    return { ...event, ev };
+                };
+                const received = field === 'turns' ? actual?.[field]?.map(withoutFailureReason) : field === 'wire' ? actual?.[field]?.map((event: any) => {
+                    event = withoutFailureReason(event);
                     if (event.ev?.t !== 'tool-call-end' || event.ev.result === undefined) return event;
                     expect.soft(event.ev.result, `${original.name}: tool-call-end result`).toEqual({ text: expect.any(String) });
                     const { result: _result, ...ev } = event.ev;

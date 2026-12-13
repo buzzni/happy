@@ -13,11 +13,19 @@ import { sessionDelete } from "@/app/session/sessionDelete";
 import { sessionArchive } from "@/app/session/sessionArchive";
 import { requireSessionScopeAuth, requireAccountPrincipal, requireWorkMachineSessionScopeAuth, verifyWorkMachineDaemonBearer } from "@/app/api/utils/enableAuthentication";
 import { sessionCreateOnWorkMachine } from "@/app/session/sessionCreateOnWorkMachine";
-import { createExecutionBoundSession, ExecutionBindingError, sessionCreateExecutionBoundOnWorkMachine } from "@/app/session/sessionExecutionBinding";
-import { createOwnershipBoundSession, OwnershipError } from "@/app/session/sessionOwnershipBinding";
+import { createExecutionBoundSession, ExecutionBindingError, sessionCreateExecutionBoundOnWorkMachine, verifySessionExecutionCreate } from "@/app/session/sessionExecutionBinding";
+import { createOwnershipBoundSession, OwnershipError, verifyOwnershipAssertion } from "@/app/session/sessionOwnershipBinding";
+import { SessionOwnershipProofSchema } from "@session-ownership";
+import { claimRelayMachineSession, relayMachineSessionScope } from "@/app/auth/enterpriseRelayMachineScope";
 
 function visibleSessionScope(accountId: string): Prisma.SessionWhereInput {
     return { accountId, NOT: { id: { startsWith: AUTOMATION_EXECUTION_SESSION_PREFIX } } };
+}
+
+/** The machine a verified Studio proof launches the session on. With both proofs, creation checks they agree. */
+async function provenMachineId(accountId: string, body: unknown, ownershipProof: unknown, executionProof: unknown, hasOwnership: boolean) {
+    if (hasOwnership) return verifyOwnershipAssertion(SessionOwnershipProofSchema, ownershipProof).machineId;
+    return (await verifySessionExecutionCreate(accountId, body, executionProof)).proof.ticket.body.machineId;
 }
 
 export function sessionRoutes(app: Fastify) {
@@ -29,7 +37,7 @@ export function sessionRoutes(app: Fastify) {
         const userId = request.userId;
 
         const sessions = await db.session.findMany({
-            where: { ...visibleSessionScope(userId), ...piiSessionVisibility(request) },
+            where: { ...visibleSessionScope(userId), ...piiSessionVisibility(request), ...relayMachineSessionScope(request) },
             orderBy: { updatedAt: 'desc' },
             take: 150,
             select: {
@@ -99,7 +107,7 @@ export function sessionRoutes(app: Fastify) {
 
         const sessions = await db.session.findMany({
             where: {
-                ...visibleSessionScope(userId), ...piiSessionVisibility(request),
+                ...visibleSessionScope(userId), ...piiSessionVisibility(request), ...relayMachineSessionScope(request),
                 active: true,
                 lastActiveAt: { gt: new Date(Date.now() - 1000 * 60 * 15) /* 15 minutes */ }
             },
@@ -159,7 +167,7 @@ export function sessionRoutes(app: Fastify) {
         const order = new Map(uniqueIds.map((id, index) => [id, index]));
         if (request.body.projection === 'seq') {
             const sessions = await db.session.findMany({
-                where: { ...piiSessionVisibility(request), accountId: userId, id: { in: uniqueIds } },
+                where: { ...piiSessionVisibility(request), ...relayMachineSessionScope(request), accountId: userId, id: { in: uniqueIds } },
                 select: { id: true, seq: true },
             });
             return reply.send({
@@ -215,7 +223,7 @@ export function sessionRoutes(app: Fastify) {
          */
         if (request.body.projection === 'version') {
             const rows = await db.session.findMany({
-                where: { ...piiSessionVisibility(request), accountId: userId, id: { in: uniqueIds } },
+                where: { ...piiSessionVisibility(request), ...relayMachineSessionScope(request), accountId: userId, id: { in: uniqueIds } },
                 select: {
                     id: true,
                     seq: true,
@@ -246,7 +254,7 @@ export function sessionRoutes(app: Fastify) {
         }
         const sessions = await db.session.findMany({
             where: {
-                ...piiSessionVisibility(request), accountId: userId,
+                ...piiSessionVisibility(request), ...relayMachineSessionScope(request), accountId: userId,
                 id: { in: uniqueIds }
             },
             select: {
@@ -310,7 +318,7 @@ export function sessionRoutes(app: Fastify) {
         }
 
         // Build where clause
-        const where: Prisma.SessionWhereInput = { ...visibleSessionScope(userId), ...piiSessionVisibility(request) };
+        const where: Prisma.SessionWhereInput = { ...visibleSessionScope(userId), ...piiSessionVisibility(request), ...relayMachineSessionScope(request) };
 
         // Add changedSince filter (just a filter, doesn't affect pagination)
         if (changedSince) {
@@ -422,7 +430,7 @@ export function sessionRoutes(app: Fastify) {
             }
         }
 
-        const where: Prisma.SessionWhereInput = { ...visibleSessionScope(userId), ...piiSessionVisibility(request) };
+        const where: Prisma.SessionWhereInput = { ...visibleSessionScope(userId), ...piiSessionVisibility(request), ...relayMachineSessionScope(request) };
         const and: Prisma.SessionWhereInput[] = [];
         if (since !== undefined) {
             and.push({ updatedAt: { gte: new Date(since) } });
@@ -578,9 +586,14 @@ export function sessionRoutes(app: Fastify) {
             if (request.principal?.kind !== 'account') return requireAccountPrincipal(request, reply);
             const { executionProof, ownershipProof, ...createBody } = request.body;
             try {
+                // A service PC may claim only a session its proof launches on its own machine.
+                if (request.relayMachineId && await provenMachineId(userId, createBody, ownershipProof, executionProof, hasOwnership) !== request.relayMachineId) {
+                    return reply.code(403).send({ error: 'Forbidden', reason: 'relay-machine-scope' });
+                }
                 const owned = hasOwnership ? await createOwnershipBoundSession(userId, createBody, ownershipProof, executionProof) : null;
                 const session = owned?.session ?? await createExecutionBoundSession(userId, createBody, executionProof);
                 if (session.piiProtection) return reply.code(409).send({ error: 'pii-protection-not-ready' });
+                if (!await claimRelayMachineSession(request, session.id, true)) return reply.code(403).send({ error: 'Forbidden', reason: 'relay-machine-scope' });
                 return reply.send({ ...(owned ? { ownership: owned.ownership } : {}), session: {
                     id: session.id, seq: session.seq, metadata: session.metadata, metadataVersion: session.metadataVersion,
                     agentState: session.agentState, agentStateVersion: session.agentStateVersion,
@@ -603,6 +616,7 @@ export function sessionRoutes(app: Fastify) {
         });
         if (session) {
             if (session.piiProtection) return reply.code(409).send({ error: 'pii-protection-not-ready' });
+            if (!await claimRelayMachineSession(request, session.id, false)) return reply.code(403).send({ error: 'Forbidden', reason: 'relay-machine-scope' });
             log({ module: 'session-create', sessionId: session.id, userId, tag }, `Found existing session: ${session.id} for tag ${tag}`);
             return reply.send({
                 session: {
@@ -632,7 +646,9 @@ export function sessionRoutes(app: Fastify) {
                     accountId: userId,
                     tag: tag,
                     metadata: metadata,
-                    dataEncryptionKey: dataEncryptionKey ? new Uint8Array(Buffer.from(dataEncryptionKey, 'base64')) : undefined
+                    dataEncryptionKey: dataEncryptionKey ? new Uint8Array(Buffer.from(dataEncryptionKey, 'base64')) : undefined,
+                    // Recorded with the row, so a retry by tag always finds the PC that made it.
+                    ...(request.relayMachineId && { relayMachineSession: { create: { accountId: userId, machineId: request.relayMachineId } } }),
                 }
             });
             log({ module: 'session-create', sessionId: session.id, userId }, `Session created: ${session.id}`);

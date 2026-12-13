@@ -131,6 +131,8 @@ export interface PersistedTrackedSession {
   /** Unbound shared-PC session: the account the daemon handed it and those it moved it off (no secret). */
   sharedSetupTokenAccount?: string;
   sharedSetupTokenAccountsLeft?: string[];
+  /** Saycode Desktop specs/terminal-native-agent: spawned to lend a native screen to `scode` (local protection survives a restart). */
+  terminalAttach?: boolean;
 }
 
 /**

@@ -136,65 +136,68 @@ export abstract class BasePermissionHandler {
         // the body ignore it, which is what they did with `undefined`.
         this.session.rpcHandlerManager.registerHandler<PermissionResponse, PermissionAck>(
             'permission',
-            async (response) => {
-                const pending = this.pendingRequests.get(response.id);
-                if (!pending) {
-                    logger.debug(`${this.getLogPrefix()} Permission request not found or already resolved`);
-                    return this.resolved.ackFor(response.id);
-                }
-
-                // Remove from pending
-                this.pendingRequests.delete(response.id);
-                this.expiry.clear(response.id);
-                this.resolved.record(response.id, 'answered');
-
-                // Resolve the permission request
-                const result: PermissionResult = response.approved
-                    ? { decision: response.decision === 'approved_for_session' ? 'approved_for_session' : 'approved' }
-                    : { decision: response.decision === 'denied' ? 'denied' : 'abort' };
-
-                if (response.approved && response.updatedInput && typeof response.updatedInput === 'object' && !Array.isArray(response.updatedInput)) {
-                    result.updatedInput = response.updatedInput;
-                }
-                if (response.approved && response.policyGrant === 'session') result.policyGrant = 'session';
-                const accepted = this.session.recordPermissionInput?.(response.id, pending.toolName, response, pending.evidenceTurnId);
-                if (pending.toolName === 'request_user_input' && accepted) result.settleInputEvidence = accepted;
-                pending.resolve(result);
-                // Codex tool approvals forward a decision only; edited text is not provider input.
-                if (pending.toolName !== 'request_user_input') accepted?.('rejected');
-                // After the request is gone and resolved, so a throwing subscriber cannot turn an
-                // answered permission into an unanswered one.
-                this.notifySettled(response.id, 'answered');
-
-                // Move request to completed in agent state
-                const completedAt = Date.now();
-                this.session.updateAgentState((currentState) => {
-                    const request = currentState.requests?.[response.id];
-                    if (!request) return currentState;
-
-                    const { [response.id]: _, ...remainingRequests } = currentState.requests || {};
-
-                    let res = {
-                        ...currentState,
-                        requests: remainingRequests,
-                        completedRequests: {
-                            ...currentState.completedRequests,
-                            [response.id]: {
-                                ...request,
-                                completedAt,
-                                status: response.approved ? 'approved' : 'denied',
-                                decision: result.decision,
-                                resolution: 'answered',
-                            }
-                        }
-                    } satisfies AgentState;
-                    return res;
-                });
-
-                logger.debug(`${this.getLogPrefix()} Permission ${response.approved ? 'approved' : 'denied'} for ${pending.toolName}`);
-                return { applied: true };
-            }
+            async (response) => this.answerPermission(response),
         );
+    }
+
+    /** An answer to a waiting prompt, as the `permission` RPC delivers it. The first answer wins; a later one is acknowledged only. */
+    answerPermission(response: PermissionResponse): PermissionAck {
+        const pending = this.pendingRequests.get(response.id);
+        if (!pending) {
+            logger.debug(`${this.getLogPrefix()} Permission request not found or already resolved`);
+            return this.resolved.ackFor(response.id);
+        }
+
+        // Remove from pending
+        this.pendingRequests.delete(response.id);
+        this.expiry.clear(response.id);
+        this.resolved.record(response.id, 'answered');
+
+        // Resolve the permission request
+        const result: PermissionResult = response.approved
+            ? { decision: response.decision === 'approved_for_session' ? 'approved_for_session' : 'approved' }
+            : { decision: response.decision === 'denied' ? 'denied' : 'abort' };
+
+        if (response.approved && response.updatedInput && typeof response.updatedInput === 'object' && !Array.isArray(response.updatedInput)) {
+            result.updatedInput = response.updatedInput;
+        }
+        if (response.approved && response.policyGrant === 'session') result.policyGrant = 'session';
+        const accepted = this.session.recordPermissionInput?.(response.id, pending.toolName, response, pending.evidenceTurnId);
+        if (pending.toolName === 'request_user_input' && accepted) result.settleInputEvidence = accepted;
+        pending.resolve(result);
+        // Codex tool approvals forward a decision only; edited text is not provider input.
+        if (pending.toolName !== 'request_user_input') accepted?.('rejected');
+        // After the request is gone and resolved, so a throwing subscriber cannot turn an
+        // answered permission into an unanswered one.
+        this.notifySettled(response.id, 'answered');
+
+        // Move request to completed in agent state
+        const completedAt = Date.now();
+        this.session.updateAgentState((currentState) => {
+            const request = currentState.requests?.[response.id];
+            if (!request) return currentState;
+
+            const { [response.id]: _, ...remainingRequests } = currentState.requests || {};
+
+            let res = {
+                ...currentState,
+                requests: remainingRequests,
+                completedRequests: {
+                    ...currentState.completedRequests,
+                    [response.id]: {
+                        ...request,
+                        completedAt,
+                        status: response.approved ? 'approved' : 'denied',
+                        decision: result.decision,
+                        resolution: 'answered',
+                    }
+                }
+            } satisfies AgentState;
+            return res;
+        });
+
+        logger.debug(`${this.getLogPrefix()} Permission ${response.approved ? 'approved' : 'denied'} for ${pending.toolName}`);
+        return { applied: true };
     }
 
     /**

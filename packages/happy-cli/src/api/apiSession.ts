@@ -30,7 +30,7 @@ import { hostManagedMachineTools } from '../modules/common/moaiMachineRunProfile
 import { calculateCost } from '@/utils/pricing';
 import { shouldReconnect } from '@/utils/lidState';
 import { RECONNECT_DIAL_TIMEOUT_MS, RECONNECT_NOT_READY_POLL_MS, reconnectDelayMs } from '@/api/reconnectCadence';
-import { AUTOMATION_EXECUTION_SESSION_PREFIX, automationExecutionEvidenceLocalId, isAutomationExecutionSessionId, bindRpcRequest, createEnvelope, readBoundRpcResponse, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
+import { AUTOMATION_EXECUTION_SESSION_PREFIX, automationExecutionEvidenceLocalId, isAutomationExecutionSessionId, bindRpcRequest, createEnvelope, readBoundRpcResponse, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnEndStatus, type SessionTurnFailure } from '@slopus/happy-wire';
 import {
     closeClaudeTurnWithStatus,
     observeClaudeBackgroundInput,
@@ -1991,16 +1991,16 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     /** A launch that died before its first message: fail its turn, opening one if none is open. */
-    failClaudeLaunchTurn() {
-        const mapped = failClaudeLaunchTurn(this.claudeSessionProtocolState);
+    failClaudeLaunchTurn(failure?: SessionTurnFailure) {
+        const mapped = failClaudeLaunchTurn(this.claudeSessionProtocolState, failure);
         this.claudeSessionProtocolState.currentTurnId = mapped.currentTurnId;
         this.enqueueSessionProtocolEnvelopes(mapped.envelopes);
     }
 
-    closeClaudeSessionTurn(status: SessionTurnEndStatus = 'completed', options?: { opensTurn: true }) {
+    closeClaudeSessionTurn(status: SessionTurnEndStatus = 'completed', options?: { opensTurn?: true; failure?: SessionTurnFailure }) {
         void this.reconcileClaudeTranscriptUsage();
         this.claudeStreamedUsage.drain(false);
-        const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status, options?.opensTurn);
+        const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status, options?.opensTurn, options?.failure);
         this.claudeSessionProtocolState.currentTurnId = mapped.currentTurnId;
         if (!mapped.envelopes.length) this.inputEvidence.setPending(null);
         this.enqueueSessionProtocolEnvelopes(mapped.envelopes);

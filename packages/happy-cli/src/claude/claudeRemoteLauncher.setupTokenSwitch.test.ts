@@ -628,6 +628,8 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
         expect(requestSetupTokenStart).toHaveBeenCalledTimes(2);
         expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message',
             message: describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_UNAVAILABLE')), isError: true });
+        // An organization start refusal is not a crash: no closed reason is guessed for it.
+        expect(client.failClaudeLaunchTurn).toHaveBeenCalledWith(undefined);
     });
     it('queues a batch held back after start admission once when switching to local mode', async () => {
         vi.mocked(requestSetupTokenStart)
@@ -1075,6 +1077,8 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
             const errors = client.sendSessionEvent.mock.calls.map(([event]) => event).filter(event => event.isError);
             expect(errors).toEqual([{ type: 'message', message: USAGE_LIMIT_STOPPED_NOTICE, isError: true }]);
             expect(errors[0].message).not.toBe(describeClaudeLaunchFailure(exit));
+            // Saycode specs/channel-turn-failure-reasons — the messenger hears the limit, not a crash.
+            expect(client.failClaudeLaunchTurn).toHaveBeenCalledWith({ failureReason: 'usage_limit' });
         } finally { await handlers.get('switch')?.(); await launched; }
     });
 

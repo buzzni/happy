@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createId } from '@paralleldrive/cuid2';
 import {
   createEnvelope,
+  SESSION_TURN_FAILURE_REASONS,
   sessionEnvelopeSchema,
   sessionEventSchema,
   type SessionEvent,
@@ -68,6 +69,23 @@ describe('session protocol schemas', () => {
     for (const event of events) {
       expect(sessionEventSchema.safeParse(event).success).toBe(true);
     }
+  });
+
+  // Saycode specs/channel-turn-failure-reasons — R2·R8: a failed turn may name why, as a closed code.
+  it('carries a closed failure reason and a usage-limit reset time on turn-end', () => {
+    expect(sessionEventSchema.parse({ t: 'turn-end', status: 'failed', failureReason: 'usage_limit', resetsAt: 1765000000 }))
+      .toEqual({ t: 'turn-end', status: 'failed', failureReason: 'usage_limit', resetsAt: 1765000000 });
+    for (const reason of SESSION_TURN_FAILURE_REASONS) {
+      expect(sessionEventSchema.parse({ t: 'turn-end', status: 'failed', failureReason: reason })).toMatchObject({ failureReason: reason });
+    }
+  });
+
+  it('keeps a turn-end whose failure fields it does not understand, without them', () => {
+    // A newer runtime may add a reason. Dropping the whole terminal would leave the turn open forever.
+    expect(sessionEventSchema.parse({ t: 'turn-end', status: 'failed', failureReason: 'some_future_reason', resetsAt: 'soon' }))
+      .toEqual({ t: 'turn-end', status: 'failed' });
+    expect(sessionEventSchema.parse({ t: 'turn-end', status: 'failed', failureReason: 'usage_limit', resetsAt: 1.5 }))
+      .toEqual({ t: 'turn-end', status: 'failed', failureReason: 'usage_limit' });
   });
 
   it('rejects malformed events', () => {
