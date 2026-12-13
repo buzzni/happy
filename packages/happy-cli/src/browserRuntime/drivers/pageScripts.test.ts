@@ -7,13 +7,15 @@ import { COLLECT_FRAME } from './pageScripts'
 // happy-cli is type-checked without the DOM lib (see pageScripts.ts), so the jsdom document is reached untyped.
 const document = (globalThis as unknown as { document: any }).document
 const collectFrame = new Function(`return (${COLLECT_FRAME})`)() as (limits: { maxElements: number; maxTextChars: number }, scope: null) => { json: string }
-const values = (maxElements = 50) => (JSON.parse(collectFrame({ maxElements, maxTextChars: 1000 }, null).json).elements as Array<{ name: string; value?: string }>)
+const elements = (maxElements = 50) => JSON.parse(collectFrame({ maxElements, maxTextChars: 1000 }, null).json).elements as Array<{ name: string; value?: string }>
+const values = (maxElements = 50) => elements(maxElements)
     .reduce<Record<string, string | undefined>>((out, element) => ({ ...out, [element.name]: element.value }), {})
 
 afterEach(() => {
     document.body.innerHTML = ''
     delete (globalThis as Record<string, unknown>).sayBrowserVaultFilledFields
     delete (globalThis as Record<string, unknown>).sayBrowserPasswordFields
+    delete (globalThis as Record<string, unknown>).sayBrowserPasswordKeys
 })
 
 describe('COLLECT_FRAME secret fields', () => {
@@ -48,5 +50,20 @@ describe('COLLECT_FRAME secret fields', () => {
     it('applies the same rules to a textarea', () => {
         document.body.innerHTML = '<textarea aria-label="Code" autocomplete="one-time-code">123456</textarea><textarea aria-label="Note">hi</textarea>'
         expect(values()).toEqual({ Code: undefined, Note: 'hi' })
+    })
+
+    // An unlabelled textarea is named by its text, which is its value: a secret one must not leak through the name.
+    it('does not name a secret textarea by its text', () => {
+        document.body.innerHTML = '<textarea autocomplete="one-time-code" name="otp">secret-123456</textarea><textarea>public note</textarea>'
+        expect(elements().map((element) => element.name)).toEqual(['otp', 'public note'])
+    })
+
+    it('remembers a password field inside a shadow root even past the element limit', () => {
+        document.body.innerHTML = '<input aria-label="First" value="a"><div id="host"></div>'
+        const shadow = document.getElementById('host').attachShadow({ mode: 'open' })
+        shadow.innerHTML = '<input aria-label="Shadow secret" type="password" value="sp">'
+        values(1)
+        shadow.querySelector('input').type = 'text'
+        expect(values()).toEqual({ First: 'a', 'Shadow secret': undefined })
     })
 })

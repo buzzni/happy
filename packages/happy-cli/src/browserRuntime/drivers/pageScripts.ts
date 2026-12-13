@@ -187,16 +187,22 @@ ${ELEMENT_NAMING}
             return
         }
         const tag = element.tagName.toLowerCase()
-        const entry = { tag, role: roleOf(element), name: nameOf(element), visible: isVisible(element) }
+        const secret = (tag === 'input' || tag === 'textarea') && holdsSecret(element)
+        let name = nameOf(element)
+        // An unlabelled textarea is named by its text, which is its value.
+        if (secret && tag === 'textarea' && name && name === clean(element.textContent)) name = clean(element.getAttribute('name') || element.getAttribute('title') || '')
+        const entry = { tag, role: roleOf(element), name, visible: isVisible(element) }
         const value = (element).value
         // Password values are never read out, not even redacted-length hints.
-        if (!((tag === 'input' || tag === 'textarea') && holdsSecret(element)) && !isContainer(element) && typeof value === 'string' && value !== '') entry.value = value.slice(0, 200)
+        if (!secret && !isContainer(element) && typeof value === 'string' && value !== '') entry.value = value.slice(0, 200)
         if ((element).disabled === true || element.getAttribute('aria-disabled') === 'true') entry.disabled = true
         elements.push(entry)
         nodes.push(element)
     }
     const walk = (root) => {
         for (const element of Array.from(root.querySelectorAll('*'))) {
+            // Remembered even past the element limit; the document scan above does not reach shadow roots.
+            if (element.tagName === 'INPUT' && (element.type || '').toLowerCase() === 'password') rememberPassword(element)
             if (element.matches(INTERACTIVE) || element.matches(CONTAINER)) record(element)
             if (element.shadowRoot) walk(element.shadowRoot)
         }
