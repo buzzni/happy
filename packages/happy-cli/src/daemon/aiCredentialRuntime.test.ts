@@ -2365,7 +2365,6 @@ describe('AI credential machine runtime', () => {
     })
 
     expect(calls.map(({ command, args }) => [command, args])).toEqual([
-      ['uv', ['--version']],
       ['cswap', ['--version']],
       ['cswap', ['config', 'set', 'autoswitch.threshold', '95']],
       ['cswap', ['config', 'set', 'autoswitch.strategy', 'consume-first']],
@@ -3423,7 +3422,6 @@ describe('AI credential machine runtime', () => {
     await runtime.rotation({ action: 'start' })
 
     expect(calls.map(({ command, args }) => [command, args])).toEqual([
-      ['uv', ['--version']],
       ['cswap', ['--version']],
       ['cswap', ['config', 'set', 'autoswitch.threshold', '95']],
       ['cswap', ['config', 'set', 'autoswitch.strategy', 'consume-first']],

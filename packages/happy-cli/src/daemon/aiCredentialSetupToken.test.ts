@@ -54,7 +54,7 @@ type Slot = { number: number; email: string; organizationUuid?: string; usageSta
 
 // A stateful stand-in for cswap. `marked` keeps managed metadata like the token runtime; an
 // unmarked build drops it, as upstream does.
-function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
+function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
   const kind = options.runtime ?? 'marked'
   const state = { slots: [...initial], active: activeAccountNumber }
   const calls: Array<{ command: string; args: string[] }> = []
@@ -74,6 +74,7 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
     }
     if (command === 'cswap' && kind === 'missing') throw Object.assign(new Error('not found'), { kind: 'COMMAND_NOT_AVAILABLE' })
     if (command === 'cswap' && args[0] === '--version') return { stdout: `cswap ${options.cswapVersion ?? '0.27.0b1'}`, stderr: '' }
+    if (command === 'uv' && options.noUv) throw new AiCredentialRuntimeError('COMMAND_NOT_AVAILABLE')
     if (command === 'uv' && args[0] === 'python' && options.noUvPython) {
       if (args[1] === 'dir') return { stdout: 'C:\\Users\\operator\\AppData\\Roaming\\uv\\python\r\n', stderr: '' }
       throw Object.assign(new Error('No interpreter found for Python >=3.12'), { kind: 'COMMAND_FAILED' })
@@ -910,6 +911,23 @@ describe('managed Claude setup-token runtime', () => {
     const { runtime, calls } = fakeMachine([], null, { cswapVersion: '0.26.0', noUvPython: true })
     await expect(runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))).rejects.not.toMatchObject({ failureCause: 'Error:ENOENT' })
     expect(installs(calls)).toEqual([])
+  })
+
+  // 2026-12-14 sean: Desktop installed cswap with its own uv, which the daemon cannot find. The daemon still ran
+  // `uv --version` before every apply, so each new assignment failed with COMMAND_NOT_AVAILABLE.
+  it('applies with an installed current claude-swap when uv itself is missing', async () => {
+    const { runtime, state, calls } = fakeMachine([], null, { cswapVersion: '0.27.0b2', noUv: true })
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    expect(state.slots).toEqual([expect.objectContaining({ managedAccountId: A, credentialGeneration: 1 })])
+    expect(calls.some(call => call.command === 'uv')).toBe(false)
+  })
+
+  it('still needs uv when claude-swap must be installed', async () => {
+    const { runtime, state, calls } = fakeMachine([], null, { cswapVersion: '0.26.0', noUv: true })
+    await expect(runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))).rejects.toMatchObject({ kind: 'COMMAND_NOT_AVAILABLE' })
+    expect(state.slots).toEqual([])
+    // The daemon log names the missing uv itself, not a later Python lookup.
+    expect(calls.filter(call => call.command === 'uv').map(call => call.args)).toEqual([['--version']])
   })
 
   it('never takes over a personally imported slot with the same synthetic email but no managed metadata', async () => {
