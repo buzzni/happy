@@ -665,7 +665,8 @@ async function runClaudeRemote(
                     cwd: spawnOptions.cwd,
                     env: spawnOptions.env,
                     signal: spawnOptions.signal,
-                    detached: true,
+                    detached: process.platform !== 'win32',
+                    windowsHide: true,
                     stdio: ['pipe', 'pipe', 'inherit'],
                 });
                 writerProcessTree?.track(child);
@@ -921,7 +922,12 @@ function readTurnText(content: unknown): string {
     // Expose query control methods to permission handler
     if (opts.onQueryReady) {
         opts.onQueryReady({
-            setPermissionMode: (mode: string) => response.setPermissionMode(mode as any),
+            setPermissionMode: async (mode: string) => {
+                const confirmed = await response.setPermissionMode(mode as Parameters<typeof response.setPermissionMode>[0]);
+                if (confirmed?.mode !== undefined && confirmed.mode !== mode) {
+                    throw new Error('Claude applied a different permission mode');
+                }
+            },
             // Ends the running turn through the SDK without killing its process.
             interrupt: () => response.interrupt(),
             // One background task (specs/agent-background-work-panel R2); its end arrives as a new task list.
