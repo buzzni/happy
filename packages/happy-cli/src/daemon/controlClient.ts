@@ -287,6 +287,8 @@ export async function notifyDaemonSessionRuntime(
     assistantTurns?: number;
     providerTokens?: number;
     launchedBackgroundJob?: boolean;
+    /** Whether a native Codex screen is attached; sent only by a session lending one. */
+    terminalScreen?: boolean;
     lastProcessedSeq?: number;
     mode?: 'local' | 'remote';
     /** The provider conversation the session runs, for the daemon's resume record. */

@@ -1884,6 +1884,7 @@ export async function startDaemon(): Promise<void> {
         launchedBackgroundJob?: boolean;
         lastProcessedSeq?: number;
         mode?: 'local' | 'remote';
+        terminalScreen?: boolean;
         providerIdentity?: ProviderIdentity;
         updatedAt: number;
       },
@@ -1954,6 +1955,7 @@ export async function startDaemon(): Promise<void> {
         ? Math.max(runtime.lastProcessedSeq ?? 0, prev?.lastProcessedSeq ?? 0)
         : undefined;
       const mode = runtime.mode ?? prev?.mode;
+      const terminalScreen = runtime.terminalScreen ?? prev?.terminalScreen;
       trackedSession.runtime = {
         ...(runtime.reportSeq !== undefined ? { reportSeq: runtime.reportSeq } : {}),
         thinking: runtime.thinking ?? prev?.thinking ?? false,
@@ -1966,6 +1968,7 @@ export async function startDaemon(): Promise<void> {
         ...(launchedBackgroundJob ? { launchedBackgroundJob } : {}),
         ...(lastProcessedSeq !== undefined ? { lastProcessedSeq } : {}),
         ...(mode !== undefined ? { mode } : {}),
+        ...(terminalScreen !== undefined ? { terminalScreen } : {}),
         updatedAt: runtime.updatedAt,
       };
       autonomousQualityGateRegistry.noteSessionRuntime(sessionId, {

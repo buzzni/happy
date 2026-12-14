@@ -62,9 +62,10 @@ vi.mock('@/utils/MessageQueue2', async (importOriginal) => {
 });
 
 /** The attach endpoint the runner opens for the screen, and the screen's own way in. */
-const screen: { input: { submitTurn(text: string): Promise<void> } | null; openedOn: string[] } = { input: null, openedOn: [] };
+type ScreenInput = { submitTurn(text: string): Promise<void>; screenAttached(attached: boolean): void };
+const screen: { input: ScreenInput | null; openedOn: string[] } = { input: null, openedOn: [] };
 vi.mock('./terminalAttach/runnerAttach', () => ({
-    createRunnerTerminalAttach: (input: { submitTurn(text: string): Promise<void> }) => {
+    createRunnerTerminalAttach: (input: ScreenInput) => {
         screen.input = input;
         return { ensureStarted: (threadId: string) => { screen.openedOn.push(threadId); }, noteTurnInput: vi.fn(), close: vi.fn(async () => {}) };
     },
@@ -119,6 +120,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({
 }));
 
 let sessionMetadata: Record<string, unknown> = {};
+let lastStub: ReturnType<typeof sessionStub> | null = null;
 
 function sessionStub() {
     return {
@@ -147,6 +149,7 @@ function sessionStub() {
         drainAttachmentsForUserMessage: vi.fn(async () => []),
         rpcHandlerManager: { registerHandler: vi.fn() },
         keepAlive: vi.fn(),
+        setTerminalScreenAttached: vi.fn(),
         sendSessionDeath: vi.fn(),
         flush: vi.fn(async () => {}),
         close: vi.fn(async () => {}),
@@ -200,6 +203,7 @@ describe('a Codex conversation started for the native screen (specs/terminal-nat
             });
         }
         await watcher;
+        lastStub = stub;
         expect(vi.mocked(logger.warn).mock.calls.filter(([message]) => message === 'Error in codex session:')
             .map(([, error]) => error instanceof Error ? error.stack : error)).toEqual([]);
     }
@@ -240,6 +244,17 @@ describe('a Codex conversation started for the native screen (specs/terminal-nat
             await vi.waitFor(() => expect(screen.openedOn).toEqual(['thread-before']), { timeout: 30_000 });
         }, { resumeThreadId: 'thread-before' });
         expect(threadCalls()).toEqual(['resumeThread']);
+    }, 60_000);
+
+    // The session stays in remote mode for the screen; the daemon keeps it while a person is at the screen.
+    it('tellsTheSessionWhetherAScreenIsAttached', async () => {
+        vi.stubEnv(TERMINAL_ATTACH_ENV, '1');
+        await run(async () => {
+            await vi.waitFor(() => expect(screen.openedOn).toEqual(['thread-opened']), { timeout: 30_000 });
+            screen.input!.screenAttached(true);
+            screen.input!.screenAttached(false);
+        });
+        expect(lastStub!.setTerminalScreenAttached.mock.calls).toEqual([[true], [false]]);
     }, 60_000);
 
     it('opensNothingAheadForAConversationNoScreenAttachesTo', async () => {

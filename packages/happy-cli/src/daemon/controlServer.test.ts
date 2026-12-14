@@ -417,6 +417,17 @@ describe('controlServer POST /session-runtime', () => {
     expect(runtimeReports[0].runtime).toMatchObject({ providerIdentity: { claudeSessionId: '11111111-2222-4333-8444-555555555555' } })
   })
 
+  it('forwards whether a native screen is attached to the session', async () => {
+    const res = await fetch(`${baseUrl}/session-runtime`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'session-1', terminalScreen: true }),
+    })
+
+    expect(res.status).toBe(200)
+    expect(runtimeReports[0].runtime).toMatchObject({ terminalScreen: true })
+  })
+
   it('refuses a fractional turn-end timestamp at the door rather than merging it', async () => {
     const res = await fetch(`${baseUrl}/session-runtime`, {
       method: 'POST',

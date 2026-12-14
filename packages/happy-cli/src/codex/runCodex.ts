@@ -1754,6 +1754,7 @@ export async function runCodex(opts: {
             return result.success ? { ok: true as const } : { ok: false as const, error: result.error };
         },
         interrupt: () => handleAbort({ pauseGoal: true }),
+        screenAttached: (attached) => session.setTerminalScreenAttached(attached),
         log: (message) => logger.debug(message),
     }) : null;
     /*

@@ -28,6 +28,8 @@ export interface RunnerTerminalAttachInput {
     submitTurn(text: string): Promise<void>
     steer(text: string): Promise<{ ok: true } | { ok: false; error: string }>
     interrupt(): Promise<void>
+    /** Whether a person has the native screen open: the session stays remote for it, so the daemon learns it from here. */
+    screenAttached(attached: boolean): void
     log(message: string): void
 }
 
@@ -71,6 +73,7 @@ export function createRunnerTerminalAttach(input: RunnerTerminalAttachInput) {
             starting = startCodexAttachServer({
                 happyHomeDir: input.happyHomeDir,
                 sessionId: input.sessionId(),
+                onScreens: (count) => input.screenAttached(count > 0),
                 deps: {
                     threadId: currentThread,
                     initializeResult: () => input.client.terminalAttachSeed.initializeResult,

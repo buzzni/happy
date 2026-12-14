@@ -27,6 +27,13 @@ describe('terminal attach reaper wiring', () => {
     expect(recovered).toContain('...(persisted.terminalAttach ? { terminalAttach: true } : {}),')
   })
 
+  it('keepsTheLatestReportOfAnAttachedScreenOnTheTrackedSession', async () => {
+    const source = await runSource()
+    const merge = source.slice(source.indexOf('const prev = trackedSession.runtime;'), source.indexOf('autonomousQualityGateRegistry.noteSessionRuntime('))
+    expect(merge).toContain('const terminalScreen = runtime.terminalScreen ?? prev?.terminalScreen;')
+    expect(merge).toContain('...(terminalScreen !== undefined ? { terminalScreen } : {}),')
+  })
+
   it('handsTheMarkToTheIdleStopGuard', async () => {
     const source = await runSource()
     const guard = source.slice(source.indexOf('const decision = evaluateIdleStopGuard({'))

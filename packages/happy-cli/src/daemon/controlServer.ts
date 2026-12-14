@@ -517,6 +517,8 @@ export function startDaemonControlServer({
           assistantTurns: z.number().int().min(0).optional(),
           providerTokens: z.number().int().min(0).optional(),
           launchedBackgroundJob: z.boolean().optional(),
+          /** Whether a native Codex screen is attached. Sent only by a session lending one to `scode`. */
+          terminalScreen: z.boolean().optional(),
           /** Last message seq delivered to the agent loop. Absent on older CLIs. */
           lastProcessedSeq: z.number().optional(),
           mode: z.enum(['local', 'remote']).optional(),
@@ -537,7 +539,7 @@ export function startDaemonControlServer({
         }
       }
     }, async (request, reply) => {
-      const { sessionId, reportSeq, thinking, hasOpenToolCall, pendingUserInput, lastUserInteractionAt, lastTurnEndAt, assistantTurns, providerTokens, launchedBackgroundJob, lastProcessedSeq, mode, hostPid, claudeSessionId, codexThreadId } = request.body;
+      const { sessionId, reportSeq, thinking, hasOpenToolCall, pendingUserInput, lastUserInteractionAt, lastTurnEndAt, assistantTurns, providerTokens, launchedBackgroundJob, terminalScreen, lastProcessedSeq, mode, hostPid, claudeSessionId, codexThreadId } = request.body;
 
       const refusal = await refuseUnverifiedManagedReport({
         kind: 'session-runtime',
@@ -560,6 +562,7 @@ export function startDaemonControlServer({
         ...(assistantTurns !== undefined ? { assistantTurns } : {}),
         ...(providerTokens !== undefined ? { providerTokens } : {}),
         ...(launchedBackgroundJob !== undefined ? { launchedBackgroundJob } : {}),
+        ...(terminalScreen !== undefined ? { terminalScreen } : {}),
         ...(lastProcessedSeq !== undefined ? { lastProcessedSeq } : {}),
         ...(mode !== undefined ? { mode } : {}),
         ...(claudeSessionId || codexThreadId ? { providerIdentity: { ...(claudeSessionId ? { claudeSessionId } : {}), ...(codexThreadId ? { codexThreadId } : {}) } } : {}),
