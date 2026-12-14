@@ -12,10 +12,10 @@ import { PermissionHandler } from './permissionHandler';
 type State = { requests?: Record<string, unknown> };
 
 let uid: number;
-let getuid: ReturnType<typeof vi.spyOn>;
+let getuid: { mockRestore(): void };
 beforeEach(() => {
     uid = 0;
-    getuid = vi.spyOn(process, 'getuid').mockImplementation(() => uid);
+    getuid = vi.spyOn(process as { getuid(): number }, 'getuid').mockImplementation(() => uid);
 });
 afterEach(() => {
     getuid.mockRestore();

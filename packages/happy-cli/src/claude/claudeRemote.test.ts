@@ -240,10 +240,10 @@ describe('claudeRemote', () => {
         const saveRootMode = (rootClaudeMode: string | undefined) =>
             writeFileSync(configuration.settingsFile, JSON.stringify({ schemaVersion: 2, rootClaudeMode }));
         let uid: number;
-        let getuid: ReturnType<typeof vi.spyOn>;
+        let getuid: { mockRestore(): void };
         beforeEach(() => {
             uid = 0;
-            getuid = vi.spyOn(process, 'getuid').mockImplementation(() => uid);
+            getuid = vi.spyOn(process as { getuid(): number }, 'getuid').mockImplementation(() => uid);
         });
         afterEach(() => {
             getuid.mockRestore();
