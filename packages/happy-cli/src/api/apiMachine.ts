@@ -69,6 +69,7 @@ import { RpcHandlerManager } from './rpc/RpcHandlerManager';
 import { machineServerLane } from './rpc/serverLane';
 import { machineDelegationLane } from './rpc/delegationLane';
 import { SCODE_RELAY_METHOD } from '@/daemon/scodeDesktopRelay';
+import { REMOTE_FOLDERS_METHOD } from '@/daemon/remoteFolderApproval';
 import { AGENT_DELEGATION_CAPABILITY, delegationLaneAdmission, registerAgentDelegationRpc, type AgentDelegationHost } from '@/daemon/agentDelegationMethods';
 import { createMachineMetadataHandlers, probeLocalHttp, runFileWithoutShell } from '@/daemon/machineMetadataMethods';
 import { createWorkspaceCurrentPrHandler, createWorkspaceGitStatusHandler, WORKSPACE_CURRENT_PR_METHOD, WORKSPACE_GIT_STATUS_METHOD } from '@/daemon/workspaceGitStatus';
@@ -651,6 +652,8 @@ type MachineRpcHandlers = {
     appWarmTurn?: (params: unknown) => Promise<AppWarmTurnDelivery>;
     /** aplus-dev-studio-desktop specs/terminal-remote-work-pc — the person's Desktop claims and answers `happy scode` requests. */
     scodeRelay?: (params: unknown) => Promise<unknown>;
+    /** aplus-dev-studio-desktop specs/approved-folder-roots R15 — the person's Desktop manages folders outside home here. */
+    remoteFolders?: (params: unknown) => Promise<unknown>;
     daemonSessionState?: (request: unknown) => Promise<DaemonSessionStateResponse>;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     /** The key a session reported when it started (persisted sessions), for `returnSessionKey`. Null when it never reported one. */
@@ -1342,10 +1345,14 @@ export class ApiMachineClient {
         agentDelegation,
         appWarmTurn,
         scodeRelay,
+        remoteFolders,
     }: MachineRpcHandlers) {
         // Customer lane only: the Desktop that read the request from this PC's key-encrypted state answers it.
         if (scodeRelay && !this.managedHandlers && !this.windowsStandaloneTrial) {
             this.rpcHandlerManager.registerHandler(SCODE_RELAY_METHOD, scodeRelay, { customerBound: true });
+        }
+        if (remoteFolders && !this.managedHandlers && !this.windowsStandaloneTrial) {
+            this.rpcHandlerManager.registerHandler(REMOTE_FOLDERS_METHOD, remoteFolders, { customerBound: true });
         }
         this.appWarmTurnRpcAvailable = !!appWarmTurn && !this.managedHandlers && !this.windowsStandaloneTrial;
         if (appWarmTurn && this.appWarmTurnRpcAvailable) this.rpcHandlerManager.registerHandler(APP_WARM_TURN_METHOD, appWarmTurn);

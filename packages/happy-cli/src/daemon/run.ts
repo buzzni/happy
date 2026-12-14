@@ -110,6 +110,8 @@ import { cleanupDaemonState, isDaemonRunningCurrentlyInstalledHappyVersion, stop
 import { preflightDaemonControlServer, startDaemonControlServer } from './controlServer';
 import { createAgentBrowserPhoneRelay, PHONE_RELAY_TIMEOUT_MS } from './agentBrowserPhoneRelay';
 import { createScodeDesktopRelay, type ScodeDesktopRelay } from './scodeDesktopRelay';
+import { createRemoteFolderApproval } from './remoteFolderApproval';
+import { resolveMachineLockdownPolicy } from './machineLockdownPolicy';
 import { createLocalCodexSkillControl } from './localCodexSkills';
 import { approvedCodexSkillDirectory, createCodexSkillListHandler } from '@/codex/codexSkillCatalog';
 import { BrowserBridge } from './browserBridge';
@@ -6379,9 +6381,15 @@ export async function startDaemon(): Promise<void> {
     const prepareBrowserSessionReconnect = createBrowserSessionReconnect();
     // Set RPC handlers
     const scodeRelay = scodeDesktopRelay;
+    // Same PCs as the relay: the person's Desktop that holds this PC's key manages its folders on the customer lane.
+    const remoteFolders = scodeRelay ? createRemoteFolderApproval({
+      happyHomeDir: configuration.happyHomeDir,
+      rpcAllowedRootMode: () => resolveMachineLockdownPolicy().rpcAllowedRootMode,
+    }) : null;
     apiMachine.setRPCHandlers({
       ...(managedRuntimeActive ? {} : { sessionRetention }),
       ...(scodeRelay ? { scodeRelay: (params: unknown) => scodeRelay.rpc(params) } : {}),
+      ...(remoteFolders ? { remoteFolders } : {}),
       // aplus-dev-studio specs/cross-machine-agent-delegation: links a person installed from Desktop.
       ...(managedRuntimeActive || standaloneWindows ? {} : { agentDelegation: {
         store: createAgentDelegationStore({ path: join(configuration.happyHomeDir, 'agent-delegation.json'), log: message => logger.debug(message) }),
@@ -6723,6 +6731,7 @@ export async function startDaemon(): Promise<void> {
     apiMachine.connect();
     // Clears requests a previous daemon left in the state and tells the Desktop this daemon serves them.
     void scodeDesktopRelay?.advertise();
+    if (remoteFolders) void apiMachine.updateDaemonState((state) => ({ ...(state ?? { status: 'running' }), remoteFolderApproval: 1 }));
     if (workMachine) {
       stopWorkMachineCredential = watchWorkMachineCredential({
         initial: workMachine.initial,

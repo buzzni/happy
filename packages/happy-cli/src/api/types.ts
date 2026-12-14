@@ -493,6 +493,11 @@ export const DaemonStateSchema = z.object({
    * which answers over the `scode-relay` machine RPC. Present (possibly empty) only on a daemon that serves it.
    */
   scodeRequests: z.array(ScodeRelayRequestSchema).max(4).optional(),
+  /**
+   * aplus-dev-studio-desktop specs/approved-folder-roots R15 — the person's Desktop elsewhere may browse, approve, list
+   * and revoke folders outside home here (`approved-folders:remote-v1`). Present only on a daemon that registered it.
+   */
+  remoteFolderApproval: z.literal(1).optional(),
 })
 
 export type DaemonState = z.infer<typeof DaemonStateSchema>

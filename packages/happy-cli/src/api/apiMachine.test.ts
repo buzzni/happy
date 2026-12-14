@@ -1216,6 +1216,12 @@ describe('ApiMachineClient socket reconnection', () => {
         const client = new ApiMachineClient('fake-token', makeMachine());
         client.setRPCHandlers({ ...base, scodeRelay });
         expect((client as any).rpcHandlerManager.registerHandler).toHaveBeenCalledWith('scode-relay', scodeRelay, { customerBound: true });
+        // specs/approved-folder-roots R15: the person's Desktop manages this PC's folders on the same lane.
+        expect((without as any).rpcHandlerManager.registerHandler.mock.calls.map(([name]: [string]) => name)).not.toContain('approved-folders:remote-v1');
+        const remoteFolders = vi.fn(async () => ({ ok: true }));
+        const managing = new ApiMachineClient('fake-token', makeMachine());
+        managing.setRPCHandlers({ ...base, remoteFolders });
+        expect((managing as any).rpcHandlerManager.registerHandler).toHaveBeenCalledWith('approved-folders:remote-v1', remoteFolders, { customerBound: true });
     });
 
     // aplus-dev-studio-desktop ADR-085: a strict machine's AI browser console rides the customer-key lane only.
