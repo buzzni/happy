@@ -3720,6 +3720,7 @@ export async function startDaemon(): Promise<void> {
         const personalResumeWorkspace = { ...(resumeMcpConfigProjectId ? { projectId: resumeMcpConfigProjectId } : {}), ...(options?.personalChatId ? { personalChatId: options.personalChatId } : {}) };
         if (resumePersonal) assertPersonalEndpointWorkspace(resumePersonal.workspace, personalResumeWorkspace);
         resumingSetupTokenSessions.set(happySessionId, tracked);
+        const credentialStartedAt = Date.now();
         let resumedCredentials: { environment: Record<string, string>; rebound: boolean };
         try {
           resumedCredentials = resumePersonal && pickedPersonal ? { environment: await personalEndpointEnvironment('claude', pickedPersonal, machineId, 'resume', personalResumeWorkspace), rebound: false } : tracked.agentEnvironment?.[AGENT_PLAN_DESCRIPTOR_ENV] ? { environment: {}, rebound: false } : recoveredMachineEnvironment ? { environment: recoveredMachineEnvironment, rebound: false } : resumeOrgEndpoint
@@ -3733,6 +3734,7 @@ export async function startDaemon(): Promise<void> {
             rebind: (sessionId, running) => setupTokenAccountSwitch?.rebind(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
           });
         } finally {
+          logger.debug(`[timing] resume managed-credential-environment ${Date.now() - credentialStartedAt}ms`);
           resumingSetupTokenSessions.delete(happySessionId);
         }
         const managedAiCredentialEnvironment = resumedCredentials.environment;
@@ -3933,6 +3935,7 @@ export async function startDaemon(): Promise<void> {
       options: SpawnSessionOptions,
       trustedMcpContext?: AutomationMcpSpawnContext,
     ): Promise<SpawnSessionResult> => {
+      const spawnStartedAt = Date.now();
       const endLaunch = await worktreeRemovalReservations.beginLaunch(options.directory);
       let workspaceReservation: Awaited<ReturnType<NonNullable<typeof contextWorkspace>['beginManualLaunch']>> | null = null;
       const workspaceLaunch: WorkspaceLaunchObservation = { submitted: false, tracked: false };
@@ -3961,12 +3964,20 @@ export async function startDaemon(): Promise<void> {
             }
           }
         }
-        finally { stopSubmissionObservation?.(); endLaunch(); }
+        finally {
+          stopSubmissionObservation?.();
+          endLaunch();
+          logger.debug(`[timing] spawn total ${Date.now() - spawnStartedAt}ms`);
+        }
       }
     };
 
     const resumeSession = (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> =>
-      shareResumeInFlight(resumeInFlight, happySessionId, options?.aiAuthRequirement, () => spawnResumedSession(happySessionId, options));
+      shareResumeInFlight(resumeInFlight, happySessionId, options?.aiAuthRequirement, async () => {
+        const started = Date.now();
+        try { return await spawnResumedSession(happySessionId, options); }
+        finally { logger.debug(`[timing] resume total ${Date.now() - started}ms`); }
+      });
 
     const queueCheckpointRestart = createCheckpointRestartQueue();
     const restartCheckpointSession = (authority: CheckpointRpcSessionAuthority, preserveProtection = false): Promise<void> =>

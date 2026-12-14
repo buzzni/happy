@@ -153,7 +153,7 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
     makeTempDir: vi.fn(async () => '/tmp/happy-setup-token-fixed'),
     supervisor: { enable: vi.fn(async () => undefined), stop: vi.fn(async () => undefined), status: vi.fn(() => ({ state: 'running' as const, lastErrorKind: null })) },
   })
-  return { runtime, calls, state, files, syncEvents }
+  return { runtime, calls, state, files, syncEvents, execFile }
 }
 const inference = (calls: Array<{ command: string; args: string[] }>) => calls.filter(call => call.command === 'claude')
 const installs = (calls: Array<{ command: string; args: string[] }>) => calls.filter(call => call.command === 'uv' && call.args[0] === 'tool')
@@ -645,6 +645,43 @@ describe('managed Claude setup-token runtime', () => {
       .toMatchObject({ success: false })
     await runtime.launchSession(env, () => spawnHappyCLI(['claude'], { env }))
     expect(crossSpawn).toHaveBeenLastCalledWith(expect.any(String), expect.any(Array), expect.objectContaining({ env }))
+  })
+
+  it.each(['spawn', 'resume'])('keeps a blocked status read off the bound %s path while fencing writes', async action => {
+    const { runtime, execFile } = fakeMachine([], null)
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    const choice = () => ({ kind: 'claude-setup-token' as const, managedAccountId: A,
+      groupScope: 'company-1', credentialGeneration: 1, bindingGrant: bindingGrant() })
+    const resume = action === 'resume'
+      ? readSetupTokenResumeSelection(captureSaycodeAgentEnvironment(await runtime.sessionEnvironment('claude', choice())))!
+      : undefined
+    const run = execFile.getMockImplementation()!
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    execFile.mockClear().mockImplementationOnce(async (...args) => { await blocked; return run(...args) })
+    const status = runtime.status({ provider: 'claude' })
+    const duplicate = runtime.status({ provider: 'claude' })
+    const start = vi.fn(() => 'started')
+    const launch = runtime.sessionEnvironment('claude', resume?.selection ?? choice(), resume?.binding)
+      .then(env => runtime.launchSession(env, start))
+    try {
+      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce())
+      expect(await launch).toBe('started')
+      const lists = () => execFile.mock.calls.filter(([, args]) => args[0] === 'list').length
+      expect(lists()).toBe(3) // One status read plus independent prepare and launch checks.
+      let changed = false
+      const write = runtime.groupSync(sync(2, payload(managed(A, 2, fakeToken('b'))))).then(() => { changed = true })
+      await new Promise(resolve => setImmediate(resolve))
+      expect(changed).toBe(false)
+      const stale = runtime.sessionEnvironment('claude', resume?.selection ?? choice(), resume?.binding)
+      const refused = expect(stale).rejects.toThrow()
+      release()
+      await Promise.all([status, duplicate, write, refused])
+      expect(changed).toBe(true)
+    } finally {
+      release()
+      await Promise.allSettled([status, duplicate, launch])
+    }
   })
 
   it('reads the slot roster and token export together for a launch, each helper start being expensive on Windows', async () => {
