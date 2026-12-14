@@ -58,6 +58,16 @@ describe('happy folders', () => {
         expect(readApprovedFolders(happyHomeDir)).toEqual([]);
     });
 
+    it('reports a list file it cannot write as a write failure, not as a missing folder', async () => {
+        const { outside } = await setup();
+        // In use this is EACCES (another account's runner home); a missing home fails the same write and root cannot bypass it.
+        const happyHomeDir = join(outside, 'no-happy-home');
+        const run = handleFoldersCommand(['approve', outside], { happyHomeDir, cwd: outside, print: () => {} });
+
+        await expect(run).rejects.toThrow(`허용 목록 파일을 쓸 수 없습니다: ${join(happyHomeDir, APPROVED_FOLDERS_FILE)} (ENOENT)`);
+        await expect(handleFoldersCommand(['approve', outside], { happyHomeDir, cwd: outside, print: () => {} })).rejects.not.toThrow(/이 PC에 있는 폴더가 아닙니다/);
+    });
+
     it('revokes an approved folder and keeps the others', async () => {
         const { happyHomeDir, outside, printed, run } = await setup();
         const other = await temporaryDirectory('happy-folders-other-');

@@ -22,12 +22,14 @@ export async function handleFoldersCommand(args: string[], deps: Deps): Promise<
     }
     if ((command !== 'approve' && command !== 'revoke') || args.length !== 2 || !folder) throw new Error(usage);
     const target = resolve(deps.cwd, folder);
-    if (command === 'revoke') {
-        deps.print(revokeFolder(deps.happyHomeDir, target) ? `허용을 취소했습니다: ${target}\n${appliesNote}` : `허용 목록에 없습니다: ${target}`);
-        return;
+    let changed: boolean;
+    try { changed = (command === 'approve' ? approveFolder : revokeFolder)(deps.happyHomeDir, target); }
+    catch (error) {
+        if (error instanceof Error && error.message === 'APPROVED_FOLDER_INVALID') throw new Error(`이 PC에 있는 폴더가 아닙니다: ${target}`);
+        // e.g. HAPPY_HOME_DIR points at another account's runner home this account cannot write (EACCES).
+        const code = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN';
+        throw new Error(`허용 목록 파일을 쓸 수 없습니다: ${join(deps.happyHomeDir, APPROVED_FOLDERS_FILE)} (${code})`);
     }
-    let added: boolean;
-    try { added = approveFolder(deps.happyHomeDir, target); }
-    catch { throw new Error(`이 PC에 있는 폴더가 아닙니다: ${target}`); }
-    deps.print(added ? `허용했습니다: ${target}\n${appliesNote}` : `이미 허용한 폴더입니다: ${target}`);
+    if (command === 'revoke') deps.print(changed ? `허용을 취소했습니다: ${target}\n${appliesNote}` : `허용 목록에 없습니다: ${target}`);
+    else deps.print(changed ? `허용했습니다: ${target}\n${appliesNote}` : `이미 허용한 폴더입니다: ${target}`);
 }
