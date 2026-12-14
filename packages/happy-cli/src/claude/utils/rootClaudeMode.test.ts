@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseRootClaudeMode, readRootClaudeMode } from './rootClaudeMode';
+import { parseRootClaudeMode, readRootClaudeMode, resolveRootClaudeLaunch, rootClaudeGateMode } from './rootClaudeMode';
 
 // aplus-dev-studio specs/root-daemon-claude-mode R3·R4.
 describe('root Claude mode setting', () => {
@@ -35,5 +35,66 @@ describe('root Claude mode setting', () => {
         expect(readRootClaudeMode(file)).toBeUndefined();
         writeFileSync(file, 'null');
         expect(readRootClaudeMode(file)).toBeUndefined();
+    });
+});
+
+// R4: what a Claude launch and a running provider's permission gate do on a root process.
+describe('resolveRootClaudeLaunch', () => {
+    const bypass = ['bypassPermissions', 'yolo'] as const;
+
+    it('runs ask as acceptEdits', () => {
+        for (const requestedMode of bypass) {
+            expect(resolveRootClaudeLaunch({ uid: 0, requestedMode, rootClaudeMode: 'ask' })).toEqual({ kind: 'ask', permissionMode: 'acceptEdits' });
+        }
+    });
+
+    it('keeps bypass for sandbox and tells Claude Code it runs in a sandbox', () => {
+        for (const requestedMode of bypass) {
+            expect(resolveRootClaudeLaunch({ uid: 0, requestedMode, rootClaudeMode: 'sandbox' })).toEqual({ kind: 'sandbox', env: { IS_SANDBOX: '1' } });
+        }
+    });
+
+    it('refuses bypass when nobody chose a root mode', () => {
+        for (const requestedMode of bypass) {
+            expect(resolveRootClaudeLaunch({ uid: 0, requestedMode, rootClaudeMode: undefined })).toEqual({ kind: 'refuse' });
+        }
+    });
+
+    it('leaves every other mode on root unchanged', () => {
+        for (const requestedMode of ['default', 'acceptEdits', 'plan', 'safe-yolo', 'read-only', undefined]) {
+            for (const rootClaudeMode of ['ask', 'sandbox', undefined] as const) {
+                expect(resolveRootClaudeLaunch({ uid: 0, requestedMode, rootClaudeMode }), `${requestedMode}/${rootClaudeMode}`).toEqual({ kind: 'as-requested' });
+            }
+        }
+    });
+
+    it('leaves a non-root process and a platform without uids unchanged', () => {
+        for (const uid of [1000, 501, undefined]) {
+            for (const rootClaudeMode of ['ask', 'sandbox', undefined] as const) {
+                expect(resolveRootClaudeLaunch({ uid, requestedMode: 'bypassPermissions', rootClaudeMode })).toEqual({ kind: 'as-requested' });
+            }
+        }
+    });
+});
+
+describe('rootClaudeGateMode', () => {
+    it('makes a root ask gate approve edits only', () => {
+        expect(rootClaudeGateMode('bypassPermissions', { uid: 0, rootClaudeMode: 'ask' })).toBe('acceptEdits');
+        expect(rootClaudeGateMode('yolo', { uid: 0, rootClaudeMode: 'ask' })).toBe('acceptEdits');
+    });
+
+    it('keeps bypass for a root sandbox gate', () => {
+        expect(rootClaudeGateMode('bypassPermissions', { uid: 0, rootClaudeMode: 'sandbox' })).toBe('bypassPermissions');
+    });
+
+    it('asks for every tool when a root provider is switched to bypass without a choice', () => {
+        expect(rootClaudeGateMode('bypassPermissions', { uid: 0, rootClaudeMode: undefined })).toBe('default');
+    });
+
+    it('leaves non-root processes and other modes unchanged', () => {
+        expect(rootClaudeGateMode('bypassPermissions', { uid: 1000, rootClaudeMode: undefined })).toBe('bypassPermissions');
+        expect(rootClaudeGateMode('bypassPermissions', { uid: undefined, rootClaudeMode: 'ask' })).toBe('bypassPermissions');
+        expect(rootClaudeGateMode('plan', { uid: 0, rootClaudeMode: 'ask' })).toBe('plan');
+        expect(rootClaudeGateMode('default', { uid: 0, rootClaudeMode: undefined })).toBe('default');
     });
 });

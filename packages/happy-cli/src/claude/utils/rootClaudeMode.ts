@@ -30,3 +30,48 @@ export function readRootClaudeMode(file: string = configuration.settingsFile): R
         return undefined;
     }
 }
+
+export interface RootClaudeContext {
+    uid: number | undefined;
+    rootClaudeMode: RootClaudeMode | undefined;
+}
+
+/** This process's uid, and the saved mode only when it is root: other processes never read it. */
+export function currentRootClaudeContext(): RootClaudeContext {
+    const uid = process.getuid?.();
+    return { uid, rootClaudeMode: uid === 0 ? readRootClaudeMode() : undefined };
+}
+
+export type RootClaudeLaunch =
+    | { kind: 'as-requested' }
+    | { kind: 'ask'; permissionMode: 'acceptEdits' }
+    | { kind: 'sandbox'; env: { IS_SANDBOX: '1' } }
+    | { kind: 'refuse' };
+
+/** Claude's own bypass and the Codex-style name mapped to it (mapToClaudeMode). */
+function isBypassMode(mode: string | undefined): boolean {
+    return mode === 'bypassPermissions' || mode === 'yolo';
+}
+
+/**
+ * How a Claude launch that would skip permission prompts runs on a root process (R4). Claude Code refuses that
+ * as root; `IS_SANDBOX=1` is its own switch for a root process in a sandbox. Any other launch is unchanged.
+ */
+export function resolveRootClaudeLaunch(input: RootClaudeContext & { requestedMode: string | undefined }): RootClaudeLaunch {
+    if (input.uid !== 0 || !isBypassMode(input.requestedMode)) return { kind: 'as-requested' };
+    if (input.rootClaudeMode === 'ask') return { kind: 'ask', permissionMode: 'acceptEdits' };
+    if (input.rootClaudeMode === 'sandbox') return { kind: 'sandbox', env: { IS_SANDBOX: '1' } };
+    return { kind: 'refuse' };
+}
+
+/**
+ * The mode a root provider's permission gate applies when a turn or an answer switches it to bypass. `ask` must
+ * reach the gate too: in bypass it approves every tool itself, whatever mode Claude Code was launched in.
+ * Without a choice, a provider that launched in another mode is not switched to running as root unasked.
+ */
+export function rootClaudeGateMode<M extends string>(mode: M, context: RootClaudeContext = currentRootClaudeContext()): M | 'acceptEdits' | 'default' {
+    const launch = resolveRootClaudeLaunch({ ...context, requestedMode: mode });
+    const gated = launch.kind === 'ask' ? 'acceptEdits' : launch.kind === 'refuse' ? 'default' : mode;
+    if (gated !== mode) logger.debug(`[root-claude-mode] root process: permission mode ${mode} runs as ${gated} (root mode ${context.rootClaudeMode ?? 'unset'})`);
+    return gated;
+}

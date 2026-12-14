@@ -25,6 +25,15 @@ export class ClaudeAuthNotVerifiedError extends Error {
  */
 export const CLAUDE_STARTUP_TIMEOUT_NOTICE = 'Claude Code took too long to start on this machine, so the request was not sent. The account was not rejected. '
     + 'Send again; if this repeats, check this project\'s SessionStart hooks.';
+/**
+ * A root daemon was asked to launch Claude Code with permission prompts skipped and nobody chose how Claude runs as
+ * root (aplus-dev-studio specs/root-daemon-claude-mode R4). Thrown before Claude Code starts; Claude Code's own root
+ * refusal (its stderr) gets the same notice. Desktop maps the exact notice to `runtimeEvent.claudeRootRefused`.
+ */
+export const CLAUDE_ROOT_MODE_REQUIRED = 'CLAUDE_ROOT_MODE_REQUIRED';
+export const CLAUDE_ROOT_REFUSED_NOTICE = 'Claude Code could not start: it refuses to skip permission prompts as root. '
+    + 'Run this machine\'s daemon as a regular user, or run `happy root-mode ask` (approve each command in the app) '
+    + 'or `happy root-mode sandbox` (no confirmation, the AI runs as root) on it.';
 export const CLAUDE_AUTH_CHECK_TIMEOUT_NOTICE = 'Claude Code did not answer the account check in time, so the request was not sent. The account was not rejected. Send again.';
 /** Appended when a held request was refused again on its automatic resend and the session process ends. */
 export const ORGANIZATION_CLAUDE_AUTH_RESTART_NOTICE = 'This conversation was stopped on this machine so that the next message restarts it; its history is kept.';
@@ -75,10 +84,7 @@ export function describeClaudeLaunchFailure(error: unknown): string {
         return `Claude Code could not start: ${text}. Start this session again with a valid --plugin-dir.`;
     }
     const code = (error as { code?: unknown } | null)?.code;
-    if (/cannot be used with root\/sudo privileges/i.test(text)) {
-        return 'Claude Code could not start: it refuses to run with permission prompts skipped as root. '
-            + 'Run this machine\'s daemon as a regular user.';
-    }
+    if (text === CLAUDE_ROOT_MODE_REQUIRED || /cannot be used with root\/sudo privileges/i.test(text)) return CLAUDE_ROOT_REFUSED_NOTICE;
     if (code === 'ENOENT' || /\bENOENT\b/.test(text)) {
         return 'Claude Code could not start: its executable could not be found on this machine. Reinstall happy-cli on it.';
     }
