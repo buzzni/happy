@@ -60,9 +60,16 @@ describe('resolveRootClaudeLaunch', () => {
         }
     });
 
+    // Review 2026-12-14 — a sandbox provider launched in plan/default can be switched to bypass by a plan approval.
+    it('tells Claude Code it runs in a sandbox on every root sandbox launch, whatever the mode', () => {
+        for (const requestedMode of ['default', 'acceptEdits', 'plan', undefined]) {
+            expect(resolveRootClaudeLaunch({ uid: 0, requestedMode, rootClaudeMode: 'sandbox' }), `${requestedMode}`).toEqual({ kind: 'sandbox', env: { IS_SANDBOX: '1' } });
+        }
+    });
+
     it('leaves every other mode on root unchanged', () => {
         for (const requestedMode of ['default', 'acceptEdits', 'plan', 'safe-yolo', 'read-only', undefined]) {
-            for (const rootClaudeMode of ['ask', 'sandbox', undefined] as const) {
+            for (const rootClaudeMode of ['ask', undefined] as const) {
                 expect(resolveRootClaudeLaunch({ uid: 0, requestedMode, rootClaudeMode }), `${requestedMode}/${rootClaudeMode}`).toEqual({ kind: 'as-requested' });
             }
         }

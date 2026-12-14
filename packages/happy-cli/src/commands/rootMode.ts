@@ -1,6 +1,7 @@
 import chalk from 'chalk';
 import { createInterface } from 'node:readline/promises';
 import { readSettings, updateSettings } from '@/persistence';
+import { configuration } from '@/configuration';
 import type { RootClaudeMode } from '@/claude/utils/rootClaudeMode';
 
 /**
@@ -66,4 +67,7 @@ export async function handleRootModeCommand(args: string[], io: RootModeConsole 
     console.log(next
         ? `Claude on a root daemon: ${chalk.bold(next)}. It applies to the next Claude chat.`
         : 'Claude on a root daemon: off. Claude chats that skip permission prompts are refused on a root daemon.');
+    console.log(chalk.gray('A Claude chat already running keeps its mode until it ends.'));
+    // A daemon run by another user (or with another HAPPY_HOME_DIR) reads another file.
+    console.log(chalk.gray(`Saved in ${configuration.settingsFile}${process.getuid?.() === 0 ? '' : ' (this user is not root: a root daemon reads its own file)'}.`));
 }

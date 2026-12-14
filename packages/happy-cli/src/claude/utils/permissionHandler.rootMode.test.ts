@@ -8,6 +8,7 @@ import { configuration } from '@/configuration';
 import type { EnhancedMode } from '../loop';
 import type { Session } from '../session';
 import { PermissionHandler } from './permissionHandler';
+import { ROOT_CLAUDE_ASK_NOTICE, ROOT_CLAUDE_UNSET_NOTICE } from './rootClaudeMode';
 
 type State = { requests?: Record<string, unknown> };
 
@@ -15,6 +16,8 @@ let uid: number;
 let getuid: { mockRestore(): void };
 beforeEach(() => {
     uid = 0;
+    // Windows has no process.getuid: give the spy something to wrap there.
+    if (typeof process.getuid !== 'function') Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true, writable: true });
     getuid = vi.spyOn(process as { getuid(): number }, 'getuid').mockImplementation(() => uid);
 });
 afterEach(() => {
@@ -28,12 +31,14 @@ function saveRootMode(rootClaudeMode: string | undefined) {
 
 function setup() {
     let agentState: State = {};
+    const events: string[] = [];
     const handlers = new Map<string, (message: any) => Promise<any>>();
     const session = {
         client: {
             sessionId: 's1',
             rpcHandlerManager: { registerHandler: (name: string, fn: (message: any) => Promise<any>) => { handlers.set(name, fn); } },
             updateAgentState: (updater: (state: any) => any) => { agentState = updater(agentState); },
+            sendSessionEvent: (event: { type: string; message: string }) => { events.push(event.message); },
             getMetadata: () => ({}),
         },
         api: { push: () => ({ sendSessionNotification: () => {} }) },
@@ -49,7 +54,7 @@ function setup() {
         const settled = await Promise.race([decided, new Promise<'prompted'>(resolve => setTimeout(() => resolve('prompted'), 50))]);
         return settled === 'prompted' ? (agentState.requests?.[id] ? 'prompted' : 'neither') : (settled as { behavior: string }).behavior;
     };
-    return { handler, modes, call, outcome, answer: (message: unknown) => handlers.get('permission')!(message) };
+    return { handler, modes, events, call, outcome, answer: (message: unknown) => handlers.get('permission')!(message) };
 }
 
 describe('the permission gate on a root process', () => {
@@ -103,6 +108,27 @@ describe('the permission gate on a root process', () => {
         const t = setup();
         t.handler.applyModeToRunningQuery('bypassPermissions');
         expect(t.modes).toEqual(['acceptEdits']);
+    });
+
+    // Review 2026-12-14 — the app shows the mode it sent; the conversation says once what the root gate made of it.
+    it.each([
+        ['ask', ROOT_CLAUDE_ASK_NOTICE],
+        [undefined, ROOT_CLAUDE_UNSET_NOTICE],
+    ] as const)('says once in the conversation how a root %s gate runs bypass', (mode, notice) => {
+        saveRootMode(mode);
+        const t = setup();
+        t.handler.handleModeChange('bypassPermissions');
+        t.handler.handleModeChange('bypassPermissions');
+        expect(t.events).toEqual([notice]);
+    });
+
+    it('says nothing when the gate keeps the mode', () => {
+        saveRootMode('sandbox');
+        const t = setup();
+        t.handler.handleModeChange('bypassPermissions');
+        uid = 1000; saveRootMode('ask');
+        t.handler.handleModeChange('bypassPermissions');
+        expect(t.events).toEqual([]);
     });
 
     it('leaves a non-root gate in bypass', async () => {

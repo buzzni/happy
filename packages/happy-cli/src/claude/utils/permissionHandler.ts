@@ -23,7 +23,7 @@ import { Session } from "../session";
 import { EnhancedMode, PermissionMode } from "../loop";
 import { getToolDescriptor } from "./getToolDescriptor";
 import { mapToClaudeMode } from "./permissionMode";
-import { rootClaudeGateMode } from "./rootClaudeMode";
+import { rootClaudeGateMode, rootClaudeGateNotice } from "./rootClaudeMode";
 import { APPROVAL_TIMEOUT_ABORT_REASON, type PermissionPolicyMeta, type PolicyApprovalAnswer, type PolicyApprover } from "@/toolPolicy/policyGate";
 import { ResolvedPermissionLog, type PermissionAck, type PermissionResolution } from "@/utils/permissionResolution";
 import { ApprovalExpiryTimers, withoutExpiresAt } from "@/utils/approvalExpiry";
@@ -209,11 +209,23 @@ export class PermissionHandler implements PolicyApprover {
         this.onPermissionRequestCallback = callback;
     }
 
+    private readonly rootNoticesSent = new Set<string>();
+    /** The root gate's mode (specs/root-daemon-claude-mode R4), said once in the conversation when it differs from the one sent. */
+    private rootGate<M extends string>(mode: M) {
+        const gated = rootClaudeGateMode(mode);
+        const notice = rootClaudeGateNotice(mode, gated);
+        if (notice && !this.rootNoticesSent.has(notice)) {
+            this.rootNoticesSent.add(notice);
+            this.session.client.sendSessionEvent({ type: 'message', message: notice });
+        }
+        return gated;
+    }
+
     handleModeChange(mode: PermissionMode) {
         // Normalize here so handleToolCall's gate (which only recognizes the
         // 4 Claude-native modes) also honors Codex-style modes like 'yolo'.
         // On a root process the saved root mode decides what bypass means (specs/root-daemon-claude-mode R4).
-        this.permissionMode = rootClaudeGateMode(mapToClaudeMode(mode));
+        this.permissionMode = this.rootGate(mapToClaudeMode(mode));
     }
 
     /**
@@ -222,7 +234,7 @@ export class PermissionHandler implements PolicyApprover {
      * bypass would keep running unasked after the ceiling arrived.
      */
     applyModeToRunningQuery(mode: PermissionMode): void {
-        this.setPermissionModeCallback?.(rootClaudeGateMode(mapToClaudeMode(mode))).catch((err) => {
+        this.setPermissionModeCallback?.(this.rootGate(mapToClaudeMode(mode))).catch((err) => {
             logger.debug('Failed to apply the organization permission ceiling to the running query:', err);
         });
     }
@@ -256,7 +268,7 @@ export class PermissionHandler implements PolicyApprover {
 
         // Update permission mode
         if (response.mode) {
-            this.permissionMode = rootClaudeGateMode(response.mode);
+            this.permissionMode = this.rootGate(response.mode);
         }
 
         // Handle
@@ -264,7 +276,7 @@ export class PermissionHandler implements PolicyApprover {
             logger.debug('Plan mode result received', response);
             if (response.approved) {
                 // Switch permission mode via SDK before allowing ExitPlanMode
-                const newMode = rootClaudeGateMode((response.mode && ['default', 'acceptEdits', 'bypassPermissions'].includes(response.mode))
+                const newMode = this.rootGate((response.mode && ['default', 'acceptEdits', 'bypassPermissions'].includes(response.mode))
                     ? response.mode
                     : 'default');
 

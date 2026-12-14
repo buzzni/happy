@@ -243,6 +243,7 @@ describe('claudeRemote', () => {
         let getuid: { mockRestore(): void };
         beforeEach(() => {
             uid = 0;
+            if (typeof process.getuid !== 'function') Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true, writable: true });
             getuid = vi.spyOn(process as { getuid(): number }, 'getuid').mockImplementation(() => uid);
         });
         afterEach(() => {

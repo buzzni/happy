@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleRootModeCommand, type RootModeConsole } from './rootMode';
+import { configuration } from '@/configuration';
 
 const { mockReadSettings, mockUpdateSettings } = vi.hoisted(() => ({
     mockReadSettings: vi.fn(),
@@ -70,6 +71,14 @@ describe('happy root-mode', () => {
         await handleRootModeCommand(['sandbox', '--yes'], io);
         expect(io.asked).toEqual([]);
         expect(saved.rootClaudeMode).toBe('sandbox');
+    });
+
+    // Review 2026-12-14 — the file a daemon of another user reads is not this one; and a running chat keeps its mode.
+    it('names the settings file it changed and that a running chat keeps its mode', async () => {
+        await handleRootModeCommand(['off'], console_(false));
+        const printed = (console.log as unknown as { mock: { calls: unknown[][] } }).mock.calls.flat().join('\n');
+        expect(printed).toContain(configuration.settingsFile);
+        expect(printed).toContain('A Claude chat already running keeps');
     });
 
     it('rejects an unknown choice without changing anything', async () => {

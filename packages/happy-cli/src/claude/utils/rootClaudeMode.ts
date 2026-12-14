@@ -58,9 +58,11 @@ function isBypassMode(mode: string | undefined): boolean {
  * as root; `IS_SANDBOX=1` is its own switch for a root process in a sandbox. Any other launch is unchanged.
  */
 export function resolveRootClaudeLaunch(input: RootClaudeContext & { requestedMode: string | undefined }): RootClaudeLaunch {
-    if (input.uid !== 0 || !isBypassMode(input.requestedMode)) return { kind: 'as-requested' };
-    if (input.rootClaudeMode === 'ask') return { kind: 'ask', permissionMode: 'acceptEdits' };
+    if (input.uid !== 0) return { kind: 'as-requested' };
+    // The person chose sandbox for this root daemon: every launch may later be switched to bypass (a plan approval), so every one carries it.
     if (input.rootClaudeMode === 'sandbox') return { kind: 'sandbox', env: { IS_SANDBOX: '1' } };
+    if (!isBypassMode(input.requestedMode)) return { kind: 'as-requested' };
+    if (input.rootClaudeMode === 'ask') return { kind: 'ask', permissionMode: 'acceptEdits' };
     return { kind: 'refuse' };
 }
 
@@ -74,4 +76,13 @@ export function rootClaudeGateMode<M extends string>(mode: M, context: RootClaud
     const gated = launch.kind === 'ask' ? 'acceptEdits' : launch.kind === 'refuse' ? 'default' : mode;
     if (gated !== mode) logger.debug(`[root-claude-mode] root process: permission mode ${mode} runs as ${gated} (root mode ${context.rootClaudeMode ?? 'unset'})`);
     return gated;
+}
+
+/** Said once in a conversation when the root gate runs bypass otherwise: the app keeps showing the mode it sent. */
+export const ROOT_CLAUDE_ASK_NOTICE = "This machine's runner runs as root, so Claude edits files on its own and asks in the app before other commands (happy root-mode ask).";
+export const ROOT_CLAUDE_UNSET_NOTICE = "This machine's runner runs as root and no Claude mode is chosen, so Claude asks in the app before every tool. Run `happy root-mode ask` or `happy root-mode sandbox` on it to choose.";
+
+export function rootClaudeGateNotice(requested: string, gated: string): string | null {
+    if (gated === requested) return null;
+    return gated === 'acceptEdits' ? ROOT_CLAUDE_ASK_NOTICE : gated === 'default' ? ROOT_CLAUDE_UNSET_NOTICE : null;
 }
