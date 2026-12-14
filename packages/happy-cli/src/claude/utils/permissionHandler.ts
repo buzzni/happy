@@ -23,6 +23,7 @@ import { Session } from "../session";
 import { EnhancedMode, PermissionMode } from "../loop";
 import { getToolDescriptor } from "./getToolDescriptor";
 import { mapToClaudeMode } from "./permissionMode";
+import { rootClaudeGateMode } from "./rootClaudeMode";
 import { APPROVAL_TIMEOUT_ABORT_REASON, type PermissionPolicyMeta, type PolicyApprovalAnswer, type PolicyApprover } from "@/toolPolicy/policyGate";
 import { ResolvedPermissionLog, type PermissionAck, type PermissionResolution } from "@/utils/permissionResolution";
 import { ApprovalExpiryTimers, withoutExpiresAt } from "@/utils/approvalExpiry";
@@ -211,7 +212,8 @@ export class PermissionHandler implements PolicyApprover {
     handleModeChange(mode: PermissionMode) {
         // Normalize here so handleToolCall's gate (which only recognizes the
         // 4 Claude-native modes) also honors Codex-style modes like 'yolo'.
-        this.permissionMode = mapToClaudeMode(mode);
+        // On a root process the saved root mode decides what bypass means (specs/root-daemon-claude-mode R4).
+        this.permissionMode = rootClaudeGateMode(mapToClaudeMode(mode));
     }
 
     /**
@@ -220,7 +222,7 @@ export class PermissionHandler implements PolicyApprover {
      * bypass would keep running unasked after the ceiling arrived.
      */
     applyModeToRunningQuery(mode: PermissionMode): void {
-        this.setPermissionModeCallback?.(mapToClaudeMode(mode)).catch((err) => {
+        this.setPermissionModeCallback?.(rootClaudeGateMode(mapToClaudeMode(mode))).catch((err) => {
             logger.debug('Failed to apply the organization permission ceiling to the running query:', err);
         });
     }
@@ -254,7 +256,7 @@ export class PermissionHandler implements PolicyApprover {
 
         // Update permission mode
         if (response.mode) {
-            this.permissionMode = response.mode;
+            this.permissionMode = rootClaudeGateMode(response.mode);
         }
 
         // Handle
@@ -262,9 +264,9 @@ export class PermissionHandler implements PolicyApprover {
             logger.debug('Plan mode result received', response);
             if (response.approved) {
                 // Switch permission mode via SDK before allowing ExitPlanMode
-                const newMode = (response.mode && ['default', 'acceptEdits', 'bypassPermissions'].includes(response.mode))
+                const newMode = rootClaudeGateMode((response.mode && ['default', 'acceptEdits', 'bypassPermissions'].includes(response.mode))
                     ? response.mode
-                    : 'default';
+                    : 'default');
 
                 logger.debug(`Plan approved - switching to ${newMode} mode and allowing ExitPlanMode`);
 
