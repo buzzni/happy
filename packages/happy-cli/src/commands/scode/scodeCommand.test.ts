@@ -44,7 +44,7 @@ describe('runScodeCommand (specs/terminal-native-agent T8·T13)', () => {
     it('lets Windows Desktop prepare Codex and uses the CLI it verified from a Korean path', async () => {
         const cwd = 'C:\\Users\\김검증\\한글 프로젝트 & 자료'
         const cliPath = cwd + '\\codex.mjs'
-        const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: cwd, cliPath }, { platform: 'win32', cwd })
+        const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: cwd, cliPath }, { platform: 'win32', cwd, env: { LANG: 'ko_KR.UTF-8', SAYCODE_DESKTOP_USER_DATA: cwd } })
         expect(await runScodeCommand(['codex', '안녕'], d)).toBe(0)
         expect(d.codexVersion).not.toHaveBeenCalled()
         expect(d.request).toHaveBeenCalledWith(expect.objectContaining({ cwd, prompt: '안녕' }), expect.any(Function))
@@ -122,6 +122,33 @@ describe('runScodeCommand (specs/terminal-native-agent T8·T13)', () => {
         const { d, out } = deps({ kind: 'cancelled' })
         expect(await runScodeCommand(['--model', 'o3'], d)).toBe(2)
         expect(out.join('')).toContain('scode codex')
+        expect(d.request).not.toHaveBeenCalled()
+    })
+
+    // Desktop specs/terminal-remote-work-pc: `happy scode` on a work PC whose own Desktop did not install it.
+    it.each([
+        ['no-desktop', 'Saycode를 열고'],
+        ['daemon-unavailable', 'happy daemon start saycode'],
+        ['daemon-outdated', 'npm i -g @buzzni/happy-cli'],
+        ['relay-unavailable', '이 PC의 Saycode 앱'],
+    ] as const)('saysWhatToDoWhenThisPcsDaemonCouldNotAskTheDesktop (%s)', async (kind, message) => {
+        const { d, out } = deps({ kind }, { env: { LANG: 'ko_KR.UTF-8' } })
+        expect(await runScodeCommand([], d)).toBe(1)
+        expect(out.join('')).toContain(message)
+    })
+
+    it('tellsThePersonToLookAtTheirDesktopWhileTheDaemonWaits', async () => {
+        const { d, out } = deps({ kind: 'cancelled' }, {
+            env: { LANG: 'ko_KR.UTF-8' },
+            request: vi.fn(async (_request, onProgress) => { onProgress('waiting-desktop'); return { kind: 'cancelled' } as const }),
+        })
+        await runScodeCommand([], d)
+        expect(out.join('')).toContain('Saycode 앱에서 허용을 기다리는 중')
+    })
+
+    it('checksCodexOnAWindowsWorkPcThatHasNoDesktopToPrepareIt', async () => {
+        const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: 'C:\\Users\\김검증\\.happy' }, { platform: 'win32', env: {}, codexVersion: vi.fn(async () => null) })
+        expect(await runScodeCommand(['codex'], d)).toBe(1)
         expect(d.request).not.toHaveBeenCalled()
     })
 

@@ -109,6 +109,7 @@ import { decideResumeCredentials, readStagedTokenFromHomeDir, tokensShareIdentit
 import { cleanupDaemonState, isDaemonRunningCurrentlyInstalledHappyVersion, stopDaemon } from './controlClient';
 import { preflightDaemonControlServer, startDaemonControlServer } from './controlServer';
 import { createAgentBrowserPhoneRelay, PHONE_RELAY_TIMEOUT_MS } from './agentBrowserPhoneRelay';
+import { createScodeDesktopRelay, type ScodeDesktopRelay } from './scodeDesktopRelay';
 import { createLocalCodexSkillControl } from './localCodexSkills';
 import { approvedCodexSkillDirectory, createCodexSkillListHandler } from '@/codex/codexSkillCatalog';
 import { BrowserBridge } from './browserBridge';
@@ -4790,6 +4791,8 @@ export async function startDaemon(): Promise<void> {
     let machineEncryptionForTerminalWs: { encryptionKey: Uint8Array; encryptionVariant: 'legacy' | 'dataKey'; machineId: string; strict: boolean } | null = null;
     // Saycode app specs/mobile-webview-agent: set once the machine socket exists; the phone verifies this machine's data key.
     let agentBrowserPhoneRelay: ReturnType<typeof createAgentBrowserPhoneRelay> | null = null;
+    // Saycode Desktop specs/terminal-remote-work-pc: `happy scode` here, approved on the person's Desktop elsewhere.
+    let scodeDesktopRelay: ScodeDesktopRelay | null = null;
 
     writeScopeRuntime = await createSessionWriteScopeRuntime({
       readToken: async session => session.userHomeDir ? readStagedTokenFromHomeDir(session.userHomeDir) : credentials.token,
@@ -4898,6 +4901,7 @@ export async function startDaemon(): Promise<void> {
       verifyManagedReport: async (claim) => managedReportVerifier(claim),
       getMachineEncryption: () => machineEncryptionForTerminalWs,
       getAgentBrowserPhoneRelay: () => agentBrowserPhoneRelay,
+      getScodeDesktopRelay: () => scodeDesktopRelay,
       getDeviceEnrollment: () => deviceEnrollment,
     });
 
@@ -5099,6 +5103,13 @@ export async function startDaemon(): Promise<void> {
         machineKey: machine.encryptionKey,
         rpcCall: (payload) => apiMachine.callUserRpc(payload, PHONE_RELAY_TIMEOUT_MS + 5_000),
       });
+      // The Desktop reads the request from this machine's key-encrypted state and answers on the customer lane.
+      if (!standaloneWindows) {
+        scodeDesktopRelay = createScodeDesktopRelay({
+          updateDaemonState: (handler) => apiMachine.updateDaemonState(handler),
+          log: (message) => logger.debug(message),
+        });
+      }
     }
     startDifficultyRoutingMetadataPoll({
       apiMachine,
@@ -6367,8 +6378,10 @@ export async function startDaemon(): Promise<void> {
     ownedPipeOnlyLaunch = options => ownedSpawn.pipeOnlyLaunch(options);
     const prepareBrowserSessionReconnect = createBrowserSessionReconnect();
     // Set RPC handlers
+    const scodeRelay = scodeDesktopRelay;
     apiMachine.setRPCHandlers({
       ...(managedRuntimeActive ? {} : { sessionRetention }),
+      ...(scodeRelay ? { scodeRelay: (params: unknown) => scodeRelay.rpc(params) } : {}),
       // aplus-dev-studio specs/cross-machine-agent-delegation: links a person installed from Desktop.
       ...(managedRuntimeActive || standaloneWindows ? {} : { agentDelegation: {
         store: createAgentDelegationStore({ path: join(configuration.happyHomeDir, 'agent-delegation.json'), log: message => logger.debug(message) }),
@@ -6708,6 +6721,8 @@ export async function startDaemon(): Promise<void> {
     launchReadiness.markReady();
     // Connect to server
     apiMachine.connect();
+    // Clears requests a previous daemon left in the state and tells the Desktop this daemon serves them.
+    void scodeDesktopRelay?.advertise();
     if (workMachine) {
       stopWorkMachineCredential = watchWorkMachineCredential({
         initial: workMachine.initial,

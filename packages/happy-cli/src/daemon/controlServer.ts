@@ -105,6 +105,9 @@ import type { ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
 import { codexStartupHealth } from './codexStartupHealth';
 import type { PhoneRelayFailure, PhoneRelayResult } from './agentBrowserPhoneRelay';
+import type { ScodeDesktopRelay } from './scodeDesktopRelay';
+import { ScodeRelayRequestSchema } from '@/api/types';
+import { configuration } from '@/configuration';
 
 const PHONE_RELAY_STATUS: Record<PhoneRelayFailure, number> = {
   METHOD_NOT_ALLOWED: 400,
@@ -130,6 +133,7 @@ export function startDaemonControlServer({
   approvedRoots,
   getMachineEncryption = () => null,
   getAgentBrowserPhoneRelay = () => null,
+  getScodeDesktopRelay = () => null,
   managedRuntime = false,
   verifyManagedReport,
   standaloneDrain,
@@ -204,6 +208,8 @@ export function startDaemonControlServer({
   getMachineEncryption?: () => TerminalMachineEncryption | null;
   /** Saycode app specs/mobile-webview-agent — null until this machine has a data key the phone can verify. */
   getAgentBrowserPhoneRelay?: () => { call(method: string, params: unknown): Promise<PhoneRelayResult> } | null;
+  /** Saycode Desktop specs/terminal-remote-work-pc — null unless the person's Desktop can read this machine's state. */
+  getScodeDesktopRelay?: () => Pick<ScodeDesktopRelay, 'request'> | null;
   /** True on a verified managed runtime — closes the loopback spawn path. */
   managedRuntime?: boolean;
   /**
@@ -1214,6 +1220,26 @@ export function startDaemonControlServer({
         const answer = await relay.call(request.body.method, request.body.params ?? {});
         if (answer.ok) return { result: answer.result };
         return reply.code(PHONE_RELAY_STATUS[answer.code]).send({ code: answer.code, ...(answer.detail ? { detail: answer.detail } : {}), error: `Phone browser request failed: ${answer.code}` });
+      });
+    }
+    // `happy scode` on this PC without its own Desktop: the person's Desktop elsewhere approves and starts it here.
+    if (!managedRuntime) {
+      typed.post('/scode/desktop-request', {
+        schema: { body: z.object({ request: ScodeRelayRequestSchema.shape.request, inspection: ScodeRelayRequestSchema.shape.inspection }).strict() },
+      }, async (request, reply) => {
+        const relay = getScodeDesktopRelay();
+        if (!relay) return reply.code(503).send({ code: 'SCODE_RELAY_UNAVAILABLE', error: 'No Desktop can read this machine\'s requests' });
+        const gone = new AbortController();
+        reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
+        const outcome = await relay.request(request.body, gone.signal);
+        switch (outcome.type) {
+          case 'ready': return { kind: 'ready', sessionId: outcome.sessionId, agent: outcome.agent, happyHomeDir: configuration.happyHomeDir };
+          case 'refused': return { kind: 'refused', reason: outcome.reason };
+          case 'timeout': return { kind: 'refused', reason: 'approval-timeout' };
+          case 'no-desktop': return { kind: 'no-desktop' };
+          case 'busy': return reply.code(503).send({ code: 'SCODE_RELAY_BUSY', error: 'Too many scode requests are waiting' });
+          case 'cancelled': return { kind: 'cancelled' };
+        }
       });
     }
     attachLocalToolAgentRelayRoutes(app);

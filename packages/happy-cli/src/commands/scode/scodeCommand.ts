@@ -6,7 +6,7 @@
  * AI account and approvals); scode only asks for it and then attaches the native screen. It never falls back to
  * starting an agent itself: every failure ends here with what to do next.
  */
-import type { ScodeAgent, ScodeOutcome, ScodeProgress, ScodeRefusalReason, ScodeTarget } from './brokerClient'
+import type { ScodeAgent, ScodeOutcome, ScodeProgress, ScodeRefusalReason, ScodeRequest, ScodeTarget } from './brokerClient'
 import { buildScodeRequest } from './brokerClient'
 import { codexSupportsRemote } from './attachCodex'
 
@@ -16,7 +16,7 @@ export interface ScodeCommandDeps {
     cwd: string
     env: NodeJS.ProcessEnv
     platform: NodeJS.Platform
-    request(request: object, onProgress: (stage: ScodeProgress) => void): Promise<ScodeOutcome>
+    request(request: ScodeRequest, onProgress: (stage: ScodeProgress) => void): Promise<ScodeOutcome>
     /** Attaches the native screen; resolves to the exit code. */
     attach(session: { sessionId: string; agent: ScodeAgent; happyHomeDir: string; cliPath?: string }): Promise<number>
     /** `codex --version`, or null when `codex` is not installed. */
@@ -43,7 +43,7 @@ export function parseScodeArgs(args: string[]): ScodeArgs {
     return { kind: 'target', target: { kind: 'open', agent, ...(prompt ? { prompt } : {}) } }
 }
 
-type Messages = { usage: string; progress: Record<ScodeProgress, string>; refused: Record<ScodeRefusalReason, string>; desktopUnavailable: string; notInstalled: string; noCodex: string; oldCodex: string }
+type Messages = { usage: string; progress: Record<ScodeProgress, string>; refused: Record<ScodeRefusalReason, string>; desktopUnavailable: string; notInstalled: string; noDesktop: string; daemonUnavailable: string; daemonOutdated: string; relayUnavailable: string; noCodex: string; oldCodex: string }
 
 const KO: Messages = {
     usage: [
@@ -53,11 +53,13 @@ const KO: Messages = {
         '  scode resume <대화ID>          이 컴퓨터의 대화에 다시 붙기',
         '',
         '대화는 Saycode 데스크톱이 같은 계정·조직 설정·보안 규칙으로 시작하고 Saycode에 남습니다.',
+        'Saycode 앱이 없는 작업PC(ssh·VS Code 원격)에서는 happy scode 로 실행하면 내 컴퓨터의 Saycode 앱에서 허용합니다.',
     ].join('\n'),
     progress: {
         'launching': 'Saycode 데스크톱을 여는 중…',
         'waiting-window': 'Saycode 데스크톱 창을 기다리는 중…',
         'waiting-approval': 'Saycode 데스크톱에서 허용을 기다리는 중…',
+        'waiting-desktop': '내 컴퓨터의 Saycode 앱에서 허용을 기다리는 중… 앱 알림을 확인하세요.',
         'starting': '대화를 시작하는 중…',
     },
     refused: {
@@ -77,6 +79,10 @@ const KO: Messages = {
     },
     desktopUnavailable: 'Saycode 데스크톱에 연결하지 못했어요. 앱을 연 뒤 다시 실행하세요.',
     notInstalled: 'scode는 Saycode 데스크톱의 내 설정 › AI 도구에서 설치한 명령으로 실행하세요.',
+    noDesktop: '이 PC를 쓰는 내 Saycode 앱이 열려 있지 않아요. 내 컴퓨터에서 Saycode를 열고 다시 실행하세요.',
+    daemonUnavailable: '이 PC의 Saycode 실행기(Happy 데몬)가 꺼져 있어요. happy daemon start saycode 로 켠 뒤 다시 실행하세요.',
+    daemonOutdated: '이 PC의 Happy CLI가 이 기능을 지원하지 않아요. npm i -g @buzzni/happy-cli 로 업데이트하고 happy daemon start saycode 로 다시 켜세요.',
+    relayUnavailable: '이 PC는 다른 컴퓨터의 Saycode 앱에 허용을 물을 수 없어요. 이 PC의 Saycode 앱에서 scode를 설치해 실행하세요.',
     noCodex: 'Codex CLI를 찾지 못했어요. Codex CLI를 설치한 뒤 다시 실행하세요.',
     oldCodex: 'Codex 원래 화면을 붙이려면 Codex CLI 0.172.0 이상이 필요해요. codex update 로 업데이트하세요.',
 }
@@ -89,11 +95,13 @@ const EN: Messages = {
         '  scode resume <conv-id>         Attach again to a conversation on this computer',
         '',
         'Saycode Desktop starts the conversation with the same account, organization settings and security rules, and keeps it in Saycode.',
+        'On a work PC without the Saycode app (ssh, VS Code Remote), run happy scode and approve it in the Saycode app on your computer.',
     ].join('\n'),
     progress: {
         'launching': 'Opening Saycode Desktop…',
         'waiting-window': 'Waiting for a Saycode Desktop window…',
         'waiting-approval': 'Waiting for your approval in Saycode Desktop…',
+        'waiting-desktop': 'Waiting for your approval in the Saycode app on your computer… Check its notification.',
         'starting': 'Starting the conversation…',
     },
     refused: {
@@ -113,6 +121,10 @@ const EN: Messages = {
     },
     desktopUnavailable: 'Could not reach Saycode Desktop. Open the app and run it again.',
     notInstalled: 'Run scode through the command installed from Saycode Desktop (My settings › AI tools).',
+    noDesktop: 'No Saycode app of yours that uses this PC is open. Open Saycode on your computer and run it again.',
+    daemonUnavailable: 'The Saycode runner (Happy daemon) on this PC is not running. Start it with happy daemon start saycode and run it again.',
+    daemonOutdated: 'The Happy CLI on this PC does not support this yet. Update it with npm i -g @buzzni/happy-cli and restart it with happy daemon start saycode.',
+    relayUnavailable: 'This PC cannot ask the Saycode app on another computer. Install scode from the Saycode app on this PC and run it there.',
     noCodex: 'Codex CLI was not found. Install the Codex CLI and run it again.',
     oldCodex: 'Attaching the native Codex screen needs Codex CLI 0.172.0 or later. Update it with codex update.',
 }
@@ -133,16 +145,22 @@ export async function runScodeCommand(args: string[], deps: ScodeCommandDeps): P
         return false
     }
     const target = parsed.target
-    if (target.kind === 'open' && target.agent === 'codex' && !windows && !await codexReady()) return 1
+    // A Windows Desktop prepares Codex itself; through this PC's daemon nobody does, so it is checked here too.
+    const checkCodex = !windows || !deps.env.SAYCODE_DESKTOP_USER_DATA
+    if (target.kind === 'open' && target.agent === 'codex' && checkCodex && !await codexReady()) return 1
     const request = buildScodeRequest(target, { cwd: deps.cwd, termProgram: deps.env.TERM_PROGRAM })
     const outcome = await deps.request(request, (stage) => deps.write(`${text.progress[stage]}\n`))
     switch (outcome.kind) {
         case 'ready':
-            if (!windows && target.kind === 'resume' && outcome.agent === 'codex' && !await codexReady()) return 1
+            if (checkCodex && target.kind === 'resume' && outcome.agent === 'codex' && !await codexReady()) return 1
             return deps.attach({ sessionId: outcome.sessionId, agent: outcome.agent, happyHomeDir: outcome.happyHomeDir, ...(outcome.cliPath ? { cliPath: outcome.cliPath } : {}) })
         case 'refused': deps.write(`${text.refused[outcome.reason]}\n`); return 1
         case 'desktop-unavailable': deps.write(`${text.desktopUnavailable}\n`); return 1
         case 'not-installed': deps.write(`${text.notInstalled}\n`); return 1
+        case 'no-desktop': deps.write(`${text.noDesktop}\n`); return 1
+        case 'daemon-unavailable': deps.write(`${text.daemonUnavailable}\n`); return 1
+        case 'daemon-outdated': deps.write(`${text.daemonOutdated}\n`); return 1
+        case 'relay-unavailable': deps.write(`${text.relayUnavailable}\n`); return 1
         case 'cancelled': return 130
     }
 }

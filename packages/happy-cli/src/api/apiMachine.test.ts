@@ -1206,6 +1206,18 @@ describe('ApiMachineClient socket reconnection', () => {
         }
     });
 
+    // aplus-dev-studio-desktop specs/terminal-remote-work-pc: the person's Desktop claims and answers `happy scode` requests.
+    it('registersTheScodeRelayOnTheCustomerLaneOnlyWhenTheDaemonServesIt', () => {
+        const base = { spawnSession: vi.fn(), stopSession: vi.fn(() => ({ stopped: true as const })), requestShutdown: vi.fn(), portRegistry: {} as any, aiCredentialRuntime: {} as any };
+        const without = new ApiMachineClient('fake-token', makeMachine());
+        without.setRPCHandlers(base);
+        expect((without as any).rpcHandlerManager.registerHandler.mock.calls.map(([name]: [string]) => name)).not.toContain('scode-relay');
+        const scodeRelay = vi.fn(async () => ({ ok: true }));
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        client.setRPCHandlers({ ...base, scodeRelay });
+        expect((client as any).rpcHandlerManager.registerHandler).toHaveBeenCalledWith('scode-relay', scodeRelay, { customerBound: true });
+    });
+
     // aplus-dev-studio-desktop ADR-085: a strict machine's AI browser console rides the customer-key lane only.
     it('registers the sealed AI browser console as a customer-bound machine method', () => {
         const client = new ApiMachineClient('fake-token', makeMachine());

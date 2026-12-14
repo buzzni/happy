@@ -154,3 +154,53 @@ describe('scode broker client (specs/terminal-native-agent T8)', () => {
         await vi.waitFor(() => expect(closed).toBe(true))
     })
 })
+
+describe('requestFromDesktop through this PC\'s daemon (Desktop specs/terminal-remote-work-pc)', () => {
+    const openRequest = buildScodeRequest({ kind: 'open', agent: 'codex' }, { cwd: '/home/홍길동/작업 폴더', termProgram: 'vscode' })
+    const inspection = { realPath: '/home/홍길동/작업 폴더', homeDirs: ['/home/홍길동'], repository: { toplevel: '/home/홍길동/작업 폴더', commonDir: '/home/홍길동/작업 폴더/.git' } }
+    const daemonDeps = (reply: unknown, overrides: Partial<BrokerClientDeps> = {}) => ({
+        env: {},
+        platform: 'linux',
+        launchDesktop: vi.fn(),
+        onProgress: vi.fn(),
+        daemonRequest: vi.fn(async () => reply),
+        inspectFolder: vi.fn(async () => inspection),
+        ...overrides,
+    }) satisfies BrokerClientDeps
+
+    it('asksThroughTheDaemonWithTheFolderAsThisPcSeesItWhenNoDesktopInstalledThisScode', async () => {
+        const d = daemonDeps({ kind: 'ready', sessionId: 'cm-1', agent: 'codex', happyHomeDir: '/home/홍길동/.happy' })
+        expect(await requestFromDesktop(openRequest, d, new AbortController().signal)).toEqual({ kind: 'ready', sessionId: 'cm-1', agent: 'codex', happyHomeDir: '/home/홍길동/.happy' })
+        expect(d.inspectFolder).toHaveBeenCalledWith('/home/홍길동/작업 폴더')
+        expect(d.daemonRequest).toHaveBeenCalledWith({ request: openRequest, inspection }, expect.any(AbortSignal))
+        expect(d.onProgress).toHaveBeenCalledWith('waiting-desktop')
+        expect(d.launchDesktop).not.toHaveBeenCalled()
+    })
+
+    it('sendsNoFolderForAConversationItReattachesTo', async () => {
+        const d = daemonDeps({ kind: 'refused', reason: 'session-not-found' })
+        const resume = buildScodeRequest({ kind: 'resume', sessionId: 'cm-9' }, { cwd: '/home/x', termProgram: undefined })
+        expect(await requestFromDesktop(resume, d, new AbortController().signal)).toEqual({ kind: 'refused', reason: 'session-not-found' })
+        expect(d.inspectFolder).not.toHaveBeenCalled()
+        expect(d.daemonRequest).toHaveBeenCalledWith({ request: resume }, expect.any(AbortSignal))
+    })
+
+    it.each([
+        [{ kind: 'no-desktop' }, { kind: 'no-desktop' }],
+        [{ kind: 'cancelled' }, { kind: 'cancelled' }],
+        [{ error: 'No daemon running, no state file found' }, { kind: 'daemon-unavailable' }],
+        [{ error: 'Daemon is not running, file is stale' }, { kind: 'daemon-unavailable' }],
+        [{ error: 'Request failed: /scode/desktop-request, HTTP 404', status: 404 }, { kind: 'daemon-outdated' }],
+        [{ error: 'Request failed', status: 503, code: 'SCODE_RELAY_UNAVAILABLE' }, { kind: 'relay-unavailable' }],
+        [{ kind: 'ready', sessionId: '../escape', agent: 'codex', happyHomeDir: '/h' }, { kind: 'refused', reason: 'protocol-version' }],
+        [null, { kind: 'desktop-unavailable' }],
+    ] as const)('readsTheDaemonsAnswer %j', async (reply, expected) => {
+        expect(await requestFromDesktop(openRequest, daemonDeps(reply), new AbortController().signal)).toEqual(expected)
+    })
+
+    it('staysWithTheInstalledDesktopWhenThereIsOne', async () => {
+        const d = daemonDeps({ kind: 'no-desktop' }, { env: { SAYCODE_DESKTOP_USER_DATA: '/nonexistent-사용자' } })
+        expect(await requestFromDesktop(openRequest, d, new AbortController().signal)).toEqual({ kind: 'not-installed' })
+        expect(d.daemonRequest).not.toHaveBeenCalled()
+    })
+})

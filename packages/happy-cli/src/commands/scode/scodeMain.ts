@@ -3,10 +3,30 @@
  * Loaded by index.ts before any provider runtime, like `happy agent`.
  */
 import { execFile } from 'node:child_process'
+import { realpath } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { isAbsolute, resolve } from 'node:path'
 import packageJson from '../../../package.json'
-import { launchDesktop, requestFromDesktop } from './brokerClient'
+import { requestScodeThroughDesktop } from '@/daemon/controlClient'
+import { launchDesktop, requestFromDesktop, type ScodeFolderInspection } from './brokerClient'
 import { attachNativeScreen } from './attachNativeScreen'
 import { runScodeCommand } from './scodeCommand'
+
+/** The folder as the Desktop's folder check reads it (`inspectExternalMcpFolder` there): real path, home, git repository. */
+export async function inspectFolder(path: string): Promise<ScodeFolderInspection> {
+    const home = homedir()
+    const homeDirs = [...new Set([home, await realpath(home).catch(() => home)])]
+    const realPath = isAbsolute(path) ? await realpath(path).catch(() => null) : null
+    if (!realPath) return { realPath: null, homeDirs, repository: null }
+    // Outside a repository (or without git) git fails: the folder is used as it is.
+    const output = await new Promise<string>((done) => {
+        execFile('git', ['-C', realPath, 'rev-parse', '--show-toplevel', '--git-common-dir'], { timeout: 10_000, encoding: 'utf8', windowsHide: true, env: { ...process.env, LC_ALL: 'C' } },
+            (error, stdout) => done(error ? '' : stdout))
+    })
+    const [toplevel, commonDir] = output.split('\n').map((line) => line.trim())
+    const repository = toplevel && commonDir ? { toplevel, commonDir: isAbsolute(commonDir) ? commonDir : resolve(realPath, commonDir) } : null
+    return { realPath, homeDirs, repository }
+}
 
 function codexVersion(): Promise<string | null> {
     return new Promise((resolve) => {
@@ -25,7 +45,10 @@ export async function scodeMain(args: string[]): Promise<number> {
             cwd: process.cwd(),
             env: process.env,
             platform: process.platform,
-            request: (request, onProgress) => requestFromDesktop(request, { env: process.env, platform: process.platform, launchDesktop, onProgress }, controller.signal),
+            request: (request, onProgress) => requestFromDesktop(request, {
+                env: process.env, platform: process.platform, launchDesktop, onProgress,
+                daemonRequest: (body, signal) => requestScodeThroughDesktop(body, signal), inspectFolder,
+            }, controller.signal),
             // The native screen owns Ctrl+C from here on; scode only waits for it to exit.
             attach: (session) => { process.off('SIGINT', onInterrupt); process.on('SIGINT', () => {}); return attachNativeScreen(session, korean) },
             codexVersion,
