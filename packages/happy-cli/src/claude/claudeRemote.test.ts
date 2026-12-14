@@ -244,6 +244,8 @@ describe('claudeRemote', () => {
         beforeEach(() => {
             uid = 0;
             getuid = vi.spyOn(process as { getuid(): number }, 'getuid').mockImplementation(() => uid);
+            // An inherited IS_SANDBOX=1 counts as the sandbox choice, so the host's own value must not leak in.
+            vi.stubEnv('IS_SANDBOX', undefined);
         });
         afterEach(() => {
             getuid.mockRestore();
@@ -269,6 +271,14 @@ describe('claudeRemote', () => {
             saveRootMode(undefined);
             await expect(launch('bypassPermissions')).rejects.toThrow(CLAUDE_ROOT_MODE_REQUIRED);
             expect(query).not.toHaveBeenCalled();
+        });
+
+        it('keeps bypass when no mode is saved but the daemon already runs with IS_SANDBOX=1', async () => {
+            saveRootMode(undefined);
+            vi.stubEnv('IS_SANDBOX', '1');
+            const options = await launch('bypassPermissions');
+            expect(options?.permissionMode).toBe('bypassPermissions');
+            expect(options?.claudeCodeEnv).toEqual({ IS_SANDBOX: '1' });
         });
 
         it('reads a mode chosen after the daemon started', async () => {

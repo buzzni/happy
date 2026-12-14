@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseRootClaudeMode, readRootClaudeMode, resolveRootClaudeLaunch, rootClaudeGateMode } from './rootClaudeMode';
+import { currentRootClaudeMode, parseRootClaudeMode, readRootClaudeMode, resolveRootClaudeLaunch, rootClaudeGateMode } from './rootClaudeMode';
 
 // aplus-dev-studio specs/root-daemon-claude-mode R3·R4.
 describe('root Claude mode setting', () => {
@@ -35,6 +35,15 @@ describe('root Claude mode setting', () => {
         expect(readRootClaudeMode(file)).toBeUndefined();
         writeFileSync(file, 'null');
         expect(readRootClaudeMode(file)).toBeUndefined();
+    });
+
+    it('treats an inherited IS_SANDBOX=1 as the sandbox choice only while nothing is saved', () => {
+        const file = join(dir, 'settings.json');
+        expect(currentRootClaudeMode({ IS_SANDBOX: '1' }, file)).toBe('sandbox');
+        expect(currentRootClaudeMode({}, file)).toBeUndefined();
+        expect(currentRootClaudeMode({ IS_SANDBOX: 'true' }, file)).toBeUndefined();
+        writeFileSync(file, JSON.stringify({ schemaVersion: 2, rootClaudeMode: 'ask' }));
+        expect(currentRootClaudeMode({ IS_SANDBOX: '1' }, file)).toBe('ask');
     });
 });
 

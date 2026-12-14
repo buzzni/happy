@@ -16,9 +16,12 @@ let getuid: { mockRestore(): void };
 beforeEach(() => {
     uid = 0;
     getuid = vi.spyOn(process as { getuid(): number }, 'getuid').mockImplementation(() => uid);
+    // An inherited IS_SANDBOX=1 counts as the sandbox choice, so the host's own value must not leak in.
+    vi.stubEnv('IS_SANDBOX', undefined);
 });
 afterEach(() => {
     getuid.mockRestore();
+    vi.unstubAllEnvs();
     rmSync(configuration.settingsFile, { force: true });
 });
 

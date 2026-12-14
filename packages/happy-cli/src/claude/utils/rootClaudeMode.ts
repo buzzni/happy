@@ -31,15 +31,23 @@ export function readRootClaudeMode(file: string = configuration.settingsFile): R
     }
 }
 
+/**
+ * The saved mode, or `sandbox` when none is saved and this process already runs with `IS_SANDBOX=1`: Claude Code
+ * honored that inherited switch before the setting existed, so such a root daemon keeps running its chats as before.
+ */
+export function currentRootClaudeMode(env: NodeJS.ProcessEnv = process.env, file?: string): RootClaudeMode | undefined {
+    return readRootClaudeMode(file) ?? (env.IS_SANDBOX === '1' ? 'sandbox' : undefined);
+}
+
 export interface RootClaudeContext {
     uid: number | undefined;
     rootClaudeMode: RootClaudeMode | undefined;
 }
 
-/** This process's uid, and the saved mode only when it is root: other processes never read it. */
+/** This process's uid, and its root mode only when it is root: other processes never read it. */
 export function currentRootClaudeContext(): RootClaudeContext {
     const uid = process.getuid?.();
-    return { uid, rootClaudeMode: uid === 0 ? readRootClaudeMode() : undefined };
+    return { uid, rootClaudeMode: uid === 0 ? currentRootClaudeMode() : undefined };
 }
 
 export type RootClaudeLaunch =
