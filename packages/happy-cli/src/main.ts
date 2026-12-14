@@ -32,6 +32,7 @@ import { listDaemonSessions, stopDaemonSession } from './daemon/controlClient'
 import { handleAuthCommand } from './commands/auth'
 import { handleConnectCommand } from './commands/connect'
 import { handleSandboxCommand } from './commands/sandbox'
+import { handleRootModeCommand } from './commands/rootMode'
 import { handleBrowserCommand } from './commands/browser'
 import { handleServerCommand } from './commands/server'
 import { handleDeviceCommand } from './commands/device'
@@ -194,6 +195,14 @@ Conversation history is preserved on the server, but in-flight tool calls are in
       if (process.env.DEBUG) {
         console.error(error)
       }
+      process.exit(1)
+    }
+    return;
+  } else if (subcommand === 'root-mode') {
+    try {
+      await handleRootModeCommand(args.slice(1));
+    } catch (error) {
+      console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')
       process.exit(1)
     }
     return;
@@ -870,6 +879,8 @@ ${chalk.bold('Usage:')}
   happy acp               Start a generic ACP-compatible agent
   happy connect           Connect AI vendor API keys
   happy sandbox           Configure and manage OS-level sandboxing
+  happy root-mode         Choose how Claude runs when the daemon is root
+                            (ask | sandbox | off)
   happy browser           Pair the Chrome extension that lets a session
                             drive your logged-in browser
   happy notify            Send push notification
