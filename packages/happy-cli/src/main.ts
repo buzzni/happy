@@ -36,6 +36,7 @@ import { handleBrowserCommand } from './commands/browser'
 import { handleServerCommand } from './commands/server'
 import { handleDeviceCommand } from './commands/device'
 import { handleDataKeyCommand } from './commands/datakey'
+import { handleFoldersCommand } from './commands/folders'
 import { captureSpawnOutputStdio, spawnHappyCLI } from './utils/spawnHappyCLI'
 import { claudeCliPath } from './claude/claudeLocal'
 import { execFileSync } from 'node:child_process'
@@ -211,6 +212,11 @@ Conversation history is preserved on the server, but in-flight tool calls are in
   } else if (subcommand === 'device') {
     try { await handleDeviceCommand(args.slice(1)); }
     catch (error) { console.error(error instanceof Error ? error.message : 'DEVICE_CONTROL_UNAVAILABLE'); process.exit(1); }
+    return;
+  } else if (subcommand === 'folders') {
+    // aplus specs/approved-folder-roots R13 — approve folders outside home without Saycode Desktop.
+    try { await handleFoldersCommand(args.slice(1), { happyHomeDir: configuration.happyHomeDir, cwd: process.cwd(), print: console.log }); }
+    catch (error) { console.error(error instanceof Error ? error.message : 'Unknown error'); process.exit(1); }
     return;
   } else if (subcommand === 'datakey') {
     // aplus §6-1 — dataKey-활성 전환 관리 (specs/e2ee-cli-datakey-activation)
@@ -870,6 +876,8 @@ ${chalk.bold('Usage:')}
   happy acp               Start a generic ACP-compatible agent
   happy connect           Connect AI vendor API keys
   happy sandbox           Configure and manage OS-level sandboxing
+  happy folders           Approve folders outside home that Saycode
+                            may open on this machine
   happy browser           Pair the Chrome extension that lets a session
                             drive your logged-in browser
   happy notify            Send push notification
