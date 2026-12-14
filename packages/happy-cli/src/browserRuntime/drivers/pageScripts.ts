@@ -144,6 +144,40 @@ ${ELEMENT_NAMING}
         const rect = element.getBoundingClientRect()
         return rect.width > 0 && rect.height > 0
     }
+    // A password can sit in a field that is not type=password right now: "show password" turned it into text (or rendered a
+    // new text input with the same name or id), the site masks it with CSS, or its autocomplete names a secret. Password
+    // fields are remembered for the document (all of them, before any limit or scope), and the Say Browser login vault on
+    // the phone marks the fields it filled. Both live on this isolated world's global; the CLI driver never sets the vault
+    // set. Only an own WeakSet counts: a page element with that id also shows up as a window property (DOM clobbering).
+    const SECRET_AUTOCOMPLETE = ['current-password', 'new-password', 'one-time-code']
+    const ownSet = (key, Kind) => {
+        const own = Object.getOwnPropertyDescriptor(globalThis, key)
+        return own && own.value instanceof Kind ? own.value : null
+    }
+    const seenPasswords = ownSet('sayBrowserPasswordFields', WeakSet) || (globalThis.sayBrowserPasswordFields = new WeakSet())
+    const seenKeys = ownSet('sayBrowserPasswordKeys', Set) || (globalThis.sayBrowserPasswordKeys = new Set())
+    const vaultFilled = ownSet('sayBrowserVaultFilledFields', WeakSet)
+    const keysOf = (field) => [field.getAttribute('name'), field.id].filter(Boolean).map((key, index) => (index ? '#' : 'name:') + key)
+    const rememberPassword = (field) => {
+        seenPasswords.add(field)
+        for (const key of keysOf(field)) seenKeys.add(key)
+    }
+    for (const field of Array.from(document.querySelectorAll('input'))) {
+        if ((field.type || '').toLowerCase() === 'password') rememberPassword(field)
+    }
+    const holdsSecret = (field) => {
+        if ((field.type || '').toLowerCase() === 'password') {
+            rememberPassword(field)
+            return true
+        }
+        if (seenPasswords.has(field) || (vaultFilled && vaultFilled.has(field))) return true
+        if (keysOf(field).some((key) => seenKeys.has(key))) return true
+        const autocomplete = (field.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/)
+        if (autocomplete.some((token) => SECRET_AUTOCOMPLETE.includes(token))) return true
+        const style = styleOf(field)
+        const security = style.webkitTextSecurity || style.getPropertyValue('-webkit-text-security')
+        return !!security && security !== 'none'
+    }
     const elements = []
     const nodes = []
     let truncated = false
@@ -153,17 +187,22 @@ ${ELEMENT_NAMING}
             return
         }
         const tag = element.tagName.toLowerCase()
-        const entry = { tag, role: roleOf(element), name: nameOf(element), visible: isVisible(element) }
-        const isPassword = tag === 'input' && ((element).type || '').toLowerCase() === 'password'
+        const secret = (tag === 'input' || tag === 'textarea') && holdsSecret(element)
+        let name = nameOf(element)
+        // An unlabelled textarea is named by its text, which is its value.
+        if (secret && tag === 'textarea' && name && name === clean(element.textContent)) name = clean(element.getAttribute('name') || element.getAttribute('title') || '')
+        const entry = { tag, role: roleOf(element), name, visible: isVisible(element) }
         const value = (element).value
         // Password values are never read out, not even redacted-length hints.
-        if (!isPassword && !isContainer(element) && typeof value === 'string' && value !== '') entry.value = value.slice(0, 200)
+        if (!secret && !isContainer(element) && typeof value === 'string' && value !== '') entry.value = value.slice(0, 200)
         if ((element).disabled === true || element.getAttribute('aria-disabled') === 'true') entry.disabled = true
         elements.push(entry)
         nodes.push(element)
     }
     const walk = (root) => {
         for (const element of Array.from(root.querySelectorAll('*'))) {
+            // Remembered even past the element limit; the document scan above does not reach shadow roots.
+            if (element.tagName === 'INPUT' && (element.type || '').toLowerCase() === 'password') rememberPassword(element)
             if (element.matches(INTERACTIVE) || element.matches(CONTAINER)) record(element)
             if (element.shadowRoot) walk(element.shadowRoot)
         }
