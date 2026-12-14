@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseRootClaudeMode, readRootClaudeMode, resolveRootClaudeLaunch, rootClaudeGateMode } from './rootClaudeMode';
+import { adoptInheritedRootSandbox, parseRootClaudeMode, readRootClaudeMode, resolveRootClaudeLaunch, rootClaudeGateMode } from './rootClaudeMode';
 
 // aplus-dev-studio specs/root-daemon-claude-mode R3·R4.
 describe('root Claude mode setting', () => {
@@ -105,3 +105,16 @@ describe('rootClaudeGateMode', () => {
         expect(rootClaudeGateMode('default', { uid: 0, rootClaudeMode: undefined })).toBe('default');
     });
 });
+
+// PR #1474 review bot — a root daemon some already start with IS_SANDBOX=1 ran Claude that way before root modes existed.
+describe('adoptInheritedRootSandbox', () => {
+    it('keeps a root daemon started with IS_SANDBOX=1 and no saved mode as the sandbox choice', () => {
+        expect(adoptInheritedRootSandbox({ uid: 0, env: { IS_SANDBOX: '1' }, saved: undefined })).toBe(true)
+    })
+    it('never overrides a saved choice, a non-root daemon, or another value', () => {
+        expect(adoptInheritedRootSandbox({ uid: 0, env: { IS_SANDBOX: '1' }, saved: 'ask' })).toBe(false)
+        expect(adoptInheritedRootSandbox({ uid: 1000, env: { IS_SANDBOX: '1' }, saved: undefined })).toBe(false)
+        expect(adoptInheritedRootSandbox({ uid: 0, env: { IS_SANDBOX: 'true' }, saved: undefined })).toBe(false)
+        expect(adoptInheritedRootSandbox({ uid: undefined, env: {}, saved: undefined })).toBe(false)
+    })
+})

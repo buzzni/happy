@@ -31,6 +31,17 @@ export function readRootClaudeMode(file: string = configuration.settingsFile): R
     }
 }
 
+/**
+ * PR #1474 review — some root daemons were started with `IS_SANDBOX=1` so Claude Code ran with skipped prompts. Claude
+ * launches no longer inherit it (childEnv), so such a daemon would start refusing; its start keeps that as the sandbox
+ * choice instead. A saved choice, a non-root daemon or any other value is left alone.
+ */
+export function adoptInheritedRootSandbox(input: { uid: number | undefined; env: NodeJS.ProcessEnv; saved: RootClaudeMode | undefined }): boolean {
+    return input.uid === 0 && input.env.IS_SANDBOX === '1' && input.saved === undefined;
+}
+
+export const ROOT_SANDBOX_ADOPTED_NOTICE = 'This daemon runs as root and was started with IS_SANDBOX=1, so that is kept as `happy root-mode sandbox` (Claude runs commands as root without confirmation). Run `happy root-mode ask` to approve each command in the app instead.';
+
 export interface RootClaudeContext {
     uid: number | undefined;
     rootClaudeMode: RootClaudeMode | undefined;
