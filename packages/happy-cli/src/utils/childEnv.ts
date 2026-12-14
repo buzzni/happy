@@ -73,6 +73,8 @@ export const NON_INHERITABLE_ENV: readonly NonInheritableEnvEntry[] = [
     // Run-once, resume prompt, browser continuation: read by the runner before agent code runs (lessonSessionHost).
     { prefix: 'HAPPY_WORKSPACE_CONTEXT_CONTROL_', kind: 'spawn-seed' },
     { prefix: 'HAPPY_RESIDENT_MODULE_HOST', kind: 'spawn-seed' },
+    // Claude Code's root sandbox switch: only a launch the person chose sandbox for sets it (claudeCodeEnv); never inherited.
+    { prefix: 'IS_SANDBOX', kind: 'spawn-seed' },
     { prefix: 'HAPPY_AUTOMATION_', kind: 'spawn-seed' },
     // Which project keys the request asked for (aplus-dev-studio specs/agent-harness-f1-cli-env-key-report): the runner
     // reads it to tell the agent where its keys are; the agent and other sessions have no use for it.

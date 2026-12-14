@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import * as childProcess from 'node:child_process';
 vi.mock('node:child_process', async importOriginal => ({ ...await importOriginal<typeof import('node:child_process')>() }));
 import { tmpdir } from 'node:os';
@@ -17,6 +17,8 @@ import { mergeUsageLimits, type UsageLimitsPatch } from './utils/usageLimits';
 import type { UsageLimits } from '@/api/types';
 import { getProjectPath } from './utils/path';
 import { AppWarmTurnError } from './appWarm';
+import { configuration } from '@/configuration';
+import { CLAUDE_ROOT_MODE_REQUIRED } from './utils/launchFailureMessage';
 import { wrapClientTurnPrompt } from '@slopus/happy-wire';
 
 vi.mock('@/claude/sdk', () => ({
@@ -221,6 +223,70 @@ describe('claudeRemote', () => {
             const configDirectory = keepTranscript(sessionPath, resumeId, { stub: false });
             const options = await start({ ...overrides, claudeEnvVars: { CLAUDE_CONFIG_DIR: configDirectory } });
             expect(options.resume).toBe(resumeId);
+        });
+    });
+
+    // aplus-dev-studio specs/root-daemon-claude-mode R4: the saved root mode is read at launch, so no restart is needed.
+    describe('on a root process', () => {
+        const launch = async (permissionMode: EnhancedMode['permissionMode']) => {
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+            let count = 0;
+            await claudeRemote({ sessionId: null, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+                nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode: { permissionMode } } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), exitAfterFirstTurn: true });
+            return vi.mocked(query).mock.calls[0]?.[0].options;
+        };
+        const saveRootMode = (rootClaudeMode: string | undefined) =>
+            writeFileSync(configuration.settingsFile, JSON.stringify({ schemaVersion: 2, rootClaudeMode }));
+        let uid: number;
+        let getuid: { mockRestore(): void };
+        beforeEach(() => {
+            uid = 0;
+            if (typeof process.getuid !== 'function') Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true, writable: true });
+            getuid = vi.spyOn(process as { getuid(): number }, 'getuid').mockImplementation(() => uid);
+        });
+        afterEach(() => {
+            getuid.mockRestore();
+            rmSync(configuration.settingsFile, { force: true });
+        });
+
+        it('launches a bypass request as acceptEdits under ask', async () => {
+            saveRootMode('ask');
+            const options = await launch('bypassPermissions');
+            expect(options?.permissionMode).toBe('acceptEdits');
+            expect(options?.claudeCodeEnv).toBeUndefined();
+        });
+
+        it('keeps bypass and tells only Claude Code it runs in a sandbox under sandbox', async () => {
+            saveRootMode('sandbox');
+            const options = await launch('yolo');
+            expect(options?.permissionMode).toBe('bypassPermissions');
+            expect(options?.claudeCodeEnv).toEqual({ IS_SANDBOX: '1' });
+            expect(process.env.IS_SANDBOX).toBeUndefined();
+        });
+
+        it('refuses a bypass request before Claude Code starts when no root mode was chosen', async () => {
+            saveRootMode(undefined);
+            await expect(launch('bypassPermissions')).rejects.toThrow(CLAUDE_ROOT_MODE_REQUIRED);
+            expect(query).not.toHaveBeenCalled();
+        });
+
+        it('reads a mode chosen after the daemon started', async () => {
+            saveRootMode(undefined);
+            await expect(launch('bypassPermissions')).rejects.toThrow(CLAUDE_ROOT_MODE_REQUIRED);
+            saveRootMode('ask');
+            expect((await launch('bypassPermissions'))?.permissionMode).toBe('acceptEdits');
+        });
+
+        it('leaves other modes and non-root processes as they were', async () => {
+            saveRootMode(undefined);
+            expect((await launch('default'))?.permissionMode).toBe('default');
+            vi.mocked(query).mockReset();
+            uid = 1000;
+            const options = await launch('bypassPermissions');
+            expect(options?.permissionMode).toBe('bypassPermissions');
+            expect(options?.claudeCodeEnv).toBeUndefined();
         });
     });
 

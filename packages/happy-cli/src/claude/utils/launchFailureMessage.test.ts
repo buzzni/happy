@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ClaudeAuthNotVerifiedError, CLAUDE_NOT_SIGNED_IN_NOTICE, ORGANIZATION_CLAUDE_AUTH_FAILURE, claudeLaunchFailureReason, isClaudeRevokedTokenFailure, isClaudeAuthenticationFailure, claudeNotSignedInNotice, describeClaudeLaunchFailure, isClaudeTokenRefreshFailure } from './launchFailureMessage';
+import { ClaudeAuthNotVerifiedError, CLAUDE_NOT_SIGNED_IN_NOTICE, CLAUDE_ROOT_MODE_REQUIRED, CLAUDE_ROOT_REFUSED_NOTICE, ORGANIZATION_CLAUDE_AUTH_FAILURE, claudeLaunchFailureReason, isClaudeRevokedTokenFailure, isClaudeAuthenticationFailure, claudeNotSignedInNotice, describeClaudeLaunchFailure, isClaudeTokenRefreshFailure } from './launchFailureMessage';
 import { pluginsFromArgs } from './pluginsFromArgs';
 
 // Desktop specs/headless-standalone-server R21: the user sees why Claude Code did not start, but
@@ -67,8 +67,16 @@ describe('describeClaudeLaunchFailure', () => {
 
     it('names the root refusal and what to do', () => {
         const message = describeClaudeLaunchFailure(new Error('Claude Code process exited with code 1. stderr: --dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons'));
-        expect(message).toMatch(/root/);
+        expect(message).toBe(CLAUDE_ROOT_REFUSED_NOTICE);
         expect(message).toMatch(/regular user/);
+        expect(message).toMatch(/happy root-mode ask/);
+        expect(message).toMatch(/happy root-mode sandbox/);
+    });
+
+    // aplus-dev-studio specs/root-daemon-claude-mode R4·R5: refused before Claude Code starts, so no stderr to match.
+    it('names the root refusal the daemon makes before launching Claude Code', () => {
+        expect(describeClaudeLaunchFailure(new Error(CLAUDE_ROOT_MODE_REQUIRED))).toBe(CLAUDE_ROOT_REFUSED_NOTICE);
+        expect(claudeLaunchFailureReason(new Error(CLAUDE_ROOT_MODE_REQUIRED))).toBeUndefined();
     });
 
     it('names a missing executable and a crash by signal', () => {

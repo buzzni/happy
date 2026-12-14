@@ -30,6 +30,8 @@ import { sideQuestionRequestOf, type ClaudeSideQuestionChannel } from './claudeS
 import { query, type QueryOptions, type SDKMessage, type SDKSystemMessage, AbortError, SDKUserMessage } from '@/claude/sdk'
 import type { MessageParam } from '@anthropic-ai/sdk/resources'
 import { mapToClaudeMode } from "./utils/permissionMode";
+import { currentRootClaudeContext, resolveRootClaudeLaunch } from "./utils/rootClaudeMode";
+import { CLAUDE_ROOT_MODE_REQUIRED } from "./utils/launchFailureMessage";
 import { claudeCheckSession } from "./utils/claudeCheckSession";
 import { pluginsFromArgs } from "./utils/pluginsFromArgs";
 import { createUsageLimitsCollector, usageReaderOf } from "./utils/usageLimitsCollector";
@@ -884,7 +886,14 @@ function readTurnText(content: unknown): string {
         managed: opts.managedRun === true,
         env: process.env,
     });
-    const sdkOptions = opts.appProfile ? applyAppProfile(boundOptions, opts.appProfile) : boundOptions;
+    const launchOptions = opts.appProfile ? applyAppProfile(boundOptions, opts.appProfile) : boundOptions;
+    // The mode Claude Code is launched in, read last: a root process may not skip prompts unless the person chose how
+    // (aplus-dev-studio specs/root-daemon-claude-mode R4). The saved choice is read now, so a change needs no restart.
+    const rootLaunch = resolveRootClaudeLaunch({ ...currentRootClaudeContext(), requestedMode: launchOptions.permissionMode });
+    if (rootLaunch.kind !== 'as-requested') logger.debug(`[claudeRemote] root process: ${launchOptions.permissionMode} launch -> ${rootLaunch.kind}`);
+    const sdkOptions: typeof launchOptions = rootLaunch.kind === 'ask' ? { ...launchOptions, permissionMode: rootLaunch.permissionMode }
+        : rootLaunch.kind === 'sandbox' ? { ...launchOptions, claudeCodeEnv: rootLaunch.env }
+        : launchOptions;
 
     // A channel batch can already be outside MessageQueue2 while checkpoint preparation awaits.
     // Only this last synchronous boundary may claim it started; absent authority fails closed.
@@ -894,6 +903,8 @@ function readTurnText(content: unknown): string {
         return 'not-started' as const;
     }
     if (opts.signal?.aborted || initial.commitInput?.() === false) return 'not-started' as const;
+    // Where Claude Code's own root refusal would have come from, without starting it.
+    if (rootLaunch.kind === 'refuse') throw new Error(CLAUDE_ROOT_MODE_REQUIRED);
     // Start the loop
     const queryStartedAt = Date.now();
     const response = query({
