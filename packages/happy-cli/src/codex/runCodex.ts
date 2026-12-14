@@ -1727,6 +1727,16 @@ export async function runCodex(opts: {
 
     permissionHandler = new CodexPermissionHandler(session);
     permissionHandler.setAttendance(turnAttendance);
+    /** The mode a message written on the native screen runs in: the session's current settings. */
+    const screenTurnMode = (): EnhancedMode => ({
+        permissionMode: currentPermissionMode || 'default',
+        model: currentModel,
+        appendSystemPrompt: currentAppendSystemPrompt,
+        saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
+        saycodePromptBlocks: currentSaycodePromptBlocks,
+        effort: currentEffort,
+        orgModelOrigin: currentModelOrigin,
+    });
     // Saycode Desktop specs/terminal-native-agent: a native Codex screen started with `scode` attaches to this
     // conversation. Its messages, steers and stops go through the same paths as the app's.
     const terminalAttach = process.env[TERMINAL_ATTACH_ENV] === '1' ? createRunnerTerminalAttach({
@@ -1737,15 +1747,7 @@ export async function runCodex(opts: {
         submitTurn: async (text) => {
             if (runtimeGate?.isClosed()) throw new Error('this session is shutting down');
             session.sendSessionProtocolMessage(createEnvelope('user', { t: 'text', text }), randomUUID());
-            messageQueue.push(text, {
-                permissionMode: currentPermissionMode || 'default',
-                model: currentModel,
-                appendSystemPrompt: currentAppendSystemPrompt,
-                saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
-                saycodePromptBlocks: currentSaycodePromptBlocks,
-                effort: currentEffort,
-                orgModelOrigin: currentModelOrigin,
-            }, []);
+            messageQueue.push(text, screenTurnMode(), []);
         },
         steer: async (text) => {
             const result = await steerFromInput({ text });
@@ -2620,6 +2622,86 @@ export async function runCodex(opts: {
             else launchControl!.bind(provider, storage, runtimeGate);
         }
 
+        /**
+         * The Codex thread a turn in `mode` runs on: Saycode MCP servers and developer instructions brought up to
+         * date (the thread resumed when they changed), or a thread started when there is none yet.
+         */
+        const prepareTurnThread = async (
+            mode: EnhancedMode,
+            executionPolicy: ReturnType<typeof resolveCodexExecutionPolicy>,
+            measure: <T>(stage: CodexLatencyStage, action: () => T | Promise<T>) => T | Promise<T>,
+        ) => {
+            const checkpointGuidance = await checkpointComposition.agentReader?.guidance();
+            const mcpServerInstructions = await mcpServerInstructionsReader.read(mcpConfigSynchronizer.aplusServers);
+            const mcpSync = await measure('mcp-sync', () => mcpConfigSynchronizer.sync({
+                threadId: client.threadId,
+                resumeThread: client.threadId
+                    ? async ({ threadId, mcpServers }) => {
+                        const nextDeveloperInstructions = buildCodexDeveloperInstructions({
+                            connectorGuidance: buildConnectorGuidance(mcpServers),
+                            envKeyGuidance,
+                            mcpServerInstructions,
+                            checkpointGuidance,
+                            agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
+                            nextStepsPrompt: NEXT_STEPS_PROMPT,
+                            mode,
+                        });
+                        const resumed = await client.resumeThread({
+                            threadId,
+                            writableRoots: additionalDirectories,
+                            mcpServers,
+                            developerInstructions: nextDeveloperInstructions ?? null,
+                        });
+                        currentDeveloperInstructions = nextDeveloperInstructions;
+                        return resumed;
+                    }
+                    : undefined,
+            }));
+
+            const nextDeveloperInstructions = buildCodexDeveloperInstructions({
+                connectorGuidance: buildConnectorGuidance(mcpSync.mcpServers),
+                envKeyGuidance,
+                mcpServerInstructions,
+                checkpointGuidance,
+                agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
+                nextStepsPrompt: NEXT_STEPS_PROMPT,
+                mode,
+            });
+            if (client.threadId && nextDeveloperInstructions !== currentDeveloperInstructions) {
+                const threadId = client.threadId;
+                await measure('thread-resume', () => client.resumeThread({
+                    threadId,
+                    writableRoots: additionalDirectories,
+                    mcpServers: mcpSync.mcpServers,
+                    developerInstructions: nextDeveloperInstructions ?? null,
+                }));
+                currentDeveloperInstructions = nextDeveloperInstructions;
+            }
+
+            // Start thread on first turn (thread persists across mode changes)
+            let activeThreadId = client.threadId;
+            const recallResumedThread = Boolean(activeThreadId);
+            if (!client.hasActiveThread() || !activeThreadId) {
+                const startedThread = await measure('thread-start', () => client.startThread({
+                    model: mode.model,
+                    cwd: process.cwd(),
+                    approvalPolicy: executionPolicy.approvalPolicy,
+                    sandbox: executionPolicy.sandbox,
+                    writableRoots: additionalDirectories,
+                    mcpServers: mcpSync.mcpServers,
+                    developerInstructions: nextDeveloperInstructions,
+                }));
+                activeThreadId = startedThread.threadId;
+                currentDeveloperInstructions = nextDeveloperInstructions;
+                session.updateMetadata((currentMetadata) => ({
+                    ...currentMetadata,
+                    codexThreadId: startedThread.threadId,
+                }));
+            }
+            terminalAttach?.ensureStarted(activeThreadId);
+            return { activeThreadId, recallResumedThread, mcpSync };
+        };
+
         // aplus specs/codex-cli-update-recovery: one update and one retry per input when Codex is too old.
         const codexSelfUpdate = createCodexSelfUpdater();
         while (!shouldExit) {
@@ -2848,78 +2930,11 @@ export async function runCodex(opts: {
                         continue;
                     }
 
-                    const checkpointGuidance = await checkpointComposition.agentReader?.guidance();
-                    // The same gate buildCodexDeveloperInstructions applies to the guidance below.
+                    // The same gate buildCodexDeveloperInstructions applies to the turn's instructions.
                     turnCards.set(isSaycodePromptBlockEnabled('nextSteps', message.mode.saycodePromptBlocks, message.mode.saycodeSystemPromptEnabled));
                     // A capability of this turn's client, not under the Saycode instructions switch.
                     turnCards.setArchives(message.mode.saycodePromptBlocks?.archiveRequest === true);
-                    const mcpServerInstructions = await mcpServerInstructionsReader.read(mcpConfigSynchronizer.aplusServers);
-                    const mcpSync = await measure('mcp-sync', () => mcpConfigSynchronizer.sync({
-                        threadId: client.threadId,
-                        resumeThread: client.threadId
-                            ? async ({ threadId, mcpServers }) => {
-                                const nextDeveloperInstructions = buildCodexDeveloperInstructions({
-                                    connectorGuidance: buildConnectorGuidance(mcpServers),
-                                    envKeyGuidance,
-                                    mcpServerInstructions,
-                                    checkpointGuidance,
-                                    agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
-                                    nextStepsPrompt: NEXT_STEPS_PROMPT,
-                                    mode: message.mode,
-                                });
-                                const resumed = await client.resumeThread({
-                                    threadId,
-                                    writableRoots: additionalDirectories,
-                                    mcpServers,
-                                    developerInstructions: nextDeveloperInstructions ?? null,
-                                });
-                                currentDeveloperInstructions = nextDeveloperInstructions;
-                                return resumed;
-                            }
-                            : undefined,
-                    }));
-
-                    const nextDeveloperInstructions = buildCodexDeveloperInstructions({
-                        connectorGuidance: buildConnectorGuidance(mcpSync.mcpServers),
-                        envKeyGuidance,
-                        mcpServerInstructions,
-                        checkpointGuidance,
-                        agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
-                        nextStepsPrompt: NEXT_STEPS_PROMPT,
-                        mode: message.mode,
-                    });
-                    if (client.threadId && nextDeveloperInstructions !== currentDeveloperInstructions) {
-                        const threadId = client.threadId;
-                        await measure('thread-resume', () => client.resumeThread({
-                            threadId,
-                            writableRoots: additionalDirectories,
-                            mcpServers: mcpSync.mcpServers,
-                            developerInstructions: nextDeveloperInstructions ?? null,
-                        }));
-                        currentDeveloperInstructions = nextDeveloperInstructions;
-                    }
-
-                    // Start thread on first turn (thread persists across mode changes)
-                    let activeThreadId = client.threadId;
-                    const recallResumedThread = Boolean(activeThreadId);
-                    if (!client.hasActiveThread() || !activeThreadId) {
-                        const startedThread = await measure('thread-start', () => client.startThread({
-                            model: message.mode.model,
-                            cwd: process.cwd(),
-                            approvalPolicy: executionPolicy.approvalPolicy,
-                            sandbox: executionPolicy.sandbox,
-                            writableRoots: additionalDirectories,
-                            mcpServers: mcpSync.mcpServers,
-                            developerInstructions: nextDeveloperInstructions,
-                        }));
-                        activeThreadId = startedThread.threadId;
-                        currentDeveloperInstructions = nextDeveloperInstructions;
-                        session.updateMetadata((currentMetadata) => ({
-                            ...currentMetadata,
-                            codexThreadId: startedThread.threadId,
-                        }));
-                    }
-                    terminalAttach?.ensureStarted(activeThreadId);
+                    const { activeThreadId, recallResumedThread, mcpSync } = await prepareTurnThread(message.mode, executionPolicy, measure);
 
                     // §6.3-4: every thread a plan turn runs on is marked, however it was started, resumed or forked.
                     // A failed write does not stop the turn (the Studio refuses an envelope-less continuation too),
