@@ -890,11 +890,12 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
 
   async function ensureClaudeSwap(preserveSettings = false, minimum?: string): Promise<void> {
-    await deps.execFile('uv', ['--version'])
     // A newer installed build is kept: replacing it with the pin would be a silent downgrade.
     if (!cswapAtLeastPinned(await installedClaudeSwapVersion(), minimum)) {
-      // Only an install needs a Python. Desktop installs cswap on its own pinned Windows Python, which uv cannot discover;
-      // looking for one before every apply failed every group sync there (2026-10-12 hmrepo, Error:ENOENT).
+      // Only an install needs uv and a Python. Desktop installs cswap with its own uv (macOS) or its own pinned
+      // Windows Python, which the daemon cannot discover; requiring them before every apply failed every group sync
+      // there (2026-10-12 hmrepo, Error:ENOENT; 2026-12-14 sean, COMMAND_NOT_AVAILABLE).
+      await deps.execFile('uv', ['--version'])
       const python = await claudeSwapPython()
       await deps.execFile('uv', [
         'tool', 'install', `${CLAUDE_SWAP_PACKAGE}==${CLAUDE_SWAP_VERSION}`,
