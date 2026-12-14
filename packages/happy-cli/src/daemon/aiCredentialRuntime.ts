@@ -333,26 +333,35 @@ export function cswapCollectorCommandOptions(args: string[]): { timeoutMs: numbe
 export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies) {
   let operationTail: Promise<void> = Promise.resolve()
   let setupTokenListCache: { accounts: Array<{ managedAccountId: string; disabled: boolean }>; at: number } | null = null
-  const invalidateSetupTokenListCache = () => { setupTokenListCache = null }
+  let rosterRevision = 0
+  const invalidateSetupTokenListCache = () => { rosterRevision++; setupTokenListCache = null }
   const cacheClaudeSetupTokenList = (claudeStatus: ReturnType<typeof parseClaudeList>) => {
     const accounts = (claudeStatus.setupToken?.accounts ?? []).map(({ managedAccountId, disabled }) => ({ managedAccountId, disabled }))
     setupTokenListCache = { accounts, at: deps.now() }
     return accounts
   }
 
-  function serialize<T>(operation: () => Promise<T>): Promise<T> {
+  // Only a read-only Claude status probe may overlap bound session checks. Writes
+  // synchronously join both tails before later probes or launches can be queued.
+  let observing: ReturnType<typeof readStatus> | undefined
+  function serialize<T>(operation: () => Promise<T>, overlapStatus = false): Promise<T> {
+    if (observing && !overlapStatus) {
+      operationTail = Promise.all([operationTail, observing.catch(() => undefined)]).then(() => undefined)
+      observing = undefined
+    }
     const result = operationTail.then(operation)
     operationTail = result.then(() => undefined, () => undefined)
     return result
   }
 
   // Launch steps share this queue with background probes and group sync; log how long a launch waited behind them.
-  function serializeLaunch<T>(step: string, operation: () => Promise<T>): Promise<T> {
+  function serializeLaunch<T>(step: string, operation: () => Promise<T>, overlapStatus = false): Promise<T> {
     const queuedAt = deps.now()
     return serialize(() => {
       logger.debug(`[timing] ai-credential-queue ${step} waited ${deps.now() - queuedAt}ms`)
-      return operation()
-    })
+      const started = deps.now()
+      return operation().finally(() => logger.debug(`[timing] ai-credential-queue ${step} executing ${deps.now() - started}ms`))
+    }, overlapStatus)
   }
 
   function provider(value: unknown): AiCredentialProvider {
@@ -2261,7 +2270,18 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
 
   async function status(input: { provider: AiCredentialProvider }) {
     const selected = provider(input?.provider)
-    return serialize(() => withSafeErrors(`${selected.toUpperCase()}_STATUS_FAILED`, async () => {
+    if (selected !== 'claude') return serialize(() => readStatus(selected))
+    if (observing) return observing
+    const revision = rosterRevision
+    const pending = operationTail.then(() => readStatus(selected, revision))
+    observing = pending
+    try { return await pending } finally {
+      if (observing === pending) observing = undefined
+    }
+  }
+
+  function readStatus(selected: AiCredentialProvider, revision?: number) {
+    return withSafeErrors(`${selected.toUpperCase()}_STATUS_FAILED`, async () => {
       if (selected === 'zai') {
         const marker = await readTrialMarker()
         if (!marker.leases.zai) {
@@ -2373,7 +2393,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
         timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
       })
       const claudeStatus = parseClaudeList(result.stdout)
-      cacheClaudeSetupTokenList(claudeStatus)
+      if (revision === rosterRevision) cacheClaudeSetupTokenList(claudeStatus)
       const tokenRuntime = await readTokenRuntime({ invoke: async args => (await deps.execFile('cswap', args, {
         timeoutMs: 5000, maxOutputBytes: 65536, environment: deps.env,
       })).stdout })
@@ -2385,7 +2405,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
           ? apiKeyRotationStatus()
           : deps.supervisor.status(),
       }
-    }))
+    })
   }
 
   async function verify(input: { provider: AiCredentialProvider; accounts?: VerificationIdentity[]; scope?: 'active' | 'accounts' }) {
@@ -2990,7 +3010,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     if (selection?.kind === 'personal-endpoint') throw new AiCredentialRuntimeError('PERSONAL_ENDPOINT_RUNTIME_REQUIRES_BROKER')
     if (selection?.kind === 'org-endpoint') return orgLlmEndpointSessionEnvironment(agent, selection)
     if (selection?.kind === 'claude-setup-token') return serializeLaunch('prepare', () => withSafeErrors('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE',
-      () => setupTokenSessionEnvironment(agent, selection, recorded)))
+      () => setupTokenSessionEnvironment(agent, selection, recorded)), true)
     if (agent !== undefined && agent !== 'claude') return {}
     const studio = await sharedStudioChoice()
     return serializeLaunch('prepare', async () => {
@@ -3053,7 +3073,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       // spawnHappyCLI, tmux calls new-window, Windows resumes a suspended root.
       // Keep custody locked until submitted.
       return await start()
-    }))
+    }), true)
   }
 
   let personalUse = { online: false, inUse: false }
@@ -3155,7 +3175,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       return cacheClaudeSetupTokenList(parseClaudeList(result.stdout))
     })
   }
-  return { orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined)), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
+  return { orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined), true), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
     // One fresh runtime observation per RPC: launching cswap repeatedly can block a secured Windows host.
     let stdout = '', runtimeMissing = false
     try { stdout = (await deps.execFile('cswap', ['token-runtime', 'capabilities'], { maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })).stdout } catch (error) { runtimeMissing = isObject(error) && error.kind === 'COMMAND_NOT_AVAILABLE' }

@@ -30,7 +30,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  issues: write
+
+concurrency: check-claude-sdk-update
 
 jobs:
   check-and-bump:
@@ -40,6 +41,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # The schedule lives on main. Build and target the Desktop release line.
+          ref: desktop-cli
           fetch-depth: 0
           # Pushing under a real PAT is what lets the resulting PR get CI.
           # Falls back to github.token (no checks — see CI CAVEAT).
@@ -61,6 +64,7 @@ jobs:
         run: |
           CURRENT="$(node -p "require('./packages/happy-cli/package.json').dependencies['@anthropic-ai/claude-agent-sdk'].replace(/^[^0-9]*/, '')")"
           LATEST="$(npm view @anthropic-ai/claude-agent-sdk version)"
+          [[ "$LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
           if [ "$CURRENT" = "$LATEST" ]; then
@@ -89,7 +93,7 @@ jobs:
             const fs = require('node:fs');
             const path = 'packages/happy-cli/package.json';
             const pkg = JSON.parse(fs.readFileSync(path, 'utf8'));
-            pkg.dependencies['@anthropic-ai/claude-agent-sdk'] = '^${{ steps.versions.outputs.latest }}';
+            pkg.dependencies['@anthropic-ai/claude-agent-sdk'] = '${{ steps.versions.outputs.latest }}';
             fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + '\n');
           "
           # Plain 'install' (not 'update') so only this dependency's resolved
@@ -112,6 +116,10 @@ jobs:
             fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + '\n');
             process.stdout.write(next);
           ")"
+          if git show-ref --verify --quiet "refs/tags/happy-cli-v$NEW_VERSION"; then
+            echo "::error::happy-cli $NEW_VERSION is already tagged. Reconcile desktop-cli before retrying."
+            exit 1
+          fi
           echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
 
       # These three stand in for cli-smoke-test.yml, which will not run on the
@@ -119,7 +127,9 @@ jobs:
       # verification at all, and a reviewer has nothing to check but a diff.
       - name: Build happy-cli (typecheck + bundle)
         if: steps.versions.outputs.up_to_date == 'false' && steps.existing.outputs.exists == 'false'
-        run: pnpm --filter @buzzni/happy-cli run build
+        run: |
+          pnpm --filter @slopus/happy-wire run build
+          pnpm --filter @buzzni/happy-cli run build
 
       # Packing must happen BEFORE the unit suite. src/commands/browser.test.ts's
       # resolveExtensionDir block has an afterEach that rmSync's the real
@@ -196,32 +206,18 @@ jobs:
 
           # Draft: under github.token this PR carries no checks at all, and a
           # draft cannot be merged without a deliberate "ready for review".
-          gh pr create --repo buzzni/happy --base main --head "$BRANCH" \
+          gh pr create --repo buzzni/happy --base desktop-cli --head "$BRANCH" \
             --draft \
             --title "fix(cli): bump claude-agent-sdk $CURRENT -> $LATEST" \
             --body-file /tmp/pr-body.md
 
-      - name: Open tracking issue if the bump failed
-        # Not keyed on steps.versions outputs: the version lookup is the most
-        # network-fragile step, and if IT fails those outputs are empty, which
-        # would silence this fallback exactly when it is needed.
-        if: failure() && steps.existing.outputs.exists != 'true'
+      # Issues are disabled in this repo. Keep the original failing step visible.
+      - name: Report failed SDK check
+        if: failure()
         env:
-          GH_TOKEN: ${{ secrets.CI_AUTOMATION_PAT || github.token }}
           LATEST: ${{ steps.versions.outputs.latest }}
           CURRENT: ${{ steps.versions.outputs.current }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          cat > /tmp/issue-body.md <<EOF
-          The weekly check-claude-sdk-update workflow failed before a PR could be opened — the bump itself, the build, the unit suite, or the publish-artifact guard did not pass.
-
-          Versions at the point of failure (blank if the lookup itself is what failed): latest \`$LATEST\`, current pin \`$CURRENT\`.
-
-          See the failed run: $RUN_URL
-
-          No branch or PR was pushed — bump manually if needed.
-          EOF
-
-          gh issue create --repo buzzni/happy \
-            --title "claude-agent-sdk auto-bump failed${LATEST:+ (target $LATEST)}" \
-            --body-file /tmp/issue-body.md
+          echo "::error title=Claude SDK check failed::desktop-cli ($CURRENT to $LATEST). Inspect $RUN_URL"
+          printf '### Claude SDK update failed on desktop-cli\n\nCurrent %s, candidate %s. [Review failed steps](%s) before retrying.\n' "$CURRENT" "$LATEST" "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"

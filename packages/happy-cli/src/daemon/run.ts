@@ -3427,6 +3427,7 @@ export async function startDaemon(): Promise<void> {
       const restoreManualToOrganization = !!options?.aiAuthRequirement && resumeSource?.[MANUAL_PERSONAL_ENV] !== undefined && !hasLiveDaemonChild(happySessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob);
       const organizationRefusal = organizationResumeRefusal(options?.aiAuthRequirement, resumeSource, restoreManualToOrganization);
       if (organizationRefusal) return { type: 'error', code: 'CLAUDE_ORGANIZATION_RESUME_REQUIRED', errorMessage: `Session ${happySessionId} has no record of the required organization account.` };
+      const resumeStartedAt = Date.now();
       let endResumeLaunch: (() => void) | undefined;
       let personalResumeLease: Record<string, string> | undefined;
       try {
@@ -3726,6 +3727,7 @@ export async function startDaemon(): Promise<void> {
         const personalResumeWorkspace = { ...(resumeMcpConfigProjectId ? { projectId: resumeMcpConfigProjectId } : {}), ...(options?.personalChatId ? { personalChatId: options.personalChatId } : {}) };
         if (resumePersonal) assertPersonalEndpointWorkspace(resumePersonal.workspace, personalResumeWorkspace);
         resumingSetupTokenSessions.set(happySessionId, tracked);
+        const credentialStartedAt = Date.now();
         let resumedCredentials: { environment: Record<string, string>; rebound: boolean };
         try {
           resumedCredentials = resumePersonal && pickedPersonal ? { environment: await personalEndpointEnvironment('claude', pickedPersonal, machineId, 'resume', personalResumeWorkspace), rebound: false } : tracked.agentEnvironment?.[AGENT_PLAN_DESCRIPTOR_ENV] ? { environment: {}, rebound: false } : recoveredMachineEnvironment ? { environment: recoveredMachineEnvironment, rebound: false } : resumeOrgEndpoint
@@ -3740,6 +3742,7 @@ export async function startDaemon(): Promise<void> {
           });
         } finally {
           resumingSetupTokenSessions.delete(happySessionId);
+          logger.debug(`[timing] resume managed-credential-environment ${Date.now() - credentialStartedAt}ms`);
         }
         const managedAiCredentialEnvironment = resumedCredentials.environment;
         if (resumePersonal) personalResumeLease = managedAiCredentialEnvironment;
@@ -3923,6 +3926,7 @@ export async function startDaemon(): Promise<void> {
       } finally {
         endResumeLaunch?.();
         if (personalResumeLease) await releasePersonalEndpointEnvironment(personalResumeLease).catch(() => logger.warn('[personal-llm] resume cleanup unavailable'));
+        logger.debug(`[timing] resume total ${Date.now() - resumeStartedAt}ms`);
       }
     };
 
@@ -3939,6 +3943,7 @@ export async function startDaemon(): Promise<void> {
       options: SpawnSessionOptions,
       trustedMcpContext?: AutomationMcpSpawnContext,
     ): Promise<SpawnSessionResult> => {
+      const spawnStartedAt = Date.now();
       const endLaunch = await worktreeRemovalReservations.beginLaunch(options.directory);
       let workspaceReservation: Awaited<ReturnType<NonNullable<typeof contextWorkspace>['beginManualLaunch']>> | null = null;
       const workspaceLaunch: WorkspaceLaunchObservation = { submitted: false, tracked: false };
@@ -3967,7 +3972,11 @@ export async function startDaemon(): Promise<void> {
             }
           }
         }
-        finally { stopSubmissionObservation?.(); endLaunch(); }
+        finally {
+          stopSubmissionObservation?.();
+          endLaunch();
+          logger.debug(`[timing] spawn total ${Date.now() - spawnStartedAt}ms`);
+        }
       }
     };
 
