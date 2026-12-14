@@ -8,6 +8,7 @@
 
 
 import { rootDaemonWarning } from '@/daemon/rootDaemonWarning'
+import { readRootClaudeMode } from '@/claude/utils/rootClaudeMode'
 import { takeStandaloneLaunchBootstrap } from '@/daemon/standaloneLaunchProtocol'
 import { configuration } from '@/configuration'
 import chalk from 'chalk'
@@ -678,7 +679,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
 
       if (started) {
         console.log('Daemon started successfully');
-        const rootWarning = rootDaemonWarning(process.getuid?.());
+        const rootWarning = rootDaemonWarning(process.getuid?.(), readRootClaudeMode());
         if (rootWarning) console.warn(rootWarning);
       } else {
         console.error('Failed to start daemon');
