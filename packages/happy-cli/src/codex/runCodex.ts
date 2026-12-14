@@ -2623,6 +2623,12 @@ export async function runCodex(opts: {
         }
 
         /**
+         * A thread started ahead of its first turn, for the native screen (Saycode Desktop specs/terminal-native-agent).
+         * Codex writes no rollout until a turn, so until then it cannot be resumed: not with new instructions, not after a
+         * restart — and so it is not named on the session either.
+         */
+        let unturnedThreadId: string | null = null;
+        /**
          * The Codex thread a turn in `mode` runs on: Saycode MCP servers and developer instructions brought up to
          * date (the thread resumed when they changed), or a thread started when there is none yet.
          */
@@ -2630,6 +2636,7 @@ export async function runCodex(opts: {
             mode: EnhancedMode,
             executionPolicy: ReturnType<typeof resolveCodexExecutionPolicy>,
             measure: <T>(stage: CodexLatencyStage, action: () => T | Promise<T>) => T | Promise<T>,
+            opts: { aheadOfTurn?: boolean } = {},
         ) => {
             const checkpointGuidance = await checkpointComposition.agentReader?.guidance();
             const mcpServerInstructions = await mcpServerInstructionsReader.read(mcpConfigSynchronizer.aplusServers);
@@ -2669,18 +2676,24 @@ export async function runCodex(opts: {
             });
             if (client.threadId && nextDeveloperInstructions !== currentDeveloperInstructions) {
                 const threadId = client.threadId;
-                await measure('thread-resume', () => client.resumeThread({
-                    threadId,
-                    writableRoots: additionalDirectories,
-                    mcpServers: mcpSync.mcpServers,
-                    developerInstructions: nextDeveloperInstructions ?? null,
-                }));
-                currentDeveloperInstructions = nextDeveloperInstructions;
+                if (threadId === unturnedThreadId) {
+                    // It cannot be resumed before its first turn (e.g. the app's message brought other standing
+                    // instructions than the screen's mode it was opened in); the next turn applies them.
+                    logger.debug('[codex] Developer instructions change waits for the first turn of the thread opened ahead');
+                } else {
+                    await measure('thread-resume', () => client.resumeThread({
+                        threadId,
+                        writableRoots: additionalDirectories,
+                        mcpServers: mcpSync.mcpServers,
+                        developerInstructions: nextDeveloperInstructions ?? null,
+                    }));
+                    currentDeveloperInstructions = nextDeveloperInstructions;
+                }
             }
 
             // Start thread on first turn (thread persists across mode changes)
             let activeThreadId = client.threadId;
-            const recallResumedThread = Boolean(activeThreadId);
+            const recallResumedThread = Boolean(activeThreadId) && activeThreadId !== unturnedThreadId;
             if (!client.hasActiveThread() || !activeThreadId) {
                 const startedThread = await measure('thread-start', () => client.startThread({
                     model: mode.model,
@@ -2693,14 +2706,35 @@ export async function runCodex(opts: {
                 }));
                 activeThreadId = startedThread.threadId;
                 currentDeveloperInstructions = nextDeveloperInstructions;
-                session.updateMetadata((currentMetadata) => ({
-                    ...currentMetadata,
-                    codexThreadId: startedThread.threadId,
-                }));
+                if (opts.aheadOfTurn) {
+                    unturnedThreadId = startedThread.threadId;
+                } else {
+                    session.updateMetadata((currentMetadata) => ({
+                        ...currentMetadata,
+                        codexThreadId: startedThread.threadId,
+                    }));
+                }
             }
             terminalAttach?.ensureStarted(activeThreadId);
             return { activeThreadId, recallResumedThread, mcpSync };
         };
+
+        // Saycode Desktop specs/terminal-native-agent: the native Codex screen opens before anything is written, as
+        // Claude Code's does, and it attaches to a thread. So a conversation started for it opens one now, in the mode
+        // a message written on that screen runs in; a resumed conversation opens on its own.
+        if (terminalAttach && client.threadId) {
+            terminalAttach.ensureStarted(client.threadId);
+        } else if (terminalAttach) {
+            const openAhead = async () => {
+                const mode = screenTurnMode();
+                const executionPolicy = resolveCodexExecutionPolicy(mode.permissionMode, client.sandboxEnabled, orgGate?.approvalCeiling() ?? null);
+                await prepareTurnThread(mode, executionPolicy, <T>(_stage: CodexLatencyStage, action: () => T | Promise<T>) => action(), { aheadOfTurn: true });
+            };
+            await (runtimeGate ? runtimeGate.admit(openAhead) : openAhead()).catch((error: unknown) => {
+                // The first turn starts the thread instead, and the screen attaches then.
+                logger.warn('[codex] Conversation for the native screen was not opened ahead of its first turn', error);
+            });
+        }
 
         // aplus specs/codex-cli-update-recovery: one update and one retry per input when Codex is too old.
         const codexSelfUpdate = createCodexSelfUpdater();
@@ -3161,6 +3195,11 @@ export async function runCodex(opts: {
                             dispatchedWithoutStart = true;
                             preparedContinuation?.commit();
                             preparedContinuation = null;
+                            // The thread opened ahead becomes resumable with its first turn: now it is named on the session.
+                            if (activeThreadId === unturnedThreadId) {
+                                unturnedThreadId = null;
+                                session.updateMetadata((currentMetadata) => ({ ...currentMetadata, codexThreadId: activeThreadId }));
+                            }
                         },
                         ...(memoryRecall?.reason === 'context_returned' ? { onSubmitted: () => recallHost?.markSubmitted(activeThreadId, memoryRecall.startupIncluded === true) } : {}),
                         ...(memoryIngest ? { onCompleted: memoryIngest.onCompleted,

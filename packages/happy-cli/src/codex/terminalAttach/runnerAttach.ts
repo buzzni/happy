@@ -2,7 +2,7 @@
  * Wires a Codex runner to the native-screen attach endpoint (Saycode Desktop specs/terminal-native-agent T10–T12a).
  * Only for a session the Desktop started for `scode` (`HAPPY_TERMINAL_ATTACH=1`).
  *
- * The endpoint opens once the conversation has a thread (Codex starts it with the first turn). The runner's own
+ * The endpoint opens once the conversation has a thread (the runner opens one before the first message). The runner's own
  * connection feeds it: notifications as they arrive, approval requests kept until the permission handler decides
  * whether a person is asked.
  */

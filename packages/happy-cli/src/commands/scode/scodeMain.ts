@@ -3,17 +3,10 @@
  * Loaded by index.ts before any provider runtime, like `happy agent`.
  */
 import { execFile } from 'node:child_process'
-import { createInterface } from 'node:readline/promises'
 import packageJson from '../../../package.json'
 import { launchDesktop, requestFromDesktop } from './brokerClient'
 import { attachNativeScreen } from './attachNativeScreen'
 import { runScodeCommand } from './scodeCommand'
-
-function askLine(question: string): Promise<string | null> {
-    if (!process.stdin.isTTY) return Promise.resolve(null)
-    const lines = createInterface({ input: process.stdin, output: process.stdout })
-    return lines.question(question).then((answer) => answer, () => null).finally(() => lines.close())
-}
 
 function codexVersion(): Promise<string | null> {
     return new Promise((resolve) => {
@@ -35,7 +28,6 @@ export async function scodeMain(args: string[]): Promise<number> {
             request: (request, onProgress) => requestFromDesktop(request, { env: process.env, platform: process.platform, launchDesktop, onProgress }, controller.signal),
             // The native screen owns Ctrl+C from here on; scode only waits for it to exit.
             attach: (session) => { process.off('SIGINT', onInterrupt); process.on('SIGINT', () => {}); return attachNativeScreen(session, korean) },
-            askLine,
             codexVersion,
             write: (text) => { process.stdout.write(text) },
             version: packageJson.version,

@@ -10,7 +10,6 @@ function deps(outcome: ScodeOutcome, overrides: Partial<ScodeCommandDeps> = {}) 
         platform: 'darwin',
         request: vi.fn(async () => outcome),
         attach: vi.fn(async () => 0),
-        askLine: vi.fn(async () => '터미널에서 입력한 첫 메시지'),
         codexVersion: vi.fn(async () => 'codex-cli 0.172.0'),
         write: (text) => { out.push(text) },
         version: '1.1.10-aplus.459',
@@ -59,21 +58,17 @@ describe('runScodeCommand (specs/terminal-native-agent T8·T13)', () => {
             { v: 1, type: 'open', agent: 'codex', cwd: '/Users/홍길동/작업/앱', prompt: '고쳐 줘', terminal: { program: 'iTerm.app' } },
             expect.any(Function),
         )
-        expect(d.askLine).not.toHaveBeenCalled()
         expect(d.attach).toHaveBeenCalledWith({ sessionId: 's1', agent: 'codex', happyHomeDir: '/Users/홍길동/.happy' })
     })
 
-    it('asksForTheFirstMessageWhenCodexIsStartedWithoutOne', async () => {
+    it('opensCodexWithoutAFirstMessageAsItDoesClaude', async () => {
         const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'codex', happyHomeDir: '/h' })
         expect(await runScodeCommand(['codex'], d)).toBe(0)
-        expect(d.askLine).toHaveBeenCalled()
-        expect(d.request).toHaveBeenCalledWith(expect.objectContaining({ prompt: '터미널에서 입력한 첫 메시지' }), expect.any(Function))
-    })
-
-    it('stopsWithoutAskingTheDesktopWhenNoFirstMessageIsGiven', async () => {
-        const { d } = deps({ kind: 'cancelled' }, { askLine: vi.fn(async () => null) })
-        expect(await runScodeCommand(['codex'], d)).toBe(2)
-        expect(d.request).not.toHaveBeenCalled()
+        expect(d.request).toHaveBeenCalledWith(
+            { v: 1, type: 'open', agent: 'codex', cwd: '/Users/홍길동/작업/앱', terminal: { program: 'iTerm.app' } },
+            expect.any(Function),
+        )
+        expect(d.attach).toHaveBeenCalledWith({ sessionId: 's1', agent: 'codex', happyHomeDir: '/h' })
     })
 
     it.each([[null, 'Codex CLI'], ['codex-cli 0.171.0', '0.172.0']])('refusesBeforeStartingAConversationWhenCodexCannotAttach (%s)', async (version, message) => {
@@ -92,7 +87,6 @@ describe('runScodeCommand (specs/terminal-native-agent T8·T13)', () => {
     it('needsNeitherAFirstMessageNorCodexForClaude', async () => {
         const { d } = deps({ kind: 'ready', sessionId: 's1', agent: 'claude', happyHomeDir: '/h' }, { codexVersion: vi.fn(async () => null) })
         expect(await runScodeCommand([], d)).toBe(0)
-        expect(d.askLine).not.toHaveBeenCalled()
         expect(d.codexVersion).not.toHaveBeenCalled()
     })
 
