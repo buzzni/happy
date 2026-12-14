@@ -24,7 +24,7 @@ export async function inspectFolder(path: string): Promise<ScodeFolderInspection
             (error, stdout) => done(error ? '' : stdout))
     })
     const [toplevel, commonDir] = output.split('\n').map((line) => line.trim())
-    const repository = toplevel && commonDir ? { toplevel, commonDir: isAbsolute(commonDir) ? commonDir : resolve(realPath, commonDir) } : null
+    const repository = toplevel && commonDir ? { toplevel: resolve(toplevel), commonDir: resolve(realPath, commonDir) } : null
     return { realPath, homeDirs, repository }
 }
 

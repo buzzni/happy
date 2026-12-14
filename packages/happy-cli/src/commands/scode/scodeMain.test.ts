@@ -11,9 +11,9 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 // Desktop specs/terminal-remote-work-pc: the Desktop decides from this what its folder check reads on its own computer.
 describe('inspectFolder', () => {
     it('readsTheRealPathAndTheRepositoryOfAKoreanFolderInsideAGitWorkTree', () => {
-        const root = realpathSync(mkdtempSync(join(tmpdir(), '저장소 검사-')))
+        const root = realpathSync.native(mkdtempSync(join(tmpdir(), '저장소 검사-')))
         roots.push(root)
-        execFileSync('git', ['init', '-q', root])
+        execFileSync('git', ['init', '-q', root], { windowsHide: true })
         const inside = join(root, '하위 폴더')
         mkdirSync(inside)
         return inspectFolder(inside).then((inspection) => {
@@ -24,7 +24,7 @@ describe('inspectFolder', () => {
     })
 
     it('hasNoRepositoryOutsideGitAndNoRealPathForAMissingFolder', async () => {
-        const root = realpathSync(mkdtempSync(join(tmpdir(), '저장소 밖-')))
+        const root = realpathSync.native(mkdtempSync(join(tmpdir(), '저장소 밖-')))
         roots.push(root)
         expect(await inspectFolder(root)).toMatchObject({ realPath: root, repository: null })
         expect(await inspectFolder(join(root, '없는 폴더'))).toMatchObject({ realPath: null, repository: null })

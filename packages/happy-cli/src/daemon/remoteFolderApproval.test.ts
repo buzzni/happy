@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createRemoteFolderApproval } from './remoteFolderApproval'
 
@@ -36,20 +36,20 @@ describe('remote folder approval', () => {
         const { root, folder, call } = setup()
         mkdirSync(join(folder, '하위 b')); mkdirSync(join(folder, '하위 a'))
         writeFileSync(join(folder, '비밀.txt'), 'secret')
-        symlinkSync(join(folder, '하위 a'), join(folder, '링크'))
-        symlinkSync(join(folder, '비밀.txt'), join(folder, '파일 링크'))
+        symlinkSync(join(folder, '하위 a'), join(folder, '링크'), process.platform === 'win32' ? 'junction' : 'dir')
+        if (process.platform !== 'win32') symlinkSync(join(folder, '비밀.txt'), join(folder, '파일 링크'))
         const reply = await call({ op: 'browse', path: folder })
         expect(reply).toEqual({
             ok: true, path: folder, parent: root, truncated: false,
             directories: [{ name: '링크', path: join(folder, '링크') }, { name: '하위 a', path: join(folder, '하위 a') }, { name: '하위 b', path: join(folder, '하위 b') }],
         })
         expect(JSON.stringify(reply)).not.toContain('secret')
-        expect(await call({ op: 'browse', path: '/' })).toMatchObject({ ok: true, path: '/', parent: null })
+        expect(await call({ op: 'browse', path: resolve('/') })).toMatchObject({ ok: true, path: resolve('/'), parent: null })
     })
 
     it.each([
         [{ op: 'approve', path: 'relative/folder' }, 'APPROVED_FOLDER_INVALID'],
-        [{ op: 'approve', path: '/' }, 'APPROVED_FOLDER_ROOT'],
+        [{ op: 'approve', path: resolve('/') }, 'APPROVED_FOLDER_ROOT'],
         [{ op: 'approve', path: '/definitely/not/here/폴더' }, 'APPROVED_FOLDER_INVALID'],
         [{ op: 'browse', path: '/definitely/not/here/폴더' }, 'APPROVED_FOLDER_INVALID'],
         [{ op: 'approve', path: 42 }, 'APPROVED_FOLDER_INVALID'],
