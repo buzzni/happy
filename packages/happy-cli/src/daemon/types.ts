@@ -60,6 +60,11 @@ export interface SessionRuntimeState {
   lastProcessedSeq?: number;
   /** 'local' = a terminal is attached to this session; 'remote' = app-driven. */
   mode?: 'local' | 'remote';
+  /**
+   * Whether `scode`'s native Codex screen is attached (Saycode Desktop specs/terminal-native-agent). That screen
+   * attaches to a remote-mode session, so `mode` does not show the person at it. Absent unless a screen was lent.
+   */
+  terminalScreen?: boolean;
   updatedAt: number;
 }
 

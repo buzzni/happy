@@ -7,6 +7,10 @@
  *
  * The Desktop records its socket in `<userData>/terminal-broker/endpoint.json`. When that file is missing or its
  * socket refuses, the Desktop is not running: scode launches it once and waits for its broker.
+ *
+ * On a PC whose own Desktop did not install scode (`happy scode` over ssh or VS Code Remote on a work PC), this PC's
+ * daemon asks instead: the person's Desktop on another computer approves and starts the conversation here (Saycode
+ * Desktop specs/terminal-remote-work-pc). The answer has the same shape as the local broker's.
  */
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
@@ -21,19 +25,19 @@ const MAX_EVENT_LINE_BYTES = 16 * 1024
 const absolutePath = z.string().max(4096).refine(path => /^(?:\/|[A-Za-z]:[\\/])/.test(path) && !/[\u0000-\u001f\u007f]/.test(path))
 
 export type ScodeAgent = 'claude' | 'codex'
-/** `prompt` is the first message: Codex creates the conversation on its first turn, so the native screen needs it. */
+/** `prompt` is an optional first message. */
 export type ScodeTarget = { kind: 'open'; agent: ScodeAgent; prompt?: string } | { kind: 'resume'; sessionId: string }
-export type ScodeProgress = 'launching' | 'waiting-window' | 'waiting-approval' | 'starting'
+export type ScodeProgress = 'launching' | 'waiting-window' | 'waiting-approval' | 'starting' | 'waiting-desktop'
 
-const refusalReason = z.enum([
+export const scodeRefusalReasonSchema = z.enum([
     'protocol-version', 'malformed', 'not-signed-in', 'no-work-pc', 'work-pc-offline', 'folder-not-allowed',
     'denied', 'approval-timeout', 'agent-unavailable', 'cli-install-failed', 'session-not-found', 'session-not-attachable', 'start-failed',
 ])
-export type ScodeRefusalReason = z.output<typeof refusalReason>
+export type ScodeRefusalReason = z.output<typeof scodeRefusalReasonSchema>
 const eventSchema = z.discriminatedUnion('type', [
     z.object({ v: z.literal(1), type: z.literal('progress'), stage: z.enum(['waiting-window', 'waiting-approval', 'starting']) }),
     z.object({ v: z.literal(1), type: z.literal('ready'), sessionId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), agent: z.enum(['claude', 'codex']), happyHomeDir: absolutePath, cliPath: absolutePath.optional() }),
-    z.object({ v: z.literal(1), type: z.literal('refused'), reason: refusalReason }),
+    z.object({ v: z.literal(1), type: z.literal('refused'), reason: scodeRefusalReasonSchema }),
 ])
 export type ScodeEvent = z.output<typeof eventSchema>
 
@@ -44,6 +48,13 @@ export type ScodeOutcome =
     | { kind: 'desktop-unavailable' }
     /** scode was not started through the command the Desktop installed. */
     | { kind: 'not-installed' }
+    /** Through this PC's daemon: no Desktop of this PC's person is open. */
+    | { kind: 'no-desktop' }
+    /** Through this PC's daemon: the daemon is not running, or runs a Happy CLI without the route. */
+    | { kind: 'daemon-unavailable' }
+    | { kind: 'daemon-outdated' }
+    /** Through this PC's daemon: no Desktop can read this machine's requests (no data key, managed runtime). */
+    | { kind: 'relay-unavailable' }
     | { kind: 'cancelled' }
 
 export interface BrokerClientDeps {
@@ -53,7 +64,52 @@ export interface BrokerClientDeps {
     onProgress(stage: ScodeProgress): void
     desktopWaitMs?: number
     pollMs?: number
+    /** `POST /scode/desktop-request` on this PC's daemon; the daemon's JSON answer, or its `{ error, status, code }`. */
+    daemonRequest?(body: object, signal: AbortSignal): Promise<unknown>
+    /** The folder as the Desktop's folder check reads it (`inspectExternalMcpFolder` there), taken on this PC. */
+    inspectFolder?(path: string): Promise<ScodeFolderInspection>
 }
+
+export interface ScodeFolderInspection {
+    realPath: string | null
+    homeDirs: string[]
+    repository: { toplevel: string; commonDir: string } | null
+}
+
+const daemonAnswerSchema = z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('ready'), sessionId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), agent: z.enum(['claude', 'codex']), happyHomeDir: absolutePath }),
+    z.object({ kind: z.literal('refused'), reason: scodeRefusalReasonSchema }),
+    z.object({ kind: z.literal('no-desktop') }),
+    z.object({ kind: z.literal('cancelled') }),
+])
+
+/** What came of a request through the daemon, from its answer or the control client's failure shape. */
+export function readDaemonAnswer(reply: unknown): ScodeOutcome {
+    if (!reply || typeof reply !== 'object') return { kind: 'desktop-unavailable' }
+    const failure = reply as { error?: unknown; status?: unknown; code?: unknown }
+    if (typeof failure.error === 'string') {
+        if (/^(No daemon running|Daemon is not running)/.test(failure.error)) return { kind: 'daemon-unavailable' }
+        if (failure.status === 404) return { kind: 'daemon-outdated' }
+        if (failure.code === 'SCODE_RELAY_UNAVAILABLE') return { kind: 'relay-unavailable' }
+        return { kind: 'desktop-unavailable' }
+    }
+    const parsed = daemonAnswerSchema.safeParse(reply)
+    if (!parsed.success) return { kind: 'refused', reason: 'protocol-version' }
+    const answer = parsed.data
+    return answer.kind === 'ready'
+        ? { kind: 'ready', sessionId: answer.sessionId, agent: answer.agent, happyHomeDir: answer.happyHomeDir }
+        : answer
+}
+
+async function requestThroughDaemon(request: ScodeRequest, deps: BrokerClientDeps & Required<Pick<BrokerClientDeps, 'daemonRequest'>>, signal: AbortSignal): Promise<ScodeOutcome> {
+    const inspection = request.type === 'open' && deps.inspectFolder ? await deps.inspectFolder(request.cwd) : null
+    if (signal.aborted) return { kind: 'cancelled' }
+    deps.onProgress('waiting-desktop')
+    const reply = await deps.daemonRequest({ request, ...(inspection ? { inspection } : {}) }, signal).catch(() => null)
+    return signal.aborted ? { kind: 'cancelled' } : readDaemonAnswer(reply)
+}
+
+export type ScodeRequest = ReturnType<typeof buildScodeRequest>
 
 export function buildScodeRequest(target: ScodeTarget, context: { cwd: string; termProgram: string | undefined }) {
     // Shown in the Desktop approval dialog only; anything that is not short printable text is left out.
@@ -122,9 +178,9 @@ function exchange(socket: Socket, request: object, deps: BrokerClientDeps, signa
     })
 }
 
-export async function requestFromDesktop(request: object, deps: BrokerClientDeps, signal: AbortSignal): Promise<ScodeOutcome> {
+export async function requestFromDesktop(request: ScodeRequest, deps: BrokerClientDeps, signal: AbortSignal): Promise<ScodeOutcome> {
     const userDataDir = deps.env.SAYCODE_DESKTOP_USER_DATA
-    if (!userDataDir) return { kind: 'not-installed' }
+    if (!userDataDir) return deps.daemonRequest ? requestThroughDaemon(request, { ...deps, daemonRequest: deps.daemonRequest }, signal) : { kind: 'not-installed' }
     let socket = await connectToDesktop(userDataDir, deps.platform)
     if (!socket) {
         const execPath = deps.env.SAYCODE_DESKTOP_EXEC

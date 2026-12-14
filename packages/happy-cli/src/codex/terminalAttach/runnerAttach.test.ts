@@ -10,7 +10,7 @@ import { createRunnerTerminalAttach } from './runnerAttach'
 
 afterEach(() => vi.clearAllMocks())
 
-function runner() {
+function runner(screenAttached = vi.fn()) {
     let notify: (method: string, params: unknown) => void = () => {}
     let request: (method: string, params: unknown) => void = () => {}
     let observer: { raised(callId: string): void; settled(callId: string): void } | null = null
@@ -25,7 +25,7 @@ function runner() {
             observeServerRequests: (listener) => { request = listener; return () => {} },
         },
         permissions: { setTerminalObserver: (next) => { observer = next }, answerPermission: vi.fn() },
-        submitTurn: vi.fn(), steer: vi.fn(), interrupt: vi.fn(), log: vi.fn(),
+        submitTurn: vi.fn(), steer: vi.fn(), interrupt: vi.fn(), screenAttached, log: vi.fn(),
     })
     return { attach, notify: (m: string, p: unknown) => notify(m, p), request: (m: string, p: unknown) => request(m, p), observer: () => observer! }
 }
@@ -55,6 +55,17 @@ describe('runner terminal attach (specs/terminal-native-agent T12)', () => {
         r.observer().raised('c1')
         r.observer().raised('c2')
         expect(server.permissionRaised).not.toHaveBeenCalled()
+        await r.attach.close()
+    })
+
+    it('tellsTheRunnerWhetherAScreenIsAttached', async () => {
+        const screenAttached = vi.fn()
+        const r = runner(screenAttached)
+        r.attach.ensureStarted('th-1')
+        await vi.waitFor(() => expect(startCodexAttachServer).toHaveBeenCalled())
+        const { onScreens } = (startCodexAttachServer.mock.calls[0] as any[])[0]
+        onScreens(1); onScreens(2); onScreens(0)
+        expect(screenAttached.mock.calls).toEqual([[true], [true], [false]])
         await r.attach.close()
     })
 

@@ -972,6 +972,22 @@ describe('evaluateIdleStopGuard', () => {
     expect(evaluateIdleStopGuard({ runtime: runtime({ mode: 'remote' }), sessionStartedAt: withinCap, startedBy: 'daemon', terminalAttach: true, now, config })).toEqual({ allow: true });
   });
 
+  // The native Codex screen attaches to a session that stays in remote mode (the app sends to it too), so the person at
+  // it shows in the runner's report that a screen is attached rather than in local mode.
+  it('protects a session lending its Codex screen to a terminal while a screen is attached', () => {
+    const decide = (overrides: Partial<SessionRuntimeState>, terminalAttach?: true) => evaluateIdleStopGuard({
+      runtime: runtime({ mode: 'remote', ...overrides }), sessionStartedAt: withinCap, startedBy: 'daemon', ...(terminalAttach ? { terminalAttach } : {}), now, config,
+    })
+    expect(decide({ terminalScreen: true }, true)).toMatchObject({ allow: false, guard: 'terminal-screen' })
+    expect(decide({ terminalScreen: false }, true)).toEqual({ allow: true })
+    // Only a session started for `scode` lends a screen; the report alone protects nothing else.
+    expect(decide({ terminalScreen: true })).toEqual({ allow: true })
+    expect(evaluateIdleStopGuard({
+      runtime: runtime({ mode: 'remote', terminalScreen: true }), sessionStartedAt: withinCap, startedBy: 'daemon', terminalAttach: true, now,
+      config: { ...config, protectLocalSessions: false },
+    })).toEqual({ allow: true })
+  });
+
   it('denies when the runtime report is missing or stale within the hard cap', () => {
     expect(evaluateIdleStopGuard({
       runtime: undefined,

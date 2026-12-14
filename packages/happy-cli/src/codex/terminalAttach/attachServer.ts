@@ -17,7 +17,13 @@ export const TERMINAL_ATTACH_RECORD_VERSION = 1
 
 export type CodexAttachDeps = Omit<TuiMediatorDeps, 'send'>
 
-export async function startCodexAttachServer(input: { happyHomeDir: string; sessionId: string; deps: CodexAttachDeps }) {
+export async function startCodexAttachServer(input: {
+    happyHomeDir: string
+    sessionId: string
+    deps: CodexAttachDeps
+    /** How many screens are attached, each time one comes or goes. */
+    onScreens?(count: number): void
+}) {
     const mediators = new Set<ReturnType<typeof createTuiMediator>>()
     const endpoint = await startTerminalAttachEndpoint({
         happyHomeDir: input.happyHomeDir, sessionId: input.sessionId, prefix: 'a', path: '/rpc',
@@ -25,8 +31,9 @@ export async function startCodexAttachServer(input: { happyHomeDir: string; sess
         connect(socket) {
             const mediator = createTuiMediator({ ...input.deps, send: (message) => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message)) } })
             mediators.add(mediator)
+            input.onScreens?.(mediators.size)
             socket.on('message', (data) => mediator.handleClientMessage(data.toString()))
-            socket.on('close', () => { mediator.close(); mediators.delete(mediator) })
+            socket.on('close', () => { mediator.close(); mediators.delete(mediator); input.onScreens?.(mediators.size) })
             socket.on('error', () => socket.close())
         },
     })

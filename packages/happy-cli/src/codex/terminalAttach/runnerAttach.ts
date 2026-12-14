@@ -2,7 +2,7 @@
  * Wires a Codex runner to the native-screen attach endpoint (Saycode Desktop specs/terminal-native-agent T10–T12a).
  * Only for a session the Desktop started for `scode` (`HAPPY_TERMINAL_ATTACH=1`).
  *
- * The endpoint opens once the conversation has a thread (Codex starts it with the first turn). The runner's own
+ * The endpoint opens once the conversation has a thread (the runner opens one before the first message). The runner's own
  * connection feeds it: notifications as they arrive, approval requests kept until the permission handler decides
  * whether a person is asked.
  */
@@ -28,6 +28,8 @@ export interface RunnerTerminalAttachInput {
     submitTurn(text: string): Promise<void>
     steer(text: string): Promise<{ ok: true } | { ok: false; error: string }>
     interrupt(): Promise<void>
+    /** Whether a person has the native screen open: the session stays remote for it, so the daemon learns it from here. */
+    screenAttached(attached: boolean): void
     log(message: string): void
 }
 
@@ -71,6 +73,7 @@ export function createRunnerTerminalAttach(input: RunnerTerminalAttachInput) {
             starting = startCodexAttachServer({
                 happyHomeDir: input.happyHomeDir,
                 sessionId: input.sessionId(),
+                onScreens: (count) => input.screenAttached(count > 0),
                 deps: {
                     threadId: currentThread,
                     initializeResult: () => input.client.terminalAttachSeed.initializeResult,

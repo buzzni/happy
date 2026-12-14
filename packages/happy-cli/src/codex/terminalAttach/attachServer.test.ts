@@ -94,6 +94,20 @@ describe.skipIf(process.platform === 'win32')('codex attach server (specs/termin
         await server.close()
     })
 
+    it('reportsWhetherAScreenIsAttachedAsScreensComeAndGo', async () => {
+        const home = mkdtempSync(join('/tmp', 'ta-'))
+        roots.push(home)
+        const onScreens = vi.fn()
+        const server = await startCodexAttachServer({ happyHomeDir: home, sessionId: 'session-4', deps: deps(), onScreens })
+        const one = await screen(server.socketPath)
+        const two = await screen(server.socketPath)
+        await vi.waitFor(() => expect(onScreens.mock.calls).toEqual([[1], [2]]))
+        one.socket.close()
+        two.socket.close()
+        await vi.waitFor(() => expect(onScreens.mock.calls).toEqual([[1], [2], [1], [0]]))
+        await server.close()
+    })
+
     it('usesAShortOwnerOnlyFolderWhenTheHappyHomeIsTooLongForASocket', async () => {
         const home = join(mkdtempSync(join('/tmp', 'ta-')), '아주긴홈'.repeat(10))
         roots.push(home)

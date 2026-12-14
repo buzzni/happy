@@ -413,6 +413,37 @@ export const TerminalSurvivalStateSchema = z.object({
   }).optional(),
 })
 
+const scodeRelayPath = z.string().min(1).max(4096)
+
+/**
+ * aplus-dev-studio-desktop specs/terminal-remote-work-pc — a `happy scode` request waiting for the person's Desktop.
+ * The Desktop owns this contract (`src/domain/terminalBrokerRelay.ts` there); `request` is its local broker request v1
+ * and `inspection` what its folder check reads (`inspectExternalMcpFolder`), taken on this PC.
+ */
+export const ScodeRelayRequestSchema = z.object({
+  v: z.literal(1),
+  id: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/),
+  createdAt: z.number().int().nonnegative(),
+  expiresAt: z.number().int().nonnegative(),
+  request: z.discriminatedUnion('type', [
+    z.object({
+      v: z.literal(1), type: z.literal('open'), agent: z.enum(['claude', 'codex']), cwd: scodeRelayPath,
+      prompt: z.string().min(1).max(8000).optional(), terminal: z.object({ program: z.string().max(64).nullable() }).strict(),
+    }).strict(),
+    z.object({
+      v: z.literal(1), type: z.literal('resume'), sessionId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+      terminal: z.object({ program: z.string().max(64).nullable() }).strict(),
+    }).strict(),
+  ]),
+  inspection: z.object({
+    realPath: scodeRelayPath.nullable(),
+    homeDirs: z.array(scodeRelayPath).max(4),
+    repository: z.object({ toplevel: scodeRelayPath, commonDir: scodeRelayPath }).strict().nullable(),
+  }).strict().optional(),
+}).strict()
+
+export type ScodeRelayRequest = z.infer<typeof ScodeRelayRequestSchema>
+
 /**
  * Daemon state - dynamic runtime information (frequently updated)
  */
@@ -457,6 +488,16 @@ export const DaemonStateSchema = z.object({
    * field only when this is present. A property of the running code, so part of the process state.
    */
   launchMcpServers: z.literal(1).optional(),
+  /**
+   * aplus-dev-studio-desktop specs/terminal-remote-work-pc — `happy scode` requests waiting for the person's Desktop,
+   * which answers over the `scode-relay` machine RPC. Present (possibly empty) only on a daemon that serves it.
+   */
+  scodeRequests: z.array(ScodeRelayRequestSchema).max(4).optional(),
+  /**
+   * aplus-dev-studio-desktop specs/approved-folder-roots R15 — the person's Desktop elsewhere may browse, approve, list
+   * and revoke folders outside home here (`approved-folders:remote-v1`). Present only on a daemon that registered it.
+   */
+  remoteFolderApproval: z.literal(1).optional(),
 })
 
 export type DaemonState = z.infer<typeof DaemonStateSchema>

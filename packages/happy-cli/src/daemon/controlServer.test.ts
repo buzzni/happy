@@ -339,6 +339,64 @@ describe('controlServer POST /session-automation-turn', () => {
   })
 })
 
+describe('controlServer POST /scode/desktop-request (Desktop specs/terminal-remote-work-pc)', () => {
+  let dir: string
+  let stopServer: (() => Promise<void>) | null = null
+  let controlSecret = ''
+  const fetch = makeAuthedFetch(() => controlSecret)
+
+  beforeEach(() => { dir = mkdtempSync(path.join(tmpdir(), 'control-server-scode-')) })
+  afterEach(async () => { await stopServer?.(); stopServer = null; rmSync(dir, { recursive: true, force: true }) })
+
+  async function start(relay: Parameters<typeof startDaemonControlServer>[0]['getScodeDesktopRelay']) {
+    const { port, stop, controlSecret: secret } = await startDaemonControlServer({
+      getChildren: () => [],
+      stopSession: () => ({ stopped: false, reason: 'not-found' }),
+      spawnSession: async () => ({ type: 'error', errorMessage: 'unused in this test' }),
+      requestShutdown: () => {},
+      onHappySessionWebhook: () => {},
+      portRegistry: createPortRegistry({ filePath: path.join(dir, 'port-registry.json'), portMin: 30000, portMax: 30010, isPortBindable: async () => true }),
+      getScodeDesktopRelay: relay,
+    })
+    stopServer = stop
+    controlSecret = secret
+    return `http://127.0.0.1:${port}/scode/desktop-request`
+  }
+
+  const body = {
+    request: { v: 1, type: 'open', agent: 'claude', cwd: '/home/홍길동/작업', terminal: { program: 'vscode' } },
+    inspection: { realPath: '/home/홍길동/작업', homeDirs: ['/home/홍길동'], repository: null },
+  }
+
+  it('waitsForThePersonsDesktopAndAnswersWithTheConversationAndThisDaemonsHappyHome', async () => {
+    const request = vi.fn(async () => ({ type: 'ready' as const, sessionId: 'cm-remote-1', agent: 'claude' as const }))
+    const url = await start(() => ({ request }))
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ kind: 'ready', sessionId: 'cm-remote-1', agent: 'claude', happyHomeDir: expect.any(String) })
+    expect(request).toHaveBeenCalledWith(body, expect.any(AbortSignal))
+  })
+
+  it.each([
+    [{ type: 'refused', reason: 'denied' }, { kind: 'refused', reason: 'denied' }],
+    [{ type: 'timeout' }, { kind: 'refused', reason: 'approval-timeout' }],
+    [{ type: 'no-desktop' }, { kind: 'no-desktop' }],
+  ] as const)('passesOnWhatCameOfTheRequest %j', async (outcome, expected) => {
+    const url = await start(() => ({ request: async () => outcome }))
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    expect(await res.json()).toEqual(expected)
+  })
+
+  it('refusesWhenNoDesktopCanReadThisMachinesRequestsOrTheRequestIsNotAScodeRequest', async () => {
+    const url = await start(() => null)
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    expect(res.status).toBe(503)
+    expect(await res.json()).toMatchObject({ code: 'SCODE_RELAY_UNAVAILABLE' })
+    const shell = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, request: { ...body.request, shell: 'rm -rf ~' } }) })
+    expect(shell.status).toBe(400)
+  })
+})
+
 describe('controlServer POST /session-runtime', () => {
   let dir: string
   let baseUrl: string
@@ -415,6 +473,17 @@ describe('controlServer POST /session-runtime', () => {
 
     expect(res.status).toBe(200)
     expect(runtimeReports[0].runtime).toMatchObject({ providerIdentity: { claudeSessionId: '11111111-2222-4333-8444-555555555555' } })
+  })
+
+  it('forwards whether a native screen is attached to the session', async () => {
+    const res = await fetch(`${baseUrl}/session-runtime`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'session-1', terminalScreen: true }),
+    })
+
+    expect(res.status).toBe(200)
+    expect(runtimeReports[0].runtime).toMatchObject({ terminalScreen: true })
   })
 
   it('refuses a fractional turn-end timestamp at the door rather than merging it', async () => {

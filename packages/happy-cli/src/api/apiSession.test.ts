@@ -2513,6 +2513,24 @@ describe('ApiSessionClient v3 messages API migration', () => {
         }));
     });
 
+    // Saycode Desktop specs/terminal-native-agent: a native Codex screen attaches to a remote-mode session.
+    it('reports whether a native screen is attached with the next periodic report', () => {
+        vi.useFakeTimers();
+        const client = new ApiSessionClient('fake-token', session);
+        client.keepAlive(false, 'remote');
+        client.setTerminalScreenAttached(true);
+        mockNotifyDaemonSessionRuntime.mockClear();
+
+        vi.setSystemTime(Date.now() + 30_000);
+        client.keepAlive(false, 'remote');
+        expect(mockNotifyDaemonSessionRuntime).toHaveBeenLastCalledWith('test-session-id', expect.objectContaining({ terminalScreen: true }));
+
+        client.setTerminalScreenAttached(false);
+        vi.setSystemTime(Date.now() + 30_000);
+        client.keepAlive(false, 'remote');
+        expect(mockNotifyDaemonSessionRuntime).toHaveBeenLastCalledWith('test-session-id', expect.objectContaining({ terminalScreen: false }));
+    });
+
     it('reports AskUserQuestion wait state as idle to the local daemon', () => {
         const client = new ApiSessionClient('fake-token', session);
         mockAxiosPost.mockResolvedValue({
