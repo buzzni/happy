@@ -923,9 +923,11 @@ describe('managed Claude setup-token runtime', () => {
   })
 
   it('still needs uv when claude-swap must be installed', async () => {
-    const { runtime, state } = fakeMachine([], null, { cswapVersion: '0.26.0', noUv: true })
+    const { runtime, state, calls } = fakeMachine([], null, { cswapVersion: '0.26.0', noUv: true })
     await expect(runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))).rejects.toMatchObject({ kind: 'COMMAND_NOT_AVAILABLE' })
     expect(state.slots).toEqual([])
+    // The daemon log names the missing uv itself, not a later Python lookup.
+    expect(calls.filter(call => call.command === 'uv').map(call => call.args)).toEqual([['--version']])
   })
 
   it('never takes over a personally imported slot with the same synthetic email but no managed metadata', async () => {
