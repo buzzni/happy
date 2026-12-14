@@ -53,6 +53,16 @@ describe('query adapter', () => {
         expect(JSON.parse(readFileSync(settingsPath, 'utf8')).autoMemoryEnabled).toBe(true);
     });
 
+    // aplus-dev-studio specs/root-daemon-claude-mode R4: the root sandbox switch reaches Claude Code's child only.
+    it('adds the given Claude Code environment to the child without touching this process', () => {
+        vi.stubEnv('IS_SANDBOX', undefined);
+        query({ prompt: 'p', options: { permissionMode: 'bypassPermissions', claudeCodeEnv: { IS_SANDBOX: '1' } } });
+        expect(lastOptions()).toMatchObject({ permissionMode: 'bypassPermissions', env: expect.objectContaining({ IS_SANDBOX: '1' }) });
+        expect(process.env.IS_SANDBOX).toBeUndefined();
+        query({ prompt: 'p', options: { permissionMode: 'bypassPermissions' } });
+        expect(lastOptions().env).not.toHaveProperty('IS_SANDBOX');
+    });
+
     // aplus-dev-studio specs/agent-app-api T5 — built-in plugins load whatever the setting sources say.
     it('turns the named plugins off in the inline settings, keeping the hook settings and leaving the file alone', () => {
         const settingsPath = join(configDirectory, 'hooks.json');
