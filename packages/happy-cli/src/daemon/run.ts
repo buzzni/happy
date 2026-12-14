@@ -3421,6 +3421,7 @@ export async function startDaemon(): Promise<void> {
       const restoreManualToOrganization = !!options?.aiAuthRequirement && resumeSource?.[MANUAL_PERSONAL_ENV] !== undefined && !hasLiveDaemonChild(happySessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob);
       const organizationRefusal = organizationResumeRefusal(options?.aiAuthRequirement, resumeSource, restoreManualToOrganization);
       if (organizationRefusal) return { type: 'error', code: 'CLAUDE_ORGANIZATION_RESUME_REQUIRED', errorMessage: `Session ${happySessionId} has no record of the required organization account.` };
+      const resumeStartedAt = Date.now();
       let endResumeLaunch: (() => void) | undefined;
       let personalResumeLease: Record<string, string> | undefined;
       try {
@@ -3734,8 +3735,8 @@ export async function startDaemon(): Promise<void> {
             rebind: (sessionId, running) => setupTokenAccountSwitch?.rebind(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
           });
         } finally {
-          logger.debug(`[timing] resume managed-credential-environment ${Date.now() - credentialStartedAt}ms`);
           resumingSetupTokenSessions.delete(happySessionId);
+          logger.debug(`[timing] resume managed-credential-environment ${Date.now() - credentialStartedAt}ms`);
         }
         const managedAiCredentialEnvironment = resumedCredentials.environment;
         if (resumePersonal) personalResumeLease = managedAiCredentialEnvironment;
@@ -3919,6 +3920,7 @@ export async function startDaemon(): Promise<void> {
       } finally {
         endResumeLaunch?.();
         if (personalResumeLease) await releasePersonalEndpointEnvironment(personalResumeLease).catch(() => logger.warn('[personal-llm] resume cleanup unavailable'));
+        logger.debug(`[timing] resume total ${Date.now() - resumeStartedAt}ms`);
       }
     };
 
@@ -3973,11 +3975,7 @@ export async function startDaemon(): Promise<void> {
     };
 
     const resumeSession = (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> =>
-      shareResumeInFlight(resumeInFlight, happySessionId, options?.aiAuthRequirement, async () => {
-        const started = Date.now();
-        try { return await spawnResumedSession(happySessionId, options); }
-        finally { logger.debug(`[timing] resume total ${Date.now() - started}ms`); }
-      });
+      shareResumeInFlight(resumeInFlight, happySessionId, options?.aiAuthRequirement, () => spawnResumedSession(happySessionId, options));
 
     const queueCheckpointRestart = createCheckpointRestartQueue();
     const restartCheckpointSession = (authority: CheckpointRpcSessionAuthority, preserveProtection = false): Promise<void> =>
