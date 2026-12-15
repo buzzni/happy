@@ -29,8 +29,9 @@ async function extract(t, platform, arch, extension) {
     t.after(() => rm(temporary, { recursive: true, force: true }));
     const directory = join(temporary, '한글 & space');
     await mkdir(directory);
-    // Windows' tar.exe is libarchive (bsdtar) under another name.
-    execFileSync(process.platform === 'win32' ? 'tar' : 'bsdtar', ['-xf', archive, '-C', directory], { windowsHide: true });
+    // Windows' own tar.exe is libarchive (bsdtar). Named by path: Git Bash's GNU tar comes first on a CI PATH and reads `D:` as a host.
+    const bsdtar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'bsdtar';
+    execFileSync(bsdtar, ['-xf', archive, '-C', directory], { windowsHide: true });
     const installed = await readdir(join(directory, 'app', 'node_modules'));
     assert.ok(!installed.includes('.pnpm-workspace-state.json'), 'Archive contains host-specific pnpm state');
     return directory;
