@@ -39,11 +39,20 @@ describe('resume of a session whose organization account left this PC', () => {
   // Saycode specs/claude-org-personal-coexistence I: before a live child is reused or a new one spawned.
   it('checks an organization-only requirement against the recorded binding before any process is reused or started', async () => {
     const resume = resumeBody(await runSource())
-    const check = resume.indexOf('organizationResumeRefusal(options?.aiAuthRequirement, resumeSource, restoreManualToOrganization)')
+    const check = resume.indexOf('organizationResumeRefusal(options?.aiAuthRequirement, resumeSource, restoreManualToOrganization, freshSelection)')
     expect(check).toBeGreaterThan(0)
     expect(check).toBeLessThan(resume.indexOf('if (hasLiveDaemonChild('))
     expect(resume).toMatch(/const restoreManualToOrganization = !!options\?\.aiAuthRequirement && resumeSource\?\.\[MANUAL_PERSONAL_ENV\] !== undefined && !hasLiveDaemonChild\(/)
     expect(resume.slice(check, check + 400)).toContain("code: 'CLAUDE_ORGANIZATION_RESUME_REQUIRED'")
+  })
+
+  // Saycode specs/unbound-session-org-resume: judged against the record before any process is reused or started.
+  it('takes a fresh organization grant only where the record has no source, and never over a recorded binding', async () => {
+    const resume = resumeBody(await runSource())
+    const fresh = resume.indexOf('freshResumeSelection(options?.aiAuthSelection, resumeSource)')
+    expect(fresh).toBeGreaterThan(0)
+    expect(fresh).toBeLessThan(resume.indexOf('organizationResumeRefusal(options?.aiAuthRequirement'))
+    expect(resume).toContain('resolveManagedAiCredentialEnvironment(resumeAgent, resumeBinding?.selection ?? freshSelection, resumeBinding?.binding)')
   })
 
   it('never vouches for a live child with the record, since it may be on a consented personal fallback', async () => {

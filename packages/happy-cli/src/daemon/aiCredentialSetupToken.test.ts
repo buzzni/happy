@@ -1499,6 +1499,11 @@ describe('managed Claude setup-token runtime', () => {
       }
     })
 
+    // Saycode specs/unbound-session-org-resume: Desktop mints a resume grant only for a daemon that takes one.
+    it('advertises that a resume takes a fresh organization grant', async () => {
+      expect(await fakeMachine([], null).runtime.capabilities()).toMatchObject({ setupTokenResumeSelectionVersion: 1 })
+    })
+
     it('advertises binding only with the marked runtime and a verifiable Studio key', async () => {
       expect(await fakeMachine([], null).runtime.capabilities()).toMatchObject({ newSessionProfileBinding: true, setupTokenSessionBindingVersion: 1 })
       for (const machine of [fakeMachine([], null, { binding: false }), fakeMachine([], null, { runtime: 'unmarked' })]) {

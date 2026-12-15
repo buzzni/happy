@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { AiCredentialRuntimeError } from './aiCredentialRuntime'
 import type { ResumeSessionResult } from '@/modules/common/registerCommonHandlers'
-import { organizationResumeRefusal, parseResumeAuthRequirement, resumeSetupTokenEnvironment, shareResumeInFlight } from './resumeSetupTokenRebind'
+import { freshResumeSelection, organizationResumeRefusal, parseResumeAuthRequirement, resumeSetupTokenEnvironment, shareResumeInFlight } from './resumeSetupTokenRebind'
 
 const RECORDED = '{"account":"removed"}'
 const NEXT = { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-next', HAPPY_AI_AUTH_SETUP_TOKEN_BINDING: '{"account":"assigned"}' }
@@ -103,4 +103,33 @@ it('keeps manual resume within the atomic rebind contract and rejects malformed 
  expect(await resumeSetupTokenEnvironment(input)).toEqual({environment:NEXT,rebound:true})
  expect(rebind).toHaveBeenCalledTimes(1)
  await expect(resumeSetupTokenEnvironment({...input,manualChoice:''})).rejects.toThrow('SELECTION_INVALID')
+})
+
+// Saycode specs/unbound-session-org-resume: a conversation that started before this PC had an organization assignment
+// has no recorded account, so the daemon refuses its resume (SELECTION_REQUIRED). Desktop then sends a fresh grant.
+describe('a fresh organization grant on resume', () => {
+  const fresh = { kind: 'claude-setup-token' as const, managedAccountId: '0b6f2c1e-1111-4a2b-8c3d-000000000001', groupScope: 'company-1', credentialGeneration: 1, bindingGrant: 'a.b' }
+
+  it('is taken only by a session with no recorded account or source', () => {
+    expect(freshResumeSelection(undefined, {})).toBeUndefined()
+    expect(freshResumeSelection(fresh, undefined)).toEqual(fresh)
+    expect(freshResumeSelection(fresh, { HAPPY_SANDBOX_POLICY_MODE: 'workspace' })).toEqual(fresh)
+  })
+
+  it('never replaces a recorded account, a personal choice, an endpoint or a plan session', () => {
+    for (const key of ['HAPPY_AI_AUTH_SETUP_TOKEN_BINDING', 'HAPPY_AI_AUTH_MANUAL_PERSONAL', 'HAPPY_AI_AUTH_PERSONAL_ENDPOINT_BINDING', 'HAPPY_AI_AUTH_ORG_ENDPOINT_BINDING', 'HAPPY_INITIAL_AGENT_PLAN_DESCRIPTOR']) {
+      expect(() => freshResumeSelection(fresh, { [key]: 'x' }), key).toThrow('CLAUDE_SETUP_TOKEN_RESUME_SELECTION_RECORDED')
+    }
+  })
+
+  it('accepts only an organization setup-token grant', () => {
+    expect(() => freshResumeSelection({ kind: 'machine-personal' }, {})).toThrow('CLAUDE_SETUP_TOKEN_RESUME_SELECTION_UNSUPPORTED')
+    expect(() => freshResumeSelection({ ...fresh, personalSelection: { accountRef: 'a'.repeat(64) } } as never, {})).toThrow('CLAUDE_SETUP_TOKEN_RESUME_SELECTION_UNSUPPORTED')
+  })
+
+  it('satisfies an organization-only resume for the same organization alone', () => {
+    const requirement = { version: 1, kind: 'organization', companyId: 'company-1' } as const
+    expect(organizationResumeRefusal(requirement, {}, false, fresh)).toBeUndefined()
+    expect(organizationResumeRefusal(requirement, {}, false, { ...fresh, groupScope: 'company-2' })).toBe('CLAUDE_ORGANIZATION_RESUME_REQUIRED')
+  })
 })
