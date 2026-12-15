@@ -222,7 +222,8 @@ output as the `enterprise-cli-<version>` artifact. A+ Dev Studio's enterprise
 release downloads that artifact by run ID.
 
 The builder needs access to the npm registry, nodejs.org and the Node.js
-release-keys repository. It checks the pinned release signer's fingerprint,
+release-keys repository, and for the Claude token runtime to GitHub release
+downloads (python-build-standalone), nuget.org and files.pythonhosted.org. It checks the pinned release signer's fingerprint,
 verifies the detached signature on `SHASUMS256.txt` and checks each Node
 archive's SHA-256 before extraction. It builds the CLI and happy-wire and stages
 lockfile-pinned production dependencies with install scripts disabled. The
@@ -234,9 +235,14 @@ On the customer PC, verify the archive against the manifest's `sha256`, then
 extract it and run `bin/happy` on macOS or `happy.cmd` on Windows. Both launchers
 use the bundled Node and enable system certificate trust for the CLI and its
 Node child processes. The archives already contain the target's node-pty
-prebuilds, ripgrep and difftastic. Optional account management tools
-(`codex-multi-auth` and `claude-swap`), separately managed provider executables
-and model weights follow their own provisioning paths.
+prebuilds, ripgrep and difftastic. They also carry a Python and
+saycode-claude-swap under `claude-swap/`, the token runtime organization
+Claude accounts need on a PC that cannot install it (aplus-dev-studio#6800).
+`scripts/enterprise-claude-swap.json` pins every file by digest: the Windows
+Python and the wheels are Desktop's pins, and the claude-swap version must equal
+the daemon's. The daemon uses this runtime before any other claude-swap and never
+runs uv for it. `codex-multi-auth`, separately managed provider executables and
+model weights follow their own provisioning paths.
 
 The artifact tests check Windows PE x64 binaries and run the macOS CLI,
 ripgrep, difftastic and a PTY when run on macOS arm64. Windows runtime,

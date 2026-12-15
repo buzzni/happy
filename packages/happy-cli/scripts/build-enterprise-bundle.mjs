@@ -18,9 +18,11 @@ const nodeSigner = '890c08db8579162fee0df9db8beab4dfcf555ef4';
 const nodeOrigin = `https://nodejs.org/dist/v${nodeVersion}`;
 const nodeKeyUrl = `https://raw.githubusercontent.com/nodejs/release-keys/main/keys/${nodeSigner.toUpperCase()}.asc`;
 const targets = [
-    { platform: 'darwin', arch: 'arm64', nodePlatform: 'darwin', extension: 'tar.gz' },
-    { platform: 'win32', arch: 'x64', nodePlatform: 'win', extension: 'zip' }
+    { platform: 'darwin', arch: 'arm64', nodePlatform: 'darwin', extension: 'tar.gz', markers: { sys_platform: 'darwin', platform_system: 'Darwin', os_name: 'posix', platform_machine: 'arm64' } },
+    { platform: 'win32', arch: 'x64', nodePlatform: 'win', extension: 'zip', markers: { sys_platform: 'win32', platform_system: 'Windows', os_name: 'nt', platform_machine: 'AMD64' } }
 ];
+// aplus-dev-studio#6800: Python and saycode-claude-swap for offline PCs, pinned with their digests.
+const claudeSwapPins = JSON.parse(await readFile(new URL('./enterprise-claude-swap.json', import.meta.url), 'utf8'));
 const root = resolve(import.meta.dirname, '../../..');
 const cliPath = 'packages/happy-cli';
 const wirePath = 'packages/happy-wire';
@@ -31,8 +33,9 @@ function run(command, args, options = {}) {
     return execFileSync(command, args, { stdio: 'inherit', windowsHide: true, ...options });
 }
 
-async function download(url) {
-    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(180_000) });
+// Only downloads checked against a pinned digest may follow redirects (GitHub release assets redirect).
+async function download(url, { followRedirects = false } = {}) {
+    const response = await fetch(url, { redirect: followRedirects ? 'follow' : 'error', signal: AbortSignal.timeout(180_000) });
     if (!response.ok) throw new Error(`Download failed (${response.status}): ${url}`);
     return Buffer.from(await response.arrayBuffer());
 }
@@ -150,6 +153,134 @@ async function stageApplication(payload, target) {
     await stat(join(unpacked, 'ripgrep.node'));
 }
 
+function matchesPin(bytes, pin) {
+    if (pin.sha256) return createHash('sha256').update(bytes).digest('hex') === pin.sha256;
+    if (pin.sha512) return createHash('sha512').update(bytes).digest('hex') === pin.sha512;
+    return false;
+}
+
+async function pinnedDownload(pin, label) {
+    const bytes = await download(pin.url, { followRedirects: true });
+    if (!matchesPin(bytes, pin)) throw new Error(`${label} checksum mismatch: ${pin.url}`);
+    return bytes;
+}
+
+async function removeLinks(directory) {
+    for (const name of await readdir(directory)) {
+        const path = join(directory, name);
+        const entry = await lstat(path);
+        if (entry.isSymbolicLink()) await rm(path);
+        else if (entry.isDirectory()) await removeLinks(path);
+    }
+}
+
+const distributionName = name => name.toLowerCase().replace(/[-_.]+/g, '-');
+
+// Environment markers in the form wheels use here: `name op 'value'` joined by and/or. Anything else stops the build.
+function markerHolds(marker, environment, extra) {
+    const compare = (left, operator, right, version) => {
+        if (version) {
+            const [a, b] = [left, right].map(value => value.split('.').map(Number));
+            const order = a[0] - b[0] || (a[1] ?? 0) - (b[1] ?? 0) || (a[2] ?? 0) - (b[2] ?? 0);
+            return { '<': order < 0, '<=': order <= 0, '>': order > 0, '>=': order >= 0, '==': order === 0, '!=': order !== 0 }[operator];
+        }
+        return { '==': left === right, '!=': left !== right }[operator];
+    };
+    return marker.split(/\s+or\s+/).some(any => any.split(/\s+and\s+/).every(clause => {
+        const match = /^\(?\s*([a-z_]+)\s*(<=|>=|==|!=|<|>)\s*["']([^"']*)["']\s*\)?$/.exec(clause.trim());
+        if (!match) throw new Error(`Unsupported environment marker: ${marker}`);
+        const [, name, operator, value] = match;
+        if (name === 'extra') return compare(extra, operator, value, false);
+        if (name === 'python_version' || name === 'python_full_version') return compare(environment[name], operator, value, true);
+        if (!(name in environment)) throw new Error(`Unsupported environment marker: ${marker}`);
+        const result = compare(environment[name], operator, value, false);
+        if (result === undefined) throw new Error(`Unsupported environment marker: ${marker}`);
+        return result;
+    }));
+}
+
+async function stageClaudeSwap(payload, work, target) {
+    // An offline PC cannot `uv tool install` claude-swap (aplus-dev-studio#6800), so the bundle carries it.
+    const pin = claudeSwapPins.python[`${target.platform}-${target.arch}`];
+    const folder = join(payload, 'claude-swap');
+    const python = join(folder, 'python');
+    const site = join(folder, 'site-packages');
+    await mkdir(python, { recursive: true });
+    await mkdir(site);
+    const archivePath = join(work, `python-${target.platform}-${target.arch}`);
+    await writeFile(archivePath, await pinnedDownload(pin, 'Python archive'));
+    run('bsdtar', ['-xf', archivePath, '-C', python, '--strip-components', '1', pin.archiveRoot]);
+    // Version links (bin/python3 -> python3.13) are dropped: the archives hold regular files only and the daemon
+    // calls the real interpreter. Binaries are left untouched so their signatures stay valid.
+    await removeLinks(python);
+    await stat(join(python, pin.executable));
+    if (target.platform !== 'win32') await chmod(join(python, pin.executable), 0o755);
+
+    const packages = new Map();
+    for (const wheel of claudeSwapPins.claudeSwap.wheels) {
+        const name = decodeURIComponent(new URL(wheel.url).pathname.split('/').pop());
+        if (!/-py3-none-any\.whl$/.test(name)) throw new Error(`Only pure-Python wheels unpack without an installer: ${name}`);
+        const path = join(work, name);
+        await writeFile(path, await pinnedDownload(wheel, 'Wheel'));
+        const entries = execFileSync('bsdtar', ['-tf', path], { encoding: 'utf8' }).split('\n').filter(Boolean);
+        if (entries.some(entry => /^[^/]+\.data\//.test(entry))) throw new Error(`Wheel with install-time data: ${name}`);
+        const metadata = entries.map(entry => entry.split('/')[0]).find(top => top.endsWith('.dist-info'));
+        if (!metadata) throw new Error(`Wheel without metadata: ${name}`);
+        run('bsdtar', ['-xf', path, '-C', site]);
+        packages.set(distributionName(metadata.replace(/-[^-]+\.dist-info$/, '')), metadata);
+    }
+    // Every requirement claude-swap reaches on this platform and Python must be in the bundle.
+    const environment = { ...target.markers, platform_python_implementation: 'CPython', implementation_name: 'cpython',
+        python_version: pin.version.split('.').slice(0, 2).join('.'), python_full_version: pin.version };
+    const queue = [[distributionName(claudeSwapPins.claudeSwap.package), '']];
+    const seen = new Set();
+    while (queue.length) {
+        const [name, extra] = queue.shift();
+        if (seen.has(`${name}[${extra}]`)) continue;
+        seen.add(`${name}[${extra}]`);
+        const metadata = packages.get(name);
+        if (!metadata) throw new Error(`The bundle lacks ${name}, which claude-swap needs on ${target.platform}`);
+        for (const line of (await readFile(join(site, metadata, 'METADATA'), 'utf8')).split(/\r?\n/)) {
+            const requirement = /^Requires-Dist:\s*([A-Za-z0-9._-]+)(?:\[([^\]]*)\])?[^;]*(?:;\s*(.+))?$/.exec(line);
+            if (!requirement || (requirement[3] && !markerHolds(requirement[3], environment, extra))) continue;
+            const dependency = distributionName(requirement[1]);
+            queue.push([dependency, '']);
+            for (const wanted of (requirement[2] ?? '').split(',').map(value => value.trim()).filter(Boolean)) queue.push([dependency, wanted]);
+        }
+    }
+
+    await writeFile(join(folder, 'runtime.json'), JSON.stringify({
+        version: claudeSwapPins.claudeSwap.version, python: `python/${pin.executable}`, sitePackages: 'site-packages', pythonVersion: pin.version,
+    }, null, 2) + '\n');
+    // Launchers for the fixed child scripts that run `cswap` from PATH; the daemon calls the interpreter itself.
+    await mkdir(join(folder, 'bin'));
+    if (target.platform === 'win32') {
+        await writeFile(join(folder, 'bin', 'cswap.cmd'), [
+            '@echo off',
+            'setlocal DisableDelayedExpansion',
+            'set "PYTHONHOME="',
+            'set "PYTHONNOUSERSITE=1"',
+            'set "PYTHONIOENCODING=utf-8"',
+            'set "PYTHONUTF8=1"',
+            'set "PYTHONPATH=%~dp0..\\site-packages"',
+            `"%~dp0..\\python\\${pin.executable}" -P -m claude_swap %*`,
+            'exit /b %errorlevel%',
+            ''
+        ].join('\r\n'), 'ascii');
+    } else {
+        await writeFile(join(folder, 'bin', 'cswap'), [
+            '#!/bin/sh',
+            'set -eu',
+            'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)',
+            'unset PYTHONHOME',
+            'export PYTHONNOUSERSITE=1 PYTHONIOENCODING=utf-8 PYTHONUTF8=1 PYTHONPATH="$root/site-packages"',
+            `exec "$root/python/${pin.executable}" -P -m claude_swap "$@"`,
+            ''
+        ].join('\n'), { mode: 0o755 });
+    }
+    return { pythonVersion: pin.version, claudeSwapVersion: claudeSwapPins.claudeSwap.version };
+}
+
 async function stageLauncher(payload, target) {
     // NODE_USE_SYSTEM_CA also covers the daemon and workers that spawn Node directly.
     // Quiet flags keep happy.mjs from starting a second Node without our CLI flags.
@@ -261,9 +392,10 @@ async function build(output, allowDirty) {
             await mkdir(payload);
             await stageNode(payload, work, target, checksums);
             await stageApplication(payload, target);
+            const tokenRuntime = await stageClaudeSwap(payload, work, target);
             await stageLauncher(payload, target);
             await archivePayload(payload, archivePath, target);
-            bundles.push({ file, sha256: await sha256(archivePath), version, platform, arch, nodeVersion });
+            bundles.push({ file, sha256: await sha256(archivePath), version, platform, arch, nodeVersion, ...tokenRuntime });
         }
         for (const { file, sha256: digest } of bundles) {
             const destination = join(output, file);
