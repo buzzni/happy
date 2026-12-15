@@ -907,6 +907,7 @@ function readTurnText(content: unknown): string {
     if (rootLaunch.kind === 'refuse') throw new Error(CLAUDE_ROOT_MODE_REQUIRED);
     // Start the loop
     const queryStartedAt = Date.now();
+    let firstSystemInit = true;
     const response = query({
         prompt: messages,
         options: sdkOptions,
@@ -915,7 +916,10 @@ function readTurnText(content: unknown): string {
     // boundary is the outer process wrapper or the approved plan, which a
     // second query would not share.
     // An app session has no chat to title; the side query would also run outside its profile.
-    if (!processSandbox && opts.managedRun !== true && !opts.appProfile) opts.offTurnTitle?.provide(sdkOptions);
+    // Avoid two simultaneous Claude cold starts on Windows. The title keeps the
+    // original launch options and never holds up delivery of the main output.
+    const titleBridge = !processSandbox && opts.managedRun !== true && !opts.appProfile ? opts.offTurnTitle : undefined;
+    titleBridge?.provide(sdkOptions, process.platform === 'win32');
     // A managed run answers only the prompt its envelope admitted; a side question would be a second one.
     const sideQuestionRequest = opts.managedRun === true ? null : sideQuestionRequestOf(response);
     if (sideQuestionRequest) opts.onSideQuestionChannelReady?.({ request: sideQuestionRequest, isTurnInProgress: () => thinking });
@@ -1147,8 +1151,10 @@ function readTurnText(content: unknown): string {
             // Partial assistant output is a preview, not transcript: keep it
             // out of the persisted onMessage path.
             if (message.type === 'stream_event') {
-                if (isTopLevelTextDelta(message)) finishTurnLatency('text');
+                const text = isTopLevelTextDelta(message);
+                if (text) finishTurnLatency('text');
                 opts.onStreamEvent?.(message);
+                if (text) titleBridge?.firstOutput();
                 continue;
             }
 
@@ -1174,6 +1180,13 @@ function readTurnText(content: unknown): string {
                 : message;
             usageLimits?.observe(message);
             if (!released) opts.onMessage(outboundMessage);
+            // Thinking, a tool call and a subagent reply can all arrive before
+            // the user sees text. Do not start a second CLI for those blocks.
+            if ((message.type === 'assistant' && message.parent_tool_use_id == null
+                && readTurnText(message.message?.content).trim().length > 0)
+                || (message.type === 'result' && message.subtype === 'success')) {
+                titleBridge?.firstOutput();
+            }
 
             if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
                 awaitedBackgroundTaskIds.clear();
@@ -1205,7 +1218,12 @@ function readTurnText(content: unknown): string {
                 );
                 aiAuthObservation?.noteTurnApiKeySource(systemInit.apiKeySource);
                 // Provider executable start until it is ready to work (first run pays any endpoint scan).
-                logger.debug(`[timing] claude system-init ${Date.now() - queryStartedAt}ms`);
+                // The SDK repeats system/init on later turns of this same query.
+                // Reporting the query's age there looks like another slow launch.
+                const initialProviderTurn = firstSystemInit;
+                firstSystemInit = false;
+                if (initialProviderTurn) logger.debug(`[timing] claude system-init ${Date.now() - queryStartedAt}ms`);
+                else logger.debug('[timing] claude query reused');
 
                 // Session id is still in memory, wait until session file is written to disk
                 // Start a watcher for to detect the session id
@@ -1229,7 +1247,7 @@ function readTurnText(content: unknown): string {
                     const projectDir = getProjectPath(providerPath, processSandbox?.claudeConfigDir);
                     const found = await awaitFileExist(join(projectDir, `${systemInit.session_id}.jsonl`), 30000);
                     logger.debug(`[claudeRemote] Session file found: ${systemInit.session_id} ${found}`);
-                    logger.debug(`[timing] claude transcript-file ${Date.now() - queryStartedAt}ms`);
+                    if (initialProviderTurn) logger.debug(`[timing] claude transcript-file ${Date.now() - queryStartedAt}ms`);
                     if (!found) {
                         // The transcript never landed on disk within the grace
                         // window. We still register the id so the (now

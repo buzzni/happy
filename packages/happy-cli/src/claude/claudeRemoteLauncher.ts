@@ -1702,7 +1702,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             // inherits an id.
 
                             preparingBatch = msg;
-                            if (!await admitTurn(msg)) { preparingBatch = null; if (!controller.signal.aborted) pending = msg; drain?.releaseClaim(); return null; }
+                            const admissionStarted = Date.now();
+                            const admitted = await admitTurn(msg).finally(() => logger.debug(`[timing] claude turn admission ${Date.now() - admissionStarted}ms`));
+                            if (!admitted) { preparingBatch = null; if (!controller.signal.aborted) pending = msg; drain?.releaseClaim(); return null; }
                             session.turnAttendance?.startTurn({ allUnattended: msg.allUnattended, channel: msg.channelRequestId !== undefined });
                             lastTurnChannel = Boolean(msg.channelRequestId);
                             lastTurnCommand = isCommandText(msg.message);

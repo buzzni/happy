@@ -604,9 +604,9 @@ describe('claudeRemote', () => {
     });
 
     describe('off-turn title bridge', () => {
-        const bridge = () => ({ provide: vi.fn(), clear: vi.fn(), run: vi.fn() });
-        const run = async (overrides: Record<string, unknown>) => {
-            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+        const bridge = () => ({ provide: vi.fn(), firstOutput: vi.fn(), clear: vi.fn(), run: vi.fn() });
+        const run = async (overrides: Record<string, unknown>, events: unknown[] = []) => {
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield* events; yield { type: 'result', subtype: 'success' }; } } as any);
             let count = 0;
             await claudeRemote({ sessionId: null, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
                 nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode } : null,
@@ -617,9 +617,21 @@ describe('claudeRemote', () => {
         it('provides the options the main query started with, then withdraws them when the query ends', async () => {
             const offTurnTitle = bridge();
             await run({ offTurnTitle });
-            expect(offTurnTitle.provide).toHaveBeenCalledWith(vi.mocked(query).mock.calls[0][0].options);
+            expect(offTurnTitle.provide).toHaveBeenCalledWith(vi.mocked(query).mock.calls[0][0].options, process.platform === 'win32');
+            expect(offTurnTitle.firstOutput).toHaveBeenCalledOnce();
+            expect(offTurnTitle.firstOutput.mock.invocationCallOrder[0]).toBeLessThan(offTurnTitle.clear.mock.invocationCallOrder[0]);
             expect(offTurnTitle.clear).toHaveBeenCalledOnce();
             expect(offTurnTitle.clear.mock.invocationCallOrder[0]).toBeGreaterThan(offTurnTitle.provide.mock.invocationCallOrder[0]);
+        });
+
+        it('holds the deferred title through tool, thinking and nested messages', async () => {
+            const offTurnTitle = bridge();
+            await run({ offTurnTitle }, [
+                { type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'pending' }] } },
+                { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] } },
+                { type: 'assistant', parent_tool_use_id: 't1', message: { content: [{ type: 'text', text: 'nested' }] } },
+            ]);
+            expect(offTurnTitle.firstOutput).toHaveBeenCalledOnce(); // success fallback only
         });
 
         it('does not provide options for a scoped process sandbox', async () => {
