@@ -30,12 +30,13 @@ describe('org subagent production adapter', () => {
         const sync = () => ({ version: 1, companyId: 'company', userId: 'user', endpoint: { id: 'endpoint', generation: 3, model: 'sonnet', models: {},
             maxContextTokens: 200_000, apiTimeoutMs: 60_000, authMode: 'none', targets: [{ id: 'target-a', url: origin + '/a' }, { id: 'target-b', url: origin + '/b' }] } });
         const rejected: string[] = [];
-        const issue = async (request: { machineId: string; launchId: string; initialNonce: string; sessionTagHash: string; sessionCreateBodyHash: string }) =>
+        // One clock read: two reads can be 1ms apart and break the 60s lifetime limit.
+        const issue = async (request: { machineId: string; launchId: string; initialNonce: string; sessionTagHash: string; sessionCreateBodyHash: string }, issuedAt = Date.now()) =>
             signRotationDocument(SessionExecutionTicketBodySchema.parse({ version: 1, type: 'saycode-session-execution', audience: origin,
                 studioOrigin: origin, keyId, companyId: 'company', machineId: request.machineId, approvalId: 'approval', deviceKeyId,
                 machineOwnerAccountId: 'account', sessionOwnerAccountId: 'account', launchId: request.launchId, initialNonce: request.initialNonce,
                 operationId: request.launchId, deviceSigningPublicKey: Buffer.from(device.publicKey).toString('base64url'),
-                sessionTagHash: request.sessionTagHash, sessionCreateBodyHash: request.sessionCreateBodyHash, issuedAt: Date.now(), expiresAt: Date.now() + 60_000 }), serverKey.secretKey);
+                sessionTagHash: request.sessionTagHash, sessionCreateBodyHash: request.sessionCreateBodyHash, issuedAt, expiresAt: issuedAt + 60_000 }), serverKey.secretKey);
         const http = createServer(async (req, res) => {
             if (req.url?.endsWith('/v1/models')) {
                 probes.push(req.url); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"data":[]}'); return;
