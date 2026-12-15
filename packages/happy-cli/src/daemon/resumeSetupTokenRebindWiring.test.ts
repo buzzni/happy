@@ -49,7 +49,8 @@ describe('resume of a session whose organization account left this PC', () => {
   // Saycode specs/unbound-session-org-resume: judged against the record before any process is reused or started.
   it('takes a fresh organization grant only where the record has no source, and never over a recorded binding', async () => {
     const resume = resumeBody(await runSource())
-    const fresh = resume.indexOf('freshResumeSelection(options?.aiAuthSelection, resumeSource)')
+    // A live child already runs on its own record: the grant is not needed, so it is ignored rather than refused (review).
+    const fresh = resume.indexOf('freshResumeSelection(hasLiveDaemonChild(happySessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob) ? undefined : options?.aiAuthSelection, resumeSource)')
     expect(fresh).toBeGreaterThan(0)
     expect(fresh).toBeLessThan(resume.indexOf('organizationResumeRefusal(options?.aiAuthRequirement'))
     expect(resume).toContain('resolveManagedAiCredentialEnvironment(resumeAgent, resumeBinding?.selection ?? freshSelection, resumeBinding?.binding)')

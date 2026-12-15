@@ -3429,7 +3429,8 @@ export async function startDaemon(): Promise<void> {
       const restoreManualToOrganization = !!options?.aiAuthRequirement && resumeSource?.[MANUAL_PERSONAL_ENV] !== undefined && !hasLiveDaemonChild(happySessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob);
       let freshSelection: ReturnType<typeof freshResumeSelection>;
       try {
-        freshSelection = freshResumeSelection(options?.aiAuthSelection, resumeSource);
+        // A live child runs on its own record and is reused below: a grant sent for it is not needed (a resend racing a resume).
+        freshSelection = freshResumeSelection(hasLiveDaemonChild(happySessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob) ? undefined : options?.aiAuthSelection, resumeSource);
       } catch (error) {
         return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: error instanceof Error ? error.message : String(error) };
       }
