@@ -18,6 +18,7 @@ on:
     paths:
       - 'packages/happy-cli/scripts/build-enterprise-bundle.mjs'
       - 'packages/happy-cli/scripts/build-enterprise-bundle.test.mjs'
+      - 'packages/happy-cli/scripts/enterprise-claude-swap.json'
       - '.github/workflows/enterprise-cli-bundle.yml'
   workflow_dispatch:
 
@@ -103,4 +104,29 @@ jobs:
         path: ${{ runner.temp }}/enterprise-cli
 
     - name: Check bundles on macOS arm64
+      run: BUNDLE_TEST_OUT="$RUNNER_TEMP/enterprise-cli" node --test packages/happy-cli/scripts/build-enterprise-bundle.test.mjs
+
+  # Runs the Windows x64 bundle itself (aplus-dev-studio#6800): the launcher from a folder named with Korean, a space
+  # and `&`, and claude-swap on the bundled Python with no other Python or uv on PATH.
+  verify-windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+
+    - name: Download bundles
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ needs.build.outputs.artifact }}
+        path: ${{ runner.temp }}/enterprise-cli
+
+    - name: Check bundles on Windows x64
+      shell: bash
       run: BUNDLE_TEST_OUT="$RUNNER_TEMP/enterprise-cli" node --test packages/happy-cli/scripts/build-enterprise-bundle.test.mjs

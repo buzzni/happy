@@ -29,7 +29,10 @@ async function extract(t, platform, arch, extension) {
     t.after(() => rm(temporary, { recursive: true, force: true }));
     const directory = join(temporary, '한글 & space');
     await mkdir(directory);
-    execFileSync('bsdtar', ['-xf', archive, '-C', directory], { windowsHide: true });
+    // Windows' own tar.exe is libarchive (bsdtar). Named by path: Git Bash's GNU tar comes first on a CI PATH and reads `D:` as a host.
+    const bsdtar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'bsdtar';
+    // The folder goes in as the working directory, not `-C`: tar.exe reads arguments in the ANSI code page and loses the Korean name.
+    execFileSync(bsdtar, ['-xf', archive], { cwd: directory, windowsHide: true });
     const installed = await readdir(join(directory, 'app', 'node_modules'));
     assert.ok(!installed.includes('.pnpm-workspace-state.json'), 'Archive contains host-specific pnpm state');
     return directory;
@@ -110,3 +113,65 @@ test('macOS bundle runs CLI and native tools without an installed Node or reacha
         `;
         assert.equal(execFileSync(node, ['-e', ptySmoke], { ...options, cwd: cli }).trim(), 'bundle-pty-ok');
     });
+
+// aplus-dev-studio#6800: the bundle carries the Claude token runtime an offline PC cannot install.
+const pins = JSON.parse(await readFile(new URL('./enterprise-claude-swap.json', import.meta.url), 'utf8'));
+const wheelDistributions = pins.claudeSwap.wheels.map(({ url }) => decodeURIComponent(url.split('/').pop()).replace(/-py3-none-any\.whl$/, ''));
+
+async function assertTokenRuntime(root, platform, arch) {
+    const python = pins.python[`${platform}-${arch}`];
+    const bundle = bundles.find(entry => entry.platform === platform && entry.arch === arch);
+    assert.equal(bundle.claudeSwapVersion, pins.claudeSwap.version);
+    assert.equal(bundle.pythonVersion, python.version);
+    const folder = join(root, 'claude-swap');
+    assert.deepEqual(JSON.parse(await readFile(join(folder, 'runtime.json'), 'utf8')), {
+        version: pins.claudeSwap.version, python: `python/${python.executable}`, sitePackages: 'site-packages', pythonVersion: python.version,
+    });
+    await readFile(join(folder, 'python', python.executable));
+    const site = await readdir(join(folder, 'site-packages'));
+    assert.ok(site.includes('claude_swap'));
+    for (const distribution of wheelDistributions) assert.ok(site.includes(`${distribution}.dist-info`), distribution);
+    assert.ok(!site.some(name => name.endsWith('.data')), 'unpacked wheel data folder');
+    await readFile(join(folder, 'bin', platform === 'win32' ? 'cswap.cmd' : 'cswap'));
+    return folder;
+}
+
+// The runtime is exercised with nothing else on PATH: no uv, Homebrew or system Python to fall back on.
+function assertRunsBundledClaudeSwap(folder, python, options) {
+    const env = { ...options.env, PYTHONPATH: join(folder, 'site-packages'), PYTHONNOUSERSITE: '1', PYTHONUTF8: '1' };
+    const run = args => execFileSync(python, ['-P', ...args], { ...options, env });
+    assert.equal(run(['-m', 'claude_swap', '--version']).trim(), `cswap ${pins.claudeSwap.version}`);
+    assert.ok(resolve(run(['-c', 'import sys; print(sys.executable)']).trim()).startsWith(resolve(folder)), 'interpreter outside the bundle');
+    const capabilities = JSON.parse(run(['-m', 'claude_swap', 'token-runtime', 'capabilities']));
+    assert.equal(capabilities.artifact, 'saycode-setup-token-runtime-v1');
+    assert.equal(capabilities.managedAccountMetadata, true);
+}
+
+test('both bundles carry the pinned Claude token runtime', async t => {
+    await assertTokenRuntime(await extract(t, 'darwin', 'arm64', 'tar.gz'), 'darwin', 'arm64');
+    await assertTokenRuntime(await extract(t, 'win32', 'x64', 'zip'), 'win32', 'x64');
+});
+
+test('macOS bundle runs claude-swap on its own Python', { skip: process.platform !== 'darwin' || process.arch !== 'arm64' }, async t => {
+    const root = await extract(t, 'darwin', 'arm64', 'tar.gz');
+    const folder = await assertTokenRuntime(root, 'darwin', 'arm64');
+    const home = join(root, '..', 'home');
+    await mkdir(home);
+    const options = { env: { HOME: home, PATH: '/usr/bin:/bin' }, cwd: home, encoding: 'utf8', timeout: 60_000 };
+    assertRunsBundledClaudeSwap(folder, join(folder, 'python', pins.python['darwin-arm64'].executable), options);
+    assert.equal(execFileSync(join(folder, 'bin', 'cswap'), ['--version'], options).trim(), `cswap ${pins.claudeSwap.version}`);
+});
+
+test('Windows bundle runs claude-swap on its own Python', { skip: process.platform !== 'win32' }, async t => {
+    const root = await extract(t, 'win32', 'x64', 'zip');
+    const folder = await assertTokenRuntime(root, 'win32', 'x64');
+    const home = join(root, '..', 'home');
+    await mkdir(home);
+    const env = { USERPROFILE: home, APPDATA: join(home, 'AppData', 'Roaming'), LOCALAPPDATA: join(home, 'AppData', 'Local'),
+        SystemRoot: process.env.SystemRoot, PATH: process.env.SystemRoot ? join(process.env.SystemRoot, 'System32') : '' };
+    const options = { env, cwd: home, encoding: 'utf8', timeout: 120_000, windowsHide: true };
+    assertRunsBundledClaudeSwap(folder, join(folder, 'python', pins.python['win32-x64'].executable), options);
+    // cmd /s /c keeps the quoted path whole, `&` and Korean included.
+    const versionLine = execFileSync('cmd.exe', ['/d', '/s', '/c', `""${join(root, 'happy.cmd')}" --version"`], { ...options, windowsVerbatimArguments: true });
+    assert.match(versionLine, new RegExp(`happy version: ${version.replace(/\./g, '\\.')}`));
+});

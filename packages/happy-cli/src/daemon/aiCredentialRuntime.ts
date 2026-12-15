@@ -13,14 +13,16 @@ import { probeHappyCodex, type CodexRecoveryProbeResult } from './codexRecoveryP
 import { codexStateRecoveryRoot } from '../codex/codexStateRecovery'
 import { CODEX_MULTI_AUTH_VERSION, isSupportedCodexMultiAuthVersion, SUPPORTED_CODEX_MULTI_AUTH_VERSION_RANGE } from '../utils/codexMultiAuthVersions'
 import { stagingParent } from './stagedCredentialRoot'
-import { createClaudeSwapPythonResolver, findClaudeSwapPython, routeClaudeSwapThroughPython, verifyClaudeSwapPython } from './claudeSwapPython'
+import { claudeSwapBundleRuntimeFile, claudeSwapLaunch, createClaudeSwapPythonResolver, findClaudeSwapPython, readClaudeSwapBundle, routeClaudeSwapThroughPython, verifyClaudeSwapPython } from './claudeSwapPython'
 import { spawn } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { withNpmGlobalBinOnPath } from './npmGlobalBin'
 import { withUvToolBinOnPath } from './uvToolBin'
 import { logger } from '@/ui/logger'
+import { projectPath } from '@/projectPath'
 import { credentialFileLockPath, withCredentialLock } from '@/utils/credentialLock'
 import {
   getCodexMultiAuthProxyStatus,
@@ -70,9 +72,31 @@ import {
 
 const MAX_PAYLOAD_BYTES = 1024 * 1024
 const CLAUDE_SWAP_PACKAGE = 'saycode-claude-swap'
-const CLAUDE_SWAP_VERSION = '0.27.0b4'
-/** Windows: the daemon's claude-swap calls and `cswap auto` run through this verified base Python (RE8). */
-export const claudeSwapPython = createClaudeSwapPythonResolver({ platform: process.platform, find: () => findClaudeSwapPython(CLAUDE_SWAP_PACKAGE, process.env), verify: verifyClaudeSwapPython })
+/** Also the version the offline enterprise bundle ships (scripts/enterprise-claude-swap.json). */
+export const CLAUDE_SWAP_VERSION = '0.27.0b4'
+/** The offline enterprise bundle's own claude-swap (aplus-dev-studio#6800), read fresh so an update is picked up. */
+export function claudeSwapBundle() {
+  return readClaudeSwapBundle(claudeSwapBundleRuntimeFile(projectPath(), process.env), { readFile: (file) => readFileSync(file, 'utf8'), exists: existsSync })
+}
+let loggedClaudeSwapBundle: string | null = null
+/**
+ * Windows: the daemon's claude-swap calls and `cswap auto` run through this verified base Python (RE8).
+ * The enterprise bundle's Python comes first on every platform, even over a newer claude-swap on the PC.
+ */
+export const claudeSwapPython = createClaudeSwapPythonResolver({
+  platform: process.platform,
+  bundled: () => claudeSwapBundle() !== null,
+  find: async () => {
+    const bundle = claudeSwapBundle()
+    if (!bundle) return findClaudeSwapPython(CLAUDE_SWAP_PACKAGE, process.env)
+    if (loggedClaudeSwapBundle !== bundle.python) {
+      loggedClaudeSwapBundle = bundle.python
+      logger.debug('[claude-swap] using the CLI bundle runtime', { version: bundle.version, python: bundle.python })
+    }
+    return { python: bundle.python, sitePackages: bundle.sitePackages }
+  },
+  verify: verifyClaudeSwapPython,
+})
 const CLAUDE_STATUS_TIMEOUT_MS = 120_000
 /** A used-up shared account without a known reset is skipped for one 5-hour window. */
 const SHARED_ACCOUNT_UNKNOWN_RESET_MS = 5 * 60 * 60_000
@@ -210,6 +234,8 @@ export type AiCredentialRuntimeDependencies = {
   syncDirectory?(path: string): Promise<void>
   /** Unexpected but non-fatal conditions, e.g. a provenance record that could not be written. */
   warn?(message: string): void
+  /** True when the offline enterprise CLI bundle carries claude-swap; then nothing installs it (aplus-dev-studio#6800). */
+  claudeSwapBundled?(): boolean
   /** The organization LLM endpoint status probe (aplus specs/org-llm-endpoints C5); defaults to the global fetch. */
   fetch?: OrgLlmEndpointFetch
   supervisor: Supervisor
@@ -975,8 +1001,11 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
 
   async function ensureClaudeSwap(preserveSettings = false, minimum?: string): Promise<void> {
+    if (deps.claudeSwapBundled?.()) {
+      // An offline PC has no other source: report the bundle instead of reaching for uv (aplus-dev-studio#6800).
+      if (!cswapAtLeastPinned(await installedClaudeSwapVersion(), minimum)) throw new AiCredentialRuntimeError('CLAUDE_SWAP_BUNDLE_UNAVAILABLE')
     // A newer installed build is kept: replacing it with the pin would be a silent downgrade.
-    if (!cswapAtLeastPinned(await installedClaudeSwapVersion(), minimum)) {
+    } else if (!cswapAtLeastPinned(await installedClaudeSwapVersion(), minimum)) {
       // Only an install needs uv and a Python. Desktop installs cswap with its own uv (macOS) or its own pinned
       // Windows Python, which the daemon cannot discover; requiring them before every apply failed every group sync
       // there (2026-10-12 hmrepo, Error:ENOENT; 2026-12-14 sean, COMMAND_NOT_AVAILABLE).
@@ -3831,6 +3860,7 @@ export function createNodeAiCredentialRuntime(
     now: Date.now,
     env,
     execFile: timeAiCredentialCommand(routeClaudeSwapThroughPython((command, args, options) => runAiCredentialCommand(command, args, options), claudeSwapPython)),
+    claudeSwapBundled: () => claudeSwapBundle() !== null,
     readFile: (path) => readFile(path, 'utf8'),
     readdir: (path) => readdir(path),
     syncFile: async (path) => { const file = await open(path, 'r+'); try { await file.sync() } finally { await file.close() } },
@@ -3854,6 +3884,14 @@ export function runAiCredentialCommand(
   // Windows npm installs expose .cmd shims; native spawn cannot resolve them.
   spawnCommand: typeof spawn = process.platform === 'win32' || options.terminateProcessTree ? crossSpawn as typeof spawn : spawn,
 ): Promise<AiCredentialCommandResult> {
+  // The bundle has no cswap executable; callers outside the daemon's routing land here too (aplus-dev-studio#6800).
+  if (command === 'cswap' && claudeSwapBundle()) {
+    return claudeSwapPython.get().then((target) => {
+      if (!target) throw new AiCredentialRuntimeError('CLAUDE_SWAP_BUNDLE_UNAVAILABLE')
+      const launch = claudeSwapLaunch(command, args, target, options.environment ?? process.env)
+      return runAiCredentialCommand(launch.command, launch.args, { ...options, environment: launch.env }, spawnCommand)
+    })
+  }
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) { reject(new AiCredentialRuntimeError('COMMAND_CANCELLED')); return }
     const environment = options.environment ?? process.env
