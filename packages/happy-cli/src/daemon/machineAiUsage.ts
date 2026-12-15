@@ -19,14 +19,14 @@
  */
 import type { MetadataDeps } from './machineMetadataMethods';
 import { sanitizeChildEnv } from '@/utils/childEnv';
-import { withBundledCswapBin } from './claudeSwapPython';
+import { withBundledClaudeSwapEnv } from './claudeSwapPython';
 
 export const MACHINE_AI_USAGE_METHOD = 'machine-ai-usage';
 
 /** web-ui `src/lib/sync/cswapEnvScript.ts`: the uv tool bin first on PATH, as withUvToolBinOnPath. */
 export const CSWAP_ENV_SCRIPT = 'const cswapEnv=(()=>{const p=require("path"),e=process.env,b=e.UV_TOOL_BIN_DIR||e.XDG_BIN_HOME||(e.XDG_DATA_HOME?p.join(e.XDG_DATA_HOME,"..","bin"):p.join(require("os").homedir(),".local","bin")),k=Object.keys(e).find(x=>x.toUpperCase()==="PATH")||"PATH";return{...e,[k]:[b,...String(e[k]||"").split(p.delimiter).filter(x=>x&&x!==b)].join(p.delimiter),PYTHONIOENCODING:"utf-8",PYTHONUTF8:"1"}})();';
 
-const CSWAP_COMMAND_RUNTIME = `const cswap=(args,timeout)=>{const fs=require("fs"),path=require("path"),home=require("os").homedir(),windows=process.platform==="win32";let tools={};try{tools=JSON.parse(fs.readFileSync(path.join(home,".aplus","cli-tools.v1.json"),"utf8"))||{}}catch{}const py=tools.claudeSwapPython,site=tools.claudeSwapSitePackages,direct=windows&&typeof py==="string"&&typeof site==="string"&&fs.existsSync(py)&&fs.existsSync(site),recorded=tools["claude-swap"],command=typeof recorded==="string"&&fs.existsSync(recorded)?recorded:"cswap";return require("child_process").execFileSync(direct?py:command,direct?["-P","-m","claude_swap",...args]:args,{encoding:"utf8",stdio:["ignore","pipe","ignore"],timeout:windows?Math.max(timeout,60000):timeout,windowsHide:true,env:direct?{...cswapEnv,PYTHONPATH:site}:cswapEnv})};`
+export const CSWAP_COMMAND_RUNTIME = `const cswap=(args,timeout)=>{const fs=require("fs"),path=require("path"),home=require("os").homedir(),windows=process.platform==="win32";let tools={};try{tools=JSON.parse(fs.readFileSync(path.join(home,".aplus","cli-tools.v1.json"),"utf8"))||{}}catch{}const ep=process.env.HAPPY_CLAUDE_SWAP_PYTHON,es=process.env.HAPPY_CLAUDE_SWAP_SITE_PACKAGES,bundled=typeof ep==="string"&&typeof es==="string"&&fs.existsSync(ep)&&fs.existsSync(es),py=bundled?ep:tools.claudeSwapPython,site=bundled?es:tools.claudeSwapSitePackages,direct=(bundled||windows)&&typeof py==="string"&&typeof site==="string"&&fs.existsSync(py)&&fs.existsSync(site),recorded=tools["claude-swap"],command=typeof recorded==="string"&&fs.existsSync(recorded)?recorded:"cswap";return require("child_process").execFileSync(direct?py:command,direct?["-P","-m","claude_swap",...args]:args,{encoding:"utf8",stdio:["ignore","pipe","ignore"],timeout:windows?Math.max(timeout,60000):timeout,windowsHide:true,env:direct?{...cswapEnv,PYTHONPATH:site,PYTHONNOUSERSITE:"1"}:cswapEnv})};`
 
 export const MACHINE_AI_USAGE_SCRIPT = `const fs=require("fs"),{execFileSync}=require("child_process");
 ${CSWAP_ENV_SCRIPT}
@@ -77,7 +77,7 @@ export function createMachineAiUsageHandler(deps: MachineAiUsageDeps): (params: 
         try {
             result = await deps.runFile(deps.nodePath, ['-e', script], {
                 // The same environment the `bash` RPC gave this script.
-                env: withBundledCswapBin(sanitizeChildEnv(process.env, { boundary: 'session' })),
+                env: withBundledClaudeSwapEnv(sanitizeChildEnv(process.env, { boundary: 'session' })),
                 timeoutMs: deps.platform === 'win32' ? 150_000 : 45_000,
             });
         } catch (error) {

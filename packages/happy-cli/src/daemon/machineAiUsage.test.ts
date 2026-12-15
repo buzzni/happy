@@ -2,9 +2,10 @@
  * aplus-dev-studio specs/work-machine-migration — the AI usage Studio's chat
  * polls, read by a fixed script instead of a caller-supplied `bash` command.
  */
+import { execFileSync as runSync } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import type { MetadataDeps } from './machineMetadataMethods';
-import { createMachineAiUsageHandler, MACHINE_AI_USAGE_SCRIPT } from './machineAiUsage';
+import { createMachineAiUsageHandler, CSWAP_COMMAND_RUNTIME, CSWAP_ENV_SCRIPT, MACHINE_AI_USAGE_SCRIPT } from './machineAiUsage';
 
 const payload = { claude: [{ id: '1', label: 'a@b' }], claudeError: null, codex: null, claudeWriterProtected: false };
 
@@ -14,29 +15,49 @@ function setup(runFile: MetadataDeps['runFile'], platform = 'darwin') {
 }
 
 
-/** A throwaway enterprise bundle with the cswap launcher; HAPPY_CLAUDE_SWAP_RUNTIME points the daemon at it (aplus-dev-studio#6800). */
-async function withCswapBundle(work: (bin: string) => Promise<void>) {
-    const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+/** A throwaway enterprise bundle; HAPPY_CLAUDE_SWAP_RUNTIME points the daemon at it (aplus-dev-studio#6800). */
+async function withCswapBundle(work: (bundle: { bin: string; python: string; site: string }) => Promise<void>, python = process.execPath, module = '') {
+    const { mkdtemp, mkdir, writeFile, rm, symlink } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const root = await mkdtemp(join(tmpdir(), 'cswap-bundle-'));
-    const bin = join(root, 'bin');
+    const bin = join(root, 'bin'), site = join(root, 'site-packages');
     await mkdir(bin);
+    await mkdir(join(root, 'python'));
+    await mkdir(join(site, 'claude_swap'), { recursive: true });
+    await writeFile(join(site, 'claude_swap', '__init__.py'), '');
+    await writeFile(join(site, 'claude_swap', '__main__.py'), module);
+    await symlink(python, join(root, 'python', 'python3'));
     await writeFile(join(bin, process.platform === 'win32' ? 'cswap.cmd' : 'cswap'), '');
+    await writeFile(join(root, 'runtime.json'), JSON.stringify({ version: '0.27.0b4', python: 'python/python3', sitePackages: 'site-packages' }));
     const previous = process.env.HAPPY_CLAUDE_SWAP_RUNTIME;
     process.env.HAPPY_CLAUDE_SWAP_RUNTIME = join(root, 'runtime.json');
-    try { await work(bin); } finally {
+    try { await work({ bin, python: join(root, 'python', 'python3'), site }); } finally {
         if (previous === undefined) delete process.env.HAPPY_CLAUDE_SWAP_RUNTIME; else process.env.HAPPY_CLAUDE_SWAP_RUNTIME = previous;
         await rm(root, { recursive: true, force: true });
     }
 }
 
 describe('machine-ai-usage', () => {
+    // The usage script runs cswap with execFileSync and no shell, which cannot start the Windows cswap.cmd launcher.
+    const modernPython = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3'].find((candidate) => {
+        try { return runSync(candidate, ['-P', '-c', 'print(1)'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === '1'; } catch { return false; }
+    });
+    it.skipIf(!modernPython)('runs cswap on the bundled Python itself, without a launcher', async () => {
+        const module = 'import os, sys\nprint("cswap 0.27.0b4", os.environ.get("PYTHONNOUSERSITE"), " ".join(sys.argv[1:]))\n';
+        await withCswapBundle(async ({ python, site }) => {
+            const { execFileSync } = await import('node:child_process');
+            const script = `${CSWAP_ENV_SCRIPT}${CSWAP_COMMAND_RUNTIME}process.stdout.write(cswap(["list","--json"],30000))`;
+            const env = { HOME: process.env.HOME, PATH: '/usr/bin:/bin', HAPPY_CLAUDE_SWAP_PYTHON: python, HAPPY_CLAUDE_SWAP_SITE_PACKAGES: site };
+            expect(execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', env }).trim()).toBe('cswap 0.27.0b4 1 list --json');
+        }, modernPython, module);
+    });
+
     it('lets the usage script find the bundled cswap on an offline enterprise PC', async () => {
-        await withCswapBundle(async (bin) => {
+        await withCswapBundle(async ({ bin, python, site }) => {
             const { handler, runFile } = setup(async () => ({ code: 0, stdout: `${JSON.stringify(payload)}\n`, stderr: '' }));
             await handler({});
-            expect(runFile.mock.calls[0][2].env.UV_TOOL_BIN_DIR).toBe(bin);
+            expect(runFile.mock.calls[0][2].env).toMatchObject({ UV_TOOL_BIN_DIR: bin, HAPPY_CLAUDE_SWAP_PYTHON: python, HAPPY_CLAUDE_SWAP_SITE_PACKAGES: site });
         });
     });
 

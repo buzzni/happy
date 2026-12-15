@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { claudeSwapBundleRuntimeFile, claudeSwapLaunch, createClaudeSwapPythonResolver, findClaudeSwapPython, readClaudeSwapBundle, routeClaudeSwapThroughPython, withBundledCswapBin } from './claudeSwapPython'
+import { claudeSwapBundleRuntimeFile, claudeSwapLaunch, createClaudeSwapPythonResolver, findClaudeSwapPython, readClaudeSwapBundle, routeClaudeSwapThroughPython, withBundledClaudeSwapEnv } from './claudeSwapPython'
 
 const appData = 'C:\\Users\\u\\AppData\\Roaming'
 const environment = `${appData}\\uv\\tools\\saycode-claude-swap`
@@ -97,10 +97,13 @@ describe('claude-swap from the offline CLI bundle', () => {
     expect(resolver.peek()).toEqual(target)
   })
 
-  it('puts the bundle launchers first for the fixed child scripts that look cswap up by PATH', () => {
+  it('hands the fixed child scripts the bundled Python and puts the launchers first on PATH', () => {
     const launcher = process.platform === 'win32' ? '/opt/saycode-cli/claude-swap/bin/cswap.cmd' : '/opt/saycode-cli/claude-swap/bin/cswap'
-    expect(withBundledCswapBin({ KEEP: '1' }, { runtimeFile, exists: (file: string) => file === launcher })).toEqual({ KEEP: '1', UV_TOOL_BIN_DIR: '/opt/saycode-cli/claude-swap/bin' })
-    expect(withBundledCswapBin({ KEEP: '1' }, { runtimeFile, exists: () => false })).toEqual({ KEEP: '1' })
+    const files = bundleFiles()
+    expect(withBundledClaudeSwapEnv({ KEEP: '1', PYTHONHOME: '/elsewhere' }, { runtimeFile, readFile: files.readFile, exists: (file: string) => file === launcher || files.exists(file) })).toEqual({
+      KEEP: '1', UV_TOOL_BIN_DIR: '/opt/saycode-cli/claude-swap/bin', HAPPY_CLAUDE_SWAP_PYTHON: bundled.python, HAPPY_CLAUDE_SWAP_SITE_PACKAGES: bundled.sitePackages,
+    })
+    expect(withBundledClaudeSwapEnv({ KEEP: '1' }, { runtimeFile, readFile: () => { throw new Error('ENOENT') }, exists: () => false })).toEqual({ KEEP: '1' })
   })
 
   it('keeps user Python settings out of the bundled interpreter', () => {

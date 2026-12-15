@@ -20,7 +20,7 @@
 import type { MetadataDeps } from './machineMetadataMethods';
 import { CSWAP_ENV_SCRIPT } from './machineAiUsage';
 import { sanitizeChildEnv } from '@/utils/childEnv';
-import { withBundledCswapBin } from './claudeSwapPython';
+import { withBundledClaudeSwapEnv } from './claudeSwapPython';
 
 export const AGENT_LOGIN_STATUS_METHOD = 'agent-login-status';
 export const CODEX_CLI_STATUS_METHOD = 'codex-cli-status';
@@ -76,7 +76,7 @@ export function createAgentLoginStatusHandler(deps: { runFile: MetadataDeps['run
         try {
             const result = await deps.runFile(deps.nodePath, ['-e', includeOtherAgents ? AGENT_LOGIN_PROBE_SCRIPT : CLAUDE_LOGIN_PROBE_SCRIPT], {
                 // The same environment the `bash` RPC gave this probe.
-                env: withBundledCswapBin(sanitizeChildEnv(process.env, { boundary: 'session' })),
+                env: withBundledClaudeSwapEnv(sanitizeChildEnv(process.env, { boundary: 'session' })),
                 timeoutMs: PROBE_TIMEOUT_MS,
             });
             return { success: result.code === 0, stdout: result.stdout, stderr: result.stderr };

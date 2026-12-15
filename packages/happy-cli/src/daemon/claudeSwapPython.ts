@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, normalize, resolve, sep, win32 } from 'node:path'
 import { projectPath } from '@/projectPath'
@@ -47,16 +47,27 @@ export function readClaudeSwapBundle(
 }
 
 /**
- * The agent login probe and the usage script are fixed child scripts, kept byte for byte with web-ui, that run `cswap`
- * from PATH after the uv tool bin. Only their environment points that bin at the bundle's launchers (aplus-dev-studio#6800);
- * the daemon's own environment, which sessions inherit, keeps uv's folder.
+ * The agent login probe and the usage script are fixed child scripts that run `cswap`. Only their environment carries
+ * the bundle (aplus-dev-studio#6800): UV_TOOL_BIN_DIR puts its launchers first for the probe, which runs cswap through a
+ * shell, and HAPPY_CLAUDE_SWAP_PYTHON / _SITE_PACKAGES let the usage script, which has no shell and so cannot start
+ * cswap.cmd, run the bundled Python itself. The daemon's own environment, which sessions inherit, keeps uv's folder.
  */
-export function withBundledCswapBin<E extends Record<string, string | undefined>>(
+export function withBundledClaudeSwapEnv<E extends Record<string, string | undefined>>(
   env: E,
-  deps: { runtimeFile: string; exists: (file: string) => boolean } = { runtimeFile: claudeSwapBundleRuntimeFile(projectPath(), process.env), exists: existsSync },
+  deps: { runtimeFile: string; readFile: (file: string) => string; exists: (file: string) => boolean } = {
+    runtimeFile: claudeSwapBundleRuntimeFile(projectPath(), process.env), readFile: (file) => readFileSync(file, 'utf8'), exists: existsSync,
+  },
 ): E {
+  const bundle = readClaudeSwapBundle(deps.runtimeFile, deps)
+  if (!bundle) return env
   const bin = join(dirname(deps.runtimeFile), 'bin')
-  return deps.exists(join(bin, process.platform === 'win32' ? 'cswap.cmd' : 'cswap')) ? { ...env, UV_TOOL_BIN_DIR: bin } : env
+  const { PYTHONHOME: _home, ...rest } = env
+  return {
+    ...rest,
+    ...(deps.exists(join(bin, process.platform === 'win32' ? 'cswap.cmd' : 'cswap')) ? { UV_TOOL_BIN_DIR: bin } : {}),
+    HAPPY_CLAUDE_SWAP_PYTHON: bundle.python,
+    HAPPY_CLAUDE_SWAP_SITE_PACKAGES: bundle.sitePackages,
+  } as unknown as E
 }
 
 export async function findClaudeSwapPython(
