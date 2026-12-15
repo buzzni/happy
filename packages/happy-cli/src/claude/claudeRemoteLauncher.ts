@@ -94,6 +94,11 @@ import { AppWarmTurnError } from './appWarm';
 /** Sent when the member retries a turn the organization account refused to authenticate (Saycode specs/org-auth-failure-account-switch). */
 const AUTHENTICATION_RETRY_PROMPT = 'The previous request stopped because the organization Claude account could not authenticate. Try the request again from where you stopped.';
 
+/** Sent when a provider restarted onto other Claude credentials had to stop its background work first. */
+export const BACKGROUND_WORK_STOPPED_FOR_RESTART_NOTICE = 'Claude 계정이 바뀌어 새 계정으로 이어가기 위해 실행 중이던 백그라운드 작업을 중지했습니다. 필요하면 다시 실행해 달라고 요청하세요.';
+/** How long a provider ended for other credentials may take to leave before it is closed. */
+export const CREDENTIAL_RESTART_EXIT_BUDGET_MS = 15_000;
+
 /**
  * specs/cli-usage-limits-snapshot — queries started per session client, across launcher entries (local↔remote).
  * Only the newest publishes usage limits: an older one's late patch (its seed outlived a restart onto another
@@ -727,6 +732,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         : readLiveOauthAccount({ env: process.env, homeDir: homedir(), readFile: path => readFile(path, 'utf8') });
 
     let backgroundTasks: NonNullable<Metadata['claudeBackgroundTasks']> | undefined;
+    /** Every task the running provider's last level signal named, ambient ones included: any of them keeps it running. */
+    let liveBackgroundTaskIds: string[] = [];
     const backgroundTaskDetails = createClaudeBackgroundTaskDetails();
     function publishBackgroundTasks(next: NonNullable<Metadata['claudeBackgroundTasks']>) {
         backgroundTasks = next;
@@ -775,6 +782,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             if (!backgroundTasks?.tasks?.length) publishBackgroundTasks({ startedAt: Date.now(), available: true, tasks: null });
         }
         if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
+            liveBackgroundTaskIds = message.tasks.map(task => task.task_id);
             publishBackgroundTasks({
                 startedAt: backgroundTasks?.startedAt ?? Date.now(),
                 available: true,
@@ -1188,6 +1196,32 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             providerSharedStartAuthority = personalFallback?.identity() || providerActivityBinding ? undefined : sharedMachineSetupTokenAuthority(process.env);
             const optionsCredentialGeneration = personalFallback?.generation() ?? 0;
             const providerOptionsStale = () => providerStale() || optionsCredentialGeneration !== (personalFallback?.generation() ?? 0);
+            let credentialRestartClose: ReturnType<typeof setTimeout> | undefined;
+            /** This generation was closed to restart on other credentials, not stopped by the member. */
+            let closedForNewCredentials = false;
+            /**
+             * Ends this provider's input so the next one starts on other credentials. Claude Code keeps running after
+             * its input ends while background work runs, and the message held for the restart would wait for that
+             * work, which a dev server never finishes. So the work is stopped first, while the input still carries
+             * control requests, and a provider that still does not leave (an unanswered stop) is closed.
+             */
+            const endForNewCredentials = async (): Promise<null> => {
+                if (providerEnded || controller.signal.aborted) return null;
+                credentialRestartClose ??= setTimeout(() => {
+                    if (providerEnded || controller.signal.aborted) return;
+                    logger.debug('[remote]: provider did not leave for its restart on other credentials; closing it');
+                    closedForNewCredentials = true;
+                    startedGeneration()?.observer.markForced();
+                    controller.abort();
+                }, CREDENTIAL_RESTART_EXIT_BUDGET_MS);
+                credentialRestartClose.unref?.();
+                const stop = stopBackgroundTask, taskIds = liveBackgroundTaskIds;
+                if (!stop || taskIds.length === 0) return null;
+                logger.debug(`[remote]: stopping ${taskIds.length} background task(s) to restart on other credentials`);
+                session.client.sendSessionEvent({ type: 'message', message: BACKGROUND_WORK_STOPPED_FOR_RESTART_NOTICE });
+                await Promise.all(taskIds.map(taskId => stop(taskId).catch(error => logger.debug(`[remote]: background task stop failed: ${error instanceof Error ? error.message : 'unavailable'}`))));
+                return null;
+            };
             const usageLimitsQuery = (usageLimitsQueries.get(session.client) ?? 0) + 1;
             usageLimitsQueries.set(session.client, usageLimitsQuery);
             let providerOauthAccount: LiveOauthAccount | null = null;
@@ -1307,7 +1341,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             session.client.inputEvidence.cancelContinuation('cancelled');
                         }
                         // A running provider keeps the token it started with: end it, the loop resumes the conversation.
-                        if (providerOptionsStale()) { reportMovedAccount(); return null; }
+                        if (providerOptionsStale()) { reportMovedAccount(); return endForNewCredentials(); }
                         // The next provider's first turn: ahead of anything the user queued meanwhile, and alone.
                         if (!providerRunning && continuation) {
                             // A held request never reached the transcript: input queued meanwhile waits behind it, not in its place.
@@ -1331,7 +1365,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             if (providerOptionsStale()) {
                                 pending = p;
                                 drain?.releaseClaim();
-                                return null;
+                                return endForNewCredentials();
                             }
                             // This is the path an isolated channel turn actually takes: it was
                             // deferred when the previous query ended, and *this* is the moment it
@@ -1436,9 +1470,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                     return true;
                                 },
                             );
-                            if (!msg && personalWake?.aborted && !controller.signal.aborted && providerStale()) return null;
+                            if (!msg && personalWake?.aborted && !controller.signal.aborted && providerStale()) return endForNewCredentials();
                             // The member took another account (a stale provider) or asked to resend a first turn (pending).
-                            if (!msg && organizationWake.aborted && !controller.signal.aborted && (providerStale() || pending)) { reportMovedAccount(); return null; }
+                            if (!msg && organizationWake.aborted && !controller.signal.aborted && (providerStale() || pending)) { reportMovedAccount(); return endForNewCredentials(); }
                             if (!msg && switchWake?.aborted && !controller.signal.aborted) {
                                 // A wait an ended provider left behind leaves the finished switch to the live generation.
                                 if (providerEnded) return null;
@@ -1448,7 +1482,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 if (accountSwitch.switched && accountSwitch.continueAfter && !lastResultSucceeded && !lastTurnChannel) {
                                     continuation = mode ?? lastTurnMode;
                                 }
-                                if (providerOptionsStale()) return null;
+                                if (providerOptionsStale()) return endForNewCredentials();
                                 if (!providerRunning && continuation) {
                                     // A held request never reached the transcript: input queued meanwhile waits behind it, not in its place.
                                     if (!pending && !session.queue.isClosed() && (heldRequest || session.queue.size() === 0)) {
@@ -1556,7 +1590,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         if (msg && providerOptionsStale()) {
                             pending = msg;
                             drain?.releaseClaim();
-                            return null;
+                            return endForNewCredentials();
                         }
 
                         // A new owner bearer belongs to the next uncommitted input, never a replay of a failed turn.
@@ -1568,7 +1602,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                     Object.assign(process.env, environment);
                                     pending = msg;
                                     drain?.releaseClaim();
-                                    return null;
+                                    return endForNewCredentials();
                                 }
                             } catch (error) {
                                 // The input still goes out on the current bearer; dropping it here would lose the user's message.
@@ -1585,7 +1619,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 // query before the queued request reaches its cached OAuth credentials.
                                 pending = msg;
                                 drain?.releaseClaim();
-                                return null;
+                                return endForNewCredentials();
                             }
                             if (!mode) providerOauthAccount = liveAccount;
                         }
@@ -1917,7 +1951,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     session.consumeOneTimeFlags();
                 }
                 
-                if (!exitReason && abortController.signal.aborted) stoppedByUser = true;
+                if (!exitReason && abortController.signal.aborted && !closedForNewCredentials) stoppedByUser = true;
             } catch (e) {
                 if (e instanceof MandatorySandboxError) throw e;
                 logger.debug('[remote]: launch error', e);
@@ -1928,7 +1962,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     personalFallback?.noteOrganizationAuthentication(true);
                     setupTokenSwitching?.onAuthenticationFailure(isClaudeRevokedTokenFailure(authenticationError));
                 }
-                if (!exitReason) {
+                // A provider closed for its restart on other credentials did not fail: the next one takes the held message.
+                if (!exitReason && !closedForNewCredentials) {
                     // Reported after `finally` has flushed what the run already produced, so the
                     // failure is the last thing in the turn and closes it exactly once.
                     // A warm app session's one turn, refused for want of the end user's grant: nothing else will come.
@@ -1992,6 +2027,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     publishBackgroundTasks({ ...backgroundTasks, available: false });
                     backgroundTasks = undefined;
                 }
+                liveBackgroundTaskIds = [];
+                clearTimeout(credentialRestartClose);
 
                 mcpController = null;
                 mcpStatusReader = null;
