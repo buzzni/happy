@@ -1203,10 +1203,13 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
              * Ends this provider's input so the next one starts on other credentials. Claude Code keeps running after
              * its input ends while background work runs, and the message held for the restart would wait for that
              * work, which a dev server never finishes. So the work is stopped first, while the input still carries
-             * control requests, and a provider that still does not leave (an unanswered stop) is closed.
+             * control requests, and a provider that still does not leave (an unanswered stop) is closed. Without
+             * work to stop nothing is closed: the provider leaves after a turn of its own, however long it takes.
              */
             const endForNewCredentials = async (): Promise<null> => {
                 if (providerEnded || controller.signal.aborted) return null;
+                const stop = stopBackgroundTask, taskIds = liveBackgroundTaskIds;
+                if (!stop || taskIds.length === 0) return null;
                 credentialRestartClose ??= setTimeout(() => {
                     if (providerEnded || controller.signal.aborted) return;
                     logger.debug('[remote]: provider did not leave for its restart on other credentials; closing it');
@@ -1215,8 +1218,6 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     controller.abort();
                 }, CREDENTIAL_RESTART_EXIT_BUDGET_MS);
                 credentialRestartClose.unref?.();
-                const stop = stopBackgroundTask, taskIds = liveBackgroundTaskIds;
-                if (!stop || taskIds.length === 0) return null;
                 logger.debug(`[remote]: stopping ${taskIds.length} background task(s) to restart on other credentials`);
                 session.client.sendSessionEvent({ type: 'message', message: BACKGROUND_WORK_STOPPED_FOR_RESTART_NOTICE });
                 await Promise.all(taskIds.map(taskId => stop(taskId).catch(error => logger.debug(`[remote]: background task stop failed: ${error instanceof Error ? error.message : 'unavailable'}`))));
@@ -2052,7 +2053,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                 // Behind everything the stopped run produced, for the same reason as `onReady`: closed ahead of
                 // that output, the turn ended empty and the late output opened an unlinked turn that never closed,
                 // so the next request was answered inside it without a turn-start of its own.
-                if (stoppedByUser) messageQueue.enqueue(turnEndItem('cancelled'));
+                // A provider closed for its restart on other credentials ends its turn the same way. The member was told why
+                // when its work was stopped, so that close is not announced as their stop.
+                if (stoppedByUser || closedForNewCredentials) messageQueue.enqueue(turnEndItem('cancelled'));
 
                 // Flush any remaining messages in the queue
                 logger.debug('[remote]: flushing message queue');

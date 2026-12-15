@@ -1365,6 +1365,81 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
         expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: BACKGROUND_WORK_STOPPED_FOR_RESTART_NOTICE });
         // Closing the provider for the new account is not the member's stop.
         expect(client.sendSessionEvent).not.toHaveBeenCalledWith({ type: 'message', message: 'Aborted by user' });
+        // A turn the closed provider may still have had open does not stay open.
+        if (!honoursStop) expect(client.closeClaudeSessionTurn).toHaveBeenCalledWith('cancelled');
+    }, 15_000);
+    it('lets a turn the old provider opened itself outlive the exit budget when it had no background work to stop', async () => {
+        const queue = new MessageQueue2<EnhancedMode>(hashObject);
+        const handlers = new Map<string, () => Promise<unknown>>();
+        const client = {
+            sessionId: 'happy-session-1',
+            rpcHandlerManager: { registerHandler: (name: string, handler: () => Promise<unknown>) => handlers.set(name, handler) },
+            updateAgentState: vi.fn(), updateMetadata: vi.fn(), getMetadata: () => ({}),
+            setClaudeRuntimeAccount: vi.fn(), sendClaudeSessionMessage: vi.fn(), sendStreamDelta: vi.fn(),
+            setPendingTurnRequestId: vi.fn(), sendFinalAnswerForChannelTurn: vi.fn(),
+            applyClaudeTurnResult: vi.fn(), noteContextUsageSignal: vi.fn(), closeClaudeSessionTurn: vi.fn(), sendSessionEvent: vi.fn(),
+        };
+        const generations: Array<{ token?: string; prompts: string[] }> = [];
+        let ownTurnStarted = false, ownTurnFinished = false, firstAborted = false;
+        let finishOwnTurn!: () => void;
+        const ownTurn = new Promise<void>(resolve => { finishOwnTurn = resolve; });
+        vi.mocked(query).mockImplementation(({ prompt, options }) => {
+            const generation = { token: options?.env?.CLAUDE_CODE_OAUTH_TOKEN, prompts: [] as string[] };
+            generations.push(generation);
+            const first = generations.length === 1;
+            if (first) options!.abortController!.signal.addEventListener('abort', () => { firstAborted = true; }, { once: true });
+            const response = (async function* () {
+                yield { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [], apiKeySource: 'none' };
+                for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
+                    generation.prompts.push(JSON.stringify(message.message.content));
+                    yield assistant(`msg-${generations.length}`);
+                    yield { type: 'result', subtype: 'success', result: 'done', is_error: false, uuid: `result-${generations.length}` };
+                    if (first) {
+                        setTimeout(() => {
+                            process.env.CLAUDE_CODE_OAUTH_TOKEN = 'sk-ant-oat01-second';
+                            process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = '{"account":"second"}';
+                            queue.push('after the switch', { permissionMode: 'default', model: 'claude-sonnet-5' });
+                        }, 10);
+                        continue;
+                    }
+                    void handlers.get('switch')!();
+                    return;
+                }
+                if (!first) return;
+                // A turn of its own (an earlier wait reporting back) still runs when the input ends, longer than the budget.
+                yield { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [], apiKeySource: 'none' };
+                ownTurnStarted = true;
+                await ownTurn;
+                yield assistant('msg-own');
+                yield { type: 'result', subtype: 'success', result: 'reported', is_error: false, uuid: 'result-own' };
+                ownTurnFinished = true;
+            })();
+            return Object.assign(response, { mcpServerStatus: async () => [], setPermissionMode: async () => {}, stopTask: async () => {} }) as unknown as ReturnType<typeof query>;
+        });
+        queue.push('hello', { permissionMode: 'default', model: 'claude-sonnet-5' });
+        const session: Record<string, unknown> = {
+            lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 },
+            cancelLessonReview: vi.fn(),
+            sessionId: 'claude-1', path: process.cwd(), queue, client, mcpServers: {},
+            api: { push: () => ({ sendSessionNotification: vi.fn() }) },
+            consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(), onAbort: vi.fn(),
+        };
+
+        vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+            const launcher = claudeRemoteLauncher(session as unknown as Session);
+            await vi.waitFor(() => expect(ownTurnStarted).toBe(true));
+            await vi.advanceTimersByTimeAsync(CREDENTIAL_RESTART_EXIT_BUDGET_MS * 2);
+            expect(firstAborted).toBe(false);
+            finishOwnTurn();
+            await launcher;
+        } finally {
+            vi.useRealTimers();
+        }
+
+        expect(ownTurnFinished).toBe(true);
+        expect(generations[1].prompts[0]).toContain('after the switch');
+        expect(client.sendSessionEvent).not.toHaveBeenCalledWith({ type: 'message', message: BACKGROUND_WORK_STOPPED_FOR_RESTART_NOTICE });
     }, 15_000);
     it('retries a switch that failed at the turn boundary before the next message reaches the used-up account', async () => {
         vi.mocked(requestSetupTokenRebind).mockResolvedValueOnce({ ok: false, reason: 'REQUEST_FAILED' });
