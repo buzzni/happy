@@ -4770,3 +4770,145 @@ describe('setupTokenAccounts fast lookup', () => {
     expect(execFile).toHaveBeenCalledTimes(3)
   })
 })
+
+describe('Windows turn admission', () => {
+  const id = '11111111-1111-4111-8111-111111111111'
+  const row = { email: `managed-${id}@setup-token.local`, credentialType: 'setup_token', managedAccountId: id }
+  const roster = (disabled = false) => JSON.stringify({ sequence: [1], accounts: { 1: { ...row, disabled } } })
+  const listed = (disabled = false) => ({ stdout: JSON.stringify({
+    schemaVersion: 1, activeAccountNumber: null, accounts: [{ ...row, number: 1, disabled }],
+  }), stderr: '' })
+
+  it('checks the live flags on every turn, re-probes on a change and bounds reuse', async () => {
+    let now = 0, disabled = false
+    const execFile = vi.fn(async () => listed(disabled))
+    const readWindowsSwapRoster = vi.fn(async () => roster(disabled))
+    const { runtime } = setup({ execFile, readWindowsSwapRoster, now: () => now })
+    const first = await runtime.setupTokenAccounts()
+    now += 240_000
+    expect(await runtime.setupTokenAccounts()).toEqual(first)
+    expect(execFile).toHaveBeenCalledTimes(1)
+    now += 60_000
+    await runtime.setupTokenAccounts()
+    expect(execFile).toHaveBeenCalledTimes(2)
+    disabled = true
+    expect(await runtime.setupTokenAccounts()).toEqual([{ managedAccountId: id, disabled: true }])
+    expect(execFile).toHaveBeenCalledTimes(3)
+    expect(readWindowsSwapRoster).toHaveBeenCalledTimes(2)
+    await runtime.rotation({ action: 'stop' })
+    await runtime.setupTokenAccounts()
+    expect(execFile).toHaveBeenCalledTimes(4)
+  })
+
+  it('does not accept a missing, malformed, duplicated or replaced local roster', async () => {
+    let text = ''
+    const execFile = vi.fn(async () => listed())
+    const { runtime } = setup({ execFile, readWindowsSwapRoster: async () => {
+      if (!text) throw new Error('locked')
+      return text
+    } })
+    await runtime.setupTokenAccounts()
+    for (text of ['', '{', '{"sequence":[],"accounts":{}}', roster().replace('[1]', '[1,1]'),
+      roster().replace('false', '"false"'), roster().replace(id, '22222222-2222-4222-8222-222222222222')]) {
+      await runtime.setupTokenAccounts()
+    }
+    expect(execFile).toHaveBeenCalledTimes(7)
+  })
+
+  it('shares only overlapping capability commands and retries after failure', async () => {
+    let failed = true
+    const execFile = vi.fn(async () => {
+      if (failed) throw new Error('unavailable')
+      return { stdout: '{}', stderr: '' }
+    })
+    const { runtime } = setup({ execFile })
+    await Promise.all([runtime.capabilities(), runtime.capabilities()])
+    expect(execFile).toHaveBeenCalledTimes(1)
+    failed = false
+    await Promise.all([runtime.capabilities(), runtime.capabilities()])
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(3)
+  })
+
+  it('reuses only a recent positive result from the same Windows installation', async () => {
+    let key: string | null = 'first'
+    let now = 1
+    let supported = true
+    const execFile = vi.fn(async () => ({
+      stdout: supported ? '{"version":1,"artifact":"saycode-setup-token-runtime-v1","managedAccountMetadata":true}' : '{}',
+      stderr: '',
+    }))
+    const { runtime } = setup({ execFile, now: () => now, windowsSwapIdentity: async () => key })
+    await runtime.capabilities()
+    now += 29_999
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(1)
+    now++
+    await runtime.capabilities()
+    key = 'second'
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(3)
+    now--
+    await runtime.capabilities()
+    key = null
+    await runtime.capabilities()
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(6)
+    key = 'third'
+    supported = false
+    await runtime.capabilities()
+    supported = true
+    await runtime.capabilities()
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(8)
+    await runtime.rotation({ action: 'stop' })
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(9)
+  })
+
+  it('keeps list and status live while sharing a verified capability with the Windows status view', async () => {
+    let key = 'install-a'
+    const seen: string[] = []
+    const execFile = vi.fn(async (_file: string, args: string[]) => {
+      seen.push(args.join(' '))
+      if (args[0] === 'list') return listed()
+      return { stdout: args[1] === 'status' ? '{"accounts":[]}' :
+        '{"version":1,"artifact":"saycode-setup-token-runtime-v1","managedAccountMetadata":true,"setupTokenObservation":true}', stderr: '' }
+    })
+    const { runtime } = setup({ execFile, windowsSwapIdentity: async () => key })
+    await runtime.capabilities()
+    await runtime.status({ provider: 'claude' })
+    expect(seen).toEqual(['token-runtime capabilities', 'list --json', 'token-runtime status'])
+    key = 'install-b'
+    await runtime.status({ provider: 'claude' })
+    expect(seen.slice(3)).toEqual(['list --json', 'token-runtime capabilities', 'token-runtime status'])
+  })
+
+  it('admits a matching Windows roster during an observation but keeps writes behind it', async () => {
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    const execFile = vi.fn(async () => {
+      if (++reads === 2) await blocked
+      return listed()
+    })
+    const { runtime } = setup({ execFile, readWindowsSwapRoster: async () => roster() })
+    const expected = await runtime.setupTokenAccounts()
+    const status = runtime.status({ provider: 'claude' })
+    const read = runtime.setupTokenAccounts()
+    try {
+      let admitted = false
+      const done = read.then(accounts => { admitted = true; return accounts })
+      await vi.waitFor(() => expect(admitted).toBe(true))
+      expect(await done).toEqual(expected)
+      expect(reads).toBe(2)
+      let stopped = false
+      const write = runtime.rotation({ action: 'stop' }).then(() => { stopped = true })
+      await new Promise(resolve => setImmediate(resolve))
+      expect(stopped).toBe(false)
+      release()
+      await Promise.all([write, status])
+      expect(stopped).toBe(true)
+    } finally { release() }
+  })
+})

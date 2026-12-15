@@ -240,6 +240,33 @@ describe('query adapter', () => {
         expect(pinnedQuery).toHaveBeenLastCalledWith(sdkQuery, expect.anything(), 'fixture-personal');
     });
 
+    it('limits the optional traffic experiment to opt-in only on the bundled Windows organization OAuth route', () => {
+        const key = 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC';
+        vi.stubEnv(key, undefined);
+        vi.stubEnv('HAPPY_WINDOWS_CLAUDE_TRAFFIC_TEST', undefined);
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', 'org-bundle');
+        vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-org');
+        function traffic() {
+            const call = pinnedQuery.mock.calls.at(-1) as unknown as [unknown, { options: { env: NodeJS.ProcessEnv } }];
+            return call[1].options.env[key];
+        }
+        query({ prompt: 'hello' });
+        expect(traffic()).toBeUndefined();
+        vi.stubEnv('HAPPY_WINDOWS_CLAUDE_TRAFFIC_TEST', '1');
+        query({ prompt: 'hello' });
+        expect(traffic()).toBe(process.platform === 'win32' ? '1' : undefined);
+        expect(process.env[key]).toBeUndefined();
+        query({ prompt: 'hello', options: { personalClaudeAuth: { oauthToken: 'fixture-personal' } } });
+        expect(traffic()).toBeUndefined();
+        vi.stubEnv('HAPPY_CLAUDE_PATH', process.execPath);
+        query({ prompt: 'hello' });
+        expect(traffic()).toBeUndefined();
+        vi.stubEnv('HAPPY_CLAUDE_PATH', undefined);
+        vi.stubEnv(key, 'existing');
+        query({ prompt: 'hello' });
+        expect(traffic()).toBe('existing');
+    });
+
     it('uses the SDK bundled executable unless a local path is explicitly configured', () => {
         query({ prompt: 'continue' });
         expect(lastOptions().pathToClaudeCodeExecutable).toBeUndefined();

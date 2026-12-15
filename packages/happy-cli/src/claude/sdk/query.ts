@@ -11,6 +11,7 @@ import { isAbsolute, join } from 'node:path'
 import type { QueryOptions, QueryPrompt, SDKMessage } from './types'
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { ensureLocalProxyBypass } from '../utils/proxyBypass'
+import { logger } from '@/ui/logger'
 import { resolveHappyEntrypoint } from './happyEntrypoint'
 import { queryWithPinnedCredential, queryWithPinnedEndpoint } from './credentialPin'
 import { foldModelToOrgEndpoint } from '../utils/orgEndpointModel'
@@ -129,9 +130,19 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     // The daemon already selected this session's organization OAuth token. Pin it after
     // filesystem settings load too: settings.env can otherwise replace the spawn's token.
     // API-key/gateway and ordinary personal sessions keep their existing authentication.
-    if (env.HAPPY_AI_AUTH_SOURCE === 'org-bundle' && env.CLAUDE_CODE_OAUTH_TOKEN) return queryWithPinnedCredential(sdkQuery, {
-        prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
-    }, env.CLAUDE_CODE_OAUTH_TOKEN, 'organization')
+    if (env.HAPPY_AI_AUTH_SOURCE === 'org-bundle' && env.CLAUDE_CODE_OAUTH_TOKEN) {
+        // Opt-in comparison with the isolated account probe. A quicker initialize reply
+        // does not imply an earlier system/init. Leave existing child settings untouched.
+        if (process.platform === 'win32' && !sdkOptions.pathToClaudeCodeExecutable
+            && process.env.HAPPY_WINDOWS_CLAUDE_TRAFFIC_TEST === '1'
+            && !Object.keys(env).some(key => key.toUpperCase() === 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC')) {
+            env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
+            logger.debug('[timing] claude SDK trial CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1')
+        }
+        return queryWithPinnedCredential(sdkQuery, {
+            prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
+        }, env.CLAUDE_CODE_OAUTH_TOKEN, 'organization')
+    }
 
     // An organization LLM endpoint's address, token and models would otherwise be replaced by the same keys in a
     // user or project settings file. No fallback: a session whose environment the pin cannot read does not start.

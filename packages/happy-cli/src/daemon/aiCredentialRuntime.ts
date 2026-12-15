@@ -1,4 +1,5 @@
 import { containsClaudeRefreshSecret, hasClaudeSubscriptionAccounts, claudeOwnerEnvironment, holdsNoClaudeRefreshToken, hasClaudeOwnerAccounts, isClaudeOwnerAccount, newerClaudeOwnerAccounts } from './claudeOwnerBundle'
+import { matchesWindowsSetupTokenRoster } from './windowsSetupTokenRoster'
 import { createHash } from 'node:crypto'
 import { createPersonalProbeScheduler } from './personalProbeScheduler'
 import { createTokenProbe, personalProbeSupported, readTokenRuntime } from './tokenProbe'
@@ -14,7 +15,7 @@ import { CODEX_MULTI_AUTH_VERSION, isSupportedCodexMultiAuthVersion, SUPPORTED_C
 import { stagingParent } from './stagedCredentialRoot'
 import { createClaudeSwapPythonResolver, findClaudeSwapPython, routeClaudeSwapThroughPython, verifyClaudeSwapPython } from './claudeSwapPython'
 import { spawn } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { withNpmGlobalBinOnPath } from './npmGlobalBin'
@@ -79,6 +80,8 @@ const SHARED_ACCOUNT_UNKNOWN_RESET_MS = 5 * 60 * 60_000
 const SHARED_START_ROSTER_MS = 60_000
 /** Short TTL for setup-token disabled/id reads on turn admission; invalidated immediately on any runtime mutation. */
 const SETUP_TOKEN_LIST_CACHE_MS = 10_000
+// A matching, freshly read Windows roster can corroborate a CLI result for at most five minutes.
+const WINDOWS_ROSTER_RECHECK_MS = 300_000
 // Keep readable historical bundles separate from supported installed runtimes.
 // Bundles from supported runtimes are readable; parseCodexMultiAuthBundle still
 // requires the OAuth account v3 / settings v1 contract.
@@ -177,6 +180,9 @@ type Supervisor = {
 }
 
 export type AiCredentialRuntimeDependencies = {
+  /** Windows only. No custom homes or third-party credential directories. */
+  readWindowsSwapRoster?: () => Promise<string>
+  windowsSwapIdentity?: () => Promise<string | null>
   probeCodex?: typeof probeHappyCodex
   homeDir: string
   platform?: NodeJS.Platform
@@ -330,14 +336,84 @@ export function cswapCollectorCommandOptions(args: string[]): { timeoutMs: numbe
     : { timeoutMs: 10_000, maxOutputBytes: 65536 }
 }
 
+// The resolver verifies the interpreter. Detect tool upgrades (including in-place
+// replacements) before reusing static metadata. No account files are inspected.
+export async function windowsSwapRuntimeIdentity(target: { python: string; sitePackages: string } | null) {
+  if (!target) return null
+  const files = [target.python, ...['__main__.py', 'cli.py', 'token_runtime.py', '__init__.py']
+    .map(name => join(target.sitePackages, 'claude_swap', name))]
+  try {
+    return JSON.stringify(await Promise.all(files.map(async file => {
+      const s = await stat(file, { bigint: true })
+      if (!s.isFile()) throw new Error('Unexpected runtime path')
+      return [file, String(s.dev), String(s.ino), String(s.size), String(s.mtimeNs), String(s.ctimeNs)]
+    })))
+  } catch { return null }
+}
+
 export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies) {
   let operationTail: Promise<void> = Promise.resolve()
   let setupTokenListCache: { accounts: Array<{ managedAccountId: string; disabled: boolean }>; at: number } | null = null
   let rosterRevision = 0
-  const invalidateSetupTokenListCache = () => { rosterRevision++; setupTokenListCache = null }
-  const cacheClaudeSetupTokenList = (claudeStatus: ReturnType<typeof parseClaudeList>) => {
+  let capabilitiesInFlight: Promise<AiCredentialCommandResult> | undefined
+  let metadataCache: { key: string; at: number; stdout: string } | undefined
+  let metadataRevision = 0
+  function clearCapabilities() {
+    metadataRevision++
+    metadataCache = undefined
+    capabilitiesInFlight = undefined
+  }
+  const invalidateSetupTokenListCache = () => { rosterRevision++; setupTokenListCache = null; clearCapabilities() }
+  const readCapabilities = () => deps.execFile('cswap', ['token-runtime', 'capabilities'], {
+    maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
+  })
+  // The status view also asks the CLI for capabilities immediately after
+  // listing accounts. Share only verified static metadata, never a live status.
+  async function statusRuntimeCommand(args: string[]) {
+    const cached = metadataCache
+    if (cached && deps.windowsSwapIdentity && args.length === 2 && args[0] === 'token-runtime' && args[1] === 'capabilities') {
+      const key = await deps.windowsSwapIdentity().catch(() => null)
+      const age = deps.now() - cached.at
+      if (key && key === cached.key && cached === metadataCache && age >= 0 && age < 30_000) {
+        logger.debug('[timing] cswap status used verified capabilities')
+        return cached.stdout
+      }
+    }
+    return (await deps.execFile('cswap', args, {
+      timeoutMs: 5000, maxOutputBytes: 65536, environment: deps.env,
+    })).stdout
+  }
+  // Only reuse positive, static capability metadata while preparing a session.
+  // Binding availability, collector readiness and launch authority stay live.
+  async function prepareCapabilities(): Promise<AiCredentialCommandResult> {
+    if (!deps.windowsSwapIdentity) return readCapabilities()
+    const revision = metadataRevision
+    const identity = async () => {
+      try { return await deps.windowsSwapIdentity?.() } catch { return null }
+    }
+    const key = await identity()
+    const cached = metadataCache
+    const age = cached ? deps.now() - cached.at : -1
+    if (key && cached?.key === key && revision === metadataRevision && age >= 0 && age < 30_000) {
+      return { stdout: cached.stdout, stderr: '' }
+    }
+    if (revision === metadataRevision) metadataCache = undefined
+    const result = await readCapabilities()
+    if (key && (result.exitCode ?? 0) === 0 && supportsManagedSetupTokens(result.stdout)
+      && key === await identity() && revision === metadataRevision) {
+      metadataCache = { key, at: deps.now(), stdout: result.stdout }
+    }
+    return result
+  }
+  function probeCapabilities() {
+    if (capabilitiesInFlight) return capabilitiesInFlight
+    const request = prepareCapabilities().finally(() => { if (capabilitiesInFlight === request) capabilitiesInFlight = undefined })
+    capabilitiesInFlight = request
+    return request
+  }
+  const cacheClaudeSetupTokenList = (claudeStatus: Pick<ReturnType<typeof parseClaudeList>, 'setupToken'>, revision: number) => {
     const accounts = (claudeStatus.setupToken?.accounts ?? []).map(({ managedAccountId, disabled }) => ({ managedAccountId, disabled }))
-    setupTokenListCache = { accounts, at: deps.now() }
+    if (revision === rosterRevision) setupTokenListCache = { accounts, at: deps.now() }
     return accounts
   }
 
@@ -916,11 +992,13 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     await deps.execFile('cswap', ['config', 'set', 'autoswitch.strategy', 'consume-first'])
   }
 
-  async function setupTokenRuntimeSupported(): Promise<boolean> {
+  async function setupTokenRuntimeSupported(preparing = false): Promise<boolean> {
     try {
-      return supportsManagedSetupTokens((await deps.execFile('cswap', ['token-runtime', 'capabilities'], {
-        maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })).stdout)
-    } catch { return false }
+      const result = await (preparing && deps.windowsSwapIdentity ? probeCapabilities() : readCapabilities())
+      if ((result.exitCode ?? 0) === 0 && supportsManagedSetupTokens(result.stdout)) return true
+    } catch { /* A failed fresh check also invalidates a previous positive result. */ }
+    clearCapabilities()
+    return false
   }
 
   /**
@@ -2393,10 +2471,8 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
         timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
       })
       const claudeStatus = parseClaudeList(result.stdout)
-      if (revision === rosterRevision) cacheClaudeSetupTokenList(claudeStatus)
-      const tokenRuntime = await readTokenRuntime({ invoke: async args => (await deps.execFile('cswap', args, {
-        timeoutMs: 5000, maxOutputBytes: 65536, environment: deps.env,
-      })).stdout })
+      if (revision !== undefined) cacheClaudeSetupTokenList(claudeStatus, revision)
+      const tokenRuntime = await readTokenRuntime({ invoke: statusRuntimeCommand })
       return {
         provider: selected,
         ...claudeStatus,
@@ -2552,6 +2628,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
    * The first failure refuses the launch and cancels the other read, so no export is left running.
    */
   async function readSlotRosterAndExport() {
+    const revision = rosterRevision
     const pair = new AbortController()
     const cancelSiblingOnFailure = <T>(read: Promise<T>) => read.catch((error: unknown) => { pair.abort(); throw error })
     const [listed, exported] = await Promise.all([
@@ -2560,6 +2637,9 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       cancelSiblingOnFailure(deps.execFile('cswap', ['export', '-'], { maxOutputBytes: MAX_PAYLOAD_BYTES, signal: pair.signal })
         .then(result => JSON.parse(result.stdout))),
     ])
+    // The launch already read a fresh list. Retain only the two non-secret
+    // fields needed by capacity; never cache the export or skip a launch read.
+    if (deps.readWindowsSwapRoster) cacheClaudeSetupTokenList({ setupToken: setupTokenRuntimeStatus(listed, null) }, revision)
     return { listed, exported }
   }
 
@@ -2574,7 +2654,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   async function setupTokenSessionEnvironment(agent: string | undefined, selection: Extract<AiAuthSelection, { kind: 'claude-setup-token' }>, recorded: SetupTokenBinding | undefined) {
     const { managedAccountId, credentialGeneration, groupScope } = selection
     if (agent !== undefined && agent !== 'claude') throw new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE')
-    if (!await setupTokenRuntimeSupported()) throw new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_UNSUPPORTED')
+    if (!await setupTokenRuntimeSupported(!recorded)) throw new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_UNSUPPORTED')
     const unavailable = () => new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE')
     let binding: SetupTokenBinding
     let consume: { nonce: string; expiresAt: number } | null = null
@@ -3163,22 +3243,42 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     return entries[0].scope
   })
   async function setupTokenAccounts(): Promise<Array<{ managedAccountId: string; disabled: boolean }>> {
+    // A status RPC can spend tens of seconds in cswap on Windows. A verified
+    // projection may be checked against disk during that read. Never overtake
+    // a writer or start a second CLI read on a miss while status is running.
+    const observation = deps.readWindowsSwapRoster && setupTokenListCache ? observing : undefined
     return serialize(async () => {
-      const age = setupTokenListCache ? deps.now() - setupTokenListCache.at : Number.POSITIVE_INFINITY
-      if (setupTokenListCache && age >= 0 && age < SETUP_TOKEN_LIST_CACHE_MS) {
-        return setupTokenListCache.accounts
+      const revision = rosterRevision
+      const cached = setupTokenListCache
+      const age = cached ? deps.now() - cached.at : Number.POSITIVE_INFINITY
+      if (cached && age >= 0) {
+        if (!deps.readWindowsSwapRoster && age < SETUP_TOKEN_LIST_CACHE_MS) return cached.accounts
+        if (deps.readWindowsSwapRoster && age < WINDOWS_ROSTER_RECHECK_MS) {
+          const started = deps.now()
+          const matches = await deps.readWindowsSwapRoster()
+            .then(text => matchesWindowsSetupTokenRoster(text, cached.accounts), () => false)
+          const elapsed = deps.now() - started
+          if (matches && cached === setupTokenListCache && revision === rosterRevision
+            && elapsed >= 0 && age + elapsed < WINDOWS_ROSTER_RECHECK_MS) {
+            logger.debug(`[timing] setup-token roster matched ${elapsed}ms`)
+            return cached.accounts
+          }
+        }
+        // A changed or unreadable roster must be confirmed by the CLI.
+        if (cached === setupTokenListCache) setupTokenListCache = null
       }
+      if (observation) await observation.catch(() => undefined)
       const result = await deps.execFile('cswap', ['list', '--json'], {
         maxOutputBytes: MAX_PAYLOAD_BYTES,
         timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
       })
-      return cacheClaudeSetupTokenList(parseClaudeList(result.stdout))
-    })
+      return cacheClaudeSetupTokenList(parseClaudeList(result.stdout), revision)
+    }, !!observation)
   }
   return { orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined), true), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
-    // One fresh runtime observation per RPC: launching cswap repeatedly can block a secured Windows host.
+    // Never reuse binding or collector decisions across RPCs.
     let stdout = '', runtimeMissing = false
-    try { stdout = (await deps.execFile('cswap', ['token-runtime', 'capabilities'], { maxOutputBytes: 64 * 1024, timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })).stdout } catch (error) { runtimeMissing = isObject(error) && error.kind === 'COMMAND_NOT_AVAILABLE' }
+    try { stdout = (await probeCapabilities()).stdout } catch (error) { runtimeMissing = isObject(error) && error.kind === 'COMMAND_NOT_AVAILABLE' }
     let metadata: Record<string, unknown> = {}
     try { const value: unknown = JSON.parse(stdout); if (isObject(value)) metadata = value } catch {}
     const setupToken = supportsManagedSetupTokens(stdout), personal = personalProbeSupported(metadata), origin = collectorOrigin()
@@ -3724,6 +3824,10 @@ export function createNodeAiCredentialRuntime(
   return createAiCredentialRuntime({
     ...options,
     homeDir,
+    ...(process.platform === 'win32' && homeDir === homedir() ? {
+      windowsSwapIdentity: async () => windowsSwapRuntimeIdentity(await claudeSwapPython.get()),
+      readWindowsSwapRoster: () => readFile(join(homeDir, '.claude-swap-backup', 'sequence.json'), 'utf8'),
+    } : {}),
     now: Date.now,
     env,
     execFile: timeAiCredentialCommand(routeClaudeSwapThroughPython((command, args, options) => runAiCredentialCommand(command, args, options), claudeSwapPython)),

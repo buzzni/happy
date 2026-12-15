@@ -54,7 +54,7 @@ type Slot = { number: number; email: string; organizationUuid?: string; usageSta
 
 // A stateful stand-in for cswap. `marked` keeps managed metadata like the token runtime; an
 // unmarked build drops it, as upstream does.
-function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
+function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { readWindowsSwapRoster?: () => Promise<string>; runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
   const kind = options.runtime ?? 'marked'
   const state = { slots: [...initial], active: activeAccountNumber }
   const calls: Array<{ command: string; args: string[] }> = []
@@ -131,6 +131,7 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
     return { stdout: '', stderr: '' }
   })
   const runtime = createAiCredentialRuntime({
+    readWindowsSwapRoster: options.readWindowsSwapRoster,
     machineSetupTokenStart: options.machineStart ?? (async () => {}),
     machineSetupTokenAuthority: options.machineAuthority ?? (async () => {}),
     lockCredentialFile: (_path, work) => work(),
@@ -686,7 +687,10 @@ describe('managed Claude setup-token runtime', () => {
 
   it('reads the slot roster and token export together for a launch, each helper start being expensive on Windows', async () => {
     const overlap = { exportStarted: false, listSawExport: [] as boolean[] }
-    const { runtime } = fakeMachine([], null, { overlap })
+    const readWindowsSwapRoster = async () => JSON.stringify({ sequence: [1], accounts: {
+      1: { email: managedSetupTokenEmail(A), managedAccountId: A, credentialType: 'setup_token' },
+    } })
+    const { runtime } = fakeMachine([], null, { overlap, readWindowsSwapRoster })
     await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
     overlap.exportStarted = false
     overlap.listSawExport.length = 0
@@ -695,7 +699,9 @@ describe('managed Claude setup-token runtime', () => {
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe(fakeToken('a'))
     overlap.exportStarted = false
     await runtime.launchSession(env, () => undefined)
-    expect(overlap.listSawExport.slice(-2)).toEqual([true, true])
+    expect(overlap.listSawExport).toEqual([true, true])
+    expect(await runtime.setupTokenAccounts()).toEqual([{ managedAccountId: A, disabled: false }])
+    expect(overlap.listSawExport).toHaveLength(2)
   })
 
   it('cancels the token export still running when the roster read fails', async () => {
