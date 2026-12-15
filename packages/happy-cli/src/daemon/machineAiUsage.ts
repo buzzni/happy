@@ -19,6 +19,7 @@
  */
 import type { MetadataDeps } from './machineMetadataMethods';
 import { sanitizeChildEnv } from '@/utils/childEnv';
+import { withBundledCswapBin } from './claudeSwapPython';
 
 export const MACHINE_AI_USAGE_METHOD = 'machine-ai-usage';
 
@@ -76,7 +77,7 @@ export function createMachineAiUsageHandler(deps: MachineAiUsageDeps): (params: 
         try {
             result = await deps.runFile(deps.nodePath, ['-e', script], {
                 // The same environment the `bash` RPC gave this script.
-                env: sanitizeChildEnv(process.env, { boundary: 'session' }),
+                env: withBundledCswapBin(sanitizeChildEnv(process.env, { boundary: 'session' })),
                 timeoutMs: deps.platform === 'win32' ? 150_000 : 45_000,
             });
         } catch (error) {

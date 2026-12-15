@@ -13,7 +13,33 @@ function setup(runFile: MetadataDeps['runFile'], platform = 'darwin') {
     return { runFile: spy, handler: createMachineAiUsageHandler({ runFile: spy, nodePath: '/usr/local/bin/node', platform }) };
 }
 
+
+/** A throwaway enterprise bundle with the cswap launcher; HAPPY_CLAUDE_SWAP_RUNTIME points the daemon at it (aplus-dev-studio#6800). */
+async function withCswapBundle(work: (bin: string) => Promise<void>) {
+    const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const root = await mkdtemp(join(tmpdir(), 'cswap-bundle-'));
+    const bin = join(root, 'bin');
+    await mkdir(bin);
+    await writeFile(join(bin, process.platform === 'win32' ? 'cswap.cmd' : 'cswap'), '');
+    const previous = process.env.HAPPY_CLAUDE_SWAP_RUNTIME;
+    process.env.HAPPY_CLAUDE_SWAP_RUNTIME = join(root, 'runtime.json');
+    try { await work(bin); } finally {
+        if (previous === undefined) delete process.env.HAPPY_CLAUDE_SWAP_RUNTIME; else process.env.HAPPY_CLAUDE_SWAP_RUNTIME = previous;
+        await rm(root, { recursive: true, force: true });
+    }
+}
+
 describe('machine-ai-usage', () => {
+    it('lets the usage script find the bundled cswap on an offline enterprise PC', async () => {
+        await withCswapBundle(async (bin) => {
+            const { handler, runFile } = setup(async () => ({ code: 0, stdout: `${JSON.stringify(payload)}\n`, stderr: '' }));
+            await handler({});
+            expect(runFile.mock.calls[0][2].env.UV_TOOL_BIN_DIR).toBe(bin);
+        });
+    });
+
     it('runs the fixed usage script with node, whatever command the caller sends, and returns its answer', async () => {
         const { handler, runFile } = setup(async () => ({ code: 0, stdout: `${JSON.stringify(payload)}\n`, stderr: '' }));
 

@@ -11,6 +11,23 @@ import {
 
 type RunFile = MetadataDeps['runFile'];
 
+/** A throwaway enterprise bundle with the cswap launcher; HAPPY_CLAUDE_SWAP_RUNTIME points the daemon at it (aplus-dev-studio#6800). */
+async function withCswapBundle(work: (bin: string) => Promise<void>) {
+    const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const root = await mkdtemp(join(tmpdir(), 'cswap-bundle-'));
+    const bin = join(root, 'bin');
+    await mkdir(bin);
+    await writeFile(join(bin, process.platform === 'win32' ? 'cswap.cmd' : 'cswap'), '');
+    const previous = process.env.HAPPY_CLAUDE_SWAP_RUNTIME;
+    process.env.HAPPY_CLAUDE_SWAP_RUNTIME = join(root, 'runtime.json');
+    try { await work(bin); } finally {
+        if (previous === undefined) delete process.env.HAPPY_CLAUDE_SWAP_RUNTIME; else process.env.HAPPY_CLAUDE_SWAP_RUNTIME = previous;
+        await rm(root, { recursive: true, force: true });
+    }
+}
+
 describe('agent-login-status', () => {
     it('runs the fixed Claude probe with node, whatever command the caller sends, and answers like bash', async () => {
         const runFile = vi.fn<RunFile>(async () => ({ code: 0, stdout: '__AP_CLAUDE_BEGIN__\n{}\n__AP_CLAUDE_END__\n', stderr: '' }));
@@ -31,6 +48,14 @@ describe('agent-login-status', () => {
             expect(AGENT_LOGIN_PROBE_SCRIPT).toContain(marker);
         }
         expect(AGENT_LOGIN_PROBE_SCRIPT).toContain("'__AP_' + name + '_BEGIN__\\n'");
+    });
+
+    it('lets the probe find the bundled cswap on an offline enterprise PC', async () => {
+        await withCswapBundle(async (bin) => {
+            const runFile = vi.fn<RunFile>(async () => ({ code: 0, stdout: '', stderr: '' }));
+            await createAgentLoginStatusHandler({ runFile, nodePath: 'node' })({});
+            expect(runFile.mock.calls[0][2].env.UV_TOOL_BIN_DIR).toBe(bin);
+        });
     });
 
     it('reports a probe that cannot start as a failed run', async () => {

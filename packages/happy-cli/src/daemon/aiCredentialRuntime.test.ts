@@ -1,12 +1,15 @@
 import { mkdtemp, readFile as readTestFile, rm as removeTestDirectory, writeFile as writeTestFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import type { spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { delimiter, join } from 'node:path'
 import { homedir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
 import {
   AiCredentialRuntimeError,
+  CLAUDE_SWAP_VERSION,
+  claudeSwapPython,
   CODEX_OWNER_MANAGED_REFRESH_TOKEN,
   createAiCredentialRuntime,
   runAiCredentialCommand,
@@ -2853,6 +2856,66 @@ describe('AI credential machine runtime', () => {
 
     expect(execFile.mock.calls.some(([, args]) => args[0] === 'switch')).toBe(false)
     expect(supervisor.enable).not.toHaveBeenCalled()
+  })
+
+  // aplus-dev-studio#6800: the offline enterprise bundle is the only source of claude-swap on a customer PC.
+  it('uses the bundled claude-swap and never reaches for uv', async () => {
+    const execFile = vi.fn(async (command: string, args: string[]) => {
+      if (command === 'uv') throw new AiCredentialRuntimeError('COMMAND_NOT_AVAILABLE')
+      if (command === 'cswap' && args[0] === '--version') return { stdout: 'cswap 0.27.0b4', stderr: '' }
+      if (command === 'cswap' && args[0] === 'list') return { stdout: configuredClaudeList, stderr: '' }
+      return { stdout: '', stderr: '' }
+    })
+    const { runtime } = setup({ execFile, claudeSwapBundled: () => true })
+
+    await runtime.apply({ provider: 'claude', payload: '{}' })
+
+    expect(execFile.mock.calls.some(([command]) => command === 'uv')).toBe(false)
+  })
+
+  it('reports a bundled claude-swap that does not answer instead of installing one', async () => {
+    const execFile = vi.fn(async (command: string, args: string[]) => {
+      if (command === 'cswap' && args[0] === '--version') throw new AiCredentialRuntimeError('COMMAND_FAILED')
+      if (command === 'cswap' && args[0] === 'list') return { stdout: configuredClaudeList, stderr: '' }
+      return { stdout: '', stderr: '' }
+    })
+    const { runtime } = setup({ execFile, claudeSwapBundled: () => true })
+
+    await expect(runtime.apply({ provider: 'claude', payload: '{}' })).rejects.toMatchObject({ kind: 'CLAUDE_SWAP_BUNDLE_UNAVAILABLE' })
+    expect(execFile.mock.calls.some(([command]) => command === 'uv')).toBe(false)
+  })
+
+  // The bundle ships Python 3.13; `-P` needs 3.11 or later, which macOS's /usr/bin/python3 (3.9) is not.
+  const modernPython = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3'].find((candidate) => {
+    try { return execFileSync(candidate, ['-P', '-c', 'print(1)'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === '1' } catch { return false }
+  })
+  it.skipIf(!modernPython)('runs cswap through the bundled Python for callers outside the daemon routing', async () => {
+    const bundle = await mkdtemp(join(tmpdir(), 'claude-swap-bundle-'))
+    const { mkdir: makeDir, symlink } = await import('node:fs/promises')
+    await makeDir(join(bundle, 'python', 'bin'), { recursive: true })
+    await symlink(modernPython!, join(bundle, 'python', 'bin', 'python3'))
+    await makeDir(join(bundle, 'site-packages', 'claude_swap'), { recursive: true })
+    await writeTestFile(join(bundle, 'site-packages', 'claude_swap', '__init__.py'), '')
+    await writeTestFile(join(bundle, 'site-packages', 'claude_swap', '__main__.py'), 'import os, sys\nprint("cswap 0.27.0b4", os.environ.get("PYTHONNOUSERSITE"), " ".join(sys.argv[1:]))\n')
+    await writeTestFile(join(bundle, 'runtime.json'), JSON.stringify({ version: '0.27.0b4', python: 'python/bin/python3', sitePackages: 'site-packages' }))
+    const previous = process.env.HAPPY_CLAUDE_SWAP_RUNTIME
+    process.env.HAPPY_CLAUDE_SWAP_RUNTIME = join(bundle, 'runtime.json')
+    try {
+      claudeSwapPython.forget()
+      const result = await runAiCredentialCommand('cswap', ['bundle-routing-probe', 'x'], { timeoutMs: 30_000 })
+      expect(result.stdout.trim()).toBe('cswap 0.27.0b4 1 bundle-routing-probe x')
+    } finally {
+      if (previous === undefined) delete process.env.HAPPY_CLAUDE_SWAP_RUNTIME
+      else process.env.HAPPY_CLAUDE_SWAP_RUNTIME = previous
+      claudeSwapPython.forget()
+      await removeTestDirectory(bundle, { recursive: true, force: true })
+    }
+  })
+
+  it('pins the same claude-swap version the enterprise bundle ships', async () => {
+    const pins = JSON.parse(await readTestFile(join(__dirname, '..', '..', 'scripts', 'enterprise-claude-swap.json'), 'utf8'))
+    expect(pins.claudeSwap.version).toBe(CLAUDE_SWAP_VERSION)
+    expect(pins.claudeSwap.wheels.some((wheel: { url: string }) => wheel.url.endsWith(`/saycode_claude_swap-${CLAUDE_SWAP_VERSION}-py3-none-any.whl`))).toBe(true)
   })
 
   it('installs the managed claude-swap version when the current version differs', async () => {

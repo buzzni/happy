@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { win32 } from 'node:path'
+import { dirname, isAbsolute, join, normalize, resolve, sep, win32 } from 'node:path'
+import { projectPath } from '@/projectPath'
 
 /** claude-swap's own interpreter and the folder that holds its packages. */
 export type ClaudeSwapPython = { python: string; sitePackages: string }
@@ -16,6 +17,48 @@ export type ClaudeSwapPythonResolver = { get(): Promise<ClaudeSwapPython | null>
  * folder unheld, so a reinstall does not meet a running cswap.exe (os error 5). `-P` keeps the working
  * folder off the import path, so a `claude_swap` there cannot stand in for the verified package.
  */
+/**
+ * aplus-dev-studio#6800: the offline enterprise CLI bundle carries its own Python and claude-swap under
+ * `<bundle>/claude-swap`, recorded by the builder in `runtime.json`. The bundle root is three folders above
+ * the CLI package (`<bundle>/app/packages/happy-cli`). HAPPY_CLAUDE_SWAP_RUNTIME points tests elsewhere.
+ */
+export function claudeSwapBundleRuntimeFile(packageRoot: string, env: Record<string, string | undefined>): string {
+  return env.HAPPY_CLAUDE_SWAP_RUNTIME || resolve(packageRoot, '..', '..', '..', 'claude-swap', 'runtime.json')
+}
+
+/** The bundled interpreter and packages, or null unless the record is valid and stays inside its folder. */
+export function readClaudeSwapBundle(
+  runtimeFile: string,
+  deps: { readFile: (file: string) => string; exists: (file: string) => boolean },
+): (ClaudeSwapPython & { version: string }) | null {
+  let record: unknown
+  try { record = JSON.parse(deps.readFile(runtimeFile)) } catch { return null }
+  if (!record || typeof record !== 'object') return null
+  const { version, python, sitePackages } = record as Record<string, unknown>
+  const folder = resolve(runtimeFile, '..')
+  const inside = (value: unknown) => {
+    if (typeof value !== 'string' || !value || isAbsolute(value)) return null
+    const path = join(folder, normalize(value))
+    return path.startsWith(folder + sep) ? path : null
+  }
+  const pythonPath = inside(python), sitePath = inside(sitePackages)
+  if (typeof version !== 'string' || !pythonPath || !sitePath) return null
+  return deps.exists(pythonPath) && deps.exists(join(sitePath, 'claude_swap')) ? { python: pythonPath, sitePackages: sitePath, version } : null
+}
+
+/**
+ * The agent login probe and the usage script are fixed child scripts, kept byte for byte with web-ui, that run `cswap`
+ * from PATH after the uv tool bin. Only their environment points that bin at the bundle's launchers (aplus-dev-studio#6800);
+ * the daemon's own environment, which sessions inherit, keeps uv's folder.
+ */
+export function withBundledCswapBin<E extends Record<string, string | undefined>>(
+  env: E,
+  deps: { runtimeFile: string; exists: (file: string) => boolean } = { runtimeFile: claudeSwapBundleRuntimeFile(projectPath(), process.env), exists: existsSync },
+): E {
+  const bin = join(dirname(deps.runtimeFile), 'bin')
+  return deps.exists(join(bin, process.platform === 'win32' ? 'cswap.cmd' : 'cswap')) ? { ...env, UV_TOOL_BIN_DIR: bin } : env
+}
+
 export async function findClaudeSwapPython(
   packageName: string,
   env: Record<string, string | undefined>,
@@ -33,10 +76,16 @@ export async function findClaudeSwapPython(
 /** Windows Python defaults stdio to CP949/legacy codepages, which corrupts non-ASCII (e.g. Korean) JSON labels. */
 const PYTHON_UTF8_ENV = { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' } as const
 
+/** Only claude-swap's own packages: a PC-wide PYTHONHOME or user site folder must not replace them. */
+function isolatedPythonEnv(env: Record<string, string | undefined>, target: ClaudeSwapPython): Record<string, string | undefined> {
+  const { PYTHONHOME: _home, ...rest } = env
+  return { ...rest, ...PYTHON_UTF8_ENV, PYTHONPATH: target.sitePackages, PYTHONNOUSERSITE: '1' }
+}
+
 /** Runs `python -m claude_swap --version` once; only an interpreter that answers is used. */
 export function verifyClaudeSwapPython(target: ClaudeSwapPython): Promise<boolean> {
   return new Promise((resolve) => {
-    execFile(target.python, ['-P', '-m', 'claude_swap', '--version'], { env: { ...process.env, ...PYTHON_UTF8_ENV, PYTHONPATH: target.sitePackages }, timeout: 30_000, windowsHide: true },
+    execFile(target.python, ['-P', '-m', 'claude_swap', '--version'], { env: isolatedPythonEnv(process.env, target), timeout: 30_000, windowsHide: true },
       (error, stdout) => resolve(!error && /\d+\.\d+/.test(String(stdout))))
   })
 }
@@ -44,6 +93,8 @@ export function verifyClaudeSwapPython(target: ClaudeSwapPython): Promise<boolea
 /** One verified answer per daemon; synchronous spawns read the settled one, and a reinstall clears it. */
 export function createClaudeSwapPythonResolver(deps: {
   platform: NodeJS.Platform
+  /** A bundled claude-swap is used on every platform, and its failed check is not kept (#6800). */
+  bundled?: () => boolean
   find: () => Promise<ClaudeSwapPython | null>
   verify: (target: ClaudeSwapPython) => Promise<boolean>
 }): ClaudeSwapPythonResolver {
@@ -51,9 +102,17 @@ export function createClaudeSwapPythonResolver(deps: {
   let settled: ClaudeSwapPython | null = null
   return {
     get() {
-      if (deps.platform !== 'win32') return Promise.resolve(null)
+      const bundled = deps.bundled?.() === true
+      if (deps.platform !== 'win32' && !bundled) return Promise.resolve(null)
       const current = pending ??= deps.find().then(async (target) => target && await deps.verify(target).catch(() => false) ? target : null, () => null)
-      return current.then((target) => { if (pending === current) settled = target; return target })
+      return current.then((target) => {
+        if (pending === current) {
+          settled = target
+          // A first check can time out while security software scans the freshly unpacked bundle; ask again next time.
+          if (!target && bundled) pending = null
+        }
+        return target
+      })
     },
     peek: () => settled,
     forget() { pending = null; settled = null },
@@ -63,7 +122,7 @@ export function createClaudeSwapPythonResolver(deps: {
 export function claudeSwapLaunch(command: string, args: string[], target: ClaudeSwapPython | null, env: Record<string, string | undefined>) {
   if (command !== 'cswap') return { command, args, env }
   return target
-    ? { command: target.python, args: ['-P', '-m', 'claude_swap', ...args], env: { ...env, ...PYTHON_UTF8_ENV, PYTHONPATH: target.sitePackages } }
+    ? { command: target.python, args: ['-P', '-m', 'claude_swap', ...args], env: isolatedPythonEnv(env, target) }
     : { command, args, env: { ...env, ...PYTHON_UTF8_ENV } }
 }
 
@@ -81,6 +140,6 @@ export function routeClaudeSwapThroughPython<O extends { environment?: Record<st
     const base = (options ?? {}) as O
     const envBase = base.environment ?? process.env
     if (!target) return run(command, args, { ...base, environment: { ...envBase, ...PYTHON_UTF8_ENV } })
-    return run(target.python, ['-P', '-m', 'claude_swap', ...args], { ...base, environment: { ...envBase, ...PYTHON_UTF8_ENV, PYTHONPATH: target.sitePackages } })
+    return run(target.python, ['-P', '-m', 'claude_swap', ...args], { ...base, environment: isolatedPythonEnv(envBase, target) })
   }
 }
