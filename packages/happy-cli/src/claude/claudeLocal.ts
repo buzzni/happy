@@ -21,6 +21,7 @@ import { filterCredentialsFromEnv } from "@/sandbox/config";
 import { MandatorySandboxError, resolveSandboxInitFailureAction, type SandboxPolicyMode } from "@/sandbox/sandboxPolicy";
 import { describeSandboxCapabilityFailure, verifySandboxExecutionCapability } from "@/sandbox/executionCapability";
 import { sanitizeChildEnv } from "@/utils/childEnv";
+import { currentRootClaudeContext, hasPermissionModeArg, resolveRootClaudeLaunch, rootScreenLaunchArgs } from "./utils/rootClaudeMode";
 import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from "./utils/claudeAuthOverrideEnv";
 import { HAPPY_AI_AUTH_SOURCE_ENV, normalizeAiAuthSource } from "@/usage/aiAuthSource";
 
@@ -322,13 +323,23 @@ export async function claudeLocal(opts: {
                 : inheritedEnv;
             const env = baseEnv;
 
+            // Claude Code's own screen refuses to skip permission prompts as root and exits before it starts, and a
+            // session the app started with no mode already carries that request from the daemon's spawn
+            // (daemon/run.ts). On a root runner it becomes the mode its person chose (specs/root-daemon-claude-mode R4).
+            const rootContext = currentRootClaudeContext();
+            const rootScreen = opts.allowBypass === false
+                ? { args: [...args], env: {} as Record<string, string> } // an organization ceiling already set the mode
+                : rootScreenLaunchArgs(args, rootContext);
+            const screenArgs = rootScreen.args;
+            Object.assign(env, rootScreen.env);
+
             if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0) {
                 ensureLocalProxyBypass(env);
             }
 
             logger.debug(`[ClaudeLocal] Spawning launcher: ${claudeCliPath}`);
-            const loggedArgs = args.map((arg, index) => {
-                if (args[index - 1] === '--mcp-config') return '[REDACTED]';
+            const loggedArgs = screenArgs.map((arg, index) => {
+                if (screenArgs[index - 1] === '--mcp-config') return '[REDACTED]';
                 if (arg.startsWith('--mcp-config=')) return '--mcp-config=[REDACTED]';
                 return arg;
             });
@@ -337,7 +348,7 @@ export async function claudeLocal(opts: {
             (async () => {
                 let cleanupSandbox: (() => Promise<void>) | null = null;
                 let spawnCommand: string | null = null;
-                let spawnArgs: string[] = [claudeCliPath, ...args];
+                let spawnArgs: string[] = [claudeCliPath, ...screenArgs];
                 let spawnWithShell = false;
 
                 const initFailureAction = resolveSandboxInitFailureAction(
@@ -359,8 +370,16 @@ export async function claudeLocal(opts: {
                                 opts.sandboxPolicyMode ?? 'owner-choice',
                             );
 
-                            if (opts.allowBypass !== false && !spawnArgs.includes('--dangerously-skip-permissions')) {
-                                spawnArgs = [...spawnArgs, '--dangerously-skip-permissions'];
+                            // The sandbox is the guardrail, so the screen skips prompts — on a root runner through the
+                            // same root policy as the args above, because Claude Code refuses the flag as root (R4).
+                            const sandboxLaunch = resolveRootClaudeLaunch({ ...rootContext, requestedMode: 'bypassPermissions' });
+                            if (opts.allowBypass === false) {
+                                // An organization ceiling already put its mode in the args (codexcli-org-requirements R10.10).
+                            } else if (sandboxLaunch.kind === 'as-requested' || sandboxLaunch.kind === 'sandbox') {
+                                if (!spawnArgs.includes('--dangerously-skip-permissions')) spawnArgs = [...spawnArgs, '--dangerously-skip-permissions'];
+                                if (sandboxLaunch.kind === 'sandbox') Object.assign(env, sandboxLaunch.env);
+                            } else if (!hasPermissionModeArg(spawnArgs)) {
+                                spawnArgs = [...spawnArgs, '--permission-mode', sandboxLaunch.kind === 'ask' ? 'acceptEdits' : 'auto'];
                             }
 
                             const fullCommand = [
@@ -411,7 +430,8 @@ export async function claudeLocal(opts: {
                             logger.warn('[ClaudeLocal] Failed to initialize sandbox; continuing without sandbox.', error);
                             spawnCommand = null;
                             spawnWithShell = false;
-                            spawnArgs = [claudeCliPath, ...args];
+                            spawnArgs = [claudeCliPath, ...screenArgs];
+                            if (!rootScreen.env.IS_SANDBOX) delete env.IS_SANDBOX;
                         }
                     }
                 }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { adoptInheritedRootSandbox, parseRootClaudeMode, readRootClaudeMode, resolveRootClaudeLaunch, rootClaudeGateMode } from './rootClaudeMode';
+import { adoptInheritedRootSandbox, parseRootClaudeMode, readRootClaudeMode, resolveRootClaudeLaunch, rootClaudeGateMode, rootScreenLaunchArgs } from './rootClaudeMode';
 
 // aplus-dev-studio specs/root-daemon-claude-mode R3·R4.
 describe('root Claude mode setting', () => {
@@ -118,3 +118,48 @@ describe('adoptInheritedRootSandbox', () => {
         expect(adoptInheritedRootSandbox({ uid: undefined, env: {}, saved: undefined })).toBe(false)
     })
 })
+
+describe('rootScreenLaunchArgs', () => {
+    // The daemon's own spawn carries the bypass flag for a session the app started with no mode (daemon/run.ts).
+    const daemonArgs = ['--happy-starting-mode', 'remote', '--started-by', 'daemon', '--dangerously-skip-permissions'];
+
+    it('leaves a non-root runner alone', () => {
+        expect(rootScreenLaunchArgs(daemonArgs, { uid: 1000, rootClaudeMode: undefined }).args).toEqual(daemonArgs);
+    });
+
+    it('leaves a launch that does not ask to skip prompts alone', () => {
+        const args = ['--permission-mode', 'plan'];
+        expect(rootScreenLaunchArgs(args, { uid: 0, rootClaudeMode: undefined })).toEqual({ args, env: {} });
+    });
+
+    it('opens the screen in auto when the root runner chose no mode', () => {
+        expect(rootScreenLaunchArgs(daemonArgs, { uid: 0, rootClaudeMode: undefined })).toEqual({
+            args: ['--happy-starting-mode', 'remote', '--started-by', 'daemon', '--permission-mode', 'auto'],
+            env: {},
+        });
+    });
+
+    it('opens the screen in accept-edits when the root runner chose ask', () => {
+        expect(rootScreenLaunchArgs(daemonArgs, { uid: 0, rootClaudeMode: 'ask' }).args).toContain('acceptEdits');
+    });
+
+    it('keeps the skip with IS_SANDBOX=1 when the root runner chose sandbox', () => {
+        expect(rootScreenLaunchArgs(daemonArgs, { uid: 0, rootClaudeMode: 'sandbox' })).toEqual({
+            args: daemonArgs, env: { IS_SANDBOX: '1' },
+        });
+    });
+
+    it.each([
+        ['--permission-mode', ['--permission-mode', 'bypassPermissions']],
+        ['--permission-mode=', ['--permission-mode=yolo']],
+        ['--allow-dangerously-skip-permissions', ['--allow-dangerously-skip-permissions']],
+    ])('replaces a bypass asked for with %s', (_label, asked) => {
+        const result = rootScreenLaunchArgs(['--started-by', 'daemon', ...asked], { uid: 0, rootClaudeMode: undefined });
+        expect(result.args).toEqual(['--started-by', 'daemon', '--permission-mode', 'auto']);
+    });
+
+    it('keeps a non-bypass mode the caller set next to the dropped flag', () => {
+        const result = rootScreenLaunchArgs(['--permission-mode', 'plan', '--dangerously-skip-permissions'], { uid: 0, rootClaudeMode: undefined });
+        expect(result.args).toEqual(['--permission-mode', 'plan']);
+    });
+});
