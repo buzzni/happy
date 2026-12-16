@@ -17,6 +17,8 @@ const LAUNCHERS = new Set(['npx', 'pnpx', 'bunx', 'uvx', 'pipx', 'node', 'deno',
 const RUN_VERBS = new Set(['dlx', 'exec', 'x', 'run', 'tool']);
 /** Shells that run a command line given after `-c` (or `/c`, `/k` for cmd): judged by that command line. */
 const POSIX_SHELLS = new Set(['sh', 'bash', 'zsh']);
+/** Shell syntax that chains, pipes, redirects or substitutes: a line with it is not one command to name the entry by. */
+const SHELL_OPERATORS = /[;&|<>`\n]|\$\(/;
 
 /** An MCP entry the organization allows (any entry for an account under no control). */
 export function mcpEntryAllowed(rule: IntegrationRule | null, raw: unknown): boolean {
@@ -93,17 +95,22 @@ function runTarget(executable: string, args: readonly unknown[]): string | null 
     return target.replace(/^(@[^/@]+\/[^@]+|[^@=]+)(?:@|==).*$/, '$1');
 }
 
-/** The command line a shell entry runs (`cmd /c npx x`, `bash -lc "uvx y"`), or null for anything else. */
+/**
+ * The command line a shell entry runs (`cmd /c npx x`, `bash -lc "uvx y"`), or null for anything else — including a
+ * line that is more than one plain command, or starts with `NAME=value`, whose value can be a token.
+ */
 function shellCommandLine(executable: string, args: readonly unknown[]): { command: string; args: string[] } | null {
     const at = args.findIndex((arg) => typeof arg === 'string'
         && (executable === 'cmd' ? /^\/[ck]$/i.test(arg) : POSIX_SHELLS.has(executable) && /^-[a-z]*c$/.test(arg)));
     if (at < 0) return null;
-    const line = executable === 'cmd' ? args.slice(at + 1) : args.slice(at + 1, at + 2);
+    const line = (executable === 'cmd' ? args.slice(at + 1) : args.slice(at + 1, at + 2))
+        .filter((arg): arg is string => typeof arg === 'string');
+    if (line.some((arg) => SHELL_OPERATORS.test(arg))) return null;
     const words = line
-        .flatMap((arg) => (typeof arg === 'string' ? arg.trim().split(/\s+/) : []))
+        .flatMap((arg) => arg.trim().split(/\s+/))
         .map((word) => word.replace(/^["']+|["']+$/g, ''))
         .filter((word) => word.length > 0);
-    return words.length > 0 ? { command: words[0], args: words.slice(1) } : null;
+    return words.length > 0 && !words[0].includes('=') ? { command: words[0], args: words.slice(1) } : null;
 }
 
 /** The key of one MCP server entry from a Claude or Codex config, or null when it cannot be told. */

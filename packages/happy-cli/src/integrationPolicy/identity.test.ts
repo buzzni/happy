@@ -38,6 +38,16 @@ describe('mcpServerKey', () => {
         expect(mcpServerKey({ command: 'bash', args: ['./start.sh'] })).toBe('mcp:cmd:bash');
     });
 
+    it('keeps the shell as the key when its line is not one plain command, so no inline value is reported', () => {
+        expect(mcpServerKey({ command: 'bash', args: ['-lc', 'GITHUB_TOKEN=ghp_secret npx -y @modelcontextprotocol/server-github'] })).toBe('mcp:cmd:bash');
+        expect(mcpServerKey({ command: 'bash', args: ['-c', 'export API_KEY=abc; npx -y foo'] })).toBe('mcp:cmd:bash');
+        expect(mcpServerKey({ command: 'bash', args: ['-lc', 'source ~/.nvm/nvm.sh && npx -y foo'] })).toBe('mcp:cmd:bash');
+        expect(mcpServerKey({ command: 'sh', args: ['-c', 'npx -y allowed-pkg && npx -y other-pkg'] })).toBe('mcp:cmd:sh');
+        expect(mcpServerKey({ command: 'sh', args: ['-c', 'npx -y foo | tee log'] })).toBe('mcp:cmd:sh');
+        expect(mcpServerKey({ command: 'sh', args: ['-c', 'npx -y $(cat pkg)'] })).toBe('mcp:cmd:sh');
+        expect(mcpServerKey({ command: 'cmd', args: ['/c', 'set', 'API_KEY=abc&&', 'npx', 'x'] })).toBe('mcp:cmd:cmd');
+    });
+
     it('cannot name an entry without a command or a valid address', () => {
         expect(mcpServerKey({ url: 'not a url' })).toBeNull();
         expect(mcpServerKey({ args: ['x'] })).toBeNull();
