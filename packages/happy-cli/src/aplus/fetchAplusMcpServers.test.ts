@@ -8,6 +8,7 @@ import {
     mcpConfigFailureStatuses,
     resolveMcpFloorServerNames,
 } from './fetchAplusMcpServers';
+import { onMcpCallerGrantExpired } from './refreshMcpCallerGrant';
 
 describe('fetchAplusMcpServersResult', () => {
     beforeEach(() => {
@@ -90,6 +91,31 @@ describe('fetchAplusMcpServersResult', () => {
 
         expect(result).toMatchObject({ ok: false, reason: 'http-error' });
         expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('tells the conversation once to restart when mcp-config rejects its caller grant', async () => {
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = 'expired-grant';
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({ error: 'Invalid MCP caller grant' }, { status: 403 })));
+        const notice = vi.fn();
+        const unsubscribe = onMcpCallerGrantExpired(notice);
+
+        await fetchAplusMcpServersResult('happy-token', 'machine-1');
+        await fetchAplusMcpServersResult('happy-token', 'machine-1');
+
+        expect(notice).toHaveBeenCalledTimes(1);
+        unsubscribe();
+    });
+
+    it('does not tell the conversation to restart when mcp-config refuses for another reason', async () => {
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = 'live-grant';
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({ error: 'Work machine execution proof required' }, { status: 403 })));
+        const notice = vi.fn();
+        const unsubscribe = onMcpCallerGrantExpired(notice);
+
+        await fetchAplusMcpServersResult('happy-token', 'machine-1');
+
+        expect(notice).not.toHaveBeenCalled();
+        unsubscribe();
     });
 
     it('returns a successful server map', async () => {
