@@ -28,6 +28,7 @@ import { bindManagedQueryOptions } from '@/launcher/managedClaudeOptions'
 import type { ClaudeTitleBridge } from './claudeOffTurnTitle'
 import { sideQuestionRequestOf, type ClaudeSideQuestionChannel } from './claudeSideQuestion'
 import { query, type QueryOptions, type SDKMessage, type SDKSystemMessage, AbortError, SDKUserMessage } from '@/claude/sdk'
+import { notifyWindowsSessionInit } from './utils/generateHookSettings'
 import type { MessageParam } from '@anthropic-ai/sdk/resources'
 import { mapToClaudeMode } from "./utils/permissionMode";
 import { currentRootClaudeContext, resolveRootClaudeLaunch } from "./utils/rootClaudeMode";
@@ -1212,6 +1213,7 @@ function readTurnText(content: unknown): string {
                 }
 
                 const systemInit = message as SDKSystemMessage;
+                if (process.platform === 'win32' && systemInit.session_id) notifyWindowsSessionInit(sdkOptions, systemInit.session_id);
                 opts.onUsageTranscriptLocation?.(
                     getProjectPath(providerPath, processSandbox?.claudeConfigDir ?? transcriptConfigDirectory),
                     systemInit.session_id,

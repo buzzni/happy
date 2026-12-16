@@ -13,7 +13,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 }));
 
 import { query } from './query';
-import { generateHookSettingsFile, cleanupHookSettingsFile } from '../utils/generateHookSettings';
+import { generateHookSettingsFile, cleanupHookSettingsFile, notifyWindowsSessionInit } from '../utils/generateHookSettings';
 
 describe('query adapter', () => {
     let configDirectory: string;
@@ -59,8 +59,20 @@ describe('query adapter', () => {
             await callback({ hook_event_name: 'SessionStart' });
             expect(notify).toHaveBeenCalledTimes(4);
             expect(readFileSync(settingsPath, 'utf8')).toBe(original);
-            query({ prompt: 'again', options: { settingsPath } });
+            // The normal Windows remote launcher also supplies a provider exit observer.
+            const tracked = { settingsPath, spawnClaudeCodeProcess: vi.fn() };
+            query({ prompt: 'again', options: tracked });
             expect(lastOptions().hooks).toHaveProperty('SessionStart');
+            notifyWindowsSessionInit(tracked, 'from-init');
+            notifyWindowsSessionInit(tracked, 'from-init');
+            notifyWindowsSessionInit({ ...tracked }, 'different-query');
+            const registered = (lastOptions().hooks as typeof options.hooks & { SessionStart: Array<{ hooks: Array<typeof callback> }> }).SessionStart[0]!.hooks[0]!;
+            await registered({ hook_event_name: 'SessionStart', session_id: 'from-init' });
+            expect(notify).toHaveBeenCalledTimes(5);
+            expect(notify).toHaveBeenLastCalledWith('from-init', expect.objectContaining({ session_id: 'from-init' }));
+            await registered({ hook_event_name: 'SessionStart', session_id: 'next' });
+            notifyWindowsSessionInit(tracked, 'next');
+            expect(notify).toHaveBeenCalledTimes(6);
             before.hooks.SessionStart.push({ hooks: [{ type: 'command', command: 'custom' }] });
             writeFileSync(settingsPath, JSON.stringify(before));
             query({ prompt: 'again', options: { settingsPath } });

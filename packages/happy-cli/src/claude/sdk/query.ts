@@ -11,7 +11,7 @@ import { isAbsolute, join } from 'node:path'
 import type { QueryOptions, QueryPrompt, SDKMessage } from './types'
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { ensureLocalProxyBypass } from '../utils/proxyBypass'
-import { windowsSessionForwarder } from '../utils/generateHookSettings'
+import { bindWindowsSessionObserver, windowsSessionForwarder } from '../utils/generateHookSettings'
 import { logger } from '@/ui/logger'
 import { resolveHappyEntrypoint } from './happyEntrypoint'
 import { queryWithPinnedCredential, queryWithPinnedEndpoint } from './credentialPin'
@@ -160,7 +160,8 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
 }
 
 function resolveSettings(opts: QueryOptions | undefined, endpointRouting: Record<string, string> | undefined, hooks: NonNullable<Options['hooks']>): string | undefined {
-    const forwarder = !opts?.spawnClaudeCodeProcess && !opts?.isolatedAutomationContext ? windowsSessionForwarder(opts?.settingsPath) : undefined
+    // An exit observer also supplies spawnClaudeCodeProcess. A sandbox has no Happy settings path.
+    const forwarder = !opts?.isolatedAutomationContext ? windowsSessionForwarder(opts?.settingsPath) : undefined
     const denyRules = opts?.permissionsDeny ?? []
     // A name Saycode supplies in `mcpServers` keeps its server: only the user's own entry of that name is denied.
     const deniedServers = [...new Set([...findEmptySyncedPluginServers(), ...(opts?.deniedMcpServers ?? [])])].filter(name => !opts?.mcpServers?.[name])
@@ -180,19 +181,11 @@ function resolveSettings(opts: QueryOptions | undefined, endpointRouting: Record
         throw new Error('Claude hook settings must be a JSON object before sandbox merge')
     }
     const commands = (parsedSettings as { hooks?: Record<string, unknown> }).hooks
-    if (forwarder && commands && JSON.stringify(commands.SessionStart) === forwarder.entry) {
+    if (opts && forwarder && commands && JSON.stringify(commands.SessionStart) === forwarder.entry) {
         delete commands.SessionStart
+        const notify = bindWindowsSessionObserver(opts, forwarder.notify)
         hooks.SessionStart = [{ hooks: [async input => {
-            if (input.hook_event_name === 'SessionStart' && typeof input.session_id === 'string' && input.session_id) {
-                const started = Date.now()
-                try {
-                    forwarder.notify(input.session_id, input)
-                    logger.debug(`[timing] claude session-notify sdk ${Date.now() - started}ms`)
-                } catch {
-                    // Like the terminal forwarder, a failed notification must not block the session.
-                    logger.debug('[timing] claude session-notify sdk failed')
-                }
-            }
+            if (input.hook_event_name === 'SessionStart' && typeof input.session_id === 'string') notify(input.session_id, input)
             return {}
         }] }]
     } else if (usePath) return opts?.settingsPath

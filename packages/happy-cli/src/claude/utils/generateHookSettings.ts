@@ -18,7 +18,8 @@ import {
 } from '@/daemon/machineLockdownPolicy';
 import { buildToolPolicyHookEntries, skillLocksFilePath, type HookCommand } from '@/toolPolicy/claudeHook';
 import { orgEndpointRoutingSettingsEnv } from './orgEndpointEnvKeys';
-import type { HookServerOptions } from './startHookServer';
+import type { HookServerOptions, SessionHookData } from './startHookServer';
+import type { QueryOptions } from '../sdk/types';
 
 // The terminal still needs the file command. Only the SDK in this very process
 // can deliver the same notification without starting a shell and another Node.
@@ -26,6 +27,32 @@ let sdkForwarder: { path: string; entry: string; notify: HookServerOptions['onSe
 
 export function windowsSessionForwarder(path: string | undefined) {
     return sdkForwarder && path === sdkForwarder.path ? sdkForwarder : undefined;
+}
+
+// A fresh CLI can start before the SDK registers its callbacks. The first
+// system/init contains the same id and repeats on later turns. Scope delivery
+// to this query so a title query or another provider cannot claim its scanner.
+const initObservers = new WeakMap<QueryOptions, (id: string) => void>();
+
+export function bindWindowsSessionObserver(options: QueryOptions, notify: HookServerOptions['onSessionHook']) {
+    let lastId: string | undefined;
+    function deliver(id: string, data: SessionHookData, source: 'hook' | 'init') {
+        if (!id || id === lastId) return;
+        const started = Date.now();
+        try {
+            notify(id, data);
+            lastId = id;
+            logger.debug(`[timing] claude session-notify sdk ${Date.now() - started}ms source=${source}`);
+        } catch {
+            logger.debug('[timing] claude session-notify sdk failed');
+        }
+    }
+    initObservers.set(options, id => deliver(id, { session_id: id }, 'init'));
+    return (id: string, data: SessionHookData) => deliver(id, data, 'hook');
+}
+
+export function notifyWindowsSessionInit(options: QueryOptions, id: string) {
+    initObservers.get(options)?.(id);
 }
 
 /**
