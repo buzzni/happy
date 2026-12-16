@@ -18,6 +18,15 @@ import {
 } from '@/daemon/machineLockdownPolicy';
 import { buildToolPolicyHookEntries, skillLocksFilePath, type HookCommand } from '@/toolPolicy/claudeHook';
 import { orgEndpointRoutingSettingsEnv } from './orgEndpointEnvKeys';
+import type { HookServerOptions } from './startHookServer';
+
+// The terminal still needs the file command. Only the SDK in this very process
+// can deliver the same notification without starting a shell and another Node.
+let sdkForwarder: { path: string; entry: string; notify: HookServerOptions['onSessionHook'] } | undefined;
+
+export function windowsSessionForwarder(path: string | undefined) {
+    return sdkForwarder && path === sdkForwarder.path ? sdkForwarder : undefined;
+}
 
 /**
  * Pure settings document. `permissions.deny` always guards broad kills; under
@@ -113,7 +122,7 @@ export function toolPolicyHookCommands(input: { execPath: string; scriptsDir: st
 export function generateHookSettingsFile(
     port: number,
     toolPolicy?: { secretFile: string; policyFile: string; protectedDirs?: string[] },
-    options: { disableBypassPermissions?: boolean } = {},
+    options: { disableBypassPermissions?: boolean; onSessionHook?: HookServerOptions['onSessionHook'] } = {},
 ): string {
     const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks');
     mkdirSync(hooksDir, { recursive: true });
@@ -152,6 +161,9 @@ export function generateHookSettingsFile(
     });
 
     writeFileSync(filepath, JSON.stringify(settings, null, 2), { mode: 0o600 });
+    sdkForwarder = process.platform === 'win32' && options.onSessionHook
+        ? { path: filepath, entry: JSON.stringify((settings.hooks as Record<string, unknown>).SessionStart), notify: options.onSessionHook }
+        : undefined;
     logger.debug(`[generateHookSettings] Created hook settings file: ${filepath}`);
 
     return filepath;
@@ -163,6 +175,7 @@ export function generateHookSettingsFile(
  * @param filepath - Path to the settings file to remove
  */
 export function cleanupHookSettingsFile(filepath: string): void {
+    if (sdkForwarder?.path === filepath) sdkForwarder = undefined;
     try {
         if (existsSync(filepath)) {
             unlinkSync(filepath);

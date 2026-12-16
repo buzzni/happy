@@ -1,3 +1,4 @@
+import { timeAdmission, timeAdmissionPause } from './setupTokenAdmissionTiming'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 export type StartDecision = { state: 'allowed'; validForMs: number } | { state: 'wait'; retryAfterMs: number; preferredAccountIds: string[] }
@@ -10,14 +11,14 @@ const UNANSWERED_START_PAUSE_MS = 500
 export async function waitForSetupTokenStart(deps: {
     requestId?: string;
     request(requestId: string, signal: AbortSignal): Promise<StartDecision>;
-    notify(): void;
+    notify(reason: 'start-budget' | 'account'): void;
     /** Another account has start budget left: true when the session moved there, so this account's wait ends unadmitted. */
     moveToPreferred?(): Promise<boolean>;
     moveFromExhausted?(): Promise<boolean>;
     signal: AbortSignal;
 }): Promise<boolean> {
     const requestId = deps.requestId ?? randomUUID();
-    let notified = false;
+    let notified: 'start-budget' | 'account' | undefined;
     let waits = 0;
     let unanswered = 0;
     let lastUnanswered: Error | undefined;
@@ -26,7 +27,7 @@ export async function waitForSetupTokenStart(deps: {
             const sentAt = performance.now();
             let decision: StartDecision;
             try {
-                decision = await deps.request(requestId, deps.signal);
+                decision = await timeAdmission('start', () => deps.request(requestId, deps.signal));
                 if (decision.state === 'allowed' && (!Number.isFinite(decision.validForMs) || decision.validForMs <= performance.now() - sentAt)) throw new Error('SETUP_TOKEN_START_EXPIRED');
             }
             catch (error) {
@@ -38,7 +39,7 @@ export async function waitForSetupTokenStart(deps: {
                 if (error instanceof Error && UNANSWERED_START.has(error.message)) {
                     lastUnanswered = error;
                     if (++unanswered < UNANSWERED_START_ATTEMPTS) {
-                        await delay(UNANSWERED_START_PAUSE_MS, undefined, { signal: deps.signal });
+                        await timeAdmissionPause('start-retry', UNANSWERED_START_PAUSE_MS, () => delay(UNANSWERED_START_PAUSE_MS, undefined, { signal: deps.signal }));
                         continue;
                     }
                 }
@@ -48,13 +49,17 @@ export async function waitForSetupTokenStart(deps: {
             if (decision.state === 'allowed') return true;
             if (decision.preferredAccountIds.length && deps.moveToPreferred && await deps.moveToPreferred()) return false;
             if (deps.signal.aborted) return false;
-            if (!notified) { notified = true; deps.notify(); }
-            if (deps.signal.aborted) return false;
             if (!Number.isFinite(decision.retryAfterMs) || decision.retryAfterMs <= 0) throw new Error('SETUP_TOKEN_START_INVALID_WAIT');
+            // An unavailable account can also produce a fixed 30s wait. Only the
+            // rolling start window produces a non-default delay without alternatives.
+            const reason = decision.retryAfterMs === 30_000 || decision.preferredAccountIds.length ? 'account' : 'start-budget';
+            if (notified !== reason) { notified = reason; deps.notify(reason); }
+            if (deps.signal.aborted) return false;
             // Bound unattended recovery to 60 polls (normally 30 minutes); never dispatch without a permit.
             if (++waits >= 60) throw new Error('SETUP_TOKEN_START_WAIT_EXHAUSTED');
             // Recheck eligibility/capacity at most once per 30 seconds while waiting.
-            await delay(Math.min(30_000, decision.retryAfterMs), undefined, { signal: deps.signal });
+            const ms = Math.min(30_000, decision.retryAfterMs);
+            await timeAdmissionPause(reason, ms, () => delay(ms, undefined, { signal: deps.signal }));
         }
         return false;
     } catch (error) {

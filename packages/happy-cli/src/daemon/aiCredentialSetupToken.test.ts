@@ -54,7 +54,7 @@ type Slot = { number: number; email: string; organizationUuid?: string; usageSta
 
 // A stateful stand-in for cswap. `marked` keeps managed metadata like the token runtime; an
 // unmarked build drops it, as upstream does.
-function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { readWindowsSwapRoster?: () => Promise<string>; runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
+function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { windowsSwapIdentity?: () => Promise<string | null>; readWindowsSwapRoster?: () => Promise<string>; runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
   const kind = options.runtime ?? 'marked'
   const state = { slots: [...initial], active: activeAccountNumber }
   const calls: Array<{ command: string; args: string[] }> = []
@@ -131,6 +131,7 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
     return { stdout: '', stderr: '' }
   })
   const runtime = createAiCredentialRuntime({
+    windowsSwapIdentity: options.windowsSwapIdentity,
     readWindowsSwapRoster: options.readWindowsSwapRoster,
     machineSetupTokenStart: options.machineStart ?? (async () => {}),
     machineSetupTokenAuthority: options.machineAuthority ?? (async () => {}),
@@ -683,6 +684,20 @@ describe('managed Claude setup-token runtime', () => {
       release()
       await Promise.allSettled([status, duplicate, launch])
     }
+  })
+
+  it('reuses Windows feature metadata at launch, but rejects a disabled slot after preparation', async () => {
+    const { runtime, calls, state } = fakeMachine([], null, { windowsSwapIdentity: async () => '윈도우 & 작업 PC' })
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    await runtime.capabilities()
+    calls.length = 0
+    const env = await runtime.sessionEnvironment('claude', { kind: 'claude-setup-token', managedAccountId: A,
+      groupScope: 'company-1', credentialGeneration: 1, bindingGrant: bindingGrant() })
+    state.slots[0]!.disabled = true
+    const start = vi.fn()
+    await expect(runtime.launchSession(env, start)).rejects.toThrow('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE')
+    expect(start).not.toHaveBeenCalled()
+    expect(calls.filter(row => row.command === 'cswap').map(row => row.args[0])).toEqual(['list', 'export', 'list', 'export'])
   })
 
   it('reads the slot roster and token export together for a launch, each helper start being expensive on Windows', async () => {

@@ -996,3 +996,20 @@ describe('moving to the account the member chose (Saycode specs/usage-org-accoun
     expect(unknown.deps.fetch).not.toHaveBeenCalled()
   })
 })
+
+it('records admission roster and Studio response times separately, including failed transport', async () => {
+  const debug = vi.spyOn(logger, 'debug').mockImplementation(() => {})
+  try {
+    const { switcher, deps } = setup({ disabledSetupTokenAccounts: async () => [] })
+    vi.mocked(deps.fetch).mockResolvedValueOnce(Response.json({ state: 'wait', retryAfterMs: 6000 }))
+      .mockRejectedValueOnce(new Error('connection failure'))
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    await switcher.capacity('session-a', RUNNING_A, 'reserve', actor, 'runtime', {})
+    await switcher.requestStart('session-a', RUNNING_A, 'input-r')
+    const lines = debug.mock.calls.map(c => String(c[0])).filter(s => s.startsWith('[timing] setup-token-admission '))
+    expect(lines.filter(l => l.includes('step=roster'))).toHaveLength(2)
+    expect(lines.join(' ')).toContain('step=http-reserve result=200')
+    expect(lines.join(' ')).toContain('step=http-start result=error')
+    expect(lines.join(' ')).not.toMatch(/org-a|session-a|signed.proof|input-r|connection failure/)
+  } finally { debug.mockRestore() }
+})

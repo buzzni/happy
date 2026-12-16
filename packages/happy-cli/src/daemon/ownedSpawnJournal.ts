@@ -24,9 +24,11 @@ function claimedSession(text: string | undefined): string | null {
 export function createOwnedSpawnJournal(home: string): OwnedSpawnJournal {
     const directory = join(home, 'owned-spawns');
     const path = (id: string) => join(directory, createHash('sha256').update(id).digest('hex') + '.json');
+    let firstWindowsCheck = process.platform === 'win32';
     async function prepare() {
         await mkdir(directory, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
-        await protectStandaloneObservationDirectory(directory);
+        await protectStandaloneObservationDirectory(directory, firstWindowsCheck ? 'owned-empty' : false);
+        firstWindowsCheck = false;
     }
     async function syncDirectory() {
         if (process.platform === 'win32') return;

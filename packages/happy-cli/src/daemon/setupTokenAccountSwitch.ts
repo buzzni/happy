@@ -17,6 +17,7 @@ import type { AiAuthSelection, SetupTokenBinding } from './sessionEnv'
 import { parseSharedMachineSetupTokenAuthority, readSetupTokenResumeSelection, SETUP_TOKEN_BINDING_ENV, sharedMachineSetupTokenAccount } from './sessionEnv'
 import type { TrackedSession } from './types'
 import type { SessionPersistenceResult } from '@/persistence'
+import { timeAdmission } from '../claude/setupTokenAdmissionTiming'
 import { logger } from '@/ui/logger'
 import { studioMachineRouteUrl, type StudioCapacityOperation, type StudioDaemonRoute } from './studioMachineRoutes'
 
@@ -386,8 +387,8 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
         return open('account not held by this PC')
       }
       stage = 'request'
-      const response = await post('shared/start', { machineId: deps.machineId, companyId: proof.companyId, sessionId,
-        managedAccountId: shared.managedAccountId, credentialGeneration: proof.credentialGeneration, requestId })
+      const response = await timeAdmission('http-shared-start', () => post('shared/start', { machineId: deps.machineId, companyId: proof.companyId, sessionId,
+        managedAccountId: shared.managedAccountId, credentialGeneration: proof.credentialGeneration, requestId }))
       stage = 'response'
       if (!response.ok) {
         const refusal = await response.json().catch(() => null) as { error?: string } | null;
@@ -425,18 +426,21 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
           if (operation === 'observe') extra = { ...extra, managedAccountId: currentId, credentialGeneration: generation, startSource: parsed ? 'bound' : 'legacy' };
           // Observe re-checks a start permit that expires 15 s after issue; the disabled list (cswap, behind the
           // credential queue) only matters to claim and reserve, and waiting for it there let the permit lapse.
-          const disabled = operation === 'observe' ? [] : await disabledAccounts(operation === 'claim' ? { fresh: true } : undefined);
+          const disabled = operation === 'observe' ? [] : await timeAdmission('roster', () => disabledAccounts(operation === 'claim' ? { fresh: true } : undefined));
           if (operation === 'claim' && (extra?.managedAccountId !== currentId || extra?.credentialGeneration !== generation || disabled.includes(currentId))) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' };
           if (operation === 'reserve') extra = { ...extra, excludeManagedAccountIds: disabled };
         }
         const body = JSON.stringify({ ...extra, companyId: actor.companyId, machineId: deps.machineId, sessionId, requestId: actor.requestId, contentHash: actor.contentHash, actorProof: actor.proof, runtimeId });
         const authorization = `Bearer ${deps.bearer()}`;
         stage = 'request';
-        const response = await deps.fetch(studioMachineRouteUrl(deps.studioOrigin, `capacity/${operation}`), {
+        const origin = deps.studioOrigin;
+        const request = () => deps.fetch(studioMachineRouteUrl(origin, `capacity/${operation}`), {
           method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
           headers: { Authorization: authorization, 'Content-Type': 'application/json' },
           body,
         });
+        const response = operation === 'reserve' || operation === 'claim' || operation === 'observe' || operation === 'delivery'
+          ? await timeAdmission(`http-${operation}`, request) : await request();
         stage = 'response';
         if (!response.ok) {
           // Only the capacity handler speaks CAPACITY_*; anything else (the global auth gate, a proxy) is named by its status.
@@ -484,9 +488,9 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
       let stage: 'prepare' | 'request' | 'response' = 'prepare'
       try {
         signal?.throwIfAborted()
-        const disabled = await disabledAccounts()
+        const disabled = await timeAdmission('roster', () => disabledAccounts())
         stage = 'request'
-        const response = await post('start', { machineId: deps.machineId, sessionId, companyId: binding.companyId, bindingNonce: binding.nonce, requestId, ...(disabled.length ? { excludeManagedAccountIds: disabled } : {}) })
+        const response = await timeAdmission('http-start', () => post('start', { machineId: deps.machineId, sessionId, companyId: binding.companyId, bindingNonce: binding.nonce, requestId, ...(disabled.length ? { excludeManagedAccountIds: disabled } : {}) }))
         stage = 'response'
         if (!response.ok) {
           const body = await response.json().catch(() => null) as { error?: unknown } | null

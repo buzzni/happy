@@ -11,6 +11,7 @@ import { isAbsolute, join } from 'node:path'
 import type { QueryOptions, QueryPrompt, SDKMessage } from './types'
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { ensureLocalProxyBypass } from '../utils/proxyBypass'
+import { windowsSessionForwarder } from '../utils/generateHookSettings'
 import { logger } from '@/ui/logger'
 import { resolveHappyEntrypoint } from './happyEntrypoint'
 import { queryWithPinnedCredential, queryWithPinnedEndpoint } from './credentialPin'
@@ -30,7 +31,8 @@ const isolatedMemoryEnvironment = Object.freeze({
 export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): Query {
     const opts = params.options
     const endpointRouting = orgEndpointRoutingSettingsEnv(process.env)
-    const settings = resolveSettings(opts, endpointRouting)
+    const hooks: NonNullable<Options['hooks']> = {}
+    const settings = resolveSettings(opts, endpointRouting, hooks)
 
     // Build system prompt
     let systemPrompt: Options['systemPrompt'] = undefined
@@ -64,6 +66,7 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
         plugins: opts?.plugins,
         systemPrompt,
         settings,
+        ...(hooks.SessionStart ? { hooks } : {}),
         strictMcpConfig: opts?.isolatedAutomationContext ? true : opts?.strictMcpConfig,
         sessionId: undefined,
         effort: opts?.effort,
@@ -156,14 +159,16 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     })
 }
 
-function resolveSettings(opts: QueryOptions | undefined, endpointRouting?: Record<string, string>): string | undefined {
+function resolveSettings(opts: QueryOptions | undefined, endpointRouting: Record<string, string> | undefined, hooks: NonNullable<Options['hooks']>): string | undefined {
+    const forwarder = !opts?.spawnClaudeCodeProcess && !opts?.isolatedAutomationContext ? windowsSessionForwarder(opts?.settingsPath) : undefined
     const denyRules = opts?.permissionsDeny ?? []
     // A name Saycode supplies in `mcpServers` keeps its server: only the user's own entry of that name is denied.
     const deniedServers = [...new Set([...findEmptySyncedPluginServers(), ...(opts?.deniedMcpServers ?? [])])].filter(name => !opts?.mcpServers?.[name])
     // SDK 는 settings 파일 경로와 sandbox 옵션의 동시 사용을 거부한다. 우리 규칙을
     // 경로로 넘기면 CLI 가 그 파일만 읽고 여기서 더한 것은 사라지므로, 합쳐야 할
     // 것이 하나라도 있으면 인라인한다.
-    if (!opts?.isolatedAutomationContext && !opts?.disabledPlugins?.length && !endpointRouting && deniedServers.length === 0 && (!opts?.settingsPath || (!opts.sandbox && denyRules.length === 0))) return opts?.settingsPath
+    const usePath = !opts?.isolatedAutomationContext && !opts?.disabledPlugins?.length && !endpointRouting && deniedServers.length === 0 && (!opts?.settingsPath || (!opts.sandbox && denyRules.length === 0))
+    if (usePath && !forwarder) return opts?.settingsPath
     const rawSettings = opts?.settingsPath ? readFileSync(opts.settingsPath, 'utf8') : '{}'
     let parsedSettings: unknown
     try {
@@ -174,6 +179,23 @@ function resolveSettings(opts: QueryOptions | undefined, endpointRouting?: Recor
     if (!parsedSettings || typeof parsedSettings !== 'object' || Array.isArray(parsedSettings)) {
         throw new Error('Claude hook settings must be a JSON object before sandbox merge')
     }
+    const commands = (parsedSettings as { hooks?: Record<string, unknown> }).hooks
+    if (forwarder && commands && JSON.stringify(commands.SessionStart) === forwarder.entry) {
+        delete commands.SessionStart
+        hooks.SessionStart = [{ hooks: [async input => {
+            if (input.hook_event_name === 'SessionStart' && typeof input.session_id === 'string' && input.session_id) {
+                const started = Date.now()
+                try {
+                    forwarder.notify(input.session_id, input)
+                    logger.debug(`[timing] claude session-notify sdk ${Date.now() - started}ms`)
+                } catch {
+                    // Like the terminal forwarder, a failed notification must not block the session.
+                    logger.debug('[timing] claude session-notify sdk failed')
+                }
+            }
+            return {}
+        }] }]
+    } else if (usePath) return opts?.settingsPath
     if (opts?.isolatedAutomationContext) {
         const settings = parsedSettings as Record<string, unknown>
         const settingsEnv = settings.env ?? {}

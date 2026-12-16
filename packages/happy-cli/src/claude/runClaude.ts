@@ -38,7 +38,7 @@ import { notifyDaemonSessionStarted, takeDaemonAppWarmTurnGrant } from '@/daemon
 import { initialMachineMetadata } from '@/daemon/run';
 import { createChangeTitleHandler, startHappyServer } from '@/claude/utils/startHappyServer';
 import { linkedPullRequestToolsAllowed } from '@/claude/utils/linkedPullRequestTools';
-import { startHookServer } from '@/claude/utils/startHookServer';
+import { startHookServer, type HookServerOptions } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile } from '@/claude/utils/generateHookSettings';
 import { handOffCuaToShadowProxy, isToolPolicyEnabled } from '@/toolPolicy/claudeHook';
 import { CUA_UPSTREAM_ENV_VAR } from '@/toolPolicy/cuaProxy';
@@ -1000,7 +1000,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const toolPolicyGate = cuaHandOff ?? toolPolicy?.gate;
 
     // Start Hook server for receiving Claude session notifications
-    const hookServer = await startHookServer({
+    const hookOptions: HookServerOptions = {
         ...(toolPolicy && toolPolicyGate ? { preToolUse: { secret: toolPolicy.secret, decide: toolPolicyGate.decide, toolsListed: toolPolicyGate.toolsListed, unattended: () => turnAttendance.policyUnattended() } } : {}),
         onSessionHook: (sessionId, data) => {
             logger.debug(`[START] Session hook received: ${sessionId}`, data);
@@ -1029,7 +1029,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 }
             }
         }
-    });
+    };
+    const hookServer = await startHookServer(hookOptions);
     logger.debug(`[START] Hook server started on port ${hookServer.port}`);
 
     // Generate hook settings file for Claude. Rewritten when the organization requirements in force change:
@@ -1041,7 +1042,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             policyFile: toolPolicy.policyFile,
             ...(orgGate?.toolRules() ? { protectedDirs: [orgRequirementsDirectory(orgRequirementsHome)] } : {}),
         } : undefined,
-        orgGate && !orgGate.bypassAllowed() ? { disableBypassPermissions: true } : {},
+        { onSessionHook: hookOptions.onSessionHook, disableBypassPermissions: Boolean(orgGate && !orgGate.bypassAllowed()) },
     );
     const hookSettingsPath = writeHookSettings();
 

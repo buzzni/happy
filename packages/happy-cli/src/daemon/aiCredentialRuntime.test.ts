@@ -4779,6 +4779,26 @@ describe('Windows turn admission', () => {
     schemaVersion: 1, activeAccountNumber: null, accounts: [{ ...row, number: 1, disabled }],
   }), stderr: '' })
 
+  it('shares concurrent Windows roster reads only until an intervening operation or change', async () => {
+    let disabled = false
+    const execFile = vi.fn(async () => listed(disabled))
+    const readWindowsSwapRoster = vi.fn(async () => roster(disabled))
+    const { runtime } = setup({ execFile, readWindowsSwapRoster })
+    await runtime.setupTokenAccounts()
+    const first = runtime.setupTokenAccounts()
+    const second = runtime.setupTokenAccounts()
+    await Promise.all([first, second])
+    expect(readWindowsSwapRoster).toHaveBeenCalledTimes(1)
+    disabled = true
+    expect(await runtime.setupTokenAccounts()).toEqual([{ managedAccountId: id, disabled: true }])
+    expect(execFile).toHaveBeenCalledTimes(2)
+    const before = runtime.setupTokenAccounts()
+    const writer = runtime.rotation({ action: 'stop' })
+    const after = runtime.setupTokenAccounts()
+    await Promise.all([before, writer, after])
+    expect(execFile.mock.calls.length).toBeGreaterThanOrEqual(3)
+  })
+
   it('checks the live flags on every turn, re-probes on a change and bounds reuse', async () => {
     let now = 0, disabled = false
     const execFile = vi.fn(async () => listed(disabled))
@@ -4830,7 +4850,28 @@ describe('Windows turn admission', () => {
     expect(execFile).toHaveBeenCalledTimes(3)
   })
 
-  it('reuses only a recent positive result from the same Windows installation', async () => {
+  it('warms only an installed Windows runtime and shares the static check with demand', async () => {
+    let key: string | null = null
+    const seen: string[] = []
+    const execFile = vi.fn(async (_file: string, args: string[]) => {
+      seen.push(args.join(' '))
+      return { stdout: '{"version":1,"artifact":"saycode-setup-token-runtime-v1","managedAccountMetadata":true}', stderr: '' }
+    })
+    const { runtime } = setup({ execFile, windowsSwapIdentity: async () => key })
+    await runtime.warmWindowsCapabilities()
+    expect(seen).toEqual([])
+    key = '한글 & PC'
+    await Promise.all([runtime.warmWindowsCapabilities(), runtime.capabilities()])
+    await runtime.capabilities()
+    expect(seen).toEqual(['token-runtime capabilities'])
+    key = 'changed'
+    execFile.mockRejectedValueOnce(new Error('offline'))
+    await runtime.warmWindowsCapabilities()
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(3)
+  })
+
+  it('reuses positive capabilities across idle time only on the same Windows installation', async () => {
     let key: string | null = 'first'
     let now = 1
     let supported = true
@@ -4843,27 +4884,28 @@ describe('Windows turn admission', () => {
     now += 29_999
     await runtime.capabilities()
     expect(execFile).toHaveBeenCalledTimes(1)
-    now++
+    now += 600_000
     await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(1)
     key = 'second'
     await runtime.capabilities()
-    expect(execFile).toHaveBeenCalledTimes(3)
-    now--
+    expect(execFile).toHaveBeenCalledTimes(2)
+    now = 0
     await runtime.capabilities()
     key = null
     await runtime.capabilities()
     await runtime.capabilities()
-    expect(execFile).toHaveBeenCalledTimes(6)
+    expect(execFile).toHaveBeenCalledTimes(5)
     key = 'third'
     supported = false
     await runtime.capabilities()
     supported = true
     await runtime.capabilities()
     await runtime.capabilities()
-    expect(execFile).toHaveBeenCalledTimes(8)
+    expect(execFile).toHaveBeenCalledTimes(7)
     await runtime.rotation({ action: 'stop' })
     await runtime.capabilities()
-    expect(execFile).toHaveBeenCalledTimes(9)
+    expect(execFile).toHaveBeenCalledTimes(8)
   })
 
   it('keeps list and status live while sharing a verified capability with the Windows status view', async () => {
