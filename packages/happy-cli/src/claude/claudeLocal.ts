@@ -21,6 +21,7 @@ import { filterCredentialsFromEnv } from "@/sandbox/config";
 import { MandatorySandboxError, resolveSandboxInitFailureAction, type SandboxPolicyMode } from "@/sandbox/sandboxPolicy";
 import { describeSandboxCapabilityFailure, verifySandboxExecutionCapability } from "@/sandbox/executionCapability";
 import { sanitizeChildEnv } from "@/utils/childEnv";
+import { readRootClaudeMode, resolveRootClaudeLaunch } from "./utils/rootClaudeMode";
 import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from "./utils/claudeAuthOverrideEnv";
 import { HAPPY_AI_AUTH_SOURCE_ENV, normalizeAiAuthSource } from "@/usage/aiAuthSource";
 
@@ -359,8 +360,21 @@ export async function claudeLocal(opts: {
                                 opts.sandboxPolicyMode ?? 'owner-choice',
                             );
 
-                            if (opts.allowBypass !== false && !spawnArgs.includes('--dangerously-skip-permissions')) {
+                            // Claude Code refuses this flag as root and would not start, so a root runner opens the screen in
+                            // the mode its person chose instead (aplus specs/root-daemon-claude-mode): `sandbox` keeps the
+                            // skip, `ask` accepts edits, and no choice opens in `auto`, which judges each tool itself.
+                            const uid = process.getuid?.();
+                            const rootLaunch = resolveRootClaudeLaunch({ uid, rootClaudeMode: uid === 0 ? readRootClaudeMode() : undefined, requestedMode: 'bypassPermissions' });
+                            const rootPermissionMode = rootLaunch.kind === 'ask' ? 'acceptEdits' : rootLaunch.kind === 'refuse' ? 'auto' : null;
+                            if (opts.allowBypass === false) {
+                                // An organization ceiling already put its mode in the args (codexcli-org-requirements R10.10).
+                            } else if (rootPermissionMode) {
+                                if (!spawnArgs.some(arg => arg === '--permission-mode' || arg.startsWith('--permission-mode='))) {
+                                    spawnArgs = [...spawnArgs, '--permission-mode', rootPermissionMode];
+                                }
+                            } else if (!spawnArgs.includes('--dangerously-skip-permissions')) {
                                 spawnArgs = [...spawnArgs, '--dangerously-skip-permissions'];
+                                if (rootLaunch.kind === 'sandbox') Object.assign(env, rootLaunch.env);
                             }
 
                             const fullCommand = [
@@ -412,6 +426,7 @@ export async function claudeLocal(opts: {
                             spawnCommand = null;
                             spawnWithShell = false;
                             spawnArgs = [claudeCliPath, ...args];
+                            delete env.IS_SANDBOX;
                         }
                     }
                 }

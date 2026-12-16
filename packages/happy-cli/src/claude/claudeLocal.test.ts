@@ -61,6 +61,12 @@ vi.mock('./utils/claudeCheckSession', () => ({
     claudeCheckSession: vi.fn(() => true) // Always return true (session exists)
 }));
 
+const { mockReadRootClaudeMode } = vi.hoisted(() => ({ mockReadRootClaudeMode: vi.fn((): 'ask' | 'sandbox' | undefined => undefined) }));
+vi.mock('./utils/rootClaudeMode', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('./utils/rootClaudeMode')>()),
+    readRootClaudeMode: () => mockReadRootClaudeMode(),
+}));
+
 vi.mock('@/sandbox/manager', () => ({
     initializeSandbox: mockInitializeSandbox,
     wrapCommand: mockWrapCommand,
@@ -540,6 +546,109 @@ describe('claudeLocal --continue handling', () => {
         const command = mockWrapCommand.mock.calls.at(-1)?.[0] as string;
         expect(command).not.toContain('--dangerously-skip-permissions');
         expect(command).toContain("'--permission-mode' 'default'");
+    });
+
+    // Claude Code refuses --dangerously-skip-permissions as root, so a sandboxed `scode` screen on a root daemon never
+    // started. Each root mode gets the screen mode it means instead (aplus specs/root-daemon-claude-mode).
+    it.each([
+        ['opens the sandboxed screen in auto when the root runner chose no mode', undefined, 'auto'],
+        ['opens the sandboxed screen in accept-edits when the root runner chose ask', 'ask' as const, 'acceptEdits'],
+    ])('%s', async (_label, rootMode, expectedMode) => {
+        const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
+        mockReadRootClaudeMode.mockReturnValueOnce(rootMode);
+        try {
+            await claudeLocal({
+                abort: new AbortController().signal,
+                sessionId: null,
+                path: '/tmp/workspace',
+                onSessionFound,
+                claudeArgs: [],
+                sandboxConfig: {
+                    enabled: true,
+                    workspaceRoot: '~/projects',
+                    sessionIsolation: 'workspace',
+                    customWritePaths: [],
+                    denyReadPaths: [],
+                    extraWritePaths: [],
+                    denyWritePaths: [],
+                    networkMode: 'allowed',
+                    allowedDomains: [],
+                    deniedDomains: [],
+                    allowLocalBinding: true,
+                },
+            });
+        } finally {
+            getuid.mockRestore();
+        }
+        const command = mockWrapCommand.mock.calls.at(-1)?.[0] as string;
+        expect(command).not.toContain('--dangerously-skip-permissions');
+        expect(command).toContain(`'--permission-mode' '${expectedMode}'`);
+    });
+
+    // An explicit mode in the launch args is the caller's; the root default never replaces it.
+    it('keeps a permission mode already in the args for a root runner', async () => {
+        const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
+        try {
+            await claudeLocal({
+                abort: new AbortController().signal,
+                sessionId: null,
+                path: '/tmp/workspace',
+                onSessionFound,
+                claudeArgs: ['--permission-mode', 'plan'],
+                sandboxConfig: {
+                    enabled: true,
+                    workspaceRoot: '~/projects',
+                    sessionIsolation: 'workspace',
+                    customWritePaths: [],
+                    denyReadPaths: [],
+                    extraWritePaths: [],
+                    denyWritePaths: [],
+                    networkMode: 'allowed',
+                    allowedDomains: [],
+                    deniedDomains: [],
+                    allowLocalBinding: true,
+                },
+            });
+        } finally {
+            getuid.mockRestore();
+        }
+        const command = mockWrapCommand.mock.calls.at(-1)?.[0] as string;
+        expect(command).toContain("'--permission-mode' 'plan'");
+        expect(command).not.toContain("'auto'");
+    });
+
+    // `happy root-mode sandbox` (aplus specs/root-daemon-claude-mode) is the person's choice to skip prompts as root.
+    it('keeps the bypass flag with IS_SANDBOX=1 when the root runner chose sandbox', async () => {
+        const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
+        mockReadRootClaudeMode.mockReturnValueOnce('sandbox');
+        try {
+            await claudeLocal({
+                abort: new AbortController().signal,
+                sessionId: null,
+                path: '/tmp/workspace',
+                onSessionFound,
+                claudeArgs: [],
+                sandboxConfig: {
+                    enabled: true,
+                    workspaceRoot: '~/projects',
+                    sessionIsolation: 'workspace',
+                    customWritePaths: [],
+                    denyReadPaths: [],
+                    extraWritePaths: [],
+                    denyWritePaths: [],
+                    networkMode: 'allowed',
+                    allowedDomains: [],
+                    deniedDomains: [],
+                    allowLocalBinding: true,
+                },
+            });
+        } finally {
+            getuid.mockRestore();
+        }
+        const command = mockWrapCommand.mock.calls.at(-1)?.[0] as string;
+        expect(command).toContain('--dangerously-skip-permissions');
+        const env = mockSpawn.mock.calls.at(-1)?.[2].env as Record<string, string>;
+        expect(env.IS_SANDBOX).toBe('1');
     });
 
 
