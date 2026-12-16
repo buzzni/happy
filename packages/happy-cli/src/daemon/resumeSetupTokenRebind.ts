@@ -11,7 +11,9 @@ import type { ResumeSessionResult } from '@/modules/common/registerCommonHandler
 import { AiCredentialRuntimeError } from './aiCredentialRuntime'
 import { shareInFlight } from './resumeGuards'
 import type { RebindResult } from './setupTokenAccountSwitch'
-import { readSetupTokenResumeSelection, type SaycodeAgentEnvironment } from './sessionEnv'
+import { readSetupTokenResumeSelection, type AiAuthSelection, type SaycodeAgentEnvironment } from './sessionEnv'
+import { ORG_ENDPOINT_BINDING_ENV, PERSONAL_ENDPOINT_BINDING_ENV, SETUP_TOKEN_BINDING_ENV } from '@/utils/childEnv'
+import { AGENT_PLAN_DESCRIPTOR_ENV } from '@/launcher/agentPlanLaunch'
 
 /**
  * The recorded account itself is gone or replaced; an unexpected failure (with a cause) is not a reason to move.
@@ -38,6 +40,22 @@ export async function resumeSetupTokenEnvironment(input: {
   }
 }
 
+type FreshResumeSelection = Extract<AiAuthSelection, { kind: 'claude-setup-token' }>
+/** Whatever a session recorded about where it runs; a fresh grant never replaces any of them. */
+const RECORDED_SOURCES = [SETUP_TOKEN_BINDING_ENV, MANUAL_PERSONAL_ENV, PERSONAL_ENDPOINT_BINDING_ENV, ORG_ENDPOINT_BINDING_ENV, AGENT_PLAN_DESCRIPTOR_ENV] as const
+
+/**
+ * Saycode specs/unbound-session-org-resume — a conversation that started before this PC had an organization
+ * assignment recorded no account, so its resume is refused like any unbound launch (SELECTION_REQUIRED). Desktop
+ * then sends the Studio grant a new conversation carries; only a session with no recorded source takes it.
+ */
+export function freshResumeSelection(selection: AiAuthSelection | undefined, agentEnvironment: SaycodeAgentEnvironment | undefined): FreshResumeSelection | undefined {
+  if (selection === undefined) return undefined
+  if (selection.kind !== 'claude-setup-token' || selection.personalSelection) throw new Error('CLAUDE_SETUP_TOKEN_RESUME_SELECTION_UNSUPPORTED')
+  if (RECORDED_SOURCES.some(key => agentEnvironment?.[key] !== undefined)) throw new Error('CLAUDE_SETUP_TOKEN_RESUME_SELECTION_RECORDED')
+  return selection
+}
+
 /** Saycode specs/claude-org-personal-coexistence I: resume only on the organization this daemon recorded. */
 export type ResumeAuthRequirement = { version: 1; kind: 'organization'; companyId: string }
 
@@ -56,8 +74,9 @@ export function parseResumeAuthRequirement(value: unknown): ResumeAuthRequiremen
  * A Desktop that turned personal Claude off cannot see which account an idle-reaped conversation used.
  * The recorded binding can: a session that has one never resumes on a personal login (see above).
  */
-export function organizationResumeRefusal(requirement: ResumeAuthRequirement | undefined, agentEnvironment: SaycodeAgentEnvironment | undefined, restoringManual = false): string | undefined {
+export function organizationResumeRefusal(requirement: ResumeAuthRequirement | undefined, agentEnvironment: SaycodeAgentEnvironment | undefined, restoringManual = false, fresh?: FreshResumeSelection): string | undefined {
   if (!requirement) return undefined
+  if (fresh) return fresh.groupScope === requirement.companyId ? undefined : 'CLAUDE_ORGANIZATION_RESUME_REQUIRED'
   if (agentEnvironment?.[MANUAL_PERSONAL_ENV] !== undefined && !restoringManual) return 'CLAUDE_ORGANIZATION_RESUME_REQUIRED'
   let companyId: string | undefined
   try { companyId = readSetupTokenResumeSelection(agentEnvironment)?.binding.companyId } catch { /* An unreadable record proves nothing. */ }

@@ -38,6 +38,14 @@ async function fixture() {
 }
 
 describe('StandaloneSessionOwner', () => {
+  it('hands the owner-contact frame to the native launch and returns whether the root got the pipe', async () => {
+    const f = await fixture();
+    f.launch.mockImplementationOnce((async () => ({ pid: 100, childProcess: {} as ChildProcess, resume: vi.fn(),
+      exit: deferred<any>().promise, ownerContact: true })) as never);
+    const launch = await f.owner.prepare({ ...f.input, ownerContactFrame: '{"capability":"c"}' });
+    expect(f.launch).toHaveBeenCalledWith(expect.objectContaining({ ownerContactFrame: '{"capability":"c"}' }));
+    expect(launch.ownerContact).toBe(true);
+  });
   it('reserves before spawn, closes admission synchronously, and fans out beyond four workers', async () => {
     const f = await fixture();
     const launches = await Promise.all(Array.from({ length: 5 }, () => f.owner.prepare(f.input)));

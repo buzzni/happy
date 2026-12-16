@@ -60,23 +60,23 @@ export async function legacySessionSocketAllowed(db: WorkMachineLookup, accountI
     return protectedSession === null;
 }
 
-const daemonSocketEvents = new Set([
+export const daemonSocketEvents = new Set([
     'ping', 'machine-alive', 'machine-update-metadata', 'machine-update-state', 'rpc-register', 'rpc-unregister',
 ]);
 // Relay handlers bind frames to the terminal or preview opened by the daemon.
-const daemonRelayEvents = new Set([
+export const daemonRelayEvents = new Set([
     'proxy-ws-data', 'proxy-ws-close', 'terminal-frame', 'terminal-snapshot', 'terminal-frame-gap', 'terminal-closed',
 ]);
 // The automation handler locks the generation per call and decides drain itself.
-const daemonAutomationEvents = new Set([
+export const daemonAutomationEvents = new Set([
     'automation-key-register', 'automation-sync', 'automation-sync-ack', 'automation-claim', 'automation-missed-record',
     'automation-run-start', 'automation-run-heartbeat', 'automation-conversation-deliver', 'automation-run-report',
     'session-followup-sync', 'session-followup-claim', 'session-followup-evaluate', 'session-followup-deliver',
 ]);
-const sessionSocketEvents = new Set([
+export const sessionSocketEvents = new Set([
     'update-metadata', 'update-state', 'session-alive', 'session-stream', 'session-stream-watch', 'message', 'session-end', 'usage-report', 'provider-usage-report',
 ]);
-const rpcTargetEvents = new Set(['rpc-register', 'rpc-unregister', 'rpc-call']);
+export const rpcTargetEvents = new Set(['rpc-register', 'rpc-unregister', 'rpc-call']);
 
 interface MachineSocketEvent {
     accountId: string;
@@ -102,25 +102,36 @@ export function inArrivalOrder<Packet>(middleware: (packet: Packet, next: (error
     };
 }
 
-export async function workMachineSocketMayAct(db: WorkMachineLookup, input: MachineSocketEvent): Promise<boolean> {
-    const { accountId, socketMachineId, socketSessionId, workMachineBrowser, claims, event, payload, now } = input;
+/**
+ * The machine, session or RPC scope an inbound event names: an RPC's method prefix, a daemon
+ * event's `machineId`, or a session event's `sid`/`sessionId`. Not ok when a session event names
+ * two different conversations.
+ */
+export function socketEventTarget(event: string, payload: unknown): { ok: true; target: string | undefined } | { ok: false } {
     const data = payload && typeof payload === 'object' ? payload as Record<string, unknown> : null;
-    let target: string | undefined;
-    const isRpc = rpcTargetEvents.has(event);
-    const isSessionEvent = sessionSocketEvents.has(event);
-    if (isRpc) {
+    if (rpcTargetEvents.has(event)) {
         const method = data?.method;
         const separator = typeof method === 'string' ? method.indexOf(':') : -1;
-        target = typeof method === 'string' && separator > 0 ? method.slice(0, separator) : undefined;
-    } else if (daemonSocketEvents.has(event) && typeof data?.machineId === 'string') {
-        target = data.machineId;
-    } else if (isSessionEvent) {
+        return { ok: true, target: typeof method === 'string' && separator > 0 ? method.slice(0, separator) : undefined };
+    }
+    if (daemonSocketEvents.has(event) && typeof data?.machineId === 'string') return { ok: true, target: data.machineId };
+    if (sessionSocketEvents.has(event)) {
         // Handlers read one key or the other (usage-report reads `sessionId`),
         // so an event naming two conversations has no single target.
-        if (data?.sid != null && data?.sessionId != null && data.sid !== data.sessionId) return false;
+        if (data?.sid != null && data?.sessionId != null && data.sid !== data.sessionId) return { ok: false };
         const sid = data?.sid ?? data?.sessionId;
-        target = typeof sid === 'string' ? sid : undefined;
+        return { ok: true, target: typeof sid === 'string' ? sid : undefined };
     }
+    return { ok: true, target: undefined };
+}
+
+export async function workMachineSocketMayAct(db: WorkMachineLookup, input: MachineSocketEvent): Promise<boolean> {
+    const { accountId, socketMachineId, socketSessionId, workMachineBrowser, claims, event, payload, now } = input;
+    const isRpc = rpcTargetEvents.has(event);
+    const isSessionEvent = sessionSocketEvents.has(event);
+    const named = socketEventTarget(event, payload);
+    if (!named.ok) return false;
+    const target = named.target;
 
     if (claims) {
         if (claims.accountId !== accountId || claims.expiresAt <= now) return false;

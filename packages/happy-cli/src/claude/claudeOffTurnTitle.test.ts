@@ -79,6 +79,30 @@ function fakeQuery(messages: unknown[]) {
 }
 
 describe('createClaudeTitleBridge', () => {
+    it('waits for output before launching one Windows title query', async () => {
+        const { runQuery } = fakeQuery([{ type: 'result', subtype: 'success', result: '{"title":"T"}' }]);
+        const bridge = createClaudeTitleBridge({ runQuery: runQuery as never });
+        const pending = bridge.run({ prompt: 'P', signal: new AbortController().signal });
+        bridge.provide(base, true);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        expect(runQuery).not.toHaveBeenCalled();
+        bridge.firstOutput();
+        bridge.firstOutput();
+        await expect(pending).resolves.toBe('{"title":"T"}');
+        expect(runQuery).toHaveBeenCalledOnce();
+    });
+
+    it('withdraws a deferred Windows title when the main query ends without output', async () => {
+        const { runQuery } = fakeQuery([]);
+        const bridge = createClaudeTitleBridge({ runQuery: runQuery as never });
+        const pending = bridge.run({ prompt: 'P', signal: new AbortController().signal });
+        bridge.provide(base, true);
+        bridge.clear();
+        bridge.firstOutput();
+        await expect(pending).rejects.toThrow('ended before output');
+        expect(runQuery).not.toHaveBeenCalled();
+    });
+
     it('shouldWaitForTheMainQueryOptionsThenReturnTheTitleJson', async () => {
         const { runQuery, calls } = fakeQuery([{ type: 'result', subtype: 'success', result: '```json\n{"title":"T","branchSlug":"a-b"}\n```' }]);
         const bridge = createClaudeTitleBridge({ runQuery: runQuery as never });

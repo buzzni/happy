@@ -11,6 +11,7 @@ import { isAbsolute, join } from 'node:path'
 import type { QueryOptions, QueryPrompt, SDKMessage } from './types'
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { ensureLocalProxyBypass } from '../utils/proxyBypass'
+import { logger } from '@/ui/logger'
 import { resolveHappyEntrypoint } from './happyEntrypoint'
 import { queryWithPinnedCredential, queryWithPinnedEndpoint } from './credentialPin'
 import { foldModelToOrgEndpoint } from '../utils/orgEndpointModel'
@@ -95,6 +96,7 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     env.CLAUDE_CODE_ENTRYPOINT = resolveHappyEntrypoint(process.env.CLAUDE_CODE_ENTRYPOINT)
     if (opts?.isolatedAutomationContext) Object.assign(env, isolatedMemoryEnvironment)
     if (opts?.emitSessionStateEvents) env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS = '1'
+    if (opts?.claudeCodeEnv) Object.assign(env, opts.claudeCodeEnv)
     if (opts?.mcpServers && Object.keys(opts.mcpServers).length > 0) {
         ensureLocalProxyBypass(env)
     }
@@ -128,9 +130,19 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     // The daemon already selected this session's organization OAuth token. Pin it after
     // filesystem settings load too: settings.env can otherwise replace the spawn's token.
     // API-key/gateway and ordinary personal sessions keep their existing authentication.
-    if (env.HAPPY_AI_AUTH_SOURCE === 'org-bundle' && env.CLAUDE_CODE_OAUTH_TOKEN) return queryWithPinnedCredential(sdkQuery, {
-        prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
-    }, env.CLAUDE_CODE_OAUTH_TOKEN, 'organization')
+    if (env.HAPPY_AI_AUTH_SOURCE === 'org-bundle' && env.CLAUDE_CODE_OAUTH_TOKEN) {
+        // Opt-in comparison with the isolated account probe. A quicker initialize reply
+        // does not imply an earlier system/init. Leave existing child settings untouched.
+        if (process.platform === 'win32' && !sdkOptions.pathToClaudeCodeExecutable
+            && process.env.HAPPY_WINDOWS_CLAUDE_TRAFFIC_TEST === '1'
+            && !Object.keys(env).some(key => key.toUpperCase() === 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC')) {
+            env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
+            logger.debug('[timing] claude SDK trial CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1')
+        }
+        return queryWithPinnedCredential(sdkQuery, {
+            prompt: params.prompt as string | AsyncIterable<SDKUserMessage>, options: sdkOptions,
+        }, env.CLAUDE_CODE_OAUTH_TOKEN, 'organization')
+    }
 
     // An organization LLM endpoint's address, token and models would otherwise be replaced by the same keys in a
     // user or project settings file. No fallback: a session whose environment the pin cannot read does not start.
@@ -146,11 +158,12 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
 
 function resolveSettings(opts: QueryOptions | undefined, endpointRouting?: Record<string, string>): string | undefined {
     const denyRules = opts?.permissionsDeny ?? []
-    const emptyPluginServers = findEmptySyncedPluginServers().filter(name => !opts?.mcpServers?.[name])
+    // A name Saycode supplies in `mcpServers` keeps its server: only the user's own entry of that name is denied.
+    const deniedServers = [...new Set([...findEmptySyncedPluginServers(), ...(opts?.deniedMcpServers ?? [])])].filter(name => !opts?.mcpServers?.[name])
     // SDK 는 settings 파일 경로와 sandbox 옵션의 동시 사용을 거부한다. 우리 규칙을
     // 경로로 넘기면 CLI 가 그 파일만 읽고 여기서 더한 것은 사라지므로, 합쳐야 할
     // 것이 하나라도 있으면 인라인한다.
-    if (!opts?.isolatedAutomationContext && !opts?.disabledPlugins?.length && !endpointRouting && emptyPluginServers.length === 0 && (!opts?.settingsPath || (!opts.sandbox && denyRules.length === 0))) return opts?.settingsPath
+    if (!opts?.isolatedAutomationContext && !opts?.disabledPlugins?.length && !endpointRouting && deniedServers.length === 0 && (!opts?.settingsPath || (!opts.sandbox && denyRules.length === 0))) return opts?.settingsPath
     const rawSettings = opts?.settingsPath ? readFileSync(opts.settingsPath, 'utf8') : '{}'
     let parsedSettings: unknown
     try {
@@ -183,12 +196,12 @@ function resolveSettings(opts: QueryOptions | undefined, endpointRouting?: Recor
         if (typeof settingsEnv !== 'object' || Array.isArray(settingsEnv)) throw new Error('Claude hook environment must be a JSON object')
         settings.env = { ...settingsEnv, ...endpointRouting }
     }
-    if (emptyPluginServers.length > 0) {
+    if (deniedServers.length > 0) {
         const settings = parsedSettings as { deniedMcpServers?: { serverName?: string }[] }
         const existing = settings.deniedMcpServers ?? []
         settings.deniedMcpServers = [
             ...existing,
-            ...emptyPluginServers.filter(name => !existing.some(rule => rule.serverName === name))
+            ...deniedServers.filter(name => !existing.some(rule => rule.serverName === name))
                 .map(serverName => ({ serverName })),
         ]
     }

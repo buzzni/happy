@@ -11,6 +11,29 @@ import {
 
 type RunFile = MetadataDeps['runFile'];
 
+/** A throwaway enterprise bundle; HAPPY_CLAUDE_SWAP_RUNTIME points the daemon at it (aplus-dev-studio#6800). */
+async function withCswapBundle(work: (bundle: { bin: string; python: string; site: string }) => Promise<void>, python = process.execPath, module = '') {
+    const { mkdtemp, mkdir, writeFile, rm, symlink } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const root = await mkdtemp(join(tmpdir(), 'cswap-bundle-'));
+    const bin = join(root, 'bin'), site = join(root, 'site-packages');
+    await mkdir(bin);
+    await mkdir(join(root, 'python'));
+    await mkdir(join(site, 'claude_swap'), { recursive: true });
+    await writeFile(join(site, 'claude_swap', '__init__.py'), '');
+    await writeFile(join(site, 'claude_swap', '__main__.py'), module);
+    await symlink(python, join(root, 'python', 'python3'));
+    await writeFile(join(bin, process.platform === 'win32' ? 'cswap.cmd' : 'cswap'), '');
+    await writeFile(join(root, 'runtime.json'), JSON.stringify({ version: '0.27.0b4', python: 'python/python3', sitePackages: 'site-packages' }));
+    const previous = process.env.HAPPY_CLAUDE_SWAP_RUNTIME;
+    process.env.HAPPY_CLAUDE_SWAP_RUNTIME = join(root, 'runtime.json');
+    try { await work({ bin, python: join(root, 'python', 'python3'), site }); } finally {
+        if (previous === undefined) delete process.env.HAPPY_CLAUDE_SWAP_RUNTIME; else process.env.HAPPY_CLAUDE_SWAP_RUNTIME = previous;
+        await rm(root, { recursive: true, force: true });
+    }
+}
+
 describe('agent-login-status', () => {
     it('runs the fixed Claude probe with node, whatever command the caller sends, and answers like bash', async () => {
         const runFile = vi.fn<RunFile>(async () => ({ code: 0, stdout: '__AP_CLAUDE_BEGIN__\n{}\n__AP_CLAUDE_END__\n', stderr: '' }));
@@ -31,6 +54,14 @@ describe('agent-login-status', () => {
             expect(AGENT_LOGIN_PROBE_SCRIPT).toContain(marker);
         }
         expect(AGENT_LOGIN_PROBE_SCRIPT).toContain("'__AP_' + name + '_BEGIN__\\n'");
+    });
+
+    it('lets the probe find the bundled cswap on an offline enterprise PC', async () => {
+        await withCswapBundle(async ({ bin, python, site }) => {
+            const runFile = vi.fn<RunFile>(async () => ({ code: 0, stdout: '', stderr: '' }));
+            await createAgentLoginStatusHandler({ runFile, nodePath: 'node' })({});
+            expect(runFile.mock.calls[0][2].env).toMatchObject({ UV_TOOL_BIN_DIR: bin, HAPPY_CLAUDE_SWAP_PYTHON: python, HAPPY_CLAUDE_SWAP_SITE_PACKAGES: site });
+        });
     });
 
     it('reports a probe that cannot start as a failed run', async () => {

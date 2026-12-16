@@ -40,3 +40,10 @@ export function createPGlite(dataDir: string): PGlite {
     }
     return new PGlite(dataDir);
 }
+
+// Embedded PGlite has one database owner and cannot build a concurrent index.
+// Keep the PostgreSQL SQL online and translate only a standalone index migration.
+export function runPGliteMigration(pg: PGlite, sql: string) {
+    const embedded = sql.replace(/^(\s*CREATE (?:UNIQUE )?INDEX )CONCURRENTLY ([^;]+;\s*)$/i, "$1$2");
+    return pg.exec(embedded);
+}

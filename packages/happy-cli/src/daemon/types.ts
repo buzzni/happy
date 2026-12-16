@@ -60,6 +60,11 @@ export interface SessionRuntimeState {
   lastProcessedSeq?: number;
   /** 'local' = a terminal is attached to this session; 'remote' = app-driven. */
   mode?: 'local' | 'remote';
+  /**
+   * Whether `scode`'s native Codex screen is attached (Saycode Desktop specs/terminal-native-agent). That screen
+   * attaches to a remote-mode session, so `mode` does not show the person at it. Absent unless a screen was lent.
+   */
+  terminalScreen?: boolean;
   updatedAt: number;
 }
 
@@ -68,6 +73,8 @@ export interface SessionRuntimeState {
  */
 export interface TrackedSession {
   startedBy: 'daemon' | string;
+  /** Saycode Desktop specs/terminal-native-agent: spawned to lend a native screen to `scode` (runs local with a person at it). */
+  terminalAttach?: boolean;
   /** Absolute launch cwd, persisted before the session-start webhook arrives. */
   directory?: string;
   happySessionId?: string;

@@ -22,6 +22,9 @@ datasource db {
 model Account {
     id              String      @id @default(cuid())
     publicKey       String      @unique
+    relaySubject    String?     @unique
+    relayDisabledAt DateTime?
+    relayTokenEpoch Int         @default(0)
     seq             Int         @default(0)
     feedSeq         BigInt      @default(0)
     createdAt       DateTime    @default(now())
@@ -152,6 +155,7 @@ model Session {
     executionBinding SessionExecutionBinding?
     ownershipBinding SessionOwnershipBinding?
     reservationLease ReservationConversationLease?
+    relayMachineSession RelayMachineSession?
     workMachineId       String?
     workMachineExecution WorkMachineExecution? @relation(fields: [workMachineId, accountId], references: [machineId, accountId], onDelete: Restrict, onUpdate: Restrict)
 
@@ -1352,4 +1356,31 @@ model ReservationCheckpoint {
     revision Int
     ciphertext Bytes
     updatedAt DateTime @updatedAt
+}
+
+model RelaySubject {
+    id              String    @id
+    serviceAccountId String?
+    relayDisabledAt DateTime?
+    relayTokenEpoch Int       @default(0)
+}
+
+/// Enterprise relay: the service PC (`service:machine:<id>` subject) whose bearer created
+/// this session. That bearer reaches only sessions recorded here for its machine.
+model RelayMachineSession {
+    sessionId String  @id
+    session   Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+    accountId String
+    machineId String
+
+    @@index([accountId, machineId])
+}
+
+model RelayRequestNonce {
+    keyId     String
+    nonce     String
+    expiresAt DateTime
+
+    @@id([keyId, nonce])
+    @@index([expiresAt])
 }

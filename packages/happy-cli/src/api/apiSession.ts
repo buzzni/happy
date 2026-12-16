@@ -30,7 +30,7 @@ import { hostManagedMachineTools } from '../modules/common/moaiMachineRunProfile
 import { calculateCost } from '@/utils/pricing';
 import { shouldReconnect } from '@/utils/lidState';
 import { RECONNECT_DIAL_TIMEOUT_MS, RECONNECT_NOT_READY_POLL_MS, reconnectDelayMs } from '@/api/reconnectCadence';
-import { AUTOMATION_EXECUTION_SESSION_PREFIX, automationExecutionEvidenceLocalId, isAutomationExecutionSessionId, bindRpcRequest, createEnvelope, readBoundRpcResponse, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
+import { AUTOMATION_EXECUTION_SESSION_PREFIX, automationExecutionEvidenceLocalId, isAutomationExecutionSessionId, bindRpcRequest, createEnvelope, readBoundRpcResponse, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnEndStatus, type SessionTurnFailure } from '@slopus/happy-wire';
 import {
     closeClaudeTurnWithStatus,
     observeClaudeBackgroundInput,
@@ -682,6 +682,8 @@ export class ApiSessionClient extends EventEmitter {
     private lastClaudeTurnResultUuid: string | null = null;
     private inputObservedForNextTurn = false;
     private launchedBackgroundJob = false;
+    /** Whether `scode`'s native Codex screen is attached (Saycode Desktop specs/terminal-native-agent); unset otherwise. */
+    private terminalScreen: boolean | undefined;
     /** The turn answering a daemon-delivered scheduled prompt (Saycode specs/_archive/automation-result-delivery). */
     private readonly automationTurns = new AutomationTurnTracker();
     /** A temporary API failure is waiting to be retried by the engine (specs claude-transient-retry). */
@@ -1991,16 +1993,16 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     /** A launch that died before its first message: fail its turn, opening one if none is open. */
-    failClaudeLaunchTurn() {
-        const mapped = failClaudeLaunchTurn(this.claudeSessionProtocolState);
+    failClaudeLaunchTurn(failure?: SessionTurnFailure) {
+        const mapped = failClaudeLaunchTurn(this.claudeSessionProtocolState, failure);
         this.claudeSessionProtocolState.currentTurnId = mapped.currentTurnId;
         this.enqueueSessionProtocolEnvelopes(mapped.envelopes);
     }
 
-    closeClaudeSessionTurn(status: SessionTurnEndStatus = 'completed', options?: { opensTurn: true }) {
+    closeClaudeSessionTurn(status: SessionTurnEndStatus = 'completed', options?: { opensTurn?: true; failure?: SessionTurnFailure }) {
         void this.reconcileClaudeTranscriptUsage();
         this.claudeStreamedUsage.drain(false);
-        const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status, options?.opensTurn);
+        const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status, options?.opensTurn, options?.failure);
         this.claudeSessionProtocolState.currentTurnId = mapped.currentTurnId;
         if (!mapped.envelopes.length) this.inputEvidence.setPending(null);
         this.enqueueSessionProtocolEnvelopes(mapped.envelopes);
@@ -2349,6 +2351,15 @@ export class ApiSessionClient extends EventEmitter {
         this.launchedBackgroundJob = true;
     }
 
+    /**
+     * A native Codex screen (`scode codex`) attaches to a session that stays in remote mode, so its mode does not show
+     * a person at the terminal; this does, for the daemon's idle guard. The next runtime report carries it (keep-alive
+     * resends an unchanged report within 30 s).
+     */
+    setTerminalScreenAttached(attached: boolean): void {
+        this.terminalScreen = attached;
+    }
+
     private reportDaemonRuntime(thinking: boolean, force = false) {
         const hasOpenToolCall = this.openToolCallIds.size > 0;
         // Blocked waiting on a human: an open AskUserQuestion, or a pending
@@ -2429,6 +2440,7 @@ export class ApiSessionClient extends EventEmitter {
             ...(this.assistantTurns > 0 ? { assistantTurns: this.assistantTurns } : {}),
             ...(this.providerTokens > 0 ? { providerTokens: this.providerTokens } : {}),
             ...(this.launchedBackgroundJob ? { launchedBackgroundJob: true } : {}),
+            ...(this.terminalScreen !== undefined ? { terminalScreen: this.terminalScreen } : {}),
             // Resume skip-baseline: the last seq delivered to the agent loop.
             // Without it the daemon falls back to the server-head seq, which
             // swallows messages that arrive while the session has no process.

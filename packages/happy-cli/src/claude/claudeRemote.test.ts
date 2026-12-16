@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import * as childProcess from 'node:child_process';
+vi.mock('node:child_process', async importOriginal => ({ ...await importOriginal<typeof import('node:child_process')>() }));
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createLessonTurnObservations } from '@/memory/lessonTurnObservations';
@@ -15,6 +17,8 @@ import { mergeUsageLimits, type UsageLimitsPatch } from './utils/usageLimits';
 import type { UsageLimits } from '@/api/types';
 import { getProjectPath } from './utils/path';
 import { AppWarmTurnError } from './appWarm';
+import { configuration } from '@/configuration';
+import { CLAUDE_ROOT_MODE_REQUIRED } from './utils/launchFailureMessage';
 import { wrapClientTurnPrompt } from '@slopus/happy-wire';
 
 vi.mock('@/claude/sdk', () => ({
@@ -43,6 +47,26 @@ describe('claudeRemote', () => {
 
     afterEach(() => {
         vi.unstubAllEnvs();
+    });
+
+    it('checks the permission mode confirmation and propagates SDK errors', async () => {
+        const ready = vi.fn();
+        const setPermissionMode = vi.fn();
+        vi.mocked(query).mockReturnValue({ setPermissionMode, async *[Symbol.asyncIterator]() {
+            yield { type: 'result', subtype: 'success' };
+        } } as any);
+        let count = 0;
+        await claudeRemote({ sessionId: null, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+            nextMessage: async () => count++ === 0 ? { message: 'test', mode } : null,
+            onReady: vi.fn(), onQueryReady: ready, canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+            onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), exitAfterFirstTurn: true });
+        const control = ready.mock.calls[0][0];
+        setPermissionMode.mockResolvedValueOnce({ mode: 'default' }).mockResolvedValueOnce(undefined)
+            .mockResolvedValueOnce({ mode: 'plan' }).mockRejectedValueOnce(new Error('denied'));
+        await expect(control.setPermissionMode('default')).resolves.toBeUndefined();
+        await expect(control.setPermissionMode('default')).resolves.toBeUndefined();
+        await expect(control.setPermissionMode('default')).rejects.toThrow('permission mode');
+        await expect(control.setPermissionMode('default')).rejects.toThrow('denied');
     });
 
     it.each([['automation-run:r1', false], ['ordinary', false], ['ordinary', true]] as const)('never claims a clean native exit from a result without an observed process (%s, observation=%s)', async (happySessionId, workspaceExitObservation) => {
@@ -129,6 +153,22 @@ describe('claudeRemote', () => {
         expect(vi.mocked(query).mock.calls.at(-1)?.[0].options?.resume).toBe('first-turn-session');
     });
 
+    it('hides the managed provider console and only detaches on POSIX', async () => {
+        const spawn = vi.spyOn(childProcess, 'spawn').mockReturnValue({} as childProcess.ChildProcess);
+        vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+        let count = 0;
+        try {
+            await claudeRemote({ sessionId: null, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+                providerExitObserver: { watch: vi.fn(), markForced: vi.fn(), exitedCleanly: () => true },
+                nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn() });
+            const launch = { command: join(process.cwd(), '한글 계정 & PC', 'claude.exe'), args: ['한글 입력'], cwd: process.cwd(), env: {}, signal: new AbortController().signal };
+            vi.mocked(query).mock.calls.at(-1)![0].options!.spawnClaudeCodeProcess!(launch);
+            expect(spawn).toHaveBeenCalledWith(launch.command, launch.args, expect.objectContaining({ windowsHide: true, detached: process.platform !== 'win32' }));
+        } finally { spawn.mockRestore(); }
+    });
+
     it('uses the prepared owned-session boundary for the real SDK spawn without selecting the shared UID launcher', async () => {
         const prepare = vi.spyOn(sandbox, 'prepareClaudeProcessSandbox');
         const spawn = vi.fn(), close = vi.fn();
@@ -183,6 +223,70 @@ describe('claudeRemote', () => {
             const configDirectory = keepTranscript(sessionPath, resumeId, { stub: false });
             const options = await start({ ...overrides, claudeEnvVars: { CLAUDE_CONFIG_DIR: configDirectory } });
             expect(options.resume).toBe(resumeId);
+        });
+    });
+
+    // aplus-dev-studio specs/root-daemon-claude-mode R4: the saved root mode is read at launch, so no restart is needed.
+    describe('on a root process', () => {
+        const launch = async (permissionMode: EnhancedMode['permissionMode']) => {
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+            let count = 0;
+            await claudeRemote({ sessionId: null, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+                nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode: { permissionMode } } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), exitAfterFirstTurn: true });
+            return vi.mocked(query).mock.calls[0]?.[0].options;
+        };
+        const saveRootMode = (rootClaudeMode: string | undefined) =>
+            writeFileSync(configuration.settingsFile, JSON.stringify({ schemaVersion: 2, rootClaudeMode }));
+        let uid: number;
+        let getuid: { mockRestore(): void };
+        beforeEach(() => {
+            uid = 0;
+            if (typeof process.getuid !== 'function') Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true, writable: true });
+            getuid = vi.spyOn(process as { getuid(): number }, 'getuid').mockImplementation(() => uid);
+        });
+        afterEach(() => {
+            getuid.mockRestore();
+            rmSync(configuration.settingsFile, { force: true });
+        });
+
+        it('launches a bypass request as acceptEdits under ask', async () => {
+            saveRootMode('ask');
+            const options = await launch('bypassPermissions');
+            expect(options?.permissionMode).toBe('acceptEdits');
+            expect(options?.claudeCodeEnv).toBeUndefined();
+        });
+
+        it('keeps bypass and tells only Claude Code it runs in a sandbox under sandbox', async () => {
+            saveRootMode('sandbox');
+            const options = await launch('yolo');
+            expect(options?.permissionMode).toBe('bypassPermissions');
+            expect(options?.claudeCodeEnv).toEqual({ IS_SANDBOX: '1' });
+            expect(process.env.IS_SANDBOX).toBeUndefined();
+        });
+
+        it('refuses a bypass request before Claude Code starts when no root mode was chosen', async () => {
+            saveRootMode(undefined);
+            await expect(launch('bypassPermissions')).rejects.toThrow(CLAUDE_ROOT_MODE_REQUIRED);
+            expect(query).not.toHaveBeenCalled();
+        });
+
+        it('reads a mode chosen after the daemon started', async () => {
+            saveRootMode(undefined);
+            await expect(launch('bypassPermissions')).rejects.toThrow(CLAUDE_ROOT_MODE_REQUIRED);
+            saveRootMode('ask');
+            expect((await launch('bypassPermissions'))?.permissionMode).toBe('acceptEdits');
+        });
+
+        it('leaves other modes and non-root processes as they were', async () => {
+            saveRootMode(undefined);
+            expect((await launch('default'))?.permissionMode).toBe('default');
+            vi.mocked(query).mockReset();
+            uid = 1000;
+            const options = await launch('bypassPermissions');
+            expect(options?.permissionMode).toBe('bypassPermissions');
+            expect(options?.claudeCodeEnv).toBeUndefined();
         });
     });
 
@@ -500,9 +604,9 @@ describe('claudeRemote', () => {
     });
 
     describe('off-turn title bridge', () => {
-        const bridge = () => ({ provide: vi.fn(), clear: vi.fn(), run: vi.fn() });
-        const run = async (overrides: Record<string, unknown>) => {
-            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+        const bridge = () => ({ provide: vi.fn(), firstOutput: vi.fn(), clear: vi.fn(), run: vi.fn() });
+        const run = async (overrides: Record<string, unknown>, events: unknown[] = []) => {
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield* events; yield { type: 'result', subtype: 'success' }; } } as any);
             let count = 0;
             await claudeRemote({ sessionId: null, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
                 nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode } : null,
@@ -513,9 +617,21 @@ describe('claudeRemote', () => {
         it('provides the options the main query started with, then withdraws them when the query ends', async () => {
             const offTurnTitle = bridge();
             await run({ offTurnTitle });
-            expect(offTurnTitle.provide).toHaveBeenCalledWith(vi.mocked(query).mock.calls[0][0].options);
+            expect(offTurnTitle.provide).toHaveBeenCalledWith(vi.mocked(query).mock.calls[0][0].options, process.platform === 'win32');
+            expect(offTurnTitle.firstOutput).toHaveBeenCalledOnce();
+            expect(offTurnTitle.firstOutput.mock.invocationCallOrder[0]).toBeLessThan(offTurnTitle.clear.mock.invocationCallOrder[0]);
             expect(offTurnTitle.clear).toHaveBeenCalledOnce();
             expect(offTurnTitle.clear.mock.invocationCallOrder[0]).toBeGreaterThan(offTurnTitle.provide.mock.invocationCallOrder[0]);
+        });
+
+        it('holds the deferred title through tool, thinking and nested messages', async () => {
+            const offTurnTitle = bridge();
+            await run({ offTurnTitle }, [
+                { type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'pending' }] } },
+                { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] } },
+                { type: 'assistant', parent_tool_use_id: 't1', message: { content: [{ type: 'text', text: 'nested' }] } },
+            ]);
+            expect(offTurnTitle.firstOutput).toHaveBeenCalledOnce(); // success fallback only
         });
 
         it('does not provide options for a scoped process sandbox', async () => {

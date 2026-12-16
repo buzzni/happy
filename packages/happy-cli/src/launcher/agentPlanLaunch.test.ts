@@ -67,7 +67,7 @@ describe('buildAgentPlanDescriptor', () => {
     })
 
     // web-ui specs/agent-plan-newer-model-autoupgrade — OpenAI 문서(2026-11-19): 두 모델 모두 context 1,050,000.
-    it.each(['gpt-6.2-sol', 'gpt-6.2-astra'])('accepts the plan model %s with the provider context', (model) => {
+    it.each(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'])('accepts the plan model %s with the provider context', (model) => {
         expect(buildAgentPlanDescriptor({ origin: ORIGIN, grantId: GRANT, model })).toMatchObject({
             model, contextWindow: 1050000, autoCompactTokenLimit: 900000,
         })

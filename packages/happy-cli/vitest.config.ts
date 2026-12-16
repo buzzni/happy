@@ -32,6 +32,17 @@ export default defineConfig({
                 },
             },
             {
+                // Builds and runs the real Windows session launcher; skipped elsewhere.
+                extends: true,
+                test: {
+                    name: 'windows-session-launcher-native',
+                    include: ['src/daemon/windowsSessionLauncher.native.test.ts'],
+                    fileParallelism: false,
+                    maxWorkers: 1,
+                    testTimeout: 60_000,
+                },
+            },
+            {
                 resolve: { alias: { '@': resolve('./src') } },
                 test: {
                     name: 'integration-claude-auth-pin',

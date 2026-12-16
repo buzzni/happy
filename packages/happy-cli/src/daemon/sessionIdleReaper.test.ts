@@ -956,6 +956,38 @@ describe('evaluateIdleStopGuard', () => {
     expect(decision).toEqual({ allow: true });
   });
 
+  // Saycode Desktop specs/terminal-native-agent: the one daemon-spawned session that does run local is the one the Desktop
+  // started to lend its native screen to `scode`. A person may sit at that screen before typing anything, so its local
+  // report is real and the never-used reaper must not end it under them.
+  it('protects a daemon-spawned session lending its local screen to a terminal', () => {
+    const decision = evaluateIdleStopGuard({
+      runtime: runtime({ mode: 'local' }),
+      sessionStartedAt: withinCap,
+      startedBy: 'daemon',
+      terminalAttach: true,
+      now,
+      config,
+    });
+    expect(decision).toMatchObject({ allow: false, guard: 'local-session' });
+    expect(evaluateIdleStopGuard({ runtime: runtime({ mode: 'remote' }), sessionStartedAt: withinCap, startedBy: 'daemon', terminalAttach: true, now, config })).toEqual({ allow: true });
+  });
+
+  // The native Codex screen attaches to a session that stays in remote mode (the app sends to it too), so the person at
+  // it shows in the runner's report that a screen is attached rather than in local mode.
+  it('protects a session lending its Codex screen to a terminal while a screen is attached', () => {
+    const decide = (overrides: Partial<SessionRuntimeState>, terminalAttach?: true) => evaluateIdleStopGuard({
+      runtime: runtime({ mode: 'remote', ...overrides }), sessionStartedAt: withinCap, startedBy: 'daemon', ...(terminalAttach ? { terminalAttach } : {}), now, config,
+    })
+    expect(decide({ terminalScreen: true }, true)).toMatchObject({ allow: false, guard: 'terminal-screen' })
+    expect(decide({ terminalScreen: false }, true)).toEqual({ allow: true })
+    // Only a session started for `scode` lends a screen; the report alone protects nothing else.
+    expect(decide({ terminalScreen: true })).toEqual({ allow: true })
+    expect(evaluateIdleStopGuard({
+      runtime: runtime({ mode: 'remote', terminalScreen: true }), sessionStartedAt: withinCap, startedBy: 'daemon', terminalAttach: true, now,
+      config: { ...config, protectLocalSessions: false },
+    })).toEqual({ allow: true })
+  });
+
   it('denies when the runtime report is missing or stale within the hard cap', () => {
     expect(evaluateIdleStopGuard({
       runtime: undefined,

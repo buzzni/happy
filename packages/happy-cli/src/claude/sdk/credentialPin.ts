@@ -105,6 +105,7 @@ export function queryWithPinnedEndpoint(
     });
 }
 
+let launchSequence = 0;
 function pinQuery(
     create: typeof query,
     params: { prompt: string | AsyncIterable<SDKUserMessage>; options: Options },
@@ -114,6 +115,11 @@ function pinQuery(
     const source = spec.label;
     const signal = params.options.abortController?.signal;
     const startedAt = Date.now();
+    const trace = process.platform === 'win32'
+        ? ` launch=${++launchSequence} kind=${params.options.persistSession === false ? 'ephemeral' : 'session'}`
+        : '';
+    let firstInputAt = 0;
+    let seenInit = false;
     const fail = (stage: ClaudeAuthCheckStage, reason: ClaudeAuthCheckReason): never => {
         throw new ClaudeAuthNotVerifiedError(failureCode, stage, reason);
     };
@@ -131,7 +137,7 @@ function pinQuery(
         // checked() refuses first and guardedInput's catch refuses again with the same error; log once.
         if (error === refusal && loggedRefusal !== refusal) {
             loggedRefusal = refusal;
-            logger.debug(`[credentialPin] ${source} credential refused: stage=${refusal.stage} reason=${refusal.reason} ${Date.now() - startedAt}ms after query start`);
+            logger.debug(`[credentialPin] ${source} credential refused: stage=${refusal.stage} reason=${refusal.reason} ${Date.now() - startedAt}ms after query start${trace}`);
         }
         rejectFailure(error);
         try { response.close(); } catch { /* already closed */ }
@@ -150,10 +156,10 @@ function pinQuery(
         });
         try {
             const value = await Promise.race([Promise.resolve().then(call).catch(() => fail(stage, 'control_failed')), refused]);
-            logger.debug(`[credentialPin] ${stage} answered in ${Date.now() - began}ms`);
+            logger.debug(`[credentialPin] ${stage} answered in ${Date.now() - began}ms${trace}`);
             return value;
         } catch (error) {
-            logger.debug(`[credentialPin] ${stage} ${error instanceof ClaudeAuthNotVerifiedError ? error.reason : 'control_failed'} after ${Date.now() - began}ms`);
+            logger.debug(`[credentialPin] ${stage} ${error instanceof ClaudeAuthNotVerifiedError ? error.reason : 'control_failed'} after ${Date.now() - began}ms${trace}`);
             throw error;
         } finally { clearTimeout(timer!); signal?.removeEventListener('abort', onAbort!); }
     }
@@ -200,7 +206,14 @@ function pinQuery(
                 : params.prompt;
             readingInput = true;
             // Every refusal in this generator comes before its request is yielded: the request is held.
-            for await (const message of input) { await checked(true); yield message; }
+            for await (const message of input) {
+                await checked(true);
+                if (trace && !firstInputAt) {
+                    firstInputAt = Date.now();
+                    logger.debug(`[timing] claude first-input ${firstInputAt - startedAt}ms${trace}`);
+                }
+                yield message;
+            }
         } catch (error) {
             // Only trusted input-producer errors retain their identity (authority refusal/abort).
             // Control errors are sanitized by checked() or by this initialization catch.
@@ -223,17 +236,22 @@ function pinQuery(
     const hookStarts = new Map<string, number>();
     function observeHook<R extends IteratorResult<unknown>>(result: R): R {
         const message = result.done ? undefined : result.value;
+        if (trace && !seenInit && object(message) && message.type === 'system' && message.subtype === 'init') {
+            seenInit = true;
+            const now = Date.now();
+            logger.debug(`[timing] claude sdk-init ${now - startedAt}ms${trace} inputToInit=${firstInputAt ? now - firstInputAt : 'unknown'}`);
+        }
         if (!object(message) || message.type !== 'system' || message.hook_event !== 'SessionStart' || typeof message.hook_id !== 'string') return result;
         const name = typeof message.hook_name === 'string' && /^[A-Za-z]+(?::[\w.-]*)?$/.test(message.hook_name) ? message.hook_name : 'SessionStart';
         const at = Date.now() - startedAt;
         if (message.subtype === 'hook_started') {
             hookStarts.set(message.hook_id, Date.now());
-            logger.debug(`[credentialPin] ${name} hook started at +${at}ms`);
+            logger.debug(`[credentialPin] ${name} hook started at +${at}ms${trace}`);
         } else if (message.subtype === 'hook_response') {
             const began = hookStarts.get(message.hook_id);
             hookStarts.delete(message.hook_id);
             const outcome = typeof message.outcome === 'string' && /^\w+$/.test(message.outcome) ? message.outcome : 'unknown';
-            logger.debug(`[credentialPin] ${name} hook ${outcome} at +${at}ms${began === undefined ? '' : ` after ${Date.now() - began}ms`}`);
+            logger.debug(`[credentialPin] ${name} hook ${outcome} at +${at}ms${began === undefined ? '' : ` after ${Date.now() - began}ms`}${trace}`);
         }
         return result;
     }

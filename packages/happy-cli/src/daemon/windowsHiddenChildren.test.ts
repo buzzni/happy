@@ -67,11 +67,20 @@ it.skipIf(process.platform === 'win32')('hides the cswap export behind the perso
     await mkdir(join(home, '.happy'), { recursive: true });
     await writeFile(join(home, '.happy', 'ai-credential-groups.json'), JSON.stringify({ version: 1, entries: [] }));
     process.env.HOME = home;
-    mocks.execFile.mockImplementation((_file, _args, _options, callback) => callback(null, { stdout: '{}', stderr: '' }));
+    // The export goes through the shared credential command runner (aplus-dev-studio#6800).
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+    mocks.spawn.mockImplementation(() => {
+      setImmediate(() => {
+        child.stdout.end('{}');
+        child.stderr.end();
+        child.emit('close', 0);
+      });
+      return child;
+    });
 
     await readPersonalClaudeCredentials();
 
-    expect(mocks.execFile).toHaveBeenCalledWith('cswap', ['export', '-'], expect.objectContaining({ windowsHide: true }), expect.any(Function));
+    expect(mocks.spawn).toHaveBeenCalledWith('cswap', ['export', '-'], expect.objectContaining({ windowsHide: true }));
   } finally {
     process.env.HOME = saved;
     await rm(home, { recursive: true, force: true });

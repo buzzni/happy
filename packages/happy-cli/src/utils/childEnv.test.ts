@@ -343,3 +343,13 @@ describe('organization LLM endpoint session environment (aplus specs/org-llm-end
         expect(sanitizeChildEnv(env)).toEqual(env)
     })
 })
+
+// aplus-dev-studio specs/root-daemon-claude-mode — only a root sandbox launch sets it on Claude Code; a daemon restarted from such a
+// session, or any other child, must not carry it into later launches.
+describe('IS_SANDBOX', () => {
+    it('is never inherited, at any boundary', () => {
+        for (const boundary of ['session', 'in-session'] as const) {
+            expect(sanitizeChildEnv({ IS_SANDBOX: '1', PATH: '/bin' }, { boundary })).toEqual({ PATH: '/bin' });
+        }
+    });
+});

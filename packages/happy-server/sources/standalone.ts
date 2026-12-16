@@ -20,7 +20,7 @@ crypto.subtle.importKey = function (format: any, keyData: any, algorithm: any, e
 
 import * as fs from "fs";
 import * as path from "path";
-import { createPGlite } from "./storage/pgliteLoader";
+import { createPGlite, runPGliteMigration } from "./storage/pgliteLoader";
 
 const dataDir = process.env.DATA_DIR || "./data";
 const pgliteDir = process.env.PGLITE_DIR || path.join(dataDir, "pglite");
@@ -89,7 +89,7 @@ export async function runMigrations(opts: { pgliteDir: string; migrationsDir?: s
         const sql = fs.readFileSync(sqlFile, "utf-8");
 
         try {
-            await pg.exec(sql);
+            await runPGliteMigration(pg, sql);
             await pg.query(
                 `INSERT INTO "_prisma_migrations" ("id", "migration_name", "finished_at", "applied_steps_count") VALUES ($1, $2, now(), 1)`,
                 [crypto.randomUUID(), dir]

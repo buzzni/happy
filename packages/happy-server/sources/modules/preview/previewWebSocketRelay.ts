@@ -1,3 +1,5 @@
+import { enterpriseRelayEnabled, isRelayBindingActive } from "@/app/auth/enterpriseRelayAccess";
+import { authorizeRelayTunnel } from "@/app/api/socket/enterpriseRelaySockets";
 /**
  * Remote preview WebSocket relay.
  *
@@ -681,7 +683,7 @@ async function handleUpgrade(req: IncomingMessage, socket: NetSocket, head: Buff
         return;
     }
     const claims = verifyPreviewToken(token);
-    if (!claims) {
+    if (!claims || (enterpriseRelayEnabled() && !await isRelayBindingActive(claims.userId, claims.relayBinding))) {
         writeHttpError(socket, 401, 'Unauthorized');
         return;
     }
@@ -836,9 +838,10 @@ async function handleUpgrade(req: IncomingMessage, socket: NetSocket, head: Buff
     socket.on('data', (chunk: Buffer) => {
         toDaemon('proxy-ws-data', { tunnelId, dataB64: chunk.toString('base64') });
     });
-    socket.resume();
+    let stopRelayRevocation: (() => void) | null = null;
     let stopRevocation: (() => void) | null = null;
     const teardown = () => {
+        stopRelayRevocation?.();
         stopRevocation?.();
         stopRevocation = null;
         if (deleteTunnel(tunnelId)) {
@@ -852,6 +855,19 @@ async function handleUpgrade(req: IncomingMessage, socket: NetSocket, head: Buff
         teardown();
         return;
     }
+
+    if (enterpriseRelayEnabled() && claims.relayBinding) {
+        stopRelayRevocation = await authorizeRelayTunnel(claims.userId, claims.relayBinding, () => {
+            teardown();
+            socket.destroy();
+        });
+        if (!stopRelayRevocation || socket.destroyed) {
+            teardown();
+            socket.destroy();
+            return;
+        }
+    }
+    socket.resume();
 
     // Revocation for a connection that is already open. Access can be taken
     // away, and the runtime can be replaced, long after the upgrade — the

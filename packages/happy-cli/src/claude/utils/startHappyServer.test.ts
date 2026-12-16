@@ -324,6 +324,7 @@ describe('Happy MCP shutdown admission', () => {
             saycode_pr_watch: { action: 'start', url: 'https://github.com/o/r/pull/1' },
             script_automations: { request: { operation: 'list' } },
             scheduled_tasks: { request: { operation: 'list' } },
+            phone_browser: { action: 'status' },
             browser_click: { ref: '@e1' }, browser_fill: { ref: '@e1', value: 'x' },
             browser_scroll: { deltaY: 1 }, browser_navigate: { url: 'https://example.com' },
             browser_open_tab: { url: 'https://example.com' }, browser_close_tab: { tabId: 1 },

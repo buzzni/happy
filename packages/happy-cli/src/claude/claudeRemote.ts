@@ -30,10 +30,13 @@ import { sideQuestionRequestOf, type ClaudeSideQuestionChannel } from './claudeS
 import { query, type QueryOptions, type SDKMessage, type SDKSystemMessage, AbortError, SDKUserMessage } from '@/claude/sdk'
 import type { MessageParam } from '@anthropic-ai/sdk/resources'
 import { mapToClaudeMode } from "./utils/permissionMode";
+import { currentRootClaudeContext, resolveRootClaudeLaunch } from "./utils/rootClaudeMode";
+import { CLAUDE_ROOT_MODE_REQUIRED } from "./utils/launchFailureMessage";
 import { claudeCheckSession } from "./utils/claudeCheckSession";
 import { pluginsFromArgs } from "./utils/pluginsFromArgs";
 import { createUsageLimitsCollector, usageReaderOf } from "./utils/usageLimitsCollector";
 import type { UsageLimitsPatch } from "./utils/usageLimits";
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseSpecialCommand } from "@/parsers/specialCommands";
 import { logger } from "@/lib";
@@ -79,6 +82,10 @@ import type { LessonDeliveryTicket, LessonTurnHost } from '@/memory/lessonTurnHo
 import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import { applyAppProfile, type ClaudeAppProfile } from './appProfile';
+import { filterClaudeIntegrations, readClaudeIntegrations } from '@/integrationPolicy/claudeFilter';
+import { blockedLaunchMcpServers } from '@/integrationPolicy/identity';
+import { integrationReportRequested, reportIntegrations } from '@/integrationPolicy/report';
+import { currentIntegrationRule, defaultIntegrationPolicyDir, notedLaunchMcpServers } from '@/integrationPolicy/rule';
 import { AppWarmTurnError, type ClaudeAppWarmStart } from './appWarm';
 
 export type ClaudeActiveInputSender = (text: string) => Promise<boolean>;
@@ -257,6 +264,8 @@ export async function claudeRemote(opts: {
     onTurnLatency?: (diagnostic: ClaudeTurnLatencyDiagnostic) => void,
     onPromptSuggestionChange?: (suggestion: string | null) => void,
     onCompletionEvent?: (message: string) => void,
+    /** aplus-dev-studio-desktop specs/org-integration-control R15 — what this launch turned off, for the conversation. */
+    onIntegrationsBlocked?: (names: string[]) => void,
     onSessionReset?: () => void,
     onMcpStatus?: (status: McpRuntimeServerStatus) => void,
     onMcpStatusReaderReady?: (reader: Pick<McpRuntimeRecovery, 'readStatuses'> | null) => void,
@@ -589,6 +598,30 @@ async function runClaudeRemote(
         }
     };
     const writerProcessTree = opts.completeTurn ? new CheckpointWriterProcessTree() : null;
+    // aplus-dev-studio-desktop specs/org-integration-control R12·R12a — judged at every launch, restarts included.
+    // A process sandbox loads no user plugins or servers (`settingSources: []`), so there is nothing to turn off.
+    // R14·R29: the same read feeds the organization's report, sent in the background when Studio asked for it.
+    const claudeConfigDir = opts.claudeEnvVars?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR;
+    const integrationRule = currentIntegrationRule();
+    const reportRequested = integrationReportRequested();
+    const integrations = processSandbox || (!integrationRule && !reportRequested) ? [] : await readClaudeIntegrations({
+        configDir: claudeConfigDir || join(homedir(), '.claude'),
+        stateDir: claudeConfigDir || homedir(),
+        cwd: providerPath,
+    });
+    if (reportRequested && !processSandbox) void reportIntegrations('claude', integrations, { dir: defaultIntegrationPolicyDir() });
+    const integrationFilter = integrationRule ? filterClaudeIntegrations(integrationRule, integrations) : null;
+    // R13: a server a Desktop extension added is judged by its extension, and left out of this launch's map.
+    const launchBlocked = blockedLaunchMcpServers(integrationRule, notedLaunchMcpServers(), mergedMcpServers);
+    for (const name of launchBlocked) delete mergedMcpServers[name];
+    const blocked = [
+        ...(integrationFilter?.blocked ?? []).map(item => ({ key: item.key, label: item.kind === 'plugin' ? `${item.name} 플러그인` : `${item.name} MCP` })),
+        ...launchBlocked.map(name => ({ key: `launch:${name}`, label: `${name} 확장 MCP` })),
+    ];
+    if (blocked.length) {
+        logger.debug(`[integration-policy] turned off ${blocked.map(item => item.key).join(', ')}`);
+        opts.onIntegrationsBlocked?.(blocked.map(item => item.label));
+    }
     const assembledOptions: QueryOptions = {
         isolatedAutomationContext: isolatedAutomation || undefined,
         personalClaudeAuth: opts.personalClaudeAuth,
@@ -608,6 +641,8 @@ async function runClaudeRemote(
         effort: initial.mode.effort,
         agents: workerAgents.agents,
         settingSources: processSandbox ? [] : settingSources,
+        ...(integrationFilter?.disabledPlugins.length ? { disabledPlugins: integrationFilter.disabledPlugins } : {}),
+        ...(integrationFilter?.deniedMcpServers.length ? { deniedMcpServers: integrationFilter.deniedMcpServers } : {}),
         skills: skillGovernance.skills,
         canCallTool: (toolName: string, input: unknown, options: { signal: AbortSignal; toolUseID: string }) => opts.canCallTool(toolName, input, mode, options),
         abort: opts.signal,
@@ -632,7 +667,8 @@ async function runClaudeRemote(
                     cwd: spawnOptions.cwd,
                     env: spawnOptions.env,
                     signal: spawnOptions.signal,
-                    detached: true,
+                    detached: process.platform !== 'win32',
+                    windowsHide: true,
                     stdio: ['pipe', 'pipe', 'inherit'],
                 });
                 writerProcessTree?.track(child);
@@ -850,7 +886,14 @@ function readTurnText(content: unknown): string {
         managed: opts.managedRun === true,
         env: process.env,
     });
-    const sdkOptions = opts.appProfile ? applyAppProfile(boundOptions, opts.appProfile) : boundOptions;
+    const launchOptions = opts.appProfile ? applyAppProfile(boundOptions, opts.appProfile) : boundOptions;
+    // The mode Claude Code is launched in, read last: a root process may not skip prompts unless the person chose how
+    // (aplus-dev-studio specs/root-daemon-claude-mode R4). The saved choice is read now, so a change needs no restart.
+    const rootLaunch = resolveRootClaudeLaunch({ ...currentRootClaudeContext(), requestedMode: launchOptions.permissionMode });
+    if (rootLaunch.kind !== 'as-requested') logger.debug(`[claudeRemote] root process: ${launchOptions.permissionMode} launch -> ${rootLaunch.kind}`);
+    const sdkOptions: typeof launchOptions = rootLaunch.kind === 'ask' ? { ...launchOptions, permissionMode: rootLaunch.permissionMode }
+        : rootLaunch.kind === 'sandbox' ? { ...launchOptions, claudeCodeEnv: rootLaunch.env }
+        : launchOptions;
 
     // A channel batch can already be outside MessageQueue2 while checkpoint preparation awaits.
     // Only this last synchronous boundary may claim it started; absent authority fails closed.
@@ -860,8 +903,11 @@ function readTurnText(content: unknown): string {
         return 'not-started' as const;
     }
     if (opts.signal?.aborted || initial.commitInput?.() === false) return 'not-started' as const;
+    // Where Claude Code's own root refusal would have come from, without starting it.
+    if (rootLaunch.kind === 'refuse') throw new Error(CLAUDE_ROOT_MODE_REQUIRED);
     // Start the loop
     const queryStartedAt = Date.now();
+    let firstSystemInit = true;
     const response = query({
         prompt: messages,
         options: sdkOptions,
@@ -870,7 +916,10 @@ function readTurnText(content: unknown): string {
     // boundary is the outer process wrapper or the approved plan, which a
     // second query would not share.
     // An app session has no chat to title; the side query would also run outside its profile.
-    if (!processSandbox && opts.managedRun !== true && !opts.appProfile) opts.offTurnTitle?.provide(sdkOptions);
+    // Avoid two simultaneous Claude cold starts on Windows. The title keeps the
+    // original launch options and never holds up delivery of the main output.
+    const titleBridge = !processSandbox && opts.managedRun !== true && !opts.appProfile ? opts.offTurnTitle : undefined;
+    titleBridge?.provide(sdkOptions, process.platform === 'win32');
     // A managed run answers only the prompt its envelope admitted; a side question would be a second one.
     const sideQuestionRequest = opts.managedRun === true ? null : sideQuestionRequestOf(response);
     if (sideQuestionRequest) opts.onSideQuestionChannelReady?.({ request: sideQuestionRequest, isTurnInProgress: () => thinking });
@@ -888,7 +937,12 @@ function readTurnText(content: unknown): string {
     // Expose query control methods to permission handler
     if (opts.onQueryReady) {
         opts.onQueryReady({
-            setPermissionMode: (mode: string) => response.setPermissionMode(mode as any),
+            setPermissionMode: async (mode: string) => {
+                const confirmed = await response.setPermissionMode(mode as Parameters<typeof response.setPermissionMode>[0]);
+                if (confirmed?.mode !== undefined && confirmed.mode !== mode) {
+                    throw new Error('Claude applied a different permission mode');
+                }
+            },
             // Ends the running turn through the SDK without killing its process.
             interrupt: () => response.interrupt(),
             // One background task (specs/agent-background-work-panel R2); its end arrives as a new task list.
@@ -1097,8 +1151,10 @@ function readTurnText(content: unknown): string {
             // Partial assistant output is a preview, not transcript: keep it
             // out of the persisted onMessage path.
             if (message.type === 'stream_event') {
-                if (isTopLevelTextDelta(message)) finishTurnLatency('text');
+                const text = isTopLevelTextDelta(message);
+                if (text) finishTurnLatency('text');
                 opts.onStreamEvent?.(message);
+                if (text) titleBridge?.firstOutput();
                 continue;
             }
 
@@ -1124,6 +1180,13 @@ function readTurnText(content: unknown): string {
                 : message;
             usageLimits?.observe(message);
             if (!released) opts.onMessage(outboundMessage);
+            // Thinking, a tool call and a subagent reply can all arrive before
+            // the user sees text. Do not start a second CLI for those blocks.
+            if ((message.type === 'assistant' && message.parent_tool_use_id == null
+                && readTurnText(message.message?.content).trim().length > 0)
+                || (message.type === 'result' && message.subtype === 'success')) {
+                titleBridge?.firstOutput();
+            }
 
             if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
                 awaitedBackgroundTaskIds.clear();
@@ -1155,7 +1218,12 @@ function readTurnText(content: unknown): string {
                 );
                 aiAuthObservation?.noteTurnApiKeySource(systemInit.apiKeySource);
                 // Provider executable start until it is ready to work (first run pays any endpoint scan).
-                logger.debug(`[timing] claude system-init ${Date.now() - queryStartedAt}ms`);
+                // The SDK repeats system/init on later turns of this same query.
+                // Reporting the query's age there looks like another slow launch.
+                const initialProviderTurn = firstSystemInit;
+                firstSystemInit = false;
+                if (initialProviderTurn) logger.debug(`[timing] claude system-init ${Date.now() - queryStartedAt}ms`);
+                else logger.debug('[timing] claude query reused');
 
                 // Session id is still in memory, wait until session file is written to disk
                 // Start a watcher for to detect the session id
@@ -1179,7 +1247,7 @@ function readTurnText(content: unknown): string {
                     const projectDir = getProjectPath(providerPath, processSandbox?.claudeConfigDir);
                     const found = await awaitFileExist(join(projectDir, `${systemInit.session_id}.jsonl`), 30000);
                     logger.debug(`[claudeRemote] Session file found: ${systemInit.session_id} ${found}`);
-                    logger.debug(`[timing] claude transcript-file ${Date.now() - queryStartedAt}ms`);
+                    if (initialProviderTurn) logger.debug(`[timing] claude transcript-file ${Date.now() - queryStartedAt}ms`);
                     if (!found) {
                         // The transcript never landed on disk within the grace
                         // window. We still register the id so the (now

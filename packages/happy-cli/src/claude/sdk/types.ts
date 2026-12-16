@@ -57,7 +57,11 @@ export interface QueryOptions {
     plugins?: Options['plugins']
     /** Plugin ids (`plugin@marketplace`) turned off for this query through the inline settings (`enabledPlugins: false`). */
     disabledPlugins?: string[]
+    /** User-configured MCP server names turned off for this query through the inline settings (`deniedMcpServers`). */
+    deniedMcpServers?: string[]
     permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan'
+    /** Added to the Claude Code child's environment only, e.g. the root sandbox switch (claude/utils/rootClaudeMode.ts). */
+    claudeCodeEnv?: Record<string, string>
     continue?: boolean
     resume?: string
     model?: string

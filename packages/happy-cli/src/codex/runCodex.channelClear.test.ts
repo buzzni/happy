@@ -98,6 +98,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         private eventHandler?: (message: unknown) => void;
         setEventHandler = (handler: (message: unknown) => void) => { this.eventHandler = handler; };
         setApprovalHandler = vi.fn();
+        setIntegrationNoticeHandler = vi.fn();
         setUserInputHandler = vi.fn();
         authRecoverySource = 'cli-login';
         enableLocalSkillProviderCheck = vi.fn();

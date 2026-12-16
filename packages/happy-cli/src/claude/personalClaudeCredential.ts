@@ -1,11 +1,9 @@
 import { createHash } from 'node:crypto'
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { groupAccountIdentity } from '@/daemon/aiCredentialGroupAdapters'
-import { withUvToolBinOnPath } from '@/daemon/uvToolBin'
+import { runAiCredentialCommand } from '@/daemon/aiCredentialRuntime'
 
 export type PersonalClaudeCredential = { accountRef: string; label: string; accessToken: string; expiresAt: number; roster?: { email: string; organizationUuid: string } }
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
@@ -68,9 +66,9 @@ export async function readPersonalClaudeCredentials(): Promise<PersonalClaudeCre
                 legacyIdentities.push([row[0], row[1]])
             }
         }
-        // An app opened from the Dock has no shell PATH: find cswap where the daemon installed it.
-        // The daemon has no console: without windowsHide, Windows shows a cswap.exe window each time the usage popover opens.
-        const result = await promisify(execFile)('cswap', ['export', '-'], { timeout: 15_000, maxBuffer: 1024 * 1024, env: withUvToolBinOnPath(), windowsHide: true })
+        // The shared runner finds cswap where the daemon installed it (an app opened from the Dock has no shell PATH),
+        // hides its window on Windows, and uses the offline enterprise bundle's claude-swap when there is one (aplus-dev-studio#6800).
+        const result = await runAiCredentialCommand('cswap', ['export', '-'], { timeoutMs: 15_000, maxOutputBytes: 1024 * 1024 })
         if (before !== await readFile(path, 'utf8') || provenance !== await readProvenance()) return []
         return personalClaudeCredentials(JSON.parse(result.stdout), JSON.parse(before), Date.now(), legacyIdentities)
     } catch { return [] }

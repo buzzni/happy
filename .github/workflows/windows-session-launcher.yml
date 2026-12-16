@@ -1,0 +1,44 @@
+name: Windows session launcher
+
+# The Desktop Windows app launches every session through native/windowsSessionLauncher.cs. Linux CI cannot run it,
+# so a change to the launcher or its daemon wrapper builds the real launcher and launches a real Node root here.
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'packages/happy-cli/native/windowsSessionLauncher.cs'
+      - 'packages/happy-cli/scripts/build-windows-session-launcher.cjs'
+      - 'packages/happy-cli/src/daemon/windowsSessionLauncher.ts'
+      - 'packages/happy-cli/src/daemon/windowsSessionLauncher.native.test.ts'
+      - 'packages/happy-cli/src/daemon/sessionOwnerContactHost.ts'
+      - '.github/workflows/windows-session-launcher.yml'
+  workflow_dispatch:
+
+env:
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-session-launcher-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+    - uses: actions/checkout@v4
+    - uses: pnpm/action-setup@v4
+    - uses: actions/setup-node@v4
+      with:
+        # The Node the Desktop Windows app bundles.
+        node-version: 22.23.1
+        cache: 'pnpm'
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+    - name: Launch real roots through the built launcher
+      run: pnpm --filter @buzzni/happy-cli run test:windows-session-launcher-native

@@ -53,6 +53,16 @@ describe('query adapter', () => {
         expect(JSON.parse(readFileSync(settingsPath, 'utf8')).autoMemoryEnabled).toBe(true);
     });
 
+    // aplus-dev-studio specs/root-daemon-claude-mode R4: the root sandbox switch reaches Claude Code's child only.
+    it('adds the given Claude Code environment to the child without touching this process', () => {
+        vi.stubEnv('IS_SANDBOX', undefined);
+        query({ prompt: 'p', options: { permissionMode: 'bypassPermissions', claudeCodeEnv: { IS_SANDBOX: '1' } } });
+        expect(lastOptions()).toMatchObject({ permissionMode: 'bypassPermissions', env: expect.objectContaining({ IS_SANDBOX: '1' }) });
+        expect(process.env.IS_SANDBOX).toBeUndefined();
+        query({ prompt: 'p', options: { permissionMode: 'bypassPermissions' } });
+        expect(lastOptions().env).not.toHaveProperty('IS_SANDBOX');
+    });
+
     // aplus-dev-studio specs/agent-app-api T5 — built-in plugins load whatever the setting sources say.
     it('turns the named plugins off in the inline settings, keeping the hook settings and leaving the file alone', () => {
         const settingsPath = join(configDirectory, 'hooks.json');
@@ -228,6 +238,33 @@ describe('query adapter', () => {
         vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-org-token');
         query({ prompt: 'hello', options: { personalClaudeAuth: { oauthToken: 'fixture-personal' } } });
         expect(pinnedQuery).toHaveBeenLastCalledWith(sdkQuery, expect.anything(), 'fixture-personal');
+    });
+
+    it('limits the optional traffic experiment to opt-in only on the bundled Windows organization OAuth route', () => {
+        const key = 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC';
+        vi.stubEnv(key, undefined);
+        vi.stubEnv('HAPPY_WINDOWS_CLAUDE_TRAFFIC_TEST', undefined);
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', 'org-bundle');
+        vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-org');
+        function traffic() {
+            const call = pinnedQuery.mock.calls.at(-1) as unknown as [unknown, { options: { env: NodeJS.ProcessEnv } }];
+            return call[1].options.env[key];
+        }
+        query({ prompt: 'hello' });
+        expect(traffic()).toBeUndefined();
+        vi.stubEnv('HAPPY_WINDOWS_CLAUDE_TRAFFIC_TEST', '1');
+        query({ prompt: 'hello' });
+        expect(traffic()).toBe(process.platform === 'win32' ? '1' : undefined);
+        expect(process.env[key]).toBeUndefined();
+        query({ prompt: 'hello', options: { personalClaudeAuth: { oauthToken: 'fixture-personal' } } });
+        expect(traffic()).toBeUndefined();
+        vi.stubEnv('HAPPY_CLAUDE_PATH', process.execPath);
+        query({ prompt: 'hello' });
+        expect(traffic()).toBeUndefined();
+        vi.stubEnv('HAPPY_CLAUDE_PATH', undefined);
+        vi.stubEnv(key, 'existing');
+        query({ prompt: 'hello' });
+        expect(traffic()).toBe('existing');
     });
 
     it('uses the SDK bundled executable unless a local path is explicitly configured', () => {

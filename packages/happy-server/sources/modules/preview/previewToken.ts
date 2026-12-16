@@ -12,6 +12,7 @@
  */
 
 import crypto from 'node:crypto';
+import { parseRelayBinding, type RelayBinding } from '@/app/auth/enterpriseRelayAccess';
 
 /**
  * specs/runtime-isolation-hardening (H3) — the runtime binding a token is
@@ -69,6 +70,7 @@ export interface PreviewTokenPayload {
     port: number;
     /** Absent on legacy (unbound) tokens — see PREVIEW_RUNTIME_BINDING_POLICY. */
     bind?: PreviewTokenBinding;
+    relayBinding?: RelayBinding;
 }
 
 export interface VerifiedPreviewToken extends PreviewTokenPayload {
@@ -258,7 +260,9 @@ function readPreviewToken(
         return null;
     }
 
+    const relayBinding = parseRelayBinding(payload.relayBinding);
     return {
+        ...(relayBinding && { relayBinding }),
         userId: payload.userId,
         machineId: payload.machineId,
         port: payload.port,

@@ -22,8 +22,9 @@ type CodexSteerHandlerInput = {
     managedRun?: boolean;
 };
 
-export function registerCodexSteerHandler(input: CodexSteerHandlerInput): void {
-    input.session.rpcHandlerManager.registerHandler('steer', async (params) => {
+/** Registers the `steer` RPC and returns the same handler, for other inputs that steer the turn the same way. */
+export function registerCodexSteerHandler(input: CodexSteerHandlerInput): CodexSteerRpcHandler {
+    const handler: CodexSteerRpcHandler = async (params) => {
         if (input.managedRun) {
             // A managed run answers exactly the prompt its envelope was admitted
             // for. Steering and setting a goal are free-text instructions that
@@ -59,5 +60,7 @@ export function registerCodexSteerHandler(input: CodexSteerHandlerInput): void {
             input.onFailure(message);
             return { success: false, error: message };
         }
-    });
+    };
+    input.session.rpcHandlerManager.registerHandler('steer', handler);
+    return handler;
 }

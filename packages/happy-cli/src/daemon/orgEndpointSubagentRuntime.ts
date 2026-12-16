@@ -114,12 +114,13 @@ export function createOrgSubagentRuntime(deps: Dependencies) {
         const api = await ApiClient.create(current.credentials);
         const prepared = { body: { ...snapshot.body, agentState: snapshot.body.agentState ?? null, dataEncryptionKey: snapshot.body.dataEncryptionKey ?? null }, encryptionKey: new Uint8Array(Buffer.from(snapshot.encryptionKey, 'base64')), encryptionVariant: snapshot.encryptionVariant };
         const session = await api.getOrCreateSession({ tag: snapshot.body.tag, metadata: snapshot.metadata as Metadata, state: null, prepared,
-            executionProof: async body => ({ ticket, deviceProof: await signRotationDocument(HappySessionCreateProofBodySchema.parse({
+            // One clock read: two reads can land 1ms apart and exceed the schema's 60s lifetime limit.
+            executionProof: async body => { const issuedAt = Date.now(); return { ticket, deviceProof: await signRotationDocument(HappySessionCreateProofBodySchema.parse({
                 version: 1, type: 'happy-session-create-proof', audience: deps.happyOrigin, method: 'POST', path: '/v1/sessions',
                 ticketDigest: await rotationDigest(ticket), sessionOwnerAccountId: current.happyAccountId,
                 sessionTagHash: await sessionTagHash(body.tag), sessionCreateBodyHash: await sessionCreateBodyHash(body),
-                issuedAt: Date.now(), expiresAt: Date.now() + 60_000,
-            }), deps.keys.signing.secretKey) }),
+                issuedAt, expiresAt: issuedAt + 60_000,
+            }), deps.keys.signing.secretKey) }; },
         });
         if (!session) return code('PROOF_FORBIDDEN');
         const environment: SaycodeAgentEnvironment = { [ORG_SUBAGENT_LAUNCH_ENV]: launchId,

@@ -19,6 +19,7 @@ import { logger } from '@/ui/logger';
 import { parseMachineIdentity, type MachineIdentity } from '@/machineIdentity';
 import { getProcessStartedAt, getWindowsProcessStartedAt } from '@/utils/processStartTime';
 import { verifyDaemonIdentity, type DaemonIdentity } from '@/daemon/daemonIdentity';
+import { parseRootClaudeMode, type RootClaudeMode } from '@/claude/utils/rootClaudeMode';
 
 export const SandboxConfigSchema = z.object({
   enabled: z.boolean().default(true),
@@ -86,6 +87,11 @@ interface Settings {
    * The daemon copies it once into its write-once machine-type marker; this setting itself is never trusted later.
    */
   machineType?: 'shared' | 'dedicated'
+  /**
+   * aplus-dev-studio specs/root-daemon-claude-mode R3·R4 — how Claude Code runs when this daemon is root.
+   * Set by the install script or `happy root-mode`; read at each Claude launch through readRootClaudeMode.
+   */
+  rootClaudeMode?: RootClaudeMode
 }
 
 const defaultSettings: Settings = {
@@ -131,6 +137,8 @@ export interface PersistedTrackedSession {
   /** Unbound shared-PC session: the account the daemon handed it and those it moved it off (no secret). */
   sharedSetupTokenAccount?: string;
   sharedSetupTokenAccountsLeft?: string[];
+  /** Saycode Desktop specs/terminal-native-agent: spawned to lend a native screen to `scode` (local protection survives a restart). */
+  terminalAttach?: boolean;
 }
 
 /**
@@ -216,6 +224,9 @@ export async function readSettings(options: { strict?: boolean } = {}): Promise<
         migrated.sandboxConfig = undefined;
       }
     }
+
+    // An unknown root mode is unset: it must never read as consent to run Claude as root.
+    if (migrated.rootClaudeMode !== undefined) migrated.rootClaudeMode = parseRootClaudeMode(migrated.rootClaudeMode);
 
     // Merge with defaults to ensure all required fields exist
     return { ...defaultSettings, ...migrated };

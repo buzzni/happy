@@ -116,7 +116,9 @@ Initiated by mobile app via backend RPC:
 aplus-dev-studio-desktop `specs/extension-session-and-worktree-hooks`: `spawn-happy-session` and
 `resume-happy-session` take an optional `launchMcpServers` map (advertised as `daemonState.launchMcpServers: 1`)
 and answer `launchMcpDropped: [{ name, reason: 'name-conflict' | 'invalid' | 'unsupported-agent' }]` when they
-dropped any (`src/aplus/launchMcpServers.ts`). The organization's MCP map is built by the session process, not
+dropped any (`src/aplus/launchMcpServers.ts`). An entry may name the `extensionId` that added it; the session process
+allows it by that extension under the organization's integration rule, and judges one without it by what it runs
+(aplus-dev-studio-desktop `specs/org-integration-control` R13). The organization's MCP map is built by the session process, not
 the daemon, so the daemon passes the survivors as the one-shot `HAPPY_INITIAL_LAUNCH_MCP_SERVERS` seed (a tmux
 launch, whose env becomes `-e` argv, gets an owner-only file via `HAPPY_INITIAL_LAUNCH_MCP_SERVERS_FILE`). The CLI
 bootstrap (`index.ts`) takes it out of the env before anything spawns (`aplus/launchMcpSeed.ts`); the Claude/Codex

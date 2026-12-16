@@ -10,6 +10,7 @@ import { clearDaemonState, readDaemonLockHolderPid, readDaemonState, readDaemonS
 import { Metadata } from '@/api/types';
 import type { SetupTokenUsageObservation } from './setupTokenAccountSwitch';
 import { configuration } from '@/configuration';
+import { SCODE_RELAY_TIMEOUT_MS } from './scodeDesktopRelay';
 import { randomUUID } from 'node:crypto';
 import { verifyDaemonIdentity } from './daemonIdentity';
 import { CALLER_LOST_ON_RESTART, callerBindingCurrentAnswer } from './agentCallerLaunches';
@@ -232,6 +233,14 @@ export async function isDaemonCallerBindingCurrent(binding: { sessionId: string;
   return callerBindingCurrentAnswer(result);
 }
 
+/**
+ * Saycode Desktop specs/terminal-remote-work-pc — `happy scode` on a PC without its own Desktop: this PC's daemon waits
+ * for the person's Desktop elsewhere to approve and start the conversation. The daemon's answer, or the failure shape.
+ */
+export async function requestScodeThroughDesktop(body: object, signal?: AbortSignal): Promise<unknown> {
+  return daemonPost('/scode/desktop-request', body, undefined, SCODE_RELAY_TIMEOUT_MS + 60_000, signal);
+}
+
 export async function consumeLocalCodexSkillPermit(selection: { machineId: string; sessionId: string; cwd: string; ref: string; turnHash: string; permit: string }): Promise<boolean> {
   const reply = await daemonPost('/codex-skills/local-v1', { action: 'consume', ...selection });
   return reply?.status === 'consumed';
@@ -287,6 +296,8 @@ export async function notifyDaemonSessionRuntime(
     assistantTurns?: number;
     providerTokens?: number;
     launchedBackgroundJob?: boolean;
+    /** Whether a native Codex screen is attached; sent only by a session lending one. */
+    terminalScreen?: boolean;
     lastProcessedSeq?: number;
     mode?: 'local' | 'remote';
     /** The provider conversation the session runs, for the daemon's resume record. */
