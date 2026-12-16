@@ -15,6 +15,8 @@ import { integrationAllowed, type IntegrationRule } from './rule';
 const LAUNCHERS = new Set(['npx', 'pnpx', 'bunx', 'uvx', 'pipx', 'node', 'deno', 'bun', 'python', 'python3', 'uv', 'pnpm', 'npm', 'yarn']);
 /** Subcommands of a package manager that precede the package (`pnpm dlx x`, `uv run x`). */
 const RUN_VERBS = new Set(['dlx', 'exec', 'x', 'run', 'tool']);
+/** Shells that run a command line given after `-c` (or `/c`, `/k` for cmd): judged by that command line. */
+const POSIX_SHELLS = new Set(['sh', 'bash', 'zsh']);
 
 /** An MCP entry the organization allows (any entry for an account under no control). */
 export function mcpEntryAllowed(rule: IntegrationRule | null, raw: unknown): boolean {
@@ -91,6 +93,19 @@ function runTarget(executable: string, args: readonly unknown[]): string | null 
     return target.replace(/^(@[^/@]+\/[^@]+|[^@=]+)(?:@|==).*$/, '$1');
 }
 
+/** The command line a shell entry runs (`cmd /c npx x`, `bash -lc "uvx y"`), or null for anything else. */
+function shellCommandLine(executable: string, args: readonly unknown[]): { command: string; args: string[] } | null {
+    const at = args.findIndex((arg) => typeof arg === 'string'
+        && (executable === 'cmd' ? /^\/[ck]$/i.test(arg) : POSIX_SHELLS.has(executable) && /^-[a-z]*c$/.test(arg)));
+    if (at < 0) return null;
+    const line = executable === 'cmd' ? args.slice(at + 1) : args.slice(at + 1, at + 2);
+    const words = line
+        .flatMap((arg) => (typeof arg === 'string' ? arg.trim().split(/\s+/) : []))
+        .map((word) => word.replace(/^["']+|["']+$/g, ''))
+        .filter((word) => word.length > 0);
+    return words.length > 0 ? { command: words[0], args: words.slice(1) } : null;
+}
+
 /** The key of one MCP server entry from a Claude or Codex config, or null when it cannot be told. */
 export function mcpServerKey(raw: unknown): string | null {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -105,6 +120,9 @@ export function mcpServerKey(raw: unknown): string | null {
     }
     if (typeof entry.command !== 'string' || entry.command.trim() === '') return null;
     const executable = executableName(entry.command.trim());
-    const target = LAUNCHERS.has(executable) ? runTarget(executable, Array.isArray(entry.args) ? entry.args : []) : null;
+    const args = Array.isArray(entry.args) ? entry.args : [];
+    const wrapped = shellCommandLine(executable, args);
+    if (wrapped && !shellCommandLine(executableName(wrapped.command), wrapped.args)) return mcpServerKey(wrapped);
+    const target = LAUNCHERS.has(executable) ? runTarget(executable, args) : null;
     return target ? `mcp:cmd:${executable} ${target}` : `mcp:cmd:${executable}`;
 }

@@ -27,6 +27,17 @@ describe('mcpServerKey', () => {
         expect(mcpServerKey({ command: '/opt/homebrew/bin/github-mcp-server', args: ['stdio'] })).toBe('mcp:cmd:github-mcp-server');
     });
 
+    it('names a server started through a shell by what the shell runs, so one allowed server does not allow them all', () => {
+        expect(mcpServerKey({ command: 'cmd', args: ['/c', 'npx', '-y', '@upstash/context7-mcp@latest'] })).toBe('mcp:cmd:npx @upstash/context7-mcp');
+        expect(mcpServerKey({ command: 'C:\\Windows\\System32\\cmd.exe', args: ['/K', 'C:\\Users\\하늘\\AppData\\Roaming\\npm\\figma-mcp.cmd'] })).toBe('mcp:cmd:figma-mcp');
+        expect(mcpServerKey({ command: 'cmd.exe', args: ['/c', '"npx -y @playwright/mcp"'] })).toBe('mcp:cmd:npx @playwright/mcp');
+        expect(mcpServerKey({ command: '/bin/bash', args: ['-lc', 'uvx mcp-server-fetch==1.2 --token secret'] })).toBe('mcp:cmd:uvx mcp-server-fetch');
+        expect(mcpServerKey({ command: 'sh', args: ['-c', "node '/Users/kim/tools/wiki-server.js'"] })).toBe('mcp:cmd:node wiki-server.js');
+        // A shell that runs nothing it says is still named by the shell.
+        expect(mcpServerKey({ command: 'cmd', args: ['/c'] })).toBe('mcp:cmd:cmd');
+        expect(mcpServerKey({ command: 'bash', args: ['./start.sh'] })).toBe('mcp:cmd:bash');
+    });
+
     it('cannot name an entry without a command or a valid address', () => {
         expect(mcpServerKey({ url: 'not a url' })).toBeNull();
         expect(mcpServerKey({ args: ['x'] })).toBeNull();
