@@ -2174,6 +2174,7 @@ export class ApiSessionClient extends EventEmitter {
         type: 'switch', mode: 'local' | 'remote'
     } | {
         type: 'message', message: string, setupTokenRotation?: { version: 1; state: SetupTokenRotationState }
+        setupTokenAdmission?: 'start-budget' | 'account' | 'capacity' | 'transition' | 'daemon-updating' | 'clear'
         /** This notice is why the turn failed; clients report it as the failure reason. */
         isError?: true
     } | {

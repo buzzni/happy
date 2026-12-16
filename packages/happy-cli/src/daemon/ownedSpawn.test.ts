@@ -1,5 +1,5 @@
 /** T4rt durable operation boundaries, including daemon restart and uncertain side effects. */
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -180,3 +180,18 @@ it('fixes the caller custody in the journal when the start is submitted (H3-R1-0
     await q.start({ creationRequestId: 'creation', preparationId: pg.preparationId, sessionId: 'session' });
     expect(await g.journal.read('creation')).toMatchObject({ state: 'starting', callerCustody: 'host' });
 });
+
+it.skipIf(process.platform !== 'win32')('initializes only empty owned journals, including legacy inherited directories', async () => {
+    for (const legacy of [false, true]) {
+        const home = await mkdtemp(join(tmpdir(), '한글 & journal-')); homes.push(home);
+        if (legacy) await mkdir(join(home, 'owned-spawns'));
+        const journal = createOwnedSpawnJournal(home);
+        await expect(journal.list()).resolves.toEqual([]);
+        await expect(journal.list()).resolves.toEqual([]);
+    }
+    const home = await mkdtemp(join(tmpdir(), '기록 & journal-')); homes.push(home);
+    const directory = join(home, 'owned-spawns');
+    await mkdir(directory);
+    await writeFile(join(directory, 'existing'), 'untrusted');
+    await expect(createOwnedSpawnJournal(home).list()).rejects.toThrow('ACL protection failed');
+}, 90000);

@@ -13,6 +13,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 }));
 
 import { query } from './query';
+import { generateHookSettingsFile, cleanupHookSettingsFile, notifyWindowsSessionInit } from '../utils/generateHookSettings';
 
 describe('query adapter', () => {
     let configDirectory: string;
@@ -34,6 +35,51 @@ describe('query adapter', () => {
     function lastOptions(): Record<string, unknown> {
         return (sdkQuery.mock.calls as unknown as [{ options: Record<string, unknown> }][]).at(-1)![0].options;
     }
+
+    it.runIf(process.platform === 'win32')('forwards the Happy session start in process and leaves terminal and policy hooks intact', async () => {
+        const notify = vi.fn();
+        const settingsPath = generateHookSettingsFile(12345, undefined, { onSessionHook: notify, disableBypassPermissions: true });
+        try {
+            const original = readFileSync(settingsPath, 'utf8');
+            const before = JSON.parse(original);
+            expect(before.hooks.SessionStart[0].hooks[0].command).toContain('session_hook_forwarder.cjs');
+            query({ prompt: '안녕', options: { settingsPath, permissionsDeny: ['Read(비밀/**)'] } });
+            const options = lastOptions();
+            const settings = JSON.parse(String(options.settings));
+            expect(settings.hooks.SessionStart).toBeUndefined();
+            expect(settings.hooks.PreToolUse).toEqual(before.hooks.PreToolUse);
+            expect(settings.permissions.disableBypassPermissionsMode).toBe('disable');
+            expect(settings.permissions.deny).toContain('Read(비밀/**)');
+            const callback = (options.hooks as { SessionStart: Array<{ hooks: Array<(input: object) => Promise<object>> }> }).SessionStart[0]!.hooks[0]!;
+            for (const source of ['startup', 'resume', 'compact', 'clear']) {
+                const input = { hook_event_name: 'SessionStart', source, session_id: 'id-' + source, cwd: 'C:/한글 & 공백' };
+                expect(await callback(input)).toEqual({});
+                expect(notify).toHaveBeenLastCalledWith(input.session_id, input);
+            }
+            await callback({ hook_event_name: 'SessionStart' });
+            expect(notify).toHaveBeenCalledTimes(4);
+            expect(readFileSync(settingsPath, 'utf8')).toBe(original);
+            // The normal Windows remote launcher also supplies a provider exit observer.
+            const tracked = { settingsPath, spawnClaudeCodeProcess: vi.fn() };
+            query({ prompt: 'again', options: tracked });
+            expect(lastOptions().hooks).toHaveProperty('SessionStart');
+            notifyWindowsSessionInit(tracked, 'from-init');
+            notifyWindowsSessionInit(tracked, 'from-init');
+            notifyWindowsSessionInit({ ...tracked }, 'different-query');
+            const registered = (lastOptions().hooks as typeof options.hooks & { SessionStart: Array<{ hooks: Array<typeof callback> }> }).SessionStart[0]!.hooks[0]!;
+            await registered({ hook_event_name: 'SessionStart', session_id: 'from-init' });
+            expect(notify).toHaveBeenCalledTimes(5);
+            expect(notify).toHaveBeenLastCalledWith('from-init', expect.objectContaining({ session_id: 'from-init' }));
+            await registered({ hook_event_name: 'SessionStart', session_id: 'next' });
+            notifyWindowsSessionInit(tracked, 'next');
+            expect(notify).toHaveBeenCalledTimes(6);
+            before.hooks.SessionStart.push({ hooks: [{ type: 'command', command: 'custom' }] });
+            writeFileSync(settingsPath, JSON.stringify(before));
+            query({ prompt: 'again', options: { settingsPath } });
+            expect(lastOptions().settings).toBe(settingsPath);
+            expect(lastOptions().hooks).toBeUndefined();
+        } finally { cleanupHookSettingsFile(settingsPath); }
+    });
 
     it('disables native automatic memory for an isolated run while preserving explicit tools and permission hooks', () => {
         const settingsPath = join(configDirectory, 'isolated-hooks.json');

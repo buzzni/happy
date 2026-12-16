@@ -4,7 +4,7 @@ import { join, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { StandaloneLaunchJournal, WINDOWS_ACL_TIMEOUTS_MS, protectStandaloneObservationDirectory, runWindowsAclCommand } from './standaloneLaunchJournal';
+import { enableDaemonAclWorker, StandaloneLaunchJournal, WINDOWS_ACL_TIMEOUTS_MS, protectStandaloneObservationDirectory, runWindowsAclCommand } from './standaloneLaunchJournal';
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -15,7 +15,7 @@ afterEach(()=>{for(const root of roots.splice(0))rmSync(root,{recursive:true,for
 async function fixture(){const root=mkdtempSync(join(tmpdir(),'standalone-journal-'));roots.push(root);const directory=join(root,'launches');return {directory,journal:await StandaloneLaunchJournal.open(directory)};}
 const proof={stored:true,runtimeExited:true,jobEmpty:true};
 async function windowsGrant(directory: string, principal: string) {
-  const script = `$ErrorActionPreference='Stop'; $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:ACL_FIXTURE_PATH)); $a=Get-Acl -LiteralPath $p; $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($env:ACL_FIXTURE_SID),[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)); Set-Acl -LiteralPath $p -AclObject $a`;
+  const script = `$ErrorActionPreference='Stop'; $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:ACL_FIXTURE_PATH)); $item=[IO.DirectoryInfo]::new($p); $a=$item.GetAccessControl(); $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($env:ACL_FIXTURE_SID),[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)); $item.SetAccessControl($a)`;
   await promisify(execFile)(win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
       windowsHide: true, timeout: 15000,
@@ -235,3 +235,50 @@ it('records explicit owner termination without allowing a stored completion upgr
   expect(await journal.pendingRecords()).toEqual({ records: [], unresolved: false });
   await expect(journal.complete('instance-a', 'terminated', proof)).rejects.toThrow('completion mismatch');
 });
+
+it.skipIf(process.platform !== 'win32')('reuses a verifier but rejects a new ACL grant on a previously verified path', async () => {
+  const root = mkdtempSync(join(tmpdir(), '한글 & verify-')); roots.push(root);
+  const directory = join(root, '관찰 & 검사');
+  await protectStandaloneObservationDirectory(directory, true);
+  const worker = enableDaemonAclWorker();
+  try {
+    await protectStandaloneObservationDirectory(directory);
+    const pid = worker.pid;
+    expect(pid).toBeGreaterThan(0);
+    await protectStandaloneObservationDirectory(directory);
+    expect(worker.pid).toBe(pid);
+    await windowsGrant(directory, 'S-1-5-21-101-102-103-1001');
+    await expect(protectStandaloneObservationDirectory(directory)).rejects.toThrow('ACL protection failed');
+    expect(worker.pid).toBe(pid);
+  } finally { worker.close(); }
+}, 90000);
+
+it.skipIf(process.platform !== 'win32')('checks an already protected owned-spawns with the read-only worker even on first access', async () => {
+  const root = mkdtempSync(join(tmpdir(), '실행 & ACL-')); roots.push(root);
+  const directory = join(root, 'owned-spawns');
+  await protectStandaloneObservationDirectory(directory, true);
+  const worker = enableDaemonAclWorker();
+  const verify = vi.spyOn(worker, 'verify');
+  try {
+    await protectStandaloneObservationDirectory(directory, 'owned-empty');
+    expect(verify).toHaveBeenCalledOnce();
+    expect(worker.pid).toBeGreaterThan(0);
+    await windowsGrant(directory, 'S-1-5-21-101-102-103-1001');
+    await expect(protectStandaloneObservationDirectory(directory, 'owned-empty')).rejects.toThrow('ACL protection failed');
+  } finally { verify.mockRestore(); worker.close(); }
+}, 90000);
+
+it.skipIf(process.platform !== 'win32')('queues overlapping checks without sharing authorization or starting extra shells', async () => {
+  const root = mkdtempSync(join(tmpdir(), '병렬 & ACL-')); roots.push(root);
+  const directory = join(root, '보호됨');
+  await protectStandaloneObservationDirectory(directory, true);
+  const worker = enableDaemonAclWorker();
+  const verify = vi.spyOn(worker, 'verify');
+  try {
+    const results = await Promise.allSettled([directory, join(root, 'missing'), directory].map(path =>
+      protectStandaloneObservationDirectory(path)));
+    expect(results.map(r => r.status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
+    expect(verify).toHaveBeenCalledTimes(3);
+    expect(verify.mock.results.every(r => r.value !== undefined)).toBe(true);
+  } finally { verify.mockRestore(); worker.close(); }
+}, 90000);

@@ -1,3 +1,4 @@
+import { timeAdmission, timeAdmissionPause } from './setupTokenAdmissionTiming'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, readdir, rename } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -21,7 +22,7 @@ type Reply = { state: string; managedAccountId?: string; credentialGeneration?: 
 export function createSetupTokenCapacityRuntime(deps: {
   directory: string
   request(operation: string, actor: SetupTokenCapacityActor, runtimeId: string, extra?: Record<string, unknown>, signal?: AbortSignal): Promise<Reply>
-  notify(reason?: 'daemon-updating'): void
+  notify(reason: 'daemon-updating' | 'capacity' | 'transition' | 'account'): void
   move(): Promise<boolean>
   wait?(milliseconds: number, signal: AbortSignal): Promise<void>
 }) {
@@ -43,7 +44,13 @@ export function createSetupTokenCapacityRuntime(deps: {
     const result = value as { type?: unknown; subtype?: unknown; is_error?: unknown } | null
     return result?.type === 'result' && (result.is_error === true || typeof result.subtype === 'string' && result.subtype !== 'success')
   }
-  const send = (entry: Entry, operation: string, extra?: Record<string, unknown>, signal?: AbortSignal) => deps.request(operation, entry.actor, entry.runtimeId, { ...extra, attempt: entry.attempt ?? 0 }, signal)
+  const send = (entry: Entry, operation: string, extra?: Record<string, unknown>, signal?: AbortSignal) => {
+    const request = () => deps.request(operation, entry.actor, entry.runtimeId, { ...extra, attempt: entry.attempt ?? 0 }, signal)
+    if (operation === 'reserve' || operation === 'claim' || operation === 'observe' || operation === 'delivery') {
+      return timeAdmission(operation, request)
+    }
+    return request()
+  }
   async function save(entry: Entry) {
     // After the previous write whatever its outcome: one failed write must not fail every later one.
     const pending = (writes.get(entry) ?? Promise.resolve()).catch(() => undefined).then(() => write(entry))
@@ -134,14 +141,13 @@ export function createSetupTokenCapacityRuntime(deps: {
         throw new Error('CAPACITY_DELIVERY_UNKNOWN')
       }
       const started = performance.now()
-      let notified = false
-      let daemonNotified = false
+      let notified: string | undefined
       let daemonFailure: unknown
       let studioRetries = 0
-      const pause = async (milliseconds: number) => {
+      const pause = (reason: 'studio-retry' | 'daemon-retry' | 'transition' | 'capacity' | 'account', milliseconds: number) => timeAdmissionPause(reason, milliseconds, async () => {
         if (deps.wait) await deps.wait(milliseconds, signal)
         else await delay(milliseconds, undefined, { signal })
-      }
+      })
       try {
         while (true) {
           signal.throwIfAborted()
@@ -155,14 +161,14 @@ export function createSetupTokenCapacityRuntime(deps: {
             // asking again is safe here too. Only consecutive failures count; a reply in between resets the budget.
             if (isStudioUnreachable(error) && studioRetries < STUDIO_RETRIES) {
               studioRetries++
-              await pause(3000)
+              await pause('studio-retry', 3000)
               continue
             }
             if (!isDaemonNotReady(error)) throw error
             // Nothing was reserved, so asking again is safe; the old daemon hands off within its 30-minute pre-wait cap.
             daemonFailure = error
-            if (!daemonNotified) { daemonNotified = true; deps.notify('daemon-updating') }
-            await pause(Math.min(10000, Math.max(1, 1800000 - (performance.now() - started))))
+            if (notified !== 'daemon-updating') { notified = 'daemon-updating'; deps.notify('daemon-updating') }
+            await pause('daemon-retry', Math.min(10000, Math.max(1, 1800000 - (performance.now() - started))))
             continue
           }
           daemonFailure = undefined
@@ -180,8 +186,9 @@ export function createSetupTokenCapacityRuntime(deps: {
             return { state: 'admitted' }
           }
           if (decision.state !== 'wait' || !Number.isFinite(decision.retryAfterMs) || decision.retryAfterMs! <= 0) throw new Error(`CAPACITY_${decision.reason ?? 'UNAVAILABLE'}`)
-          if (!notified) { notified = true; deps.notify() }
-          await pause(Math.min(30000, decision.retryAfterMs!, Math.max(1, 1800000 - (performance.now() - started))))
+          const reason = decision.reason === 'transition' || decision.reason === 'capacity' ? decision.reason : 'account'
+          if (notified !== reason) { notified = reason; deps.notify(reason) }
+          await pause(reason, Math.min(30000, decision.retryAfterMs!, Math.max(1, 1800000 - (performance.now() - started))))
         }
       } catch (error) {
         if (entry.phase === 'waiting') await send(entry, 'cancel').catch(error => console.warn('[setup-token-capacity] cancellation unconfirmed', error instanceof Error ? error.name : 'unknown'))

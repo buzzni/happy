@@ -8,6 +8,7 @@ import { createBrowserSessionReconnect } from './browserSessionReconnect';
 import { readBrowserTaskPidStartTime } from './browserTaskSessionOwner';
 import { createBrowserNativeDeviceProof, type BrowserNativeDeviceSigner } from './browserNativeDeviceProof';
 import { createManualPersonalSpawn, MANUAL_PERSONAL_ENV } from './manualPersonalClaude';
+import { enableDaemonAclWorker } from './standaloneLaunchJournal';
 import { createOwnedContactIdentity, createOwnedSpawnRuntime, createOwnedStartGuard, ownedSessionAuthorship } from './ownedSpawnRuntime';
 import { ownershipHappyOrigin, ownershipTrustEnv } from './sessionOwnershipTrust';
 import { createAgentCallerLaunches, ownerContactSwitchOn, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
@@ -772,6 +773,7 @@ export async function scriptAutomationAccountId(input: {
 }
 
 export async function startDaemon(): Promise<void> {
+  if (process.platform === 'win32') enableDaemonAclWorker();
   // Host bootstrap belongs to this incarnation, never to spawned agent children.
   const writeScopeHostEnvironment = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => key.startsWith('HAPPY_WRITE_SCOPE_HOST_')));
@@ -5580,6 +5582,7 @@ export async function startDaemon(): Promise<void> {
         try { const bound = readSetupTokenResumeSelection(session.agentEnvironment); return bound ? [bound.binding.managedAccountId] : []; } catch { return []; }
       }),
     });
+    if (process.platform === 'win32' && trustedStudioOrigin) void aiCredentialRuntime.warmWindowsCapabilities();
     const personalProbeTimer = setInterval(() => {
       void aiCredentialRuntime.personalSchedulerTick({
         online: apiMachine.getConnectionHealth().connected,

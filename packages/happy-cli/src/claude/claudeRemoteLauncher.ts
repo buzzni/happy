@@ -708,6 +708,18 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     const providerStale = () => providerRunning && (providerCredentialGeneration !== (personalFallback?.generation() ?? 0) || providerBinding !== undefined && providerBinding !== runningAuthority());
 
     let capacityWork: Promise<void> = Promise.resolve();
+    const admissionNotices = {
+        'daemon-updating': '이 PC의 작업 실행기가 업데이트를 마칠 때까지 기다립니다(최대 30분). 입력과 첨부는 유지되며, 취소할 수 있습니다.',
+        'capacity': '조직 AI 계정이 모두 사용 중입니다. 계정당 최대 4명까지 사용할 수 있어 자리가 생길 때까지 기다립니다. 입력과 첨부는 유지되며, 취소할 수 있습니다.',
+        'transition': '조직 AI 계정의 사용 정책을 전환하고 있어요. 전환이 끝나면 자동으로 시작해요.',
+        'account': '조직 Claude 계정으로 지금 실행할 수 없어 기다리고 있습니다. 사용 가능한 계정이 생기면 자동으로 시작합니다.',
+        'start-budget': '조직 Claude 계정의 실행 횟수 한도에 도달했어요. 실행할 수 있을 때 자동으로 시작해요.',
+    };
+    let admissionNoticeActive = false;
+    function showAdmission(reason: keyof typeof admissionNotices) {
+        admissionNoticeActive = true;
+        session.client.sendSessionEvent({ type: 'message', message: admissionNotices[reason], setupTokenAdmission: reason });
+    }
     const capacity = createSetupTokenCapacityRuntime({
         directory: join(configuration.happyHomeDir, 'setup-token-capacity', session.client.sessionId),
         request: (operation, actor, runtimeId, extra, signal) => {
@@ -716,9 +728,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             return requestSetupTokenCapacity(session.client.sessionId, binding, operation, actor, runtimeId, extra, signal);
         },
         move: async () => !!await setupTokenSwitching?.switchForStartBudget(),
-        notify: reason => session.client.sendSessionEvent({ type: 'message', message: reason === 'daemon-updating'
-            ? '이 PC의 작업 실행기가 업데이트를 마칠 때까지 기다립니다(최대 30분). 입력과 첨부는 유지되며, 취소할 수 있습니다.'
-            : '조직 AI 계정이 모두 사용 중입니다. 계정당 최대 4명까지 사용할 수 있어 자리가 생길 때까지 기다립니다. 입력과 첨부는 유지되며, 취소할 수 있습니다.' }),
+        notify: showAdmission,
     });
     const queueCapacity = (action: () => Promise<void>) => {
         capacityWork = capacityWork.then(action).catch(error => {
@@ -1151,7 +1161,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         ...(legacyRequestId ? { requestId: legacyRequestId } : {}),
                         request: (requestId, signal) => requestSetupTokenStart(sessionId, binding, requestId, signal),
                         signal: AbortSignal.any([controller.signal, generationEnded.signal]),
-                        notify: () => session.client.sendSessionEvent({ type: 'message', message: '조직 Claude 계정으로 지금 실행할 수 없어 기다리고 있습니다. 사용 가능한 계정으로 전환하거나 상태가 회복되면 이어서 실행합니다. 반복되면 조직 관리자에게 계정 연결과 비활성화 상태를 확인해 주세요.' }),
+                        notify: showAdmission,
                         // Moved: this provider holds the old token, so the input stays pending for the next one. A due
                         // transient retry (no message) has nothing to keep pending, so it waits on this account.
                         ...(message ? { moveToPreferred: async () => !!await setupTokenSwitching?.switchForStartBudget(), moveFromExhausted: async () => !!await setupTokenSwitching?.switchForExhaustedStart() } : {}),
@@ -1169,6 +1179,11 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         if (message.channelRequestId) messageQueue.enqueue(finalAnswerItem(launchFailure));
                     }
                     throw error;
+                } finally {
+                    if (admissionNoticeActive) {
+                        admissionNoticeActive = false;
+                        session.client.sendSessionEvent({ type: 'message', message: '', setupTokenAdmission: 'clear' });
+                    }
                 }
             };
 

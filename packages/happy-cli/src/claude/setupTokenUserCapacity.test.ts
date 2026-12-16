@@ -1,3 +1,4 @@
+import { logger } from '@/ui/logger'
 import { mkdir, mkdtemp, rm, readdir, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -285,4 +286,32 @@ it('does not keep waiting for the daemon once the user cancels', async () => {
   const runtime = createSetupTokenCapacityRuntime({ directory: await directory(), request, notify: () => {}, wait, move: async () => false })
   await expect(runtime.admit(actor, cancel.signal)).rejects.toThrow()
   expect(wait).not.toHaveBeenCalled()
+})
+
+it('records admission reserve and capped pause without trusting response strings', async () => {
+  const debug = vi.spyOn(logger, 'debug').mockImplementation(() => {})
+  try {
+    const wait = vi.fn(async () => {})
+    const request = vi.fn().mockResolvedValueOnce({ state: 'wait', reason: 'secret-proof', retryAfterMs: 60000 }).mockResolvedValue({ state: 'off' })
+    const runtime = createSetupTokenCapacityRuntime({ directory: await directory(), request, notify: vi.fn(), move: async () => false, wait })
+    expect(await runtime.admit(actor, new AbortController().signal)).toMatchObject({ state: 'off' })
+    const lines = debug.mock.calls.map(c => String(c[0])).filter(s => s.startsWith('[timing] setup-token-admission '))
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toContain('step=reserve result=wait retryAfterMs=60000')
+    expect(lines[1]).toContain('step=pause reason=account plannedMs=30000 result=done')
+    expect(lines[2]).toContain('step=reserve result=off')
+    expect(lines.join(' ')).not.toMatch(/secret-proof|signed.proof/)
+  } finally { debug.mockRestore() }
+})
+
+it('distinguishes transition from full capacity and notifies only on a change', async () => {
+  const notify = vi.fn()
+  const request = vi.fn()
+    .mockResolvedValueOnce({ state: 'wait', reason: 'transition', retryAfterMs: 1 })
+    .mockResolvedValueOnce({ state: 'wait', reason: 'capacity', retryAfterMs: 1 })
+    .mockResolvedValueOnce({ state: 'wait', reason: 'capacity', retryAfterMs: 1 })
+    .mockResolvedValue({ state: 'off' })
+  const runtime = createSetupTokenCapacityRuntime({ directory: await directory(), request, notify, wait: async () => {}, move: async () => false })
+  await expect(runtime.admit(actor, new AbortController().signal)).resolves.toMatchObject({ state: 'off' })
+  expect(notify.mock.calls).toEqual([['transition'], ['capacity']])
 })
