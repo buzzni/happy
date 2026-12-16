@@ -65,6 +65,8 @@ const { mockReadRootClaudeMode } = vi.hoisted(() => ({ mockReadRootClaudeMode: v
 vi.mock('./utils/rootClaudeMode', async (importOriginal) => ({
     ...(await importOriginal<typeof import('./utils/rootClaudeMode')>()),
     readRootClaudeMode: () => mockReadRootClaudeMode(),
+    // The module's own callers use the local binding, so the context this file reads is mocked here too.
+    currentRootClaudeContext: () => ({ uid: process.getuid?.(), rootClaudeMode: process.getuid?.() === 0 ? mockReadRootClaudeMode() : undefined }),
 }));
 
 vi.mock('@/sandbox/manager', () => ({
@@ -555,7 +557,7 @@ describe('claudeLocal --continue handling', () => {
         ['opens the sandboxed screen in accept-edits when the root runner chose ask', 'ask' as const, 'acceptEdits'],
     ])('%s', async (_label, rootMode, expectedMode) => {
         const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
-        mockReadRootClaudeMode.mockReturnValueOnce(rootMode);
+        mockReadRootClaudeMode.mockReturnValue(rootMode);
         try {
             await claudeLocal({
                 abort: new AbortController().signal,
@@ -579,6 +581,7 @@ describe('claudeLocal --continue handling', () => {
             });
         } finally {
             getuid.mockRestore();
+            mockReadRootClaudeMode.mockReturnValue(undefined);
         }
         const command = mockWrapCommand.mock.calls.at(-1)?.[0] as string;
         expect(command).not.toContain('--dangerously-skip-permissions');
@@ -617,10 +620,88 @@ describe('claudeLocal --continue handling', () => {
         expect(command).not.toContain("'auto'");
     });
 
+    // The daemon's spawn already carries the skip flag for a session the app started with no mode (daemon/run.ts),
+    // so a root runner must have it taken out of the args, not merely left unadded.
+    it.each([
+        ['auto for a root runner with no chosen mode', undefined, 'auto'],
+        ['accept-edits for a root runner that chose ask', 'ask' as const, 'acceptEdits'],
+    ])('replaces the daemon bypass flag with %s', async (_label, rootMode, expectedMode) => {
+        const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
+        mockReadRootClaudeMode.mockReturnValue(rootMode);
+        try {
+            await claudeLocal({
+                abort: new AbortController().signal,
+                sessionId: null,
+                path: '/tmp/workspace',
+                onSessionFound,
+                claudeArgs: ['--happy-starting-mode', 'remote', '--started-by', 'daemon', '--dangerously-skip-permissions'],
+                sandboxConfig: {
+                    enabled: true,
+                    workspaceRoot: '~/projects',
+                    sessionIsolation: 'workspace',
+                    customWritePaths: [],
+                    denyReadPaths: [],
+                    extraWritePaths: [],
+                    denyWritePaths: [],
+                    networkMode: 'allowed',
+                    allowedDomains: [],
+                    deniedDomains: [],
+                    allowLocalBinding: true,
+                },
+            });
+        } finally {
+            getuid.mockRestore();
+            mockReadRootClaudeMode.mockReturnValue(undefined);
+        }
+        const command = mockWrapCommand.mock.calls.at(-1)?.[0] as string;
+        expect(command).not.toContain('--dangerously-skip-permissions');
+        expect(command).toContain(`'--permission-mode' '${expectedMode}'`);
+    });
+
+    // The daemon flag reaches the screen whether or not the project is sandboxed.
+    it('replaces the daemon bypass flag for a root runner without a sandbox', async () => {
+        const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
+        try {
+            await claudeLocal({
+                abort: new AbortController().signal,
+                sessionId: null,
+                path: '/tmp/workspace',
+                onSessionFound,
+                claudeArgs: ['--started-by', 'daemon', '--dangerously-skip-permissions'],
+            });
+        } finally {
+            getuid.mockRestore();
+        }
+        const spawnedArgs = mockSpawn.mock.calls.at(-1)?.[1] as string[];
+        expect(spawnedArgs).not.toContain('--dangerously-skip-permissions');
+        expect(spawnedArgs.join(' ')).toContain('--permission-mode auto');
+    });
+
+    // The person accepted root bypass, so the daemon's flag stays and Claude Code needs IS_SANDBOX to allow it.
+    it('keeps the daemon bypass flag with IS_SANDBOX=1 when the root runner chose sandbox', async () => {
+        const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
+        mockReadRootClaudeMode.mockReturnValue('sandbox');
+        try {
+            await claudeLocal({
+                abort: new AbortController().signal,
+                sessionId: null,
+                path: '/tmp/workspace',
+                onSessionFound,
+                claudeArgs: ['--started-by', 'daemon', '--dangerously-skip-permissions'],
+            });
+        } finally {
+            getuid.mockRestore();
+            mockReadRootClaudeMode.mockReturnValue(undefined);
+        }
+        const spawnedArgs = mockSpawn.mock.calls.at(-1)?.[1] as string[];
+        expect(spawnedArgs).toContain('--dangerously-skip-permissions');
+        expect((mockSpawn.mock.calls.at(-1)?.[2].env as Record<string, string>).IS_SANDBOX).toBe('1');
+    });
+
     // `happy root-mode sandbox` (aplus specs/root-daemon-claude-mode) is the person's choice to skip prompts as root.
     it('keeps the bypass flag with IS_SANDBOX=1 when the root runner chose sandbox', async () => {
         const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
-        mockReadRootClaudeMode.mockReturnValueOnce('sandbox');
+        mockReadRootClaudeMode.mockReturnValue('sandbox');
         try {
             await claudeLocal({
                 abort: new AbortController().signal,
@@ -644,6 +725,7 @@ describe('claudeLocal --continue handling', () => {
             });
         } finally {
             getuid.mockRestore();
+            mockReadRootClaudeMode.mockReturnValue(undefined);
         }
         const command = mockWrapCommand.mock.calls.at(-1)?.[0] as string;
         expect(command).toContain('--dangerously-skip-permissions');

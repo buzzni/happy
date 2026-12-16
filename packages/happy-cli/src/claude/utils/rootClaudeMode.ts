@@ -77,6 +77,54 @@ export function resolveRootClaudeLaunch(input: RootClaudeContext & { requestedMo
     return { kind: 'refuse' };
 }
 
+const BYPASS_FLAGS = new Set(['--dangerously-skip-permissions', '--allow-dangerously-skip-permissions']);
+const PERMISSION_MODE_FLAG = '--permission-mode';
+const PERMISSION_MODE_PREFIX = `${PERMISSION_MODE_FLAG}=`;
+
+/** Whether the launch args already name a starting mode, so a root default must not add a second one. */
+export function hasPermissionModeArg(args: readonly string[]): boolean {
+    return args.some(arg => arg === PERMISSION_MODE_FLAG || arg.startsWith(PERMISSION_MODE_PREFIX));
+}
+
+/** What the args ask Claude Code to start in. The bypass flag wins over an explicit mode (claude/utils/permissionMode). */
+function requestsBypass(args: readonly string[]): boolean {
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (BYPASS_FLAGS.has(arg)) return true;
+        if (arg === PERMISSION_MODE_FLAG && isBypassMode(args[i + 1])) return true;
+        if (arg.startsWith(PERMISSION_MODE_PREFIX) && isBypassMode(arg.slice(PERMISSION_MODE_PREFIX.length))) return true;
+    }
+    return false;
+}
+
+/**
+ * Claude Code's own screen refuses to skip permission prompts as root and exits before it starts (R4). A session the
+ * app started with no mode already carries `--dangerously-skip-permissions` from the daemon's spawn, so on a root
+ * process that request is rewritten to the mode this runner's person chose: `sandbox` keeps the skip with
+ * `IS_SANDBOX=1`, `ask` accepts edits, and no choice opens in `auto`, which judges each tool itself. A launch that
+ * does not ask to skip prompts, and every non-root runner, is unchanged.
+ */
+export function rootScreenLaunchArgs(
+    args: readonly string[],
+    context: RootClaudeContext = currentRootClaudeContext(),
+): { args: string[]; env: Record<string, string> } {
+    if (!requestsBypass(args)) return { args: [...args], env: {} };
+    const launch = resolveRootClaudeLaunch({ ...context, requestedMode: 'bypassPermissions' });
+    if (launch.kind === 'as-requested') return { args: [...args], env: {} };
+    if (launch.kind === 'sandbox') return { args: [...args], env: { ...launch.env } };
+    const kept: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (BYPASS_FLAGS.has(arg)) continue;
+        if (arg === PERMISSION_MODE_FLAG && isBypassMode(args[i + 1])) { i++; continue; }
+        if (arg.startsWith(PERMISSION_MODE_PREFIX) && isBypassMode(arg.slice(PERMISSION_MODE_PREFIX.length))) continue;
+        kept.push(arg);
+    }
+    const mode = launch.kind === 'ask' ? 'acceptEdits' : 'auto';
+    if (!hasPermissionModeArg(kept)) kept.push(PERMISSION_MODE_FLAG, mode);
+    return { args: kept, env: {} };
+}
+
 /**
  * The mode a root provider's permission gate applies when a turn or an answer switches it to bypass. `ask` must
  * reach the gate too: in bypass it approves every tool itself, whatever mode Claude Code was launched in.
