@@ -3323,7 +3323,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     ...(setupToken ? { setupTokenVersion: 1, setupTokenStatusVersion: 1 } : {}),
     // Advertised only when a server-signed binding proof can actually be verified here; otherwise Desktop is told why.
     ...(bindingReason ? { newSessionProfileBinding: false, newSessionProfileBindingReason: bindingReason }
-      : { newSessionProfileBinding: true, setupTokenSessionBindingVersion: 1, setupTokenCredentialProofVersion: 1 }) } } }
+      : { newSessionProfileBinding: true, setupTokenSessionBindingVersion: 1, setupTokenCredentialProofVersion: 1, setupTokenResumeSelectionVersion: 1 }) } } }
 }
 
 type ClaudeListDetails = {

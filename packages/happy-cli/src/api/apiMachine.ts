@@ -53,7 +53,7 @@ import {
     MACHINE_RESOURCE_METRICS_RPC,
     createMachineResourceService,
 } from '@/daemon/machineResourceService';
-import { AI_AUTH_SELECTION_CAPABILITY, parseAiAuthSelection } from '@/daemon/sessionEnv';
+import { AI_AUTH_SELECTION_CAPABILITY, parseAiAuthSelection, type AiAuthSelection } from '@/daemon/sessionEnv';
 import { agentPlanCapabilityForPlatform, parseAgentPlanSpawnParam } from '@/daemon/agentPlanGrantEnvelope';
 import { parseResumeAuthRequirement, type ResumeAuthRequirement } from '@/daemon/resumeSetupTokenRebind';
 import { parseOutputFormat, STRUCTURED_OUTPUT_CAPABILITY } from '@/claude/structuredOutput';
@@ -669,6 +669,8 @@ type MachineRpcHandlers = {
         /** Present = authoritative (empty withdraws every root); absent = keep the session's roots. */
         additionalDirectories?: string[];
         aiAuthRequirement?: ResumeAuthRequirement;
+        /** Saycode specs/unbound-session-org-resume: a fresh grant for a session that recorded no account. */
+        aiAuthSelection?: AiAuthSelection;
         personalEndpoint?: PersonalEndpointSelection;
         /** Checked at this boundary (launchMcpServers.ts); absent = no injected MCP servers. */
         launchMcpServers?: LaunchMcpRequest;
@@ -1022,6 +1024,8 @@ export class ApiMachineClient {
         /** Present = authoritative (empty withdraws every root); absent = keep the session's roots. */
         additionalDirectories?: string[];
         aiAuthRequirement?: ResumeAuthRequirement;
+        /** Saycode specs/unbound-session-org-resume: a fresh grant for a session that recorded no account. */
+        aiAuthSelection?: AiAuthSelection;
         personalEndpoint?: PersonalEndpointSelection;
         /** Checked at this boundary (launchMcpServers.ts); absent = no injected MCP servers. */
         launchMcpServers?: LaunchMcpRequest;
@@ -3873,6 +3877,7 @@ export class ApiMachineClient {
                         expectedConnectors,
                         additionalDirectories,
                         aiAuthRequirement,
+                        aiAuthSelection,
                         personalEndpoint,
                         launchMcpServers,
                     } = params || {};
@@ -3903,6 +3908,7 @@ export class ApiMachineClient {
                     }
                     const validExpectedConnectors = readExpectedConnectors(expectedConnectors);
                     const validAiAuthRequirement = parseResumeAuthRequirement(aiAuthRequirement);
+                    const validAiAuthSelection = parseAiAuthSelection(aiAuthSelection);
                     const validLaunchMcpServers = parseLaunchMcpServers(launchMcpServers);
 
                     const handler = this.resumeSessionHandler;
@@ -3921,6 +3927,7 @@ export class ApiMachineClient {
                         ...(validAdditionalDirectories !== undefined ? { additionalDirectories: validAdditionalDirectories } : {}),
                         ...(personalEndpoint !== undefined ? { personalEndpoint: parsePersonalEndpointSelection(personalEndpoint) } : {}),
                         ...(validAiAuthRequirement ? { aiAuthRequirement: validAiAuthRequirement } : {}),
+                        ...(validAiAuthSelection ? { aiAuthSelection: validAiAuthSelection } : {}),
                         ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
                     });
                     switch (result.type) {

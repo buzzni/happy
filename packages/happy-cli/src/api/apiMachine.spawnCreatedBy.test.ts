@@ -385,6 +385,24 @@ describe('ApiMachineClient spawn/resume RPC passthrough', () => {
         expect(resumeSession).toHaveBeenCalledTimes(2);
     });
 
+    // Saycode specs/unbound-session-org-resume: a fresh organization grant for a session that recorded no account.
+    it('passes a resume grant through in the spawn shape and refuses a malformed one', async () => {
+        const resumeSession = vi.fn().mockResolvedValue({ type: 'success', sessionId: 'happy-1' });
+        const { ApiMachineClient } = await import('./apiMachine');
+        const client = new ApiMachineClient('token', machineClient());
+        client.setRPCHandlers(rpcHandlers({ resumeSession }));
+        const resume = handlersFrom(client).get('machine-1:resume-happy-session');
+        const selection = { kind: 'claude-setup-token', managedAccountId: '0b6f2c1e-1111-4a2b-8c3d-000000000001', groupScope: 'company-1', credentialGeneration: 1, bindingGrant: 'a.b' };
+
+        await resume?.({ sessionId: 'happy-1', aiAuthSelection: selection });
+        await resume?.({ sessionId: 'happy-1' });
+
+        expect(resumeSession.mock.calls.map(([, options]) => options.aiAuthSelection)).toEqual([selection, undefined]);
+        await expect(resume?.({ sessionId: 'happy-1', aiAuthSelection: { ...selection, bindingGrant: undefined } }))
+            .rejects.toThrow('bindingGrant');
+        expect(resumeSession).toHaveBeenCalledTimes(2);
+    });
+
     it('returns a structured untracked error without throwing away its code', async () => {
         const resumeSession = vi.fn().mockResolvedValue({
             type: 'error',

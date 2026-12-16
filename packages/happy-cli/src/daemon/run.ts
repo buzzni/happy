@@ -178,7 +178,7 @@ import { createOrgEndpointStartReporter } from './orgLlmEndpointStartReport';
 import { isOrgEndpointBoundMetadata, orgEndpointParentRefusal } from './orgEndpointSessionMarker';
 import { createSetupTokenCapacityFence, proveCapacityProcessesStopped } from './setupTokenCapacityFence';
 import { createCollectorSchedule } from './collectorSchedule';
-import { organizationResumeRefusal, resumeSetupTokenEnvironment, shareResumeInFlight, type ResumeAuthRequirement } from './resumeSetupTokenRebind';
+import { freshResumeSelection, organizationResumeRefusal, resumeSetupTokenEnvironment, shareResumeInFlight, type ResumeAuthRequirement } from './resumeSetupTokenRebind';
 import type { AiAuthSource } from '@/usage/aiAuthSource';
 import { detectCLIAvailability } from '@/utils/detectCLI';
 import { buildResumeLaunch, resumeLaunchAgent } from '@/resume/handleResumeCommand';
@@ -3351,6 +3351,8 @@ export async function startDaemon(): Promise<void> {
       model?: string;
       /** Saycode specs/claude-org-personal-coexistence I: resume only on the recorded organization binding. */
       aiAuthRequirement?: ResumeAuthRequirement;
+      /** Saycode specs/unbound-session-org-resume: a fresh grant, taken only by a session that recorded no account. */
+      aiAuthSelection?: AiAuthSelection;
       personalEndpoint?: PersonalEndpointSelection;
       permissionMode?: string;
       environmentVariables?: Record<string, string>;
@@ -3425,7 +3427,14 @@ export async function startDaemon(): Promise<void> {
       // would run on whatever login this PC has, which the caller asked to rule out.
       const resumeSource = findTrackedSessionById(happySessionId)?.agentEnvironment;
       const restoreManualToOrganization = !!options?.aiAuthRequirement && resumeSource?.[MANUAL_PERSONAL_ENV] !== undefined && !hasLiveDaemonChild(happySessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob);
-      const organizationRefusal = organizationResumeRefusal(options?.aiAuthRequirement, resumeSource, restoreManualToOrganization);
+      let freshSelection: ReturnType<typeof freshResumeSelection>;
+      try {
+        // A live child runs on its own record and is reused below: a grant sent for it is not needed (a resend racing a resume).
+        freshSelection = freshResumeSelection(hasLiveDaemonChild(happySessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob) ? undefined : options?.aiAuthSelection, resumeSource);
+      } catch (error) {
+        return { type: 'error', code: 'SESSION_RESUME_FAILED', errorMessage: error instanceof Error ? error.message : String(error) };
+      }
+      const organizationRefusal = organizationResumeRefusal(options?.aiAuthRequirement, resumeSource, restoreManualToOrganization, freshSelection);
       if (organizationRefusal) return { type: 'error', code: 'CLAUDE_ORGANIZATION_RESUME_REQUIRED', errorMessage: `Session ${happySessionId} has no record of the required organization account.` };
       const resumeStartedAt = Date.now();
       let endResumeLaunch: (() => void) | undefined;
@@ -3737,7 +3746,7 @@ export async function startDaemon(): Promise<void> {
             sessionId: happySessionId,
             recorded: tracked.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV],
             manualChoice: restoreManualToOrganization ? undefined : tracked.agentEnvironment?.[MANUAL_PERSONAL_ENV],
-            resolve: () => resolveManagedAiCredentialEnvironment(resumeAgent, resumeBinding?.selection, resumeBinding?.binding),
+            resolve: () => resolveManagedAiCredentialEnvironment(resumeAgent, resumeBinding?.selection ?? freshSelection, resumeBinding?.binding),
             rebind: (sessionId, running) => setupTokenAccountSwitch?.rebind(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
           });
         } finally {
