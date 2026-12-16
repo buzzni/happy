@@ -78,6 +78,20 @@ export function resolveRootClaudeLaunch(input: RootClaudeContext & { requestedMo
 }
 
 /**
+ * Launch args for a root process whose launch must not skip prompts (`ask` or no choice): Claude Code refuses the skip
+ * flag and a bypass mode as root, wherever they came from (a daemon spawn without a mode carries the flag). A bypass mode
+ * becomes `rootMode`; any other explicit mode is the caller's and stays.
+ */
+export function withRootPermissionMode(args: string[], rootMode: string): string[] {
+    const result = args
+        .filter(arg => arg !== '--dangerously-skip-permissions')
+        .map((arg, index, all) => all[index - 1] === '--permission-mode' && isBypassMode(arg) ? rootMode
+            : arg.startsWith('--permission-mode=') && isBypassMode(arg.slice('--permission-mode='.length)) ? `--permission-mode=${rootMode}`
+            : arg);
+    return result.some(arg => arg === '--permission-mode' || arg.startsWith('--permission-mode=')) ? result : [...result, '--permission-mode', rootMode];
+}
+
+/**
  * The mode a root provider's permission gate applies when a turn or an answer switches it to bypass. `ask` must
  * reach the gate too: in bypass it approves every tool itself, whatever mode Claude Code was launched in.
  * Without a choice, a provider that launched in another mode is not switched to running as root unasked.

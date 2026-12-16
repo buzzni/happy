@@ -21,7 +21,7 @@ import { filterCredentialsFromEnv } from "@/sandbox/config";
 import { MandatorySandboxError, resolveSandboxInitFailureAction, type SandboxPolicyMode } from "@/sandbox/sandboxPolicy";
 import { describeSandboxCapabilityFailure, verifySandboxExecutionCapability } from "@/sandbox/executionCapability";
 import { sanitizeChildEnv } from "@/utils/childEnv";
-import { readRootClaudeMode, resolveRootClaudeLaunch } from "./utils/rootClaudeMode";
+import { readRootClaudeMode, resolveRootClaudeLaunch, withRootPermissionMode } from "./utils/rootClaudeMode";
 import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from "./utils/claudeAuthOverrideEnv";
 import { HAPPY_AI_AUTH_SOURCE_ENV, normalizeAiAuthSource } from "@/usage/aiAuthSource";
 
@@ -369,11 +369,12 @@ export async function claudeLocal(opts: {
                             if (opts.allowBypass === false) {
                                 // An organization ceiling already put its mode in the args (codexcli-org-requirements R10.10).
                             } else if (rootPermissionMode) {
-                                if (!spawnArgs.some(arg => arg === '--permission-mode' || arg.startsWith('--permission-mode='))) {
-                                    spawnArgs = [...spawnArgs, '--permission-mode', rootPermissionMode];
+                                spawnArgs = withRootPermissionMode(spawnArgs, rootPermissionMode);
+                            } else {
+                                if (!spawnArgs.includes('--dangerously-skip-permissions')) {
+                                    spawnArgs = [...spawnArgs, '--dangerously-skip-permissions'];
                                 }
-                            } else if (!spawnArgs.includes('--dangerously-skip-permissions')) {
-                                spawnArgs = [...spawnArgs, '--dangerously-skip-permissions'];
+                                // The launch skips prompts whether the flag was added here or already came in the args.
                                 if (rootLaunch.kind === 'sandbox') Object.assign(env, rootLaunch.env);
                             }
 

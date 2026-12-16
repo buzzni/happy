@@ -651,6 +651,80 @@ describe('claudeLocal --continue handling', () => {
         expect(env.IS_SANDBOX).toBe('1');
     });
 
+    // PR #1484 review — a daemon spawn without a permission mode already puts the skip flag in the args, and a resume can
+    // carry bypassPermissions; Claude Code refuses either as root, so the root mode replaces them, wherever they came from.
+    it.each([
+        ['the skip flag', ['--dangerously-skip-permissions'], undefined, 'auto'],
+        ['the skip flag', ['--dangerously-skip-permissions'], 'ask' as const, 'acceptEdits'],
+        ['bypassPermissions', ['--permission-mode', 'bypassPermissions'], undefined, 'auto'],
+        ['bypassPermissions', ['--permission-mode=bypassPermissions'], 'ask' as const, 'acceptEdits'],
+    ])('replaces %s already in the args for a root runner (args %j, root mode %s)', async (_label, claudeArgs, rootMode, expectedMode) => {
+        const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
+        mockReadRootClaudeMode.mockReturnValueOnce(rootMode);
+        try {
+            await claudeLocal({
+                abort: new AbortController().signal,
+                sessionId: null,
+                path: '/tmp/workspace',
+                onSessionFound,
+                claudeArgs,
+                sandboxConfig: {
+                    enabled: true,
+                    workspaceRoot: '~/projects',
+                    sessionIsolation: 'workspace',
+                    customWritePaths: [],
+                    denyReadPaths: [],
+                    extraWritePaths: [],
+                    denyWritePaths: [],
+                    networkMode: 'allowed',
+                    allowedDomains: [],
+                    deniedDomains: [],
+                    allowLocalBinding: true,
+                },
+            });
+        } finally {
+            getuid.mockRestore();
+        }
+        const command = mockWrapCommand.mock.calls.at(-1)?.[0] as string;
+        expect(command).not.toContain('--dangerously-skip-permissions');
+        expect(command).not.toContain('bypassPermissions');
+        expect(command).toContain(expectedMode);
+    });
+
+    it.each([
+        ['the skip flag', ['--dangerously-skip-permissions']],
+        ['bypassPermissions', ['--permission-mode', 'bypassPermissions']],
+    ])('sets IS_SANDBOX=1 when the root runner chose sandbox and the args already carry %s', async (_label, claudeArgs) => {
+        const getuid = vi.spyOn(process as { getuid: () => number }, 'getuid').mockReturnValue(0);
+        mockReadRootClaudeMode.mockReturnValueOnce('sandbox');
+        try {
+            await claudeLocal({
+                abort: new AbortController().signal,
+                sessionId: null,
+                path: '/tmp/workspace',
+                onSessionFound,
+                claudeArgs,
+                sandboxConfig: {
+                    enabled: true,
+                    workspaceRoot: '~/projects',
+                    sessionIsolation: 'workspace',
+                    customWritePaths: [],
+                    denyReadPaths: [],
+                    extraWritePaths: [],
+                    denyWritePaths: [],
+                    networkMode: 'allowed',
+                    allowedDomains: [],
+                    deniedDomains: [],
+                    allowLocalBinding: true,
+                },
+            });
+        } finally {
+            getuid.mockRestore();
+        }
+        const env = mockSpawn.mock.calls.at(-1)?.[2].env as Record<string, string>;
+        expect(env.IS_SANDBOX).toBe('1');
+    });
+
 
     // root 프로브(2026-09-10): 기본 Docker 에서 initialize 는 성공하고 감싼 자식이
     // `bwrap: Creating new namespace failed` 로 죽는다. mandatory 머신에서는 그
