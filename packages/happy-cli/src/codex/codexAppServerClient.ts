@@ -84,6 +84,7 @@ import { sanitizeChildEnv } from '@/utils/childEnv';
 import { codexAccountEmail, codexPlanTier } from '@/usage/aiPlanTier';
 import { codexRateLimits } from '@/usage/aiRateLimits';
 import type { UsageRateLimitsV1 } from '@slopus/happy-wire';
+import { cuaShadowBlocked } from '@/integrationPolicy/identity';
 import { codexIntegrationOverrides, codexIntegrations } from '@/integrationPolicy/codexFilter';
 import { integrationReportRequested, reportIntegrations } from '@/integrationPolicy/report';
 import { currentIntegrationRule, defaultIntegrationPolicyDir } from '@/integrationPolicy/rule';
@@ -2135,9 +2136,10 @@ export class CodexAppServerClient {
                 logger.warn('[CodexAppServer] Native MCP configuration unavailable; cua-driver is turned off for this thread.');
             }
             const shadow = this.cuaShadow(nativeServers);
-            // On top of whatever map is already set (the recall overrides may have built a full one).
+            // On top of whatever map is already set (the recall overrides may have built a full one). A shadow of a
+            // cua-driver the organization does not allow is not started: the integration override keeps it off.
             const current = config.mcp_servers;
-            if (shadow) config.mcp_servers = { ...(current !== null && typeof current === 'object' ? current : {}), [CUA_DRIVER_SERVER]: shadow };
+            if (shadow && !cuaShadowBlocked(integrationRule, { [CUA_DRIVER_SERVER]: shadow })) config.mcp_servers = { ...(current !== null && typeof current === 'object' ? current : {}), [CUA_DRIVER_SERVER]: shadow };
         }
         if (writableRoots?.length) {
             config.sandbox_workspace_write = { writable_roots: [...writableRoots] };

@@ -377,6 +377,44 @@ describe('claudeRemote', () => {
         });
     });
 
+    // aplus-dev-studio-desktop specs/org-integration-control R12 — the shadow proxy runs the person's own cua-driver, so a
+    // launch that turns that server off leaves the shadow out too; an allowed one keeps it.
+    it('leaves out the cua-driver shadow with the person\'s cua-driver the organization does not allow', async () => {
+        const { recordIntegrationPolicy, resetIntegrationPolicyForTest } = await import('@/integrationPolicy/rule');
+        const { claudeCuaShadowEntry } = await import('@/toolPolicy/cuaShadow');
+        const root = mkdtempSync(join(tmpdir(), 'claude-cua-policy-'));
+        writeFileSync(join(root, '.claude.json'), JSON.stringify({ mcpServers: { 'cua-driver': { command: '/Users/하늘/.local/bin/cua-driver', args: ['mcp'] } } }));
+        const shadow = claudeCuaShadowEntry({ execPath: '/node', bridgeEntrypoint: '/happy-mcp.mjs', upstream: { command: '/Users/하늘/.local/bin/cua-driver', args: ['mcp'], env: {} }, policyEnv: {} });
+        const launch = async (allowed: string[]) => {
+            resetIntegrationPolicyForTest();
+            recordIntegrationPolicy('token-a', { kind: 'response', body: { integrationPolicy: { version: 1, allowed, customMcp: false } } }, join(root, 'policy'));
+            vi.mocked(query).mockReset();
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+            const blocked = vi.fn();
+            let count = 0;
+            await claudeRemote({ sessionId: null, path: root, allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+                claudeEnvVars: { CLAUDE_CONFIG_DIR: root },
+                mcpServers: { happy: { type: 'stdio', command: 'happy' }, 'cua-driver': shadow },
+                nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), exitAfterFirstTurn: true, onIntegrationsBlocked: blocked } as any);
+            return { options: vi.mocked(query).mock.calls[0][0].options!, blocked };
+        };
+        try {
+            const refused = await launch([]);
+            expect(Object.keys(refused.options.mcpServers ?? {})).toEqual(['happy']);
+            expect(refused.options.deniedMcpServers).toEqual(['cua-driver']);
+            expect(refused.blocked).toHaveBeenCalledWith(['cua-driver MCP']);
+
+            const allowed = await launch(['mcp:cmd:cua-driver']);
+            expect(Object.keys(allowed.options.mcpServers ?? {}).sort()).toEqual(['cua-driver', 'happy']);
+            expect(allowed.blocked).not.toHaveBeenCalled();
+        } finally {
+            resetIntegrationPolicyForTest();
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+
     // aplus-dev-studio specs/agent-app-session-prewarm P1-3 (L2) — Claude Code and its MCP connections are up before
     // the turn exists, so the turn pays only for handing its message over.
     describe('a warm app session', () => {

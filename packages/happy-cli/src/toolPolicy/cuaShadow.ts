@@ -105,6 +105,15 @@ export function withoutCuaDriver<T>(servers: Record<string, T>): Record<string, 
     return rest;
 }
 
+/** The person's command a shadow entry starts, or null for any other entry (a turned-off shadow included). */
+export function cuaShadowUpstream(entry: unknown): { command: string; args: string[] } | null {
+    if (!isRecord(entry) || !Array.isArray(entry.args)) return null;
+    const at = entry.args.indexOf('--cua-proxy');
+    const command = entry.args[at + 2];
+    if (at < 0 || entry.args[at + 1] !== '--' || typeof command !== 'string' || !command) return null;
+    return { command, args: entry.args.slice(at + 3).filter((arg): arg is string => typeof arg === 'string') };
+}
+
 function proxyArgs(launch: ShadowLaunch, upstream: { command: string; args: string[] }): string[] {
     return ['--no-warnings', '--no-deprecation', launch.bridgeEntrypoint, '--cua-proxy', '--', upstream.command, ...upstream.args];
 }

@@ -8,12 +8,17 @@
  */
 import { basename } from 'node:path';
 import type { LaunchMcpServer } from '@/aplus/launchMcpServers';
+import { CUA_DRIVER_SERVER, cuaShadowUpstream } from '@/toolPolicy/cuaShadow';
 import { integrationAllowed, type IntegrationRule } from './rule';
 
 /** Package runners whose first positional argument is the server being run. */
 const LAUNCHERS = new Set(['npx', 'pnpx', 'bunx', 'uvx', 'pipx', 'node', 'deno', 'bun', 'python', 'python3', 'uv', 'pnpm', 'npm', 'yarn']);
 /** Subcommands of a package manager that precede the package (`pnpm dlx x`, `uv run x`). */
 const RUN_VERBS = new Set(['dlx', 'exec', 'x', 'run', 'tool']);
+/** Shells that run a command line given after `-c` (or `/c`, `/k` for cmd): judged by that command line. */
+const POSIX_SHELLS = new Set(['sh', 'bash', 'zsh']);
+/** Shell syntax that chains, pipes, redirects or substitutes: a line with it is not one command to name the entry by. */
+const SHELL_OPERATORS = /[;&|<>`\n]|\$\(/;
 
 /** An MCP entry the organization allows (any entry for an account under no control). */
 export function mcpEntryAllowed(rule: IntegrationRule | null, raw: unknown): boolean {
@@ -61,6 +66,16 @@ export function blockedLaunchMcpServers(
         && !launchMcpEntryAllowed(rule, launchServers[name])).sort();
 }
 
+/**
+ * The shadow proxy in front of the person's own cua-driver (agent-tool-policy I1b) runs that server: when the
+ * organization does not allow it, the shadow goes too, or the server would still run under Saycode's name.
+ */
+export function cuaShadowBlocked(rule: IntegrationRule | null, mcpServers: Readonly<Record<string, unknown>>): boolean {
+    if (!rule) return false;
+    const upstream = cuaShadowUpstream(mcpServers[CUA_DRIVER_SERVER]);
+    return upstream !== null && !mcpEntryAllowed(rule, upstream);
+}
+
 export function pluginKey(id: string): string {
     return `plugin:${id}`;
 }
@@ -80,6 +95,24 @@ function runTarget(executable: string, args: readonly unknown[]): string | null 
     return target.replace(/^(@[^/@]+\/[^@]+|[^@=]+)(?:@|==).*$/, '$1');
 }
 
+/**
+ * The command line a shell entry runs (`cmd /c npx x`, `bash -lc "uvx y"`), or null for anything else — including a
+ * line that is more than one plain command, or starts with `NAME=value`, whose value can be a token.
+ */
+function shellCommandLine(executable: string, args: readonly unknown[]): { command: string; args: string[] } | null {
+    const at = args.findIndex((arg) => typeof arg === 'string'
+        && (executable === 'cmd' ? /^\/[ck]$/i.test(arg) : POSIX_SHELLS.has(executable) && /^-[a-z]*c$/.test(arg)));
+    if (at < 0) return null;
+    const line = (executable === 'cmd' ? args.slice(at + 1) : args.slice(at + 1, at + 2))
+        .filter((arg): arg is string => typeof arg === 'string');
+    if (line.some((arg) => SHELL_OPERATORS.test(arg))) return null;
+    const words = line
+        .flatMap((arg) => arg.trim().split(/\s+/))
+        .map((word) => word.replace(/^["']+|["']+$/g, ''))
+        .filter((word) => word.length > 0);
+    return words.length > 0 && !words[0].includes('=') ? { command: words[0], args: words.slice(1) } : null;
+}
+
 /** The key of one MCP server entry from a Claude or Codex config, or null when it cannot be told. */
 export function mcpServerKey(raw: unknown): string | null {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -94,6 +127,9 @@ export function mcpServerKey(raw: unknown): string | null {
     }
     if (typeof entry.command !== 'string' || entry.command.trim() === '') return null;
     const executable = executableName(entry.command.trim());
-    const target = LAUNCHERS.has(executable) ? runTarget(executable, Array.isArray(entry.args) ? entry.args : []) : null;
+    const args = Array.isArray(entry.args) ? entry.args : [];
+    const wrapped = shellCommandLine(executable, args);
+    if (wrapped && !shellCommandLine(executableName(wrapped.command), wrapped.args)) return mcpServerKey(wrapped);
+    const target = LAUNCHERS.has(executable) ? runTarget(executable, args) : null;
     return target ? `mcp:cmd:${executable} ${target}` : `mcp:cmd:${executable}`;
 }

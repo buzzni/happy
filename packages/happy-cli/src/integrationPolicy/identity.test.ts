@@ -3,7 +3,8 @@
  * or where it connects, never by the name a person gave it, and its key carries no arguments, env or query.
  */
 import { describe, expect, it } from 'vitest';
-import { blockedLaunchMcpServers, hostMcpEntryAllowed, launchMcpEntryAllowed, mcpServerKey, pluginKey } from './identity';
+import { claudeCuaShadowEntry } from '@/toolPolicy/cuaShadow';
+import { blockedLaunchMcpServers, cuaShadowBlocked, hostMcpEntryAllowed, launchMcpEntryAllowed, mcpServerKey, pluginKey } from './identity';
 
 describe('mcpServerKey', () => {
     it('names a remote server by host and path, without query or trailing slash', () => {
@@ -24,6 +25,27 @@ describe('mcpServerKey', () => {
 
     it('names a binary server by the binary alone', () => {
         expect(mcpServerKey({ command: '/opt/homebrew/bin/github-mcp-server', args: ['stdio'] })).toBe('mcp:cmd:github-mcp-server');
+    });
+
+    it('names a server started through a shell by what the shell runs, so one allowed server does not allow them all', () => {
+        expect(mcpServerKey({ command: 'cmd', args: ['/c', 'npx', '-y', '@upstash/context7-mcp@latest'] })).toBe('mcp:cmd:npx @upstash/context7-mcp');
+        expect(mcpServerKey({ command: 'C:\\Windows\\System32\\cmd.exe', args: ['/K', 'C:\\Users\\하늘\\AppData\\Roaming\\npm\\figma-mcp.cmd'] })).toBe('mcp:cmd:figma-mcp');
+        expect(mcpServerKey({ command: 'cmd.exe', args: ['/c', '"npx -y @playwright/mcp"'] })).toBe('mcp:cmd:npx @playwright/mcp');
+        expect(mcpServerKey({ command: '/bin/bash', args: ['-lc', 'uvx mcp-server-fetch==1.2 --token secret'] })).toBe('mcp:cmd:uvx mcp-server-fetch');
+        expect(mcpServerKey({ command: 'sh', args: ['-c', "node '/Users/kim/tools/wiki-server.js'"] })).toBe('mcp:cmd:node wiki-server.js');
+        // A shell that runs nothing it says is still named by the shell.
+        expect(mcpServerKey({ command: 'cmd', args: ['/c'] })).toBe('mcp:cmd:cmd');
+        expect(mcpServerKey({ command: 'bash', args: ['./start.sh'] })).toBe('mcp:cmd:bash');
+    });
+
+    it('keeps the shell as the key when its line is not one plain command, so no inline value is reported', () => {
+        expect(mcpServerKey({ command: 'bash', args: ['-lc', 'GITHUB_TOKEN=ghp_secret npx -y @modelcontextprotocol/server-github'] })).toBe('mcp:cmd:bash');
+        expect(mcpServerKey({ command: 'bash', args: ['-c', 'export API_KEY=abc; npx -y foo'] })).toBe('mcp:cmd:bash');
+        expect(mcpServerKey({ command: 'bash', args: ['-lc', 'source ~/.nvm/nvm.sh && npx -y foo'] })).toBe('mcp:cmd:bash');
+        expect(mcpServerKey({ command: 'sh', args: ['-c', 'npx -y allowed-pkg && npx -y other-pkg'] })).toBe('mcp:cmd:sh');
+        expect(mcpServerKey({ command: 'sh', args: ['-c', 'npx -y foo | tee log'] })).toBe('mcp:cmd:sh');
+        expect(mcpServerKey({ command: 'sh', args: ['-c', 'npx -y $(cat pkg)'] })).toBe('mcp:cmd:sh');
+        expect(mcpServerKey({ command: 'cmd', args: ['/c', 'set', 'API_KEY=abc&&', 'npx', 'x'] })).toBe('mcp:cmd:cmd');
     });
 
     it('cannot name an entry without a command or a valid address', () => {
@@ -87,5 +109,29 @@ describe('blockedLaunchMcpServers', () => {
         // `wiki` is the organization's server now: it took the name, so it is not the extension's to judge.
         expect(blockedLaunchMcpServers(rule, launch, servers)).toEqual(['notes']);
         expect(blockedLaunchMcpServers(null, launch, servers)).toEqual([]);
+    });
+});
+
+describe('cuaShadowBlocked', () => {
+    const shadow = claudeCuaShadowEntry({
+        execPath: '/Applications/Saycode.app/node',
+        bridgeEntrypoint: '/Applications/Saycode.app/bin/happy-mcp.mjs',
+        upstream: { command: '/Users/하늘/.local/bin/cua-driver', args: ['mcp'], env: {} },
+        policyEnv: {},
+    });
+
+    it('turns off the shadow in front of the person\'s own cua-driver with that server, judged by what it runs (R12)', () => {
+        const rule = { allowed: new Set(['connector:notion']), customMcp: false };
+
+        expect(cuaShadowBlocked(rule, { 'cua-driver': shadow, notion: { type: 'http', url: 'https://mcp.notion.com/mcp' } })).toBe(true);
+        expect(cuaShadowBlocked({ ...rule, allowed: new Set(['mcp:cmd:cua-driver']) }, { 'cua-driver': shadow })).toBe(false);
+        expect(cuaShadowBlocked(null, { 'cua-driver': shadow })).toBe(false);
+    });
+
+    it('leaves a cua-driver that is not the shadow to the other checks', () => {
+        const rule = { allowed: new Set<string>(), customMcp: false };
+
+        expect(cuaShadowBlocked(rule, { 'cua-driver': { type: 'http', url: 'https://mcp.example.com/cua' } })).toBe(false);
+        expect(cuaShadowBlocked(rule, {})).toBe(false);
     });
 });

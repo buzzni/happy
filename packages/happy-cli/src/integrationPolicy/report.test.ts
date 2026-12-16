@@ -50,6 +50,22 @@ describe('reportIntegrations', () => {
         });
     });
 
+    it('reports with the ticket Studio handed this session, since a work PC token names no member', async () => {
+        noteIntegrationReportRequest({ integrationReport: true, integrationReportTicket: 'irt1.first' }, target);
+        await reportIntegrations('claude', items, { dir, send });
+        expect(sent[0].init.headers).toMatchObject({ Authorization: 'Bearer irt1.first', 'X-Aplus-Machine-Id': 'pc-1' });
+
+        // Each answer carries a fresh ticket: the list is still the same account's, so it is not sent again.
+        resetIntegrationReportForTest();
+        noteIntegrationReportRequest({ integrationReport: true, integrationReportTicket: 'irt1.second' }, target);
+        await reportIntegrations('claude', items, { dir, send });
+        expect(send).toHaveBeenCalledTimes(1);
+
+        noteIntegrationReportRequest({ integrationReport: true, integrationReportTicket: 42 }, target);
+        await reportIntegrations('claude', items.slice(0, 1), { dir, send });
+        expect(sent[1].init.headers).toMatchObject({ Authorization: 'Bearer token-a' });
+    });
+
     it('does not report an unchanged list again, even from the next session', async () => {
         noteIntegrationReportRequest({ integrationReport: true }, target);
         await reportIntegrations('claude', items, { dir, send });

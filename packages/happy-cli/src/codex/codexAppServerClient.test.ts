@@ -1,3 +1,6 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SandboxConfig } from '@/persistence';
 import { mapCodexMcpMessageToSessionEnvelopes } from './utils/sessionProtocolMapper';
@@ -566,6 +569,33 @@ describe('CodexAppServerClient sandbox integration', () => {
         else if (expected === 'disabled') expect(entry).toMatchObject({ enabled: false, args: ['/happy-mcp.mjs', '--cua-proxy'] });
         else expect(entry).toMatchObject({ args: expect.arrayContaining(['--cua-proxy', '--', 'cua-driver', 'mcp']), env: { CUA_KEY: 'user', HAPPY_TOOL_POLICY_PORT: '1' } });
         expect(runtime['cua-driver']).toBe(org);
+    });
+
+    // aplus-dev-studio-desktop specs/org-integration-control R12d — the shadow runs the person's own cua-driver: when the
+    // organization does not allow that server, the thread keeps it turned off instead of starting the shadow.
+    it('keeps the person\'s cua-driver turned off, shadow and all, when the organization does not allow it', async () => {
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const { codexCuaShadowConfig } = await import('@/toolPolicy/cuaShadow');
+        const { recordIntegrationPolicy, resetIntegrationPolicyForTest } = await import('@/integrationPolicy/rule');
+        const dir = mkdtempSync(join(tmpdir(), 'codex-cua-policy-'));
+        resetIntegrationPolicyForTest();
+        recordIntegrationPolicy('token-a', { kind: 'response', body: { integrationPolicy: { version: 1, allowed: [], customMcp: false } } }, dir);
+        try {
+            const client = new CodexAppServerClient();
+            const launch = { execPath: '/node', bridgeEntrypoint: '/happy-mcp.mjs', policyEnv: { HAPPY_TOOL_POLICY_PORT: '1' } };
+            client.setCuaShadow((nativeServers) => codexCuaShadowConfig(nativeServers, launch));
+            const native = { 'cua-driver': { command: 'cua-driver', args: ['mcp'], env: { CUA_KEY: 'user' } } };
+            const request = vi.spyOn(client as any, 'request').mockImplementation(async (method: any) => {
+                if (method === 'config/read') return { config: { mcp_servers: native } };
+                return { thread: { id: 'thread' }, model: 'test' };
+            });
+            await client.startThread({ mcpServers: { happy: { command: 'happy-mcp' } } });
+            const start = request.mock.calls.find(([method]) => method === 'thread/start')![1] as { config: { mcp_servers: Record<string, any> } };
+            expect(start.config.mcp_servers['cua-driver']).toMatchObject({ enabled: false });
+            expect(JSON.stringify(start.config.mcp_servers['cua-driver'])).not.toContain('--cua-proxy');
+        } finally {
+            resetIntegrationPolicyForTest();
+        }
     });
 
     // happy PR #1185 review: Codex deep-merges the thread map into config.toml, so an injected server sharing a
