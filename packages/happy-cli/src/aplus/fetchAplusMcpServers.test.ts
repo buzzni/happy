@@ -93,8 +93,10 @@ describe('fetchAplusMcpServersResult', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
-    it('tells the conversation once to restart when mcp-config rejects its caller grant', async () => {
-        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = 'expired-grant';
+    const grantWithExp = (exp: number) => `${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.signature`;
+
+    it('tells the conversation once to restart when mcp-config rejects its expired caller grant', async () => {
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = grantWithExp(Date.now() - 60_000);
         vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({ error: 'Invalid MCP caller grant' }, { status: 403 })));
         const notice = vi.fn();
         const unsubscribe = onMcpCallerGrantExpired(notice);
@@ -103,6 +105,18 @@ describe('fetchAplusMcpServersResult', () => {
         await fetchAplusMcpServersResult('happy-token', 'machine-1');
 
         expect(notice).toHaveBeenCalledTimes(1);
+        unsubscribe();
+    });
+
+    it('does not tell the conversation to restart when a grant that has not expired is refused (revoked machine, lost access)', async () => {
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = grantWithExp(Date.now() + 3_600_000);
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({ error: 'Invalid MCP caller grant' }, { status: 403 })));
+        const notice = vi.fn();
+        const unsubscribe = onMcpCallerGrantExpired(notice);
+
+        await fetchAplusMcpServersResult('happy-token', 'machine-1');
+
+        expect(notice).not.toHaveBeenCalled();
         unsubscribe();
     });
 
