@@ -8,6 +8,7 @@
  */
 import { basename } from 'node:path';
 import type { LaunchMcpServer } from '@/aplus/launchMcpServers';
+import { CUA_DRIVER_SERVER, cuaShadowUpstream } from '@/toolPolicy/cuaShadow';
 import { integrationAllowed, type IntegrationRule } from './rule';
 
 /** Package runners whose first positional argument is the server being run. */
@@ -59,6 +60,16 @@ export function blockedLaunchMcpServers(
     return Object.keys(mcpServers).filter((name) => Object.hasOwn(launchServers, name)
         && mcpServerKey(launchServers[name]) === mcpServerKey(mcpServers[name])
         && !launchMcpEntryAllowed(rule, launchServers[name])).sort();
+}
+
+/**
+ * The shadow proxy in front of the person's own cua-driver (agent-tool-policy I1b) runs that server: when the
+ * organization does not allow it, the shadow goes too, or the server would still run under Saycode's name.
+ */
+export function cuaShadowBlocked(rule: IntegrationRule | null, mcpServers: Readonly<Record<string, unknown>>): boolean {
+    if (!rule) return false;
+    const upstream = cuaShadowUpstream(mcpServers[CUA_DRIVER_SERVER]);
+    return upstream !== null && !mcpEntryAllowed(rule, upstream);
 }
 
 export function pluginKey(id: string): string {

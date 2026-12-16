@@ -3,7 +3,8 @@
  * or where it connects, never by the name a person gave it, and its key carries no arguments, env or query.
  */
 import { describe, expect, it } from 'vitest';
-import { blockedLaunchMcpServers, hostMcpEntryAllowed, launchMcpEntryAllowed, mcpServerKey, pluginKey } from './identity';
+import { claudeCuaShadowEntry } from '@/toolPolicy/cuaShadow';
+import { blockedLaunchMcpServers, cuaShadowBlocked, hostMcpEntryAllowed, launchMcpEntryAllowed, mcpServerKey, pluginKey } from './identity';
 
 describe('mcpServerKey', () => {
     it('names a remote server by host and path, without query or trailing slash', () => {
@@ -87,5 +88,29 @@ describe('blockedLaunchMcpServers', () => {
         // `wiki` is the organization's server now: it took the name, so it is not the extension's to judge.
         expect(blockedLaunchMcpServers(rule, launch, servers)).toEqual(['notes']);
         expect(blockedLaunchMcpServers(null, launch, servers)).toEqual([]);
+    });
+});
+
+describe('cuaShadowBlocked', () => {
+    const shadow = claudeCuaShadowEntry({
+        execPath: '/Applications/Saycode.app/node',
+        bridgeEntrypoint: '/Applications/Saycode.app/bin/happy-mcp.mjs',
+        upstream: { command: '/Users/하늘/.local/bin/cua-driver', args: ['mcp'], env: {} },
+        policyEnv: {},
+    });
+
+    it('turns off the shadow in front of the person\'s own cua-driver with that server, judged by what it runs (R12)', () => {
+        const rule = { allowed: new Set(['connector:notion']), customMcp: false };
+
+        expect(cuaShadowBlocked(rule, { 'cua-driver': shadow, notion: { type: 'http', url: 'https://mcp.notion.com/mcp' } })).toBe(true);
+        expect(cuaShadowBlocked({ ...rule, allowed: new Set(['mcp:cmd:cua-driver']) }, { 'cua-driver': shadow })).toBe(false);
+        expect(cuaShadowBlocked(null, { 'cua-driver': shadow })).toBe(false);
+    });
+
+    it('leaves a cua-driver that is not the shadow to the other checks', () => {
+        const rule = { allowed: new Set<string>(), customMcp: false };
+
+        expect(cuaShadowBlocked(rule, { 'cua-driver': { type: 'http', url: 'https://mcp.example.com/cua' } })).toBe(false);
+        expect(cuaShadowBlocked(rule, {})).toBe(false);
     });
 });
