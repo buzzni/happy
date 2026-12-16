@@ -253,6 +253,21 @@ it.skipIf(process.platform !== 'win32')('reuses a verifier but rejects a new ACL
   } finally { worker.close(); }
 }, 90000);
 
+it.skipIf(process.platform !== 'win32')('checks an already protected owned-spawns with the read-only worker even on first access', async () => {
+  const root = mkdtempSync(join(tmpdir(), '실행 & ACL-')); roots.push(root);
+  const directory = join(root, 'owned-spawns');
+  await protectStandaloneObservationDirectory(directory, true);
+  const worker = enableDaemonAclWorker();
+  const verify = vi.spyOn(worker, 'verify');
+  try {
+    await protectStandaloneObservationDirectory(directory, 'owned-empty');
+    expect(verify).toHaveBeenCalledOnce();
+    expect(worker.pid).toBeGreaterThan(0);
+    await windowsGrant(directory, 'S-1-5-21-101-102-103-1001');
+    await expect(protectStandaloneObservationDirectory(directory, 'owned-empty')).rejects.toThrow('ACL protection failed');
+  } finally { verify.mockRestore(); worker.close(); }
+}, 90000);
+
 it.skipIf(process.platform !== 'win32')('queues overlapping checks without sharing authorization or starting extra shells', async () => {
   const root = mkdtempSync(join(tmpdir(), '병렬 & ACL-')); roots.push(root);
   const directory = join(root, '보호됨');

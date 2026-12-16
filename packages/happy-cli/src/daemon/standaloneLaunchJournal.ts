@@ -152,9 +152,18 @@ export async function runWindowsAclCommand(
     const timeout = WINDOWS_ACL_TIMEOUTS_MS[attempt]!;
     const startedAt = Date.now();
     try {
-      const reuse = !initialize && !archiveId && exec === execFileAsync
+      const reuse = initialize !== true && !archiveId && exec === execFileAsync
         ? daemonWorker?.verify(command, env, timeout) : undefined;
-      await (reuse ?? exec(command, args, { windowsHide: true, timeout, maxBuffer: 32768, env }));
+      const isolated = () => exec(command, args, { windowsHide: true, timeout, maxBuffer: 32768, env });
+      // Every journal instance makes a first-access check. A protected directory
+      // needs no repair. Only the original isolated script can initialize a
+      // legacy empty inherited leaf, and it verifies the full ACL again.
+      if (reuse && initialize === 'owned-empty') {
+        try { await reuse; } catch (error) {
+          if ((error as { code?: unknown })?.code !== 1) throw error;
+          await isolated();
+        }
+      } else await (reuse ?? isolated());
       return;
     } catch (error) {
       // Keep only what explains the refusal: the execFile error's own message and cmd carry the whole encoded script.
