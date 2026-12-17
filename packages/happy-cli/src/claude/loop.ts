@@ -41,6 +41,8 @@ export interface EnhancedMode {
     appendSystemPrompt?: string;
     /** Tokens of the client-turn blocks in `appendSystemPrompt` that belong to this turn only; not part of the mode hash. */
     turnOnlyPromptTokens?: string[];
+    /** Tokens of the client-turn blocks a completed turn need not resend while unchanged (carryOverPromptBlocks.ts); not part of the mode hash. */
+    carryOverPromptTokens?: string[];
     saycodeSystemPromptEnabled?: boolean;
     /** Per-block overrides; default-on blocks stay enabled, while other missing blocks inherit the master. */
     saycodePromptBlocks?: SaycodePromptBlockOverrides;
