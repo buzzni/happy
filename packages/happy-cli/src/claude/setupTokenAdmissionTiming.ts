@@ -1,8 +1,8 @@
 import { logger } from '@/ui/logger'
 
 // Never include request/actor identifiers, response text, account labels or errors.
-type Step = 'start' | 'reserve' | 'claim' | 'observe' | 'delivery' | 'roster'
-  | 'http-start' | 'http-shared-start' | 'http-reserve' | 'http-claim' | 'http-observe' | 'http-delivery'
+type Step = 'start' | 'reserve' | 'claim' | 'observe' | 'delivery' | 'turn' | 'roster'
+  | 'http-start' | 'http-shared-start' | 'http-reserve' | 'http-claim' | 'http-observe' | 'http-delivery' | 'http-turn'
 type PauseReason = 'account' | 'start-budget' | 'capacity' | 'transition' | 'studio-retry' | 'daemon-retry' | 'start-retry'
 const states = new Set(['allowed', 'wait', 'off', 'reserved', 'claimed', 'observed', 'attempting', 'unavailable'])
 

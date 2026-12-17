@@ -10,7 +10,7 @@
 export const STUDIO_MACHINE_ROUTE_PREFIX = '/api/claude-setup-token/'
 
 /** The capacity lifecycle a member's turn runs through (its actor proof is issued under the member gate). */
-export const STUDIO_CAPACITY_OPERATIONS = ['reserve', 'observe', 'claim', 'heartbeat', 'finish', 'cancel', 'recover', 'lost', 'delivery'] as const
+export const STUDIO_CAPACITY_OPERATIONS = ['reserve', 'observe', 'claim', 'heartbeat', 'finish', 'cancel', 'recover', 'lost', 'delivery', 'turn'] as const
 export type StudioCapacityOperation = typeof STUDIO_CAPACITY_OPERATIONS[number]
 
 export const STUDIO_MACHINE_ROUTES = {
@@ -47,6 +47,8 @@ export const STUDIO_MACHINE_ROUTES = {
   'capacity/recover': 'POST',
   'capacity/lost': 'POST',
   'capacity/delivery': 'POST',
+  // aplus-dev-studio specs/setup-token-turn-admission: reserve(off), start, observe and delivery(attempting) in one request.
+  'capacity/turn': 'POST',
 } as const satisfies Record<string, 'GET' | 'POST'>
 
 export type StudioMachineRoute = keyof typeof STUDIO_MACHINE_ROUTES
