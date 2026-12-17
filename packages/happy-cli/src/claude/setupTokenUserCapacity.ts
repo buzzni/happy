@@ -123,16 +123,19 @@ export function createSetupTokenCapacityRuntime(deps: {
     const body = { legacyRequestId: legacyId(entry), seq }
     let retries = 0
     let waits = 0
-    /** A request went unanswered: a refusal after it no longer proves that nothing was committed. */
-    let uncertain = false
+    /** The last request that went unanswered: a refusal after it no longer proves that nothing was committed. */
+    let uncertain: Error | undefined
     const settle = async () => { if (!uncertain) { entry.phase = 'waiting'; await save(entry) } }
     const oldFlow = async (remember: boolean) => {
+      // Studio may hold the committed turn of the unanswered request, so the input stays claimed and is reported lost
+      // (awaited by the callers in the try below, so the catch sees it).
+      if (uncertain) throw uncertain
       if (remember) turnUnsupportedUntil = performance.now() + TURN_UNSUPPORTED_MS
       entry.phase = 'waiting'; await save(entry)
       return undefined
     }
     const unanswered = async (error: Error) => {
-      uncertain = true
+      uncertain = error
       if (retries >= STUDIO_RETRIES) throw error
       retries++
       await pause('studio-retry', 3000)
@@ -154,7 +157,7 @@ export function createSetupTokenCapacityRuntime(deps: {
           throw error
         }
         signal.throwIfAborted()
-        if (reply.state === 'required' || reply.state === 'inapplicable') return oldFlow(false)
+        if (reply.state === 'required' || reply.state === 'inapplicable') return await oldFlow(false)
         if (reply.state === 'attempting') {
           if (reply.seq !== seq || !Number.isFinite(reply.validForMs) || reply.validForMs! <= 0 || reply.validForMs! > 15000) throw new Error('CAPACITY_TURN_INVALID_RESPONSE')
           // As a start permit: measured from the request. Studio replays the committed turn with a fresh window.
@@ -198,7 +201,7 @@ export function createSetupTokenCapacityRuntime(deps: {
         }
         if (reply.state === 'invalid') throw new Error('CAPACITY_TURN_INVALID_RESPONSE')
         // `unsupported`, or an answer this CLI does not know.
-        return oldFlow(true)
+        return await oldFlow(true)
       }
     } catch (error) {
       if (entry.phase === 'claiming') await send(entry, 'lost').catch(error => console.warn('[setup-token-capacity] turn outcome unconfirmed', error instanceof Error ? error.name : 'unknown'))

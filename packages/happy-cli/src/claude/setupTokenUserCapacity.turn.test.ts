@@ -170,6 +170,19 @@ describe('capacity turn', () => {
   })
 
   it.each([
+    ['a required policy', { state: 'required' }],
+    ['a session the daemon keeps on the old flow', { state: 'inapplicable' }],
+    ['a Studio without turn', { state: 'unsupported' }],
+    ['an answer this CLI cannot read', { state: 'something-new' }],
+  ])('reports the input lost instead of running the old flow on %s after an unanswered request', async (_name, reply) => {
+    const dir = await directory()
+    const { capacity, operations } = runtime(dir, [new Error('CAPACITY_STUDIO_TIMEOUT'), reply])
+    await expect(capacity.admit(actor, signal())).rejects.toThrow('CAPACITY_STUDIO_TIMEOUT')
+    expect(operations()).toEqual(['turn', 'turn', 'lost'])
+    expect(await journal(dir)).toMatchObject({ phase: 'claiming' })
+  })
+
+  it.each([
     ['an execution the replay does not match', { state: 'refused', stage: 'observe', error: 'CAPACITY_OBSERVATION_CONFLICT', status: 409 }, 'CAPACITY_OBSERVATION_CONFLICT'],
     ['an answer the daemon could not read', { state: 'invalid' }, 'CAPACITY_TURN_INVALID_RESPONSE'],
     ['an answer for another seq', attempting(7), 'CAPACITY_TURN_INVALID_RESPONSE'],
