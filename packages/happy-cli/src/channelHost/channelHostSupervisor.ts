@@ -125,7 +125,8 @@ export interface ChannelHostSupervisor {
     /** Whether the running host said it can deliver. */
     canDeliver(): boolean;
     /** Asks the host to send one delivery. Never throws; an answer that never came is `unknown`. */
-    deliver(request: AutomationDeliveryRequest): Promise<AutomationDeliveryOutcome>;
+    /** `onRefused` hears the host's closed refusal code (Saycode specs/automation-result-delivery-shared-pc R4). */
+    deliver(request: AutomationDeliveryRequest, onRefused?: (code: string) => void): Promise<AutomationDeliveryOutcome>;
 }
 
 const MIN_NODE: readonly [number, number] = [22, 13];
@@ -248,7 +249,7 @@ export function createChannelHostSupervisor(deps: {
         unavailableReason: string | null;
         exited: Promise<void>;
         pending: Map<string, (result: ChannelHostCallResult) => void>;
-        deliveries: Map<string, (outcome: AutomationDeliveryOutcome) => void>;
+        deliveries: Map<string, (outcome: AutomationDeliveryOutcome, refusal?: string) => void>;
     };
 
     let running: Running | null = null;
@@ -331,7 +332,7 @@ export function createChannelHostSupervisor(deps: {
             const code = typeof message.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(message.code) ? message.code : 'UNKNOWN';
             deps.log(`deliver-refused:${code}`);
             // NOT_READY: the host is up but its runtime is not open yet — as good as no host, retried.
-            resolve(code === 'NOT_READY' ? 'unsupported' : 'failed');
+            resolve(code === 'NOT_READY' ? 'unsupported' : 'failed', code);
         } else if (message.t === 'request' && isNonEmptyString(message.id)) {
             void answerRequest(target, message.id, message.method, message.params);
         }
@@ -478,7 +479,7 @@ export function createChannelHostSupervisor(deps: {
 
         canDeliver: () => Boolean(running?.ready && running.canDeliver),
 
-        async deliver(request) {
+        async deliver(request, onRefused) {
             const target = running;
             if (!target || !target.ready || !target.canDeliver) return 'unsupported';
             const id = `d${(sequence += 1)}`;
@@ -488,8 +489,9 @@ export function createChannelHostSupervisor(deps: {
                     resolve('unknown');
                 }, deliverTimeoutMs);
                 timer.unref?.();
-                target.deliveries.set(id, (outcome) => {
+                target.deliveries.set(id, (outcome, refusal) => {
                     clearTimeout(timer);
+                    if (refusal) onRefused?.(refusal);
                     resolve(outcome);
                 });
                 write(target, { t: 'deliver', id, request });

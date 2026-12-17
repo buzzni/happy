@@ -33,16 +33,21 @@ function harness(options: { delivery?: AutomationDelivery; outcome?: 'sent' | 'f
   let current = payload(options.delivery ?? { version: 1, locale: 'en', result: target, failure: 'same' })
   const h = { outcome: options.outcome ?? 'sent' as 'sent' | 'failed' | 'unknown' | 'unsupported' }
   const timers: Array<{ run: () => void; ms: number }> = []
+  const refusal: { code: string | null } = { code: null }
+  const recorded: Array<{ runId: string; code: string | null }> = []
   const coordinator = createAutomationDeliveryCoordinator({
     machineId: 'machine-1',
     store: { read: () => state, write: (next) => { state = JSON.parse(JSON.stringify(next)) } },
     payloadFor: () => current,
-    send: async (request) => { sent.push(request); return h.outcome },
+    send: async (request, onRefused) => { sent.push(request); if (refusal.code) onRefused(refusal.code); return h.outcome },
+    recordRefusal: (runId, code) => { recorded.push({ runId, code }) },
     now: () => now,
     schedule: (run, ms) => { timers.push({ run, ms }) },
   })
   return {
-    coordinator, sent, timers,
+    coordinator, sent, timers, recorded,
+    /** The channel host refuses with this closed code until set back to null. */
+    refuseWith: (code: string | null) => { refusal.code = code },
     /** Runs every timer due so far, as the clock would. */
     runTimers: async () => { for (const timer of timers.splice(0)) { now += timer.ms; timer.run() } await new Promise((resolve) => setTimeout(resolve, 0)) },
     setOutcome: (outcome: typeof h.outcome) => { h.outcome = outcome },
@@ -256,6 +261,34 @@ describe('createAutomationDeliveryCoordinator', () => {
     for (let tries = 0; tries < 10 && away.timers.length > 0; tries++) await away.runTimers()
     expect(away.sent).toHaveLength(1 + AUTOMATION_RESULT_RETRIES)
     expect(away.timers).toHaveLength(0)
+  })
+
+  it('records the host\'s refusal on the run, and clears it once a retry went through', async () => {
+    const owner = harness({ outcome: 'failed' })
+    owner.refuseWith('NOT_OWNER')
+    owner.start('run-1', 'user-1')
+    await owner.finish('run-1', 'completed', 'Three new issues.')
+    expect(owner.recorded).toEqual([{ runId: 'run-1', code: 'NOT_OWNER' }])
+
+    const waiting = harness({ outcome: 'unsupported' })
+    waiting.refuseWith('NOT_READY')
+    waiting.start('run-1', 'user-1')
+    await waiting.finish('run-1', 'completed', 'Three new issues.')
+    waiting.refuseWith(null)
+    waiting.setOutcome('sent')
+    await waiting.runTimers()
+    expect(waiting.recorded).toEqual([{ runId: 'run-1', code: 'NOT_READY' }, { runId: 'run-1', code: null }])
+
+    const plain = harness({ outcome: 'sent' })
+    plain.start('run-1')
+    await plain.finish('run-1', 'completed', 'Three new issues.')
+    await plain.fail('run-2')
+    expect(plain.recorded).toEqual([])
+
+    const alert = harness({ outcome: 'failed' })
+    alert.refuseWith('NOT_OWNER')
+    await alert.fail('run-3')
+    expect(alert.recorded).toEqual([{ runId: 'run-3', code: 'NOT_OWNER' }])
   })
 
   it('does not try a result again after a definite or ambiguous answer, or once delivery was turned off', async () => {

@@ -208,7 +208,10 @@ export function createAutomationDeliveryCoordinator(deps: {
   store: AutomationDeliveryStore
   /** The automation's current payload, or null when it is gone or unreadable. */
   payloadFor(automationId: string): ServerAutomationPayload | null
-  send(request: AutomationDeliveryRequest): Promise<AutomationDeliveryOutcome>
+  /** `onRefused`: the channel host refused with this closed code (Saycode specs/automation-result-delivery-shared-pc R4). */
+  send(request: AutomationDeliveryRequest, onRefused: (code: string) => void): Promise<AutomationDeliveryOutcome>
+  /** Writes the refusal on the run's history; `null` clears it after a retry went through. Never awaited. */
+  recordRefusal?(runId: string, code: string | null): void
   now(): number
   logDebug?(message: string): void
   /** Defaults to an unref'd timer. */
@@ -224,6 +227,9 @@ export function createAutomationDeliveryCoordinator(deps: {
       awaiting: next.awaiting.filter((entry) => now - entry.at < AWAIT_TURN_MS).slice(-KEPT_ENTRIES_MAX),
     })
   }
+
+  // Runs whose refusal is on their history, so a later send that went through clears it.
+  const refusedRuns = new Set<string>()
 
   const closeIncident = (automationId: string) => {
     if (!deps.store.read().incidents[automationId]) return
@@ -248,13 +254,21 @@ export function createAutomationDeliveryCoordinator(deps: {
     if (deps.store.read().delivered.some((entry) => entry.key === dedupeKey)) return 'skipped'
     update((state) => ({ ...state, delivered: [...state.delivered, { key: dedupeKey, at: deps.now() }] }))
     let outcome: AutomationDeliveryOutcome
+    let refusal: string | null = null
     try {
       outcome = await deps.send({
         v: 1, connectionId: target.connectionId, grantKey: target.grantKey, kind, text, dedupeKey,
         ...(principalUserId ? { principalUserId } : {}),
-      })
+      }, (code) => { refusal = code })
     } catch {
       outcome = 'unknown'
+    }
+    if (refusal !== null) {
+      refusedRuns.add(runId)
+      if (refusedRuns.size > KEPT_ENTRIES_MAX) refusedRuns.delete(refusedRuns.values().next().value!)
+      deps.recordRefusal?.(runId, refusal)
+    } else if (outcome === 'sent' && refusedRuns.delete(runId)) {
+      deps.recordRefusal?.(runId, null)
     }
     deps.logDebug?.(`[automation-delivery] run=${runId} ${kind} ${outcome}`)
     // Definitely not sent: the key is released. Only an ambiguous send keeps it, so it is never repeated.

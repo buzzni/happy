@@ -3111,6 +3111,9 @@ describe('ApiMachineClient socket reconnection', () => {
         const gap = { automationId: 'automation-1', generation: 2, firstMissedAt: 10, missedCount: 3, failureCode: 'MISSED_OFFLINE' };
         await expect(transport.recordMissed(gap)).resolves.toEqual({ ok: false, error: 'ack-timeout' });
         expect(timedOut).toHaveBeenCalledWith('automation-missed-record', gap);
+        // Likewise a refused result delivery: an old server has no column for it, and nothing waits on the answer.
+        await expect(transport.recordDelivery({ runId: 'run-1', code: 'NOT_OWNER' })).resolves.toEqual({ ok: false, error: 'ack-timeout' });
+        expect(timedOut).toHaveBeenCalledWith('automation-run-delivery', { runId: 'run-1', code: 'NOT_OWNER' });
 
         expect(mockSocket.timeout).toHaveBeenCalledWith(30_000);
         expect(timedOut).toHaveBeenCalledWith('automation-claim', { automationId: 'automation-1', generation: 2, scheduledFor: 10 });

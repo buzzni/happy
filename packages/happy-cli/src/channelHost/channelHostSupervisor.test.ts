@@ -373,7 +373,8 @@ describe('createChannelHostSupervisor', () => {
         children[0].send({ t: 'deliver-result', id: line.id, status: 'sent' });
         await expect(sent).resolves.toBe('sent');
 
-        const refused = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-2:result' });
+        const refusals: string[] = [];
+        const refused = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-2:result' }, (code) => refusals.push(code));
         await flush();
         const second = children[0].written.filter((entry) => entry.t === 'deliver')[1]!;
         children[0].send({ t: 'deliver-result', id: second.id, status: 'refused', code: 'TARGET_GONE' });
@@ -381,11 +382,19 @@ describe('createChannelHostSupervisor', () => {
         expect(logs).toContain('deliver-refused:TARGET_GONE');
 
         // A host whose runtime has not opened yet is not there to send: the caller may try again.
-        const early = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-3:result' });
+        const early = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-3:result' }, (code) => refusals.push(code));
         await flush();
         const third = children[0].written.filter((entry) => entry.t === 'deliver')[2]!;
         children[0].send({ t: 'deliver-result', id: third.id, status: 'refused', code: 'NOT_READY' });
         await expect(early).resolves.toBe('unsupported');
+
+        // The refusal's closed code reaches the caller, and an open one only as UNKNOWN.
+        const odd = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-4:result' }, (code) => refusals.push(code));
+        await flush();
+        const fourth = children[0].written.filter((entry) => entry.t === 'deliver')[3]!;
+        children[0].send({ t: 'deliver-result', id: fourth.id, status: 'refused', code: 'not a code' });
+        await expect(odd).resolves.toBe('failed');
+        expect(refusals).toEqual(['TARGET_GONE', 'NOT_READY', 'UNKNOWN']);
     });
 
     it('treats a delivery whose answer never came as possibly sent', async () => {

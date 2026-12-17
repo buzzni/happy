@@ -91,6 +91,8 @@ export interface ServerAutomationTransport {
   start(input: { runId: string; claimToken: string }): Promise<TransportResult>
   heartbeat(input: AutomationRunHeartbeatRequest): Promise<TransportResult>
   report(input: PendingAutomationReport): Promise<TransportResult>
+  /** Saycode specs/automation-result-delivery-shared-pc R4 — the channel host's refusal on the run's history; null clears it. */
+  recordDelivery?(input: { runId: string; code: string | null }): Promise<TransportResult>
   /** specs/scheduled-missed-run-policy R4·R5 — 놓친 회차 공백 하나를 서버 이력의 한 행으로 기록한다. */
   recordMissed?(input: {
     automationId: string
