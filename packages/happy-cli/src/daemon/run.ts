@@ -4590,7 +4590,9 @@ export async function startDaemon(): Promise<void> {
     });
     // Saycode specs/_archive/automation-result-delivery — results and failure alerts for a paired messenger
     // conversation. The channel host started further down sends them; until then nothing can.
-    let automationDeliverySend: ((request: AutomationDeliveryRequest) => Promise<AutomationDeliveryOutcome>) | null = null;
+    let automationDeliverySend: ((request: AutomationDeliveryRequest, onRefused: (code: string) => void) => Promise<AutomationDeliveryOutcome>) | null = null;
+    // Saycode specs/automation-result-delivery-shared-pc R4 — set once the server connection exists below.
+    let automationDeliveryRecord: ((runId: string, code: string | null) => void) | null = null;
     const automationDelivery = createAutomationDeliveryCoordinator({
       machineId,
       store: createAutomationDeliveryStore({ filePath: join(configuration.happyHomeDir, 'automation-delivery.json') }),
@@ -4608,7 +4610,8 @@ export async function startDaemon(): Promise<void> {
           return null;
         }
       },
-      send: (request) => automationDeliverySend?.(request) ?? Promise.resolve('unsupported' as const),
+      send: (request, onRefused) => automationDeliverySend?.(request, onRefused) ?? Promise.resolve('unsupported' as const),
+      recordRefusal: (runId, code) => automationDeliveryRecord?.(runId, code),
       now: () => Date.now(),
       logDebug: (message) => logger.debug(`[DAEMON RUN] ${message}`),
     });
@@ -5119,6 +5122,10 @@ export async function startDaemon(): Promise<void> {
         createFilesystemWriteAdmission({ home: configuration.happyHomeDir }), admitSubprocess, reserveLegacyDispatch)
       : api.machineSyncClient(machine, deviceKeys, deviceEnrollment ?? undefined, initialDaemonState);
     if (standaloneWindows) apiMachine.setWindowsStandaloneTrial();
+    automationDeliveryRecord = (runId, code) => {
+      void apiMachine.serverAutomationTransport().recordDelivery?.({ runId, code })
+        .then((answer) => { if (!answer.ok) logger.debug(`[DAEMON RUN] [automation-delivery] run=${runId} refusal not recorded: ${answer.error}`) })
+    };
     if (!managedRuntimeActive && machine.encryptionVariant === 'dataKey') {
       agentBrowserPhoneRelay = createAgentBrowserPhoneRelay({
         machineId: machine.id,
@@ -6335,7 +6342,7 @@ export async function startDaemon(): Promise<void> {
         log: (code) => logger.debug(`[channel-host] ${code}`),
       });
       const host = channelHost;
-      automationDeliverySend = (request) => host.deliver(request);
+      automationDeliverySend = (request, onRefused) => host.deliver(request, onRefused);
     } else if (channelHostEntry) {
       logger.debug(`[channel-host] not started: ${channelHostEntry.code}`);
     }

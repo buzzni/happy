@@ -184,6 +184,8 @@ export const MachineMetadataSchema = z.object({
      * channel host to send results and failure alerts. Whether the host can is `channelHost.deliver`.
      */
     delivery: z.literal(1).optional(),
+    /** Saycode specs/automation-result-delivery-shared-pc R6 — each request names the run principal Studio judged. */
+    deliveryPrincipal: z.literal(1).optional(),
     /**
      * aplus-dev-studio specs/scheduled-missed-run-policy R14 — this daemon reads `payload.missedRunPolicy` and its
      * server accepts late catch-up claims. Without it Desktop hides the per-schedule missed-run choice.
@@ -254,6 +256,12 @@ export const MachineMetadataSchema = z.object({
     fingerprint: z.string(),
     /** The host can send a scheduled run's result to a paired conversation (Saycode specs/_archive/automation-result-delivery). */
     deliver: z.literal(1).optional(),
+    /**
+     * Saycode specs/automation-result-delivery-shared-pc R6 — on a shared or dedicated PC the host sends a run's result
+     * only to the person the run's principal is, and says whom it serves (`boundUserId`, a Studio user id) once bound.
+     */
+    deliverPrincipal: z.literal(1).optional(),
+    boundUserId: z.string().min(1).max(200).optional(),
   }).optional(),
   autonomousQualityGateSupport: AutonomousQualityGateCapabilityAdvertisementSchema.optional(),
   additionalDirectories: z.object({

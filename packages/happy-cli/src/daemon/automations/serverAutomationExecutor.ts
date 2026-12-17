@@ -91,6 +91,8 @@ export interface ServerAutomationTransport {
   start(input: { runId: string; claimToken: string }): Promise<TransportResult>
   heartbeat(input: AutomationRunHeartbeatRequest): Promise<TransportResult>
   report(input: PendingAutomationReport): Promise<TransportResult>
+  /** Saycode specs/automation-result-delivery-shared-pc R4 — the channel host's refusal on the run's history; null clears it. */
+  recordDelivery?(input: { runId: string; code: string | null }): Promise<TransportResult>
   /** specs/scheduled-missed-run-policy R4·R5 — 놓친 회차 공백 하나를 서버 이력의 한 행으로 기록한다. */
   recordMissed?(input: {
     automationId: string
@@ -313,7 +315,8 @@ const HEARTBEAT_MS = 60_000
 // 만료되게 한다 — 그래야 다음 틱이 다시 claim 할 수 있다.
 export const RUN_HEARTBEAT_MAX_MS = 10 * 60_000
 // 실행이 어느 await 에서 멈췄는지 heartbeat 상한 로그에 남기기 위한 진행 표시.
-type RunTrace = { step: string }
+/** `principalUserId`: the run principal Studio judged (Saycode specs/automation-result-delivery-shared-pc R2). */
+type RunTrace = { step: string; principalUserId?: string }
 /** 틱 워치독이 이 tick 을 버렸다 — 다음 단계로 넘어가지 않고 run 을 실패로 보고해 서버가 풀게 한다. */
 class TickAbandonedError extends Error {
   constructor(readonly step: string) {
@@ -578,18 +581,19 @@ async function flushPendingReports(input: ServerAutomationExecutorInput): Promis
  */
 function announceSettledRun(
   input: ServerAutomationExecutorInput,
-  settled: { automationId: string; runId: string; payload: ServerAutomationPayload | undefined }
+  settled: { automationId: string; runId: string; payload: ServerAutomationPayload | undefined; principalUserId?: string }
     & ({ failed: true; failureCode: string | null } | { failed: false; sessionId: string | null }),
 ): void {
   if (!input.delivery || !settled.payload) return
   const { automationId, runId, payload } = settled
+  const principal = settled.principalUserId ? { principalUserId: settled.principalUserId } : {}
   try {
     if (settled.failed) {
-      void input.delivery.runFailed({ automationId, runId, payload, failureCode: settled.failureCode })
+      void input.delivery.runFailed({ automationId, runId, payload, failureCode: settled.failureCode, ...principal })
         .catch((error) => input.logDebug?.(`[server-automation] run=${runId} delivery failed: ${error}`))
     } else {
       input.delivery.runStarted({
-        automationId, runId, payload, sessionId: settled.sessionId, awaitsTurn: Boolean(payload.conversation),
+        automationId, runId, payload, sessionId: settled.sessionId, awaitsTurn: Boolean(payload.conversation), ...principal,
       })
     }
   } catch (error) {
@@ -1922,6 +1926,7 @@ async function executeStartedRun(
   const mcpContext = agentTaskDispatch
     ? { ok: true as const, value: null }
     : await input.resolveMcpSpawnContext(run)
+  if (mcpContext.ok && mcpContext.value?.principalUserId) trace.principalUserId = mcpContext.value.principalUserId
   if (!mcpContext.ok) {
     input.logDebug?.(
       `[server-automation] run=${run.runId} automation=${automation.automationId}`
@@ -2537,9 +2542,9 @@ export async function runServerAutomationTick(
       report = { ...report, failureCode: unreachableRetryFailureCode(report.failureCode, retry.attempt) }
     }
     if (result.outcome === 'ERROR') {
-      announceSettledRun(input, { automationId: automation.automationId, runId, payload, failed: true, failureCode: report.failureCode ?? null })
+      announceSettledRun(input, { automationId: automation.automationId, runId, payload, failed: true, failureCode: report.failureCode ?? null, principalUserId: trace.principalUserId })
     } else if (result.outcome === 'WOKE') {
-      announceSettledRun(input, { automationId: automation.automationId, runId, payload, failed: false, sessionId: result.sessionId })
+      announceSettledRun(input, { automationId: automation.automationId, runId, payload, failed: false, sessionId: result.sessionId, principalUserId: trace.principalUserId })
     }
     const state = input.runtimeStore.read()
     input.runtimeStore.write({ ...state, pendingReports: [...state.pendingReports, report] })

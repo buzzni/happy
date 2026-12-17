@@ -70,7 +70,7 @@ export const daemonRelayEvents = new Set([
 // The automation handler locks the generation per call and decides drain itself.
 export const daemonAutomationEvents = new Set([
     'automation-key-register', 'automation-sync', 'automation-sync-ack', 'automation-claim', 'automation-missed-record',
-    'automation-run-start', 'automation-run-heartbeat', 'automation-conversation-deliver', 'automation-run-report',
+    'automation-run-start', 'automation-run-heartbeat', 'automation-conversation-deliver', 'automation-run-report', 'automation-run-delivery',
     'session-followup-sync', 'session-followup-claim', 'session-followup-evaluate', 'session-followup-deliver',
 ]);
 export const sessionSocketEvents = new Set([

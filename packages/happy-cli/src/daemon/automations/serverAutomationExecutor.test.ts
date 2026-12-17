@@ -5189,6 +5189,27 @@ describe('unreachable pre-model retry', () => {
     expect(delivery.runFailed).not.toHaveBeenCalled()
   })
 
+  // Saycode specs/automation-result-delivery-shared-pc R2 — the principal Studio judged for the run goes to delivery.
+  it('hands delivery the run principal Studio judged for a started run', async () => {
+    const f = retrySetup()
+    const delivery = withDelivery(f)
+    f.resolveMcpSpawnContext.mockResolvedValue({ ok: true, value: { mcpCallerGrant: 'grant', mcpConfigProjectId: 'chat:c', bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [], principalUserId: 'U-creator' } })
+    const base = f.input.decryptPayload(cacheRecord(), new Uint8Array(32))
+    f.input.decryptPayload = () => ({ ...base, conversation: { sessionId: 'ordinary' } })
+    f.input.deliverConversation = vi.fn(async () => ({ ok: true as const, sessionId: 'ordinary' }))
+
+    await f.tickAt(0)
+    expect(delivery.runStarted).toHaveBeenCalledWith(expect.objectContaining({ runId: 'run-1', principalUserId: 'U-creator' }))
+  })
+
+  it('names no principal for a failure that never reached Studio', async () => {
+    const f = retrySetup(1)
+    const delivery = withDelivery(f)
+    await f.tickAt(0)
+    expect(delivery.runFailed).toHaveBeenCalledTimes(1)
+    expect(delivery.runFailed.mock.calls[0]).not.toEqual([expect.objectContaining({ principalUserId: expect.anything() })])
+  })
+
   it('keeps reporting the run when delivery itself breaks', async () => {
     const f = retrySetup(1)
     f.input.delivery = {

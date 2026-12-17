@@ -33,16 +33,21 @@ function harness(options: { delivery?: AutomationDelivery; outcome?: 'sent' | 'f
   let current = payload(options.delivery ?? { version: 1, locale: 'en', result: target, failure: 'same' })
   const h = { outcome: options.outcome ?? 'sent' as 'sent' | 'failed' | 'unknown' | 'unsupported' }
   const timers: Array<{ run: () => void; ms: number }> = []
+  const refusal: { code: string | null } = { code: null }
+  const recorded: Array<{ runId: string; code: string | null }> = []
   const coordinator = createAutomationDeliveryCoordinator({
     machineId: 'machine-1',
     store: { read: () => state, write: (next) => { state = JSON.parse(JSON.stringify(next)) } },
     payloadFor: () => current,
-    send: async (request) => { sent.push(request); return h.outcome },
+    send: async (request, onRefused) => { sent.push(request); if (refusal.code) onRefused(refusal.code); return h.outcome },
+    recordRefusal: (runId, code) => { recorded.push({ runId, code }) },
     now: () => now,
     schedule: (run, ms) => { timers.push({ run, ms }) },
   })
   return {
-    coordinator, sent, timers,
+    coordinator, sent, timers, recorded,
+    /** The channel host refuses with this closed code until set back to null. */
+    refuseWith: (code: string | null) => { refusal.code = code },
     /** Runs every timer due so far, as the clock would. */
     runTimers: async () => { for (const timer of timers.splice(0)) { now += timer.ms; timer.run() } await new Promise((resolve) => setTimeout(resolve, 0)) },
     setOutcome: (outcome: typeof h.outcome) => { h.outcome = outcome },
@@ -52,8 +57,9 @@ function harness(options: { delivery?: AutomationDelivery; outcome?: 'sent' | 'f
     fail: (runId: string, failureCode: string | null = 'GRANT_EXCHANGE_FAILED') => coordinator.runFailed({
       automationId: 'automation-1', runId, payload: current, failureCode,
     }),
-    start: (runId: string) => coordinator.runStarted({
+    start: (runId: string, principalUserId?: string) => coordinator.runStarted({
       automationId: 'automation-1', runId, payload: current, sessionId: 'session-1', awaitsTurn: true,
+      ...(principalUserId ? { principalUserId } : {}),
     }),
     finish: (runId: string, status: 'completed' | 'failed' | 'cancelled', finalAnswer: string | null = null, silent = false) =>
       coordinator.turnFinished({ sessionId: 'session-1', result: { runId, status, finalAnswer, silent } }),
@@ -123,6 +129,41 @@ describe('createAutomationDeliveryCoordinator', () => {
       text: '🗓 Morning report\n\nThree new issues.', dedupeKey: 'run-1:result',
     }])
     expect(h.state().awaiting).toEqual([])
+  })
+
+  // Saycode specs/automation-result-delivery-shared-pc R2 — the principal Studio judged for this run goes with its
+  // result and alerts, kept with the awaited turn so a daemon restart in between does not lose it.
+  it('names the run principal Studio judged on the result and on a failure alert', async () => {
+    const h = harness()
+    h.start('run-1', 'U-creator')
+    expect(h.state().awaiting).toEqual([expect.objectContaining({ runId: 'run-1', principalUserId: 'U-creator' })])
+    await h.finish('run-1', 'completed', 'Three new issues.')
+    expect(h.sent[0]).toMatchObject({ kind: 'result', principalUserId: 'U-creator' })
+    await h.coordinator.runFailed({ automationId: 'automation-1', runId: 'run-2', payload: payload({ version: 1, locale: 'en', result: target, failure: 'same' }),
+      failureCode: 'TURN_FAILED', principalUserId: 'U-creator' })
+    expect(h.sent[1]).toMatchObject({ kind: 'failure', principalUserId: 'U-creator' })
+  })
+
+  // Saycode specs/automation-result-delivery-shared-pc R5 — a result goes where it was meant to when the run started.
+  it('drops a result whose target changed after the run started, and keeps one whose target did not', async () => {
+    const h = harness()
+    h.start('run-1')
+    expect(h.state().awaiting[0].targetDigest).toMatch(/^[0-9a-f]{32}$/)
+    h.setPayload(payload({ version: 1, locale: 'en', result: elsewhere, failure: 'same' }))
+    expect(await h.finish('run-1', 'completed', 'answer')).toBe('skipped')
+    h.start('run-2')
+    expect(await h.finish('run-2', 'completed', 'answer')).toBe('sent')
+    expect(h.sent.map((request) => request.connectionId)).toEqual(['connection-2'])
+  })
+
+  it('names no principal when the run never reached Studio, and never takes one from the payload', async () => {
+    const h = harness()
+    h.setPayload({ ...payload({ version: 1, locale: 'en', result: target, failure: 'same' }), principalUserId: 'U-forged' } as ServerAutomationPayload)
+    h.start('run-1')
+    await h.finish('run-1', 'completed', 'answer')
+    await h.fail('run-2')
+    expect(h.sent).toHaveLength(2)
+    for (const request of h.sent) expect(request).not.toHaveProperty('principalUserId')
   })
 
   it('sends nothing for a silent, empty or cancelled turn', async () => {
@@ -220,6 +261,34 @@ describe('createAutomationDeliveryCoordinator', () => {
     for (let tries = 0; tries < 10 && away.timers.length > 0; tries++) await away.runTimers()
     expect(away.sent).toHaveLength(1 + AUTOMATION_RESULT_RETRIES)
     expect(away.timers).toHaveLength(0)
+  })
+
+  it('records the host\'s refusal on the run, and clears it once a retry went through', async () => {
+    const owner = harness({ outcome: 'failed' })
+    owner.refuseWith('NOT_OWNER')
+    owner.start('run-1', 'user-1')
+    await owner.finish('run-1', 'completed', 'Three new issues.')
+    expect(owner.recorded).toEqual([{ runId: 'run-1', code: 'NOT_OWNER' }])
+
+    const waiting = harness({ outcome: 'unsupported' })
+    waiting.refuseWith('NOT_READY')
+    waiting.start('run-1', 'user-1')
+    await waiting.finish('run-1', 'completed', 'Three new issues.')
+    waiting.refuseWith(null)
+    waiting.setOutcome('sent')
+    await waiting.runTimers()
+    expect(waiting.recorded).toEqual([{ runId: 'run-1', code: 'NOT_READY' }, { runId: 'run-1', code: null }])
+
+    const plain = harness({ outcome: 'sent' })
+    plain.start('run-1')
+    await plain.finish('run-1', 'completed', 'Three new issues.')
+    await plain.fail('run-2')
+    expect(plain.recorded).toEqual([])
+
+    const alert = harness({ outcome: 'failed' })
+    alert.refuseWith('NOT_OWNER')
+    await alert.fail('run-3')
+    expect(alert.recorded).toEqual([{ runId: 'run-3', code: 'NOT_OWNER' }])
   })
 
   it('does not try a result again after a definite or ambiguous answer, or once delivery was turned off', async () => {
