@@ -32,4 +32,10 @@ describe('studio machine routes', () => {
     const capacity = Object.keys(STUDIO_MACHINE_ROUTES).filter(route => route.startsWith('capacity/')).map(route => route.slice('capacity/'.length))
     expect(capacity).toEqual([...STUDIO_CAPACITY_OPERATIONS])
   })
+
+  // aplus-dev-studio specs/setup-token-turn-admission: one request for reserve(off), start, observe and delivery.
+  it('lets the daemon forward the combined turn admission', () => {
+    expect(STUDIO_CAPACITY_OPERATIONS).toContain('turn')
+    expect(STUDIO_MACHINE_ROUTES).toHaveProperty(['capacity/turn'], 'POST')
+  })
 })
