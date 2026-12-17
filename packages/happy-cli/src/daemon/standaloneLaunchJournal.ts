@@ -12,7 +12,11 @@ import { logger } from '@/ui/logger';
 const ACL_SCRIPT = String.raw`
 $ErrorActionPreference='Stop'
 $path=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:SAYCODE_ACL_PATH))
-$path=[IO.Path]::GetFullPath($path)
+# Normalize the local path before adding the Win32 extended-length prefix. FileInfo
+# needs the prefix for ACLs on long names even when it can enumerate their directory.
+$prefix='\\?\'
+$path=$prefix+[IO.Path]::GetFullPath($path)
+$profile=$prefix+[Environment]::GetFolderPath('UserProfile').TrimEnd('\')+'\'
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 $sid=$identity.User
 $allowed=@($sid.Value,'S-1-5-18') | Select-Object -Unique
@@ -31,7 +35,6 @@ function Assert-Ancestor($info, [bool]$root, [bool]$shielded) {
   }
 }
 function Assert-Chain([string]$target) {
-  $profile=[Environment]::GetFolderPath('UserProfile').TrimEnd('\')+'\'
   $below=$null
   for ($p=$target; $p; $p=[IO.Path]::GetDirectoryName($p)) {
     $item=$null
@@ -78,7 +81,7 @@ function Assert-Security($info) {
 }
 Assert-Chain $path
 
-if ($path -eq [IO.Path]::GetPathRoot($path) -or $path.TrimEnd('\') -eq [Environment]::GetFolderPath('UserProfile').TrimEnd('\')) { throw 'Unsafe journal root' }
+if ($path -eq [IO.Path]::GetPathRoot($path) -or $path.TrimEnd('\') -eq $profile.TrimEnd('\')) { throw 'Unsafe journal root' }
 $info=[IO.DirectoryInfo]::new($path)
 if ($info.Exists) {
  Assert-Owner $info

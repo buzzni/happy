@@ -165,15 +165,24 @@ it.skipIf(process.platform === 'win32')('refuses a FIFO without blocking the dae
   expect(result.stdout.trim()).toBe('refused');
 });
 
-it.skipIf(process.platform !== 'win32' || !process.env.SAYCODE_DEVICE_KEYS_TEST_ROOT)('initializes device keys when the committed path fits the Windows ACL limit', async () => {
-  // The caller supplies an already trusted private fixture root; never repair company TEMP.
-  const base = await mkdtemp(join(process.env.SAYCODE_DEVICE_KEYS_TEST_ROOT!, 'dk-')); homes.push(base);
-  const path = join(base, 'h'.repeat(170 - base.length - 1));
+it.skipIf(process.platform !== 'win32').each([260, 400])('creates and reloads device keys at a %i-character Windows path', async keyPathLength => {
+  const base = join(await home(), '한글 경로 & 검수');
+  const machineId = 'long-path-fixture';
+  const keyPath = join(deviceDirectory(base, machineId), 'keys.json');
+  const padding = 'h'.repeat(Math.max(1, keyPathLength - keyPath.length - 1));
+  const path = join(base, ...padding.match(/.{1,120}/g)!);
+  const directory = deviceDirectory(path, machineId);
+  expect(join(directory, 'keys.json').length).toBeGreaterThanOrEqual(keyPathLength);
   await mkdir(path, { recursive: true, mode: 0o700 });
-  const first = await loadOrCreateDeviceKeys(path, 'long-path-fixture');
-  const directory = join(path, (await readdir(path))[0]);
-  expect(directory.length).toBe(242);
-  expect(join(directory, 'keys.json').length).toBeLessThan(260);
-  expect(await readdir(directory)).toEqual(['keys.json']);
-  expect(await loadOrCreateDeviceKeys(path, 'long-path-fixture')).toEqual(first);
-});
+
+  const worker = protection.enableDaemonAclWorker();
+  try {
+    const first = await loadOrCreateDeviceKeys(path, machineId);
+    expect(await readdir(directory)).toEqual(['keys.json']);
+    const reopened = await loadOrCreateDeviceKeys(path, machineId);
+    expect(reopened.signing.publicKey).toEqual(first.signing.publicKey);
+    expect(reopened.recipient.publicKey).toEqual(first.recipient.publicKey);
+  } finally {
+    worker.close();
+  }
+}, 60_000);
