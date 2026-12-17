@@ -937,6 +937,42 @@ describe('approved Desktop computer tools in the session MCP', () => {
         }
     });
 
+    it('binds linked control to the official Desktop descriptor and rechecks it before dispatch', async () => {
+        vi.stubEnv('HAPPY_WRITE_SCOPE_SESSION', '1');
+        const extensionId = 'buzzni.computer-control';
+        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
+        vi.mocked(localToolAgentContext).mockResolvedValue({ serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller' });
+        const approve = vi.fn<import('@/toolPolicy/policyGate').PolicyApprover['requestPolicyApproval']>(async () => ({ approved: true, hostToolConsentVersion: 1, policyGrant: 'once' }));
+        const access = createProtectedToolAccess({ grants: createPolicyGrantStore(), approver: () => ({ requestPolicyApproval: approve }),
+            unattended: () => false, checkPolicy: () => ({ revision: 'ok', mayUseComputer: true }) });
+        const original = { tools: [{ extensionId }] };
+        const linked = { tools: [{ extensionId, generalControl: true }] };
+        let description: Record<string, unknown> = original;
+        const execute = vi.fn(() => ({ state: 'succeeded' }));
+        vi.mocked(requestLocalToolAgent).mockImplementation(async (_, request) => request.action === 'describe' ? description : execute());
+        const server = await startHappyServer(client, { protectedToolAccess: () => access });
+        const run = (id: number) => callTool(server, id, 'local_tool_control', { action: 'run', extensionId, operation: 'windows' });
+        try {
+            await run(1);
+            description = { tools: [{ extensionId }, { extensionId: 'other', generalControl: true }] };
+            await run(2);
+            expect(approve).toHaveBeenCalledTimes(2);
+            description = linked;
+            await run(3);
+            expect(approve).toHaveBeenCalledTimes(2);
+            expect(execute).toHaveBeenCalledTimes(3);
+            vi.mocked(requestLocalToolAgent).mockResolvedValueOnce(linked).mockResolvedValueOnce(original);
+            expect((await run(4)).result).toMatchObject({ isError: true, content: [{ text: 'TOOL_ACCESS_CHANGED' }] });
+            expect(execute).toHaveBeenCalledTimes(3);
+        } finally {
+            server.stop();
+            access.dispose();
+            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
+            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
+            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
+        }
+    });
+
     it('advertises current grants, fixes caller attribution, rejects overrides and rechecks revocation', async () => {
         const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller' };
         const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
