@@ -546,8 +546,96 @@ describe('runServerAutomationTick', () => {
     expect(logDebug).toHaveBeenCalledWith(expect.stringContaining('automation-1 claim refused: active-run'))
   })
 
-  it('advances a scheduled slot when another run is already active', async () => {
+  it('keeps the manual occurrence through a busy session and starts it only once after a delay', async () => {
+    const { input, store, transport, now, spawnSession } = setup()
+    const requestedAt = now - 1_000
+    const cache = input.cache.read()
+    input.cache.read = () => ({ ...cache, automations: [{ ...cacheRecord(), revision: 3, runRequestedAt: requestedAt }] })
+    store.write({ ...store.read(), schedules: [{
+      automationId: 'automation-1', generation: 2, nextRunAt: now + 900_000, lastSessionId: 'session-busy',
+    }] })
+    input.isSessionRunning = () => true
+    await runServerAutomationTick(input)
+    input.now = now + 10_000
+    await runServerAutomationTick(input)
+    expect(transport.claim).not.toHaveBeenCalled()
+
+    // Outside the normal 90-second window the server accepts only the exact manual request time.
+    input.isSessionRunning = () => false
+    input.now = now + 600_000
+    transport.claim.mockImplementation(async ({ scheduledFor }) => scheduledFor === requestedAt
+      ? { ok: true, value: { runId: 'run-1', claimToken: 'claim-1' } }
+      : { ok: false, error: 'claim-denied' })
+    await runServerAutomationTick(input)
+    await runServerAutomationTick(input)
+    expect(transport.claim.mock.calls.map(([claim]) => claim.scheduledFor)).toEqual([requestedAt])
+    expect(transport.start).toHaveBeenCalledTimes(1)
+    expect(spawnSession).toHaveBeenCalledTimes(1)
+    expect(store.state().schedules[0]).not.toHaveProperty('deferredRunRequestAt')
+    expect(store.state().schedules[0]!.nextRunAt).toBe(input.now + 900_000)
+  })
+
+  it.each(['gemini', 'opencode'] as const)('starts a deferred manual %s run when the previous process stays alive but its turn has ended', async agent => {
+    const { input, store, transport, now, spawnSession, decryptPayload } = setup({
+      claim: { ok: true, value: { runId: 'run-idle', claimToken: 'claim-idle' } },
+    })
+    const requestedAt = now - 1_000
+    const cache = input.cache.read()
+    input.cache.read = () => ({ ...cache, automations: [{ ...cacheRecord(), revision: 3, runRequestedAt: requestedAt }] })
+    input.decryptPayload = (row, key) => ({ ...decryptPayload(row, key), agent })
+    store.write({ ...store.read(), schedules: [{
+      automationId: 'automation-1', generation: 2, nextRunAt: now + 900_000, lastSessionId: 'previous',
+    }] })
+    input.isSessionRunning = () => true
+    const idle = { thinking: false, hasOpenToolCall: false, lastTurnEndAt: now - 5_000, updatedAt: now }
+    for (const report of [
+      undefined, { ...idle, lastTurnEndAt: undefined }, { ...idle, thinking: true }, { ...idle, hasOpenToolCall: true },
+      { ...idle, pendingUserInput: true }, { ...idle, launchedBackgroundJob: true }, { ...idle, lastUserInteractionAt: now },
+      { ...idle, lastTurnEndAt: now - 200_000, updatedAt: now - 180_000 },
+    ]) {
+      input.getSessionRuntime = () => report
+      await runServerAutomationTick(input)
+      input.now += 1_000
+    }
+    expect(transport.claim).not.toHaveBeenCalled()
+    input.getSessionRuntime = id => id === 'previous' ? { ...idle, updatedAt: input.now } : undefined
+    await runServerAutomationTick(input)
+    await runServerAutomationTick(input)
+    expect(transport.claim.mock.calls.map(([claim]) => claim.scheduledFor)).toEqual([requestedAt])
+    expect(spawnSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the overlap guard for a regular occurrence even after a clean turn end', async () => {
+    const { input, store, transport, now, decryptPayload } = setup()
+    input.decryptPayload = (row, key) => ({ ...decryptPayload(row, key), agent: 'gemini' as const })
+    store.write({ ...store.read(), schedules: [{
+      automationId: 'automation-1', generation: 2, nextRunAt: now, lastSessionId: 'previous',
+    }] })
+    input.isSessionRunning = () => true
+    input.getSessionRuntime = () => ({ thinking: false, hasOpenToolCall: false, lastTurnEndAt: now - 5_000, updatedAt: now })
+    await runServerAutomationTick(input)
+    expect(transport.claim).not.toHaveBeenCalled()
+  })
+
+  it('uses a newer request instead of the old deferred time after a second click', async () => {
+    const { input, store, transport, now } = setup()
+    const cache = input.cache.read()
+    input.cache.read = () => ({ ...cache, automations: [{ ...cacheRecord(), revision: 4, runRequestedAt: now }] })
+    store.write({ ...store.read(), schedules: [{
+      automationId: 'automation-1', generation: 2, nextRunAt: now - 500, lastSessionId: null,
+      runRequestRevision: 3, deferredRunRequestAt: now - 5_000,
+    }] })
+    await runServerAutomationTick(input)
+    expect(transport.claim).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: now }))
+  })
+
+  it.each([false, true])('advances a scheduled slot when another run is already active (previous manual run: %s)', async (previousManual) => {
     const { input, store, transport, now } = setup({ claim: { ok: false, error: 'active-run' } })
+    if (previousManual) {
+      const cache = input.cache.read()
+      input.cache.read = () => ({ ...cache, automations: [{ ...cacheRecord(), runRequestedAt: now - 900_000 }] })
+      store.write({ ...store.read(), schedules: [{ ...store.state().schedules[0]!, runRequestRevision: 2 }] })
+    }
 
     await runServerAutomationTick(input)
 
@@ -5740,8 +5828,11 @@ describe('놓친 예약 회차 기록', () => {
     expect(store.state().schedules[0]!.nextRunAt).toBe(T + 15 * MIN)
   })
 
-  it('does not count a run-now request postponed behind a running session and then slept through', async () => {
-    const requestedAt = T - 3 * 60 * MIN
+  it.each([
+    { delay: 3 * 60 * MIN, poll: false },
+    { delay: 15 * MIN + 1, poll: true },
+  ])('keeps the original time of an expired manual run behind a busy session (poll=$poll)', async ({ delay, poll }) => {
+    const requestedAt = T - delay
     const fixture = stale({ nextRunAt: requestedAt, claim: { ok: false, error: 'claim-denied' } })
     const base = fixture.input.cache.read
     fixture.input.cache = { read: () => {
@@ -5755,13 +5846,25 @@ describe('놓친 예약 회차 기록', () => {
     await runServerAutomationTick(fixture.input)
     expect(fixture.store.state().schedules[0]).toMatchObject({ nextRunAt: requestedAt + 1_001, deferredRunRequestAt: requestedAt })
 
-    // The PC sleeps; on waking the session is over and the postponed time is far behind.
+    // Even if the PC checks every minute, the retry clock cannot extend the server's manual window.
+    if (poll) {
+      for (let elapsed = MIN; elapsed < delay; elapsed += MIN) {
+        fixture.input.now = requestedAt + elapsed
+        await runServerAutomationTick(fixture.input)
+      }
+    }
+    expect(fixture.transport.claim).not.toHaveBeenCalled()
     fixture.input.now = T
     fixture.input.isSessionRunning = vi.fn(() => false)
     await runServerAutomationTick(fixture.input)
     expect(fixture.recordMissed).not.toHaveBeenCalled()
-    expect(fixture.transport.claim).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: requestedAt + 1_001 }))
+    expect(fixture.transport.claim).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: requestedAt }))
     expect(fixture.store.state().schedules[0]!).not.toHaveProperty('deferredRunRequestAt')
+    expect(fixture.store.state().schedules[0]!.nextRunAt).toBeGreaterThan(T)
+    fixture.input.now = T + 1
+    await runServerAutomationTick(fixture.input)
+    expect(fixture.transport.claim).toHaveBeenCalledTimes(1)
+    expect(fixture.spawnSession).not.toHaveBeenCalled()
   })
 
   it('keeps deferring behind a still-running previous session instead of recording', async () => {

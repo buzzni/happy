@@ -6082,6 +6082,7 @@ export async function startDaemon(): Promise<void> {
         }),
         isSessionRunning: isAutomationSessionRunning,
         isSessionWaitingForUser: isAutomationSessionWaitingForUser,
+        getSessionRuntime: sessionId => getCurrentChildren().find(child => child.happySessionId === sessionId)?.runtime,
         stopSession: (sessionId) => {
           stopSession(sessionId, {
             source: 'server-automation',
