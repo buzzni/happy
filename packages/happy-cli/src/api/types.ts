@@ -552,6 +552,11 @@ export const MessageMetaSchema = z.object({
   // this question). Claude gets those with the turn input, never in the system prompt, so they cannot force a
   // provider restart (Saycode specs/claude-turn-relaunch-latency). .catch(): a malformed list is "none marked".
   turnOnlyPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
+  // Envelope tokens of the client-turn blocks that stay valid for this client's following turns while unchanged
+  // (Saycode specs/personal-memory-next-stages R15–R19: Desktop's personal memory in a private project). Once a turn
+  // carrying such a block completed, later turns of the same provider context leave it out of their input. Not part
+  // of the mode hash, like turnOnlyPromptTokens. .catch(): a malformed list is "none marked".
+  carryOverPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
   // "the app sends this scheduled turn's result itself" (Saycode specs/automation-result-channel-delivery R9). Set by
   // the daemon only, for this one turn. Top-level rather than in saycodePromptBlocks: a session process from before
   // this key strips it and keeps the user's block overrides, where an emptied saycodePromptBlocks would reset them.
