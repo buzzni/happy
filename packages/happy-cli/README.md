@@ -204,6 +204,51 @@ node scripts/prepare-publish-package.cjs --out "$tmp/package"
 node scripts/guard-publish-artifact.cjs "$tmp/package" --install-smoke
 ```
 
+### Offline enterprise CLI bundles
+
+Use a macOS or Linux build host with Node 22, Corepack, libarchive's
+`bsdtar` and Info-ZIP `zip`. The workspace postinstall also needs a `pnpm`
+shim on PATH. Run these commands from the repository root.
+
+```bash
+corepack pnpm install --frozen-lockfile
+corepack pnpm --filter @buzzni/happy-cli run bundle:enterprise --out /absolute/output
+BUNDLE_TEST_OUT=/absolute/output node --test packages/happy-cli/scripts/build-enterprise-bundle.test.mjs
+```
+
+Each `happy-cli-v*` release tag also runs the `Enterprise CLI Bundle` workflow. It
+builds on Linux, runs the macOS arm64 bundle on a macOS runner and uploads the
+output as the `enterprise-cli-<version>` artifact. A+ Dev Studio's enterprise
+release downloads that artifact by run ID.
+
+The builder needs access to the npm registry, nodejs.org and the Node.js
+release-keys repository, and for the Claude token runtime to GitHub release
+downloads (python-build-standalone), nuget.org and files.pythonhosted.org. It checks the pinned release signer's fingerprint,
+verifies the detached signature on `SHASUMS256.txt` and checks each Node
+archive's SHA-256 before extraction. It builds the CLI and happy-wire and stages
+lockfile-pinned production dependencies with install scripts disabled. The
+archives omit workspace install metadata and generated TypeScript declarations. The
+output directory gets the macOS arm64 tarball, the Windows x64 ZIP and
+`cli-bundles.json` describing both archive hashes and versions.
+
+On the customer PC, verify the archive against the manifest's `sha256`, then
+extract it and run `bin/happy` on macOS or `happy.cmd` on Windows. Both launchers
+use the bundled Node and enable system certificate trust for the CLI and its
+Node child processes. The archives already contain the target's node-pty
+prebuilds, ripgrep and difftastic. They also carry a Python and
+saycode-claude-swap under `claude-swap/`, the token runtime organization
+Claude accounts need on a PC that cannot install it (aplus-dev-studio#6800).
+`scripts/enterprise-claude-swap.json` pins every file by digest: the Windows
+Python and the wheels are Desktop's pins, and the claude-swap version must equal
+the daemon's. The daemon uses this runtime before any other claude-swap and never
+runs uv for it. `codex-multi-auth`, separately managed provider executables and
+model weights follow their own provisioning paths.
+
+The artifact tests check Windows PE x64 binaries and run the macOS CLI,
+ripgrep, difftastic and a PTY when run on macOS arm64. Windows runtime,
+ConPTY and connectivity through a customer-installed CA need target-host
+verification.
+
 ### Remote terminal — `posix_spawnp failed.` on macOS
 
 Symptom (web-ui "터미널" tab 또는 daemon log):

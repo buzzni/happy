@@ -91,7 +91,7 @@ describe('runners', () => {
 
   it('Codex reads the seed and puts the servers under the organization and internal servers', async () => {
     const text = await source('../codex/runCodex.ts')
-    expect(text).toContain('launchMcpServersBeside(launchMcpServers, Object.keys(initialAplusMcpServers))')
+    expect(text).toContain('launchMcpServersBeside(launchMcpServers, [...Object.keys(initialAplusMcpServers), ...launchBlocked])')
     expect(text).toContain('if (Object.keys(sessionLaunchMcpServers).length > 0) client.setLaunchMcpServerNames(Object.keys(sessionLaunchMcpServers));')
     expect(text).toMatch(/const baseMcpServers = \{\s*\.\.\.codexLaunchMcpServers\(sessionLaunchMcpServers, \(servers\) => bridgeAplusMcpServers\(servers, bridgeOptions\)\),\s*\.\.\.internalMcpServers,/)
     expect(text).toContain('baseServers: baseMcpServers,')

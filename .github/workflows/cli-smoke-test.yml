@@ -2,14 +2,14 @@ name: CLI Smoke Test
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, desktop-cli ]
     paths:
       - 'packages/happy-cli/**'
       - 'packages/happy-browser-extension/**'
       - 'packages/happy-server/**'
       - '.github/workflows/cli-smoke-test.yml'
   pull_request:
-    branches: [ main ]
+    branches: [ main, desktop-cli ]
     paths:
       - 'packages/happy-cli/**'
       - 'packages/happy-browser-extension/**'

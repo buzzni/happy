@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { createId } from '@paralleldrive/cuid2';
 import type { ReasoningOutput } from './reasoningProcessor';
 import type { DiffToolCall, DiffToolResult } from './diffProcessor';
-import { createEnvelope, type CreateEnvelopeOptions, type SessionEnvelope } from '@slopus/happy-wire';
+import { createEnvelope, sessionTurnFailureReasonSchema, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnFailureReason } from '@slopus/happy-wire';
 import type { Thread, ThreadItem, ThreadTurn } from '../codexAppServerTypes';
 
 export type CodexTurnState = {
@@ -456,6 +456,36 @@ function pickTurnEndStatus(message: Record<string, unknown>, type: unknown): Tur
     return 'completed';
 }
 
+/** `codexErrorInfo` values that name a cause; a keyed object (`{ httpConnectionFailed: {...} }`) is read by its key. */
+const CODEX_ERROR_REASONS = new Map<string, SessionTurnFailureReason>([
+    ['usageLimitExceeded', 'usage_limit'],
+    ['unauthorized', 'auth_required'],
+    ['serverOverloaded', 'provider_unavailable'],
+    ['internalServerError', 'provider_unavailable'],
+    ['httpConnectionFailed', 'provider_unavailable'],
+    ['responseStreamConnectionFailed', 'provider_unavailable'],
+    ['responseStreamDisconnected', 'provider_unavailable'],
+    ['responseTooManyFailedAttempts', 'provider_unavailable'],
+]);
+
+/**
+ * Why a failed Codex turn failed (Saycode specs/channel-turn-failure-reasons — R2·R8): the provider's
+ * `codexErrorInfo`, or the closed reason the runtime set on a dispatch failure it synthesized. Never
+ * the error text.
+ */
+function turnEndFailure(message: Record<string, unknown>, status: TurnEndStatus): { failureReason?: SessionTurnFailureReason } {
+    if (status !== 'failed') return {};
+    const given = sessionTurnFailureReasonSchema.safeParse(message.failureReason);
+    if (given.success) return { failureReason: given.data };
+    const info = (message.error as { codexErrorInfo?: unknown } | null | undefined)?.codexErrorInfo;
+    const key = typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] : undefined;
+    // A keyed failure that carries an HTTP status is an outage only when the server failed: a 4xx is the request refused.
+    const httpStatus = key && info && typeof info === 'object' ? (info as Record<string, { httpStatusCode?: unknown } | null>)[key]?.httpStatusCode : undefined;
+    if (typeof httpStatus === 'number' && httpStatus < 500) return {};
+    const failureReason = key ? CODEX_ERROR_REASONS.get(key) : undefined;
+    return failureReason ? { failureReason } : {};
+}
+
 export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unknown>, state: CodexTurnState, inputEvidence = false, recordAutomationFinal = false): CodexMapperResult {
     const type = message.type;
     const rawProviderTurnId = message.turn_id ?? message.turnId;
@@ -533,6 +563,7 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
                             t: 'turn-end',
                             status: pickTurnEndStatus(message, type),
                             requestId: strandedRequestId,
+                            ...turnEndFailure(message, pickTurnEndStatus(message, type)),
                         }, { turn: strandedTurnId }),
                     ],
                 };
@@ -569,6 +600,7 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
                     t: 'turn-end',
                     status: pickTurnEndStatus(message, type),
                     ...(endRequestId ? { requestId: endRequestId } : {}),
+                    ...turnEndFailure(message, pickTurnEndStatus(message, type)),
                 }, lifecycleOpts),
             ],
         };

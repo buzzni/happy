@@ -13,6 +13,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 }));
 
 import { query } from './query';
+import { generateHookSettingsFile, cleanupHookSettingsFile, notifyWindowsSessionInit } from '../utils/generateHookSettings';
 
 describe('query adapter', () => {
     let configDirectory: string;
@@ -35,6 +36,51 @@ describe('query adapter', () => {
         return (sdkQuery.mock.calls as unknown as [{ options: Record<string, unknown> }][]).at(-1)![0].options;
     }
 
+    it.runIf(process.platform === 'win32')('forwards the Happy session start in process and leaves terminal and policy hooks intact', async () => {
+        const notify = vi.fn();
+        const settingsPath = generateHookSettingsFile(12345, undefined, { onSessionHook: notify, disableBypassPermissions: true });
+        try {
+            const original = readFileSync(settingsPath, 'utf8');
+            const before = JSON.parse(original);
+            expect(before.hooks.SessionStart[0].hooks[0].command).toContain('session_hook_forwarder.cjs');
+            query({ prompt: '안녕', options: { settingsPath, permissionsDeny: ['Read(비밀/**)'] } });
+            const options = lastOptions();
+            const settings = JSON.parse(String(options.settings));
+            expect(settings.hooks.SessionStart).toBeUndefined();
+            expect(settings.hooks.PreToolUse).toEqual(before.hooks.PreToolUse);
+            expect(settings.permissions.disableBypassPermissionsMode).toBe('disable');
+            expect(settings.permissions.deny).toContain('Read(비밀/**)');
+            const callback = (options.hooks as { SessionStart: Array<{ hooks: Array<(input: object) => Promise<object>> }> }).SessionStart[0]!.hooks[0]!;
+            for (const source of ['startup', 'resume', 'compact', 'clear']) {
+                const input = { hook_event_name: 'SessionStart', source, session_id: 'id-' + source, cwd: 'C:/한글 & 공백' };
+                expect(await callback(input)).toEqual({});
+                expect(notify).toHaveBeenLastCalledWith(input.session_id, input);
+            }
+            await callback({ hook_event_name: 'SessionStart' });
+            expect(notify).toHaveBeenCalledTimes(4);
+            expect(readFileSync(settingsPath, 'utf8')).toBe(original);
+            // The normal Windows remote launcher also supplies a provider exit observer.
+            const tracked = { settingsPath, spawnClaudeCodeProcess: vi.fn() };
+            query({ prompt: 'again', options: tracked });
+            expect(lastOptions().hooks).toHaveProperty('SessionStart');
+            notifyWindowsSessionInit(tracked, 'from-init');
+            notifyWindowsSessionInit(tracked, 'from-init');
+            notifyWindowsSessionInit({ ...tracked }, 'different-query');
+            const registered = (lastOptions().hooks as typeof options.hooks & { SessionStart: Array<{ hooks: Array<typeof callback> }> }).SessionStart[0]!.hooks[0]!;
+            await registered({ hook_event_name: 'SessionStart', session_id: 'from-init' });
+            expect(notify).toHaveBeenCalledTimes(5);
+            expect(notify).toHaveBeenLastCalledWith('from-init', expect.objectContaining({ session_id: 'from-init' }));
+            await registered({ hook_event_name: 'SessionStart', session_id: 'next' });
+            notifyWindowsSessionInit(tracked, 'next');
+            expect(notify).toHaveBeenCalledTimes(6);
+            before.hooks.SessionStart.push({ hooks: [{ type: 'command', command: 'custom' }] });
+            writeFileSync(settingsPath, JSON.stringify(before));
+            query({ prompt: 'again', options: { settingsPath } });
+            expect(lastOptions().settings).toBe(settingsPath);
+            expect(lastOptions().hooks).toBeUndefined();
+        } finally { cleanupHookSettingsFile(settingsPath); }
+    });
+
     it('disables native automatic memory for an isolated run while preserving explicit tools and permission hooks', () => {
         const settingsPath = join(configDirectory, 'isolated-hooks.json');
         const hooks = { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: 'trusted-policy-hook' }] }] };
@@ -51,6 +97,16 @@ describe('query adapter', () => {
             env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', KEEP_SETTING: 'value' } });
         expect(process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('0');
         expect(JSON.parse(readFileSync(settingsPath, 'utf8')).autoMemoryEnabled).toBe(true);
+    });
+
+    // aplus-dev-studio specs/root-daemon-claude-mode R4: the root sandbox switch reaches Claude Code's child only.
+    it('adds the given Claude Code environment to the child without touching this process', () => {
+        vi.stubEnv('IS_SANDBOX', undefined);
+        query({ prompt: 'p', options: { permissionMode: 'bypassPermissions', claudeCodeEnv: { IS_SANDBOX: '1' } } });
+        expect(lastOptions()).toMatchObject({ permissionMode: 'bypassPermissions', env: expect.objectContaining({ IS_SANDBOX: '1' }) });
+        expect(process.env.IS_SANDBOX).toBeUndefined();
+        query({ prompt: 'p', options: { permissionMode: 'bypassPermissions' } });
+        expect(lastOptions().env).not.toHaveProperty('IS_SANDBOX');
     });
 
     // aplus-dev-studio specs/agent-app-api T5 — built-in plugins load whatever the setting sources say.
@@ -228,6 +284,33 @@ describe('query adapter', () => {
         vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-org-token');
         query({ prompt: 'hello', options: { personalClaudeAuth: { oauthToken: 'fixture-personal' } } });
         expect(pinnedQuery).toHaveBeenLastCalledWith(sdkQuery, expect.anything(), 'fixture-personal');
+    });
+
+    it('limits the optional traffic experiment to opt-in only on the bundled Windows organization OAuth route', () => {
+        const key = 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC';
+        vi.stubEnv(key, undefined);
+        vi.stubEnv('HAPPY_WINDOWS_CLAUDE_TRAFFIC_TEST', undefined);
+        vi.stubEnv('HAPPY_AI_AUTH_SOURCE', 'org-bundle');
+        vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fixture-org');
+        function traffic() {
+            const call = pinnedQuery.mock.calls.at(-1) as unknown as [unknown, { options: { env: NodeJS.ProcessEnv } }];
+            return call[1].options.env[key];
+        }
+        query({ prompt: 'hello' });
+        expect(traffic()).toBeUndefined();
+        vi.stubEnv('HAPPY_WINDOWS_CLAUDE_TRAFFIC_TEST', '1');
+        query({ prompt: 'hello' });
+        expect(traffic()).toBe(process.platform === 'win32' ? '1' : undefined);
+        expect(process.env[key]).toBeUndefined();
+        query({ prompt: 'hello', options: { personalClaudeAuth: { oauthToken: 'fixture-personal' } } });
+        expect(traffic()).toBeUndefined();
+        vi.stubEnv('HAPPY_CLAUDE_PATH', process.execPath);
+        query({ prompt: 'hello' });
+        expect(traffic()).toBeUndefined();
+        vi.stubEnv('HAPPY_CLAUDE_PATH', undefined);
+        vi.stubEnv(key, 'existing');
+        query({ prompt: 'hello' });
+        expect(traffic()).toBe('existing');
     });
 
     it('uses the SDK bundled executable unless a local path is explicitly configured', () => {

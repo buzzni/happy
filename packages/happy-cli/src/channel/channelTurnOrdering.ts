@@ -1,7 +1,7 @@
 import type { BackgroundTaskNotificationItem } from '@/claude/utils/OutgoingMessageQueue';
 import type { EvidenceBatch } from '@/api/turnInputEvidence';
 import type { InputEvidenceV1 } from '@slopus/happy-wire';
-import type { SessionTurnEndStatus } from '@slopus/happy-wire';
+import type { SessionTurnEndStatus, SessionTurnFailure } from '@slopus/happy-wire';
 import type { StructuredOutputEnvelope } from '@/claude/structuredOutput';
 
 /**
@@ -57,6 +57,8 @@ export interface ChannelTurnEndItem {
     status: SessionTurnEndStatus;
     /** Open a turn first if nothing did (a `/compact` result), so clients still get a `turn-end`. */
     opensTurn?: true;
+    /** Why a failed turn failed (Saycode specs/channel-turn-failure-reasons — R8). */
+    failure?: SessionTurnFailure;
 }
 
 export interface ChannelPermissionBindingItem {
@@ -87,8 +89,8 @@ export function structuredOutputItem(envelope: StructuredOutputEnvelope): Struct
     return { __structuredOutput: true, envelope };
 }
 
-export function turnEndItem(status: SessionTurnEndStatus, opensTurn = false): ChannelTurnEndItem {
-    return { __channelTurnEnd: true, status, ...(opensTurn ? { opensTurn: true } : {}) };
+export function turnEndItem(status: SessionTurnEndStatus, opensTurn = false, failure?: SessionTurnFailure): ChannelTurnEndItem {
+    return { __channelTurnEnd: true, status, ...(opensTurn ? { opensTurn: true } : {}), ...(failure ? { failure } : {}) };
 }
 
 export function permissionBindingItem(
@@ -107,7 +109,7 @@ export interface ChannelTurnOrderingTarget {
     continueInputEvidence?(kind: InputEvidenceV1['continuation']['kind']): void;
     sendFinalAnswerForChannelTurn(text: string): void;
     sendStructuredOutput(envelope: StructuredOutputEnvelope): void;
-    closeClaudeSessionTurn(status: SessionTurnEndStatus, options?: { opensTurn: true }): void;
+    closeClaudeSessionTurn(status: SessionTurnEndStatus, options?: { opensTurn?: true; failure?: SessionTurnFailure }): void;
     bindChannelPermission(permissionId: string, toolName: string, instanceSeq: number): void;
     sendClaudeSessionMessage(logMessage: unknown): void;
 }
@@ -145,7 +147,7 @@ export function createOrderedTurnDispatcher(
         }
         if (item && (item as ChannelTurnEndItem).__channelTurnEnd === true) {
             const end = item as ChannelTurnEndItem;
-            if (end.opensTurn) target.closeClaudeSessionTurn(end.status, { opensTurn: true });
+            if (end.opensTurn || end.failure) target.closeClaudeSessionTurn(end.status, { ...(end.opensTurn ? { opensTurn: true } : {}), ...(end.failure ? { failure: end.failure } : {}) });
             else target.closeClaudeSessionTurn(end.status);
             return;
         }

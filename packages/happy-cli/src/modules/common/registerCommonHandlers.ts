@@ -328,6 +328,8 @@ interface CopyFileResponse {
 */
 
 export interface SpawnSessionOptions {
+    /** Saycode Desktop specs/terminal-native-agent: the runner lends its native screen to `scode` (Claude and Codex). */
+    terminalAttach?: boolean;
     machineId?: string;
     directory: string;
     sessionId?: string;
@@ -729,8 +731,18 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
                     };
 
                     logger.debug('Shell command executing...', { cwd: options.cwd, timeout: options.timeout });
+                    const start = Date.now();
                     await admitSubprocess?.([commandCwd ?? process.cwd()]);
-                    const { stdout, stderr } = await execAsync(data.command, options);
+                    const admitted = Date.now();
+                    const completion = execAsync(data.command, options);
+                    const launched = Date.now();
+                    const { stdout, stderr } = await completion.finally(() => {
+                        const elapsed = Date.now() - start;
+                        if (process.platform !== 'win32' || elapsed < 1000) return;
+                        const kind = data.command.includes('machine-resource-probe-') ? 'resources'
+                            : /^node\s/i.test(data.command) ? 'node' : /^powershell\s/i.test(data.command) ? 'powershell' : 'other';
+                        logger.debug(`[timing] shell ${kind} ${elapsed}ms admission=${admitted - start} spawn=${launched - admitted} wait=${elapsed - (launched - start)} pid=${completion.child?.pid ?? 0}`);
+                    });
                     logger.debug('Shell command executed, processing result...');
 
                     const result = {

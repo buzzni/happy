@@ -1,12 +1,15 @@
 import { mkdtemp, readFile as readTestFile, rm as removeTestDirectory, writeFile as writeTestFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import type { spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { delimiter, join } from 'node:path'
 import { homedir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
 import {
   AiCredentialRuntimeError,
+  CLAUDE_SWAP_VERSION,
+  claudeSwapPython,
   CODEX_OWNER_MANAGED_REFRESH_TOKEN,
   createAiCredentialRuntime,
   runAiCredentialCommand,
@@ -2365,7 +2368,6 @@ describe('AI credential machine runtime', () => {
     })
 
     expect(calls.map(({ command, args }) => [command, args])).toEqual([
-      ['uv', ['--version']],
       ['cswap', ['--version']],
       ['cswap', ['config', 'set', 'autoswitch.threshold', '95']],
       ['cswap', ['config', 'set', 'autoswitch.strategy', 'consume-first']],
@@ -2854,6 +2856,66 @@ describe('AI credential machine runtime', () => {
 
     expect(execFile.mock.calls.some(([, args]) => args[0] === 'switch')).toBe(false)
     expect(supervisor.enable).not.toHaveBeenCalled()
+  })
+
+  // aplus-dev-studio#6800: the offline enterprise bundle is the only source of claude-swap on a customer PC.
+  it('uses the bundled claude-swap and never reaches for uv', async () => {
+    const execFile = vi.fn(async (command: string, args: string[]) => {
+      if (command === 'uv') throw new AiCredentialRuntimeError('COMMAND_NOT_AVAILABLE')
+      if (command === 'cswap' && args[0] === '--version') return { stdout: 'cswap 0.27.0b4', stderr: '' }
+      if (command === 'cswap' && args[0] === 'list') return { stdout: configuredClaudeList, stderr: '' }
+      return { stdout: '', stderr: '' }
+    })
+    const { runtime } = setup({ execFile, claudeSwapBundled: () => true })
+
+    await runtime.apply({ provider: 'claude', payload: '{}' })
+
+    expect(execFile.mock.calls.some(([command]) => command === 'uv')).toBe(false)
+  })
+
+  it('reports a bundled claude-swap that does not answer instead of installing one', async () => {
+    const execFile = vi.fn(async (command: string, args: string[]) => {
+      if (command === 'cswap' && args[0] === '--version') throw new AiCredentialRuntimeError('COMMAND_FAILED')
+      if (command === 'cswap' && args[0] === 'list') return { stdout: configuredClaudeList, stderr: '' }
+      return { stdout: '', stderr: '' }
+    })
+    const { runtime } = setup({ execFile, claudeSwapBundled: () => true })
+
+    await expect(runtime.apply({ provider: 'claude', payload: '{}' })).rejects.toMatchObject({ kind: 'CLAUDE_SWAP_BUNDLE_UNAVAILABLE' })
+    expect(execFile.mock.calls.some(([command]) => command === 'uv')).toBe(false)
+  })
+
+  // The bundle ships Python 3.13; `-P` needs 3.11 or later, which macOS's /usr/bin/python3 (3.9) is not.
+  const modernPython = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3'].find((candidate) => {
+    try { return execFileSync(candidate, ['-P', '-c', 'print(1)'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === '1' } catch { return false }
+  })
+  it.skipIf(!modernPython)('runs cswap through the bundled Python for callers outside the daemon routing', async () => {
+    const bundle = await mkdtemp(join(tmpdir(), 'claude-swap-bundle-'))
+    const { mkdir: makeDir, symlink } = await import('node:fs/promises')
+    await makeDir(join(bundle, 'python', 'bin'), { recursive: true })
+    await symlink(modernPython!, join(bundle, 'python', 'bin', 'python3'))
+    await makeDir(join(bundle, 'site-packages', 'claude_swap'), { recursive: true })
+    await writeTestFile(join(bundle, 'site-packages', 'claude_swap', '__init__.py'), '')
+    await writeTestFile(join(bundle, 'site-packages', 'claude_swap', '__main__.py'), 'import os, sys\nprint("cswap 0.27.0b4", os.environ.get("PYTHONNOUSERSITE"), " ".join(sys.argv[1:]))\n')
+    await writeTestFile(join(bundle, 'runtime.json'), JSON.stringify({ version: '0.27.0b4', python: 'python/bin/python3', sitePackages: 'site-packages' }))
+    const previous = process.env.HAPPY_CLAUDE_SWAP_RUNTIME
+    process.env.HAPPY_CLAUDE_SWAP_RUNTIME = join(bundle, 'runtime.json')
+    try {
+      claudeSwapPython.forget()
+      const result = await runAiCredentialCommand('cswap', ['bundle-routing-probe', 'x'], { timeoutMs: 30_000 })
+      expect(result.stdout.trim()).toBe('cswap 0.27.0b4 1 bundle-routing-probe x')
+    } finally {
+      if (previous === undefined) delete process.env.HAPPY_CLAUDE_SWAP_RUNTIME
+      else process.env.HAPPY_CLAUDE_SWAP_RUNTIME = previous
+      claudeSwapPython.forget()
+      await removeTestDirectory(bundle, { recursive: true, force: true })
+    }
+  })
+
+  it('pins the same claude-swap version the enterprise bundle ships', async () => {
+    const pins = JSON.parse(await readTestFile(join(__dirname, '..', '..', 'scripts', 'enterprise-claude-swap.json'), 'utf8'))
+    expect(pins.claudeSwap.version).toBe(CLAUDE_SWAP_VERSION)
+    expect(pins.claudeSwap.wheels.some((wheel: { url: string }) => wheel.url.endsWith(`/saycode_claude_swap-${CLAUDE_SWAP_VERSION}-py3-none-any.whl`))).toBe(true)
   })
 
   it('installs the managed claude-swap version when the current version differs', async () => {
@@ -3423,7 +3485,6 @@ describe('AI credential machine runtime', () => {
     await runtime.rotation({ action: 'start' })
 
     expect(calls.map(({ command, args }) => [command, args])).toEqual([
-      ['uv', ['--version']],
       ['cswap', ['--version']],
       ['cswap', ['config', 'set', 'autoswitch.threshold', '95']],
       ['cswap', ['config', 'set', 'autoswitch.strategy', 'consume-first']],
@@ -4770,5 +4831,189 @@ describe('setupTokenAccounts fast lookup', () => {
       { managedAccountId: b, disabled: true },
     ])
     expect(execFile).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('Windows turn admission', () => {
+  const id = '11111111-1111-4111-8111-111111111111'
+  const row = { email: `managed-${id}@setup-token.local`, credentialType: 'setup_token', managedAccountId: id }
+  const roster = (disabled = false) => JSON.stringify({ sequence: [1], accounts: { 1: { ...row, disabled } } })
+  const listed = (disabled = false) => ({ stdout: JSON.stringify({
+    schemaVersion: 1, activeAccountNumber: null, accounts: [{ ...row, number: 1, disabled }],
+  }), stderr: '' })
+
+  it('shares concurrent Windows roster reads only until an intervening operation or change', async () => {
+    let disabled = false
+    const execFile = vi.fn(async () => listed(disabled))
+    const readWindowsSwapRoster = vi.fn(async () => roster(disabled))
+    const { runtime } = setup({ execFile, readWindowsSwapRoster })
+    await runtime.setupTokenAccounts()
+    const first = runtime.setupTokenAccounts()
+    const second = runtime.setupTokenAccounts()
+    await Promise.all([first, second])
+    expect(readWindowsSwapRoster).toHaveBeenCalledTimes(1)
+    disabled = true
+    expect(await runtime.setupTokenAccounts()).toEqual([{ managedAccountId: id, disabled: true }])
+    expect(execFile).toHaveBeenCalledTimes(2)
+    const before = runtime.setupTokenAccounts()
+    const writer = runtime.rotation({ action: 'stop' })
+    const after = runtime.setupTokenAccounts()
+    await Promise.all([before, writer, after])
+    expect(execFile.mock.calls.length).toBeGreaterThanOrEqual(3)
+  })
+
+  it('checks the live flags on every turn, re-probes on a change and bounds reuse', async () => {
+    let now = 0, disabled = false
+    const execFile = vi.fn(async () => listed(disabled))
+    const readWindowsSwapRoster = vi.fn(async () => roster(disabled))
+    const { runtime } = setup({ execFile, readWindowsSwapRoster, now: () => now })
+    const first = await runtime.setupTokenAccounts()
+    now += 240_000
+    expect(await runtime.setupTokenAccounts()).toEqual(first)
+    expect(execFile).toHaveBeenCalledTimes(1)
+    now += 60_000
+    await runtime.setupTokenAccounts()
+    expect(execFile).toHaveBeenCalledTimes(2)
+    disabled = true
+    expect(await runtime.setupTokenAccounts()).toEqual([{ managedAccountId: id, disabled: true }])
+    expect(execFile).toHaveBeenCalledTimes(3)
+    expect(readWindowsSwapRoster).toHaveBeenCalledTimes(2)
+    await runtime.rotation({ action: 'stop' })
+    await runtime.setupTokenAccounts()
+    expect(execFile).toHaveBeenCalledTimes(4)
+  })
+
+  it('does not accept a missing, malformed, duplicated or replaced local roster', async () => {
+    let text = ''
+    const execFile = vi.fn(async () => listed())
+    const { runtime } = setup({ execFile, readWindowsSwapRoster: async () => {
+      if (!text) throw new Error('locked')
+      return text
+    } })
+    await runtime.setupTokenAccounts()
+    for (text of ['', '{', '{"sequence":[],"accounts":{}}', roster().replace('[1]', '[1,1]'),
+      roster().replace('false', '"false"'), roster().replace(id, '22222222-2222-4222-8222-222222222222')]) {
+      await runtime.setupTokenAccounts()
+    }
+    expect(execFile).toHaveBeenCalledTimes(7)
+  })
+
+  it('shares only overlapping capability commands and retries after failure', async () => {
+    let failed = true
+    const execFile = vi.fn(async () => {
+      if (failed) throw new Error('unavailable')
+      return { stdout: '{}', stderr: '' }
+    })
+    const { runtime } = setup({ execFile })
+    await Promise.all([runtime.capabilities(), runtime.capabilities()])
+    expect(execFile).toHaveBeenCalledTimes(1)
+    failed = false
+    await Promise.all([runtime.capabilities(), runtime.capabilities()])
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(3)
+  })
+
+  it('warms only an installed Windows runtime and shares the static check with demand', async () => {
+    let key: string | null = null
+    const seen: string[] = []
+    const execFile = vi.fn(async (_file: string, args: string[]) => {
+      seen.push(args.join(' '))
+      return { stdout: '{"version":1,"artifact":"saycode-setup-token-runtime-v1","managedAccountMetadata":true}', stderr: '' }
+    })
+    const { runtime } = setup({ execFile, windowsSwapIdentity: async () => key })
+    await runtime.warmWindowsCapabilities()
+    expect(seen).toEqual([])
+    key = '한글 & PC'
+    await Promise.all([runtime.warmWindowsCapabilities(), runtime.capabilities()])
+    await runtime.capabilities()
+    expect(seen).toEqual(['token-runtime capabilities'])
+    key = 'changed'
+    execFile.mockRejectedValueOnce(new Error('offline'))
+    await runtime.warmWindowsCapabilities()
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(3)
+  })
+
+  it('reuses positive capabilities across idle time only on the same Windows installation', async () => {
+    let key: string | null = 'first'
+    let now = 1
+    let supported = true
+    const execFile = vi.fn(async () => ({
+      stdout: supported ? '{"version":1,"artifact":"saycode-setup-token-runtime-v1","managedAccountMetadata":true}' : '{}',
+      stderr: '',
+    }))
+    const { runtime } = setup({ execFile, now: () => now, windowsSwapIdentity: async () => key })
+    await runtime.capabilities()
+    now += 29_999
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(1)
+    now += 600_000
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(1)
+    key = 'second'
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(2)
+    now = 0
+    await runtime.capabilities()
+    key = null
+    await runtime.capabilities()
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(5)
+    key = 'third'
+    supported = false
+    await runtime.capabilities()
+    supported = true
+    await runtime.capabilities()
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(7)
+    await runtime.rotation({ action: 'stop' })
+    await runtime.capabilities()
+    expect(execFile).toHaveBeenCalledTimes(8)
+  })
+
+  it('keeps list and status live while sharing a verified capability with the Windows status view', async () => {
+    let key = 'install-a'
+    const seen: string[] = []
+    const execFile = vi.fn(async (_file: string, args: string[]) => {
+      seen.push(args.join(' '))
+      if (args[0] === 'list') return listed()
+      return { stdout: args[1] === 'status' ? '{"accounts":[]}' :
+        '{"version":1,"artifact":"saycode-setup-token-runtime-v1","managedAccountMetadata":true,"setupTokenObservation":true}', stderr: '' }
+    })
+    const { runtime } = setup({ execFile, windowsSwapIdentity: async () => key })
+    await runtime.capabilities()
+    await runtime.status({ provider: 'claude' })
+    expect(seen).toEqual(['token-runtime capabilities', 'list --json', 'token-runtime status'])
+    key = 'install-b'
+    await runtime.status({ provider: 'claude' })
+    expect(seen.slice(3)).toEqual(['list --json', 'token-runtime capabilities', 'token-runtime status'])
+  })
+
+  it('admits a matching Windows roster during an observation but keeps writes behind it', async () => {
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    const execFile = vi.fn(async () => {
+      if (++reads === 2) await blocked
+      return listed()
+    })
+    const { runtime } = setup({ execFile, readWindowsSwapRoster: async () => roster() })
+    const expected = await runtime.setupTokenAccounts()
+    const status = runtime.status({ provider: 'claude' })
+    const read = runtime.setupTokenAccounts()
+    try {
+      let admitted = false
+      const done = read.then(accounts => { admitted = true; return accounts })
+      await vi.waitFor(() => expect(admitted).toBe(true))
+      expect(await done).toEqual(expected)
+      expect(reads).toBe(2)
+      let stopped = false
+      const write = runtime.rotation({ action: 'stop' }).then(() => { stopped = true })
+      await new Promise(resolve => setImmediate(resolve))
+      expect(stopped).toBe(false)
+      release()
+      await Promise.all([write, status])
+      expect(stopped).toBe(true)
+    } finally { release() }
   })
 })

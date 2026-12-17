@@ -1,30 +1,28 @@
-# Stage 1: install dependencies with workspace context
-FROM node:20 AS deps
+# Stage 1: install the server's dependencies
+# Node 20 is past end of life; the builder and runner share the Node 22 / Debian bookworm ABI.
+FROM node:22-bookworm AS deps
 
 # Install build dependencies
-RUN apt-get update && apt-get install -y python3 ffmpeg make g++ build-essential && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y python3 make g++ build-essential && rm -rf /var/lib/apt/lists/*
 RUN corepack enable && corepack prepare pnpm@10.11.0 --activate
 
 WORKDIR /repo
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
-COPY scripts ./scripts
 COPY patches ./patches
 
-RUN mkdir -p packages/happy-app packages/happy-server packages/happy-cli packages/happy-wire
+# Resolve only happy-server + happy-wire, as Dockerfile.server.slim does. The app and CLI
+# workspaces (Expo, ngrok, React Native) otherwise land in the shipped node_modules.
+RUN node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); pkg.workspaces = { packages: ['packages/happy-server', 'packages/happy-wire'] }; pkg.scripts = {}; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2)); fs.writeFileSync('pnpm-workspace.yaml', 'packages:\\n  - \"packages/happy-server\"\\n  - \"packages/happy-wire\"\\n');"
 
-COPY packages/happy-app/package.json packages/happy-app/
+RUN mkdir -p packages/happy-server packages/happy-wire
+
 COPY packages/happy-server/package.json packages/happy-server/
-COPY packages/happy-cli/package.json packages/happy-cli/
 COPY packages/happy-wire/package.json packages/happy-wire/
-
-# Workspace postinstall requirements
-COPY packages/happy-app/patches packages/happy-app/patches
 COPY packages/happy-server/prisma packages/happy-server/prisma
-COPY packages/happy-cli/scripts packages/happy-cli/scripts
-COPY packages/happy-cli/tools packages/happy-cli/tools
 
-RUN SKIP_HAPPY_WIRE_BUILD=1 pnpm install --frozen-lockfile
+# The root postinstall is cleared above; apply the one patch the server needs.
+RUN SKIP_HAPPY_WIRE_BUILD=1 pnpm install --frozen-lockfile && node patches/fix-pglite-prisma-bytes.cjs
 
 # Stage 2: build the server
 FROM deps AS builder
@@ -34,15 +32,18 @@ COPY packages/happy-server ./packages/happy-server
 
 RUN pnpm --filter @slopus/happy-wire build
 RUN pnpm --filter happy-server build
+# Ship production dependencies only; the dev tools (vitest, vite, typescript) never run in the image.
+RUN rm -rf node_modules packages/*/node_modules && pnpm install --frozen-lockfile --prod --offline && node patches/fix-pglite-prisma-bytes.cjs
 
 # Stage 3: runtime
-FROM node:20 AS runner
+FROM node:22-bookworm-slim AS runner
 
-WORKDIR /repo
-
-# Runtime dependencies
-RUN apt-get update && apt-get install -y python3 ffmpeg && rm -rf /var/lib/apt/lists/*
-RUN corepack enable && corepack prepare pnpm@10.11.0 --activate
+# The server runs no OS tools; take Debian security fixes released after the base image.
+# Prisma's engines detect libssl through the openssl binary, which the slim image lacks.
+# The image runs without a package manager: npm and every pnpm 10 release bundle tar 7, which has
+# High advisories fixed only in tar 8.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
 # Set environment to production
 ENV NODE_ENV=production
@@ -52,11 +53,13 @@ COPY --from=builder /repo/node_modules /repo/node_modules
 COPY --from=builder /repo/packages/happy-wire /repo/packages/happy-wire
 COPY --from=builder /repo/packages/happy-server /repo/packages/happy-server
 
+# `pnpm start` ran the server here; it resolves its database and log paths from this directory.
+WORKDIR /repo/packages/happy-server
+
 # Expose the port the app will run on
 EXPOSE 3000
 
 # Command to run the application.
 # Runs pending migrations first, then starts the server. Without this step
 # a fresh DB will be missing every table and Prisma queries 500 with P2021.
-COPY --from=builder /repo/package.json /repo/pnpm-workspace.yaml /repo/
-CMD ["sh", "-c", "pnpm --filter happy-server-self-host exec prisma migrate deploy --schema=/repo/packages/happy-server/prisma/schema.prisma && exec pnpm --filter happy-server-self-host start"]
+CMD ["sh", "-c", "node_modules/.bin/prisma migrate deploy --schema=prisma/schema.prisma && exec node_modules/.bin/tsx sources/main.ts"]

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -516,5 +516,37 @@ describe('buildProvisionedLegacyCredentials', () => {
         const provisioned = legacy();
         provisioned.encryption.provisioned = { publicKey: new Uint8Array(32), machineKey: new Uint8Array(32) };
         expect(() => buildProvisionedLegacyCredentials(provisioned, Buffer.alloc(32).toString('base64'), new Uint8Array(32))).toThrow();
+    });
+});
+
+// aplus-dev-studio specs/root-daemon-claude-mode R3: the saved root mode, validated on read.
+describe('readSettings rootClaudeMode', () => {
+    let home: string;
+    beforeEach(() => {
+        home = mkdtempSync(join(tmpdir(), 'happy-root-mode-settings-'));
+        vi.stubEnv('HAPPY_HOME_DIR', home);
+        vi.resetModules();
+    });
+    afterEach(() => {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+        rmSync(home, { recursive: true, force: true });
+    });
+
+    async function read(settings: Record<string, unknown>) {
+        writeFileSync(join(home, 'settings.json'), JSON.stringify(settings));
+        const { readSettings } = await import('./persistence');
+        return readSettings();
+    }
+
+    it('keeps a known mode', async () => {
+        expect((await read({ schemaVersion: 2, rootClaudeMode: 'ask' })).rootClaudeMode).toBe('ask');
+        expect((await read({ schemaVersion: 2, rootClaudeMode: 'sandbox' })).rootClaudeMode).toBe('sandbox');
+    });
+
+    it('reads an unknown mode as unset and keeps the other settings', async () => {
+        const settings = await read({ schemaVersion: 2, machineId: 'machine', rootClaudeMode: 'yolo' });
+        expect(settings.rootClaudeMode).toBeUndefined();
+        expect(settings.machineId).toBe('machine');
     });
 });

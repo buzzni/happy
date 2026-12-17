@@ -8,7 +8,7 @@ import { formatSetupTokenBinding, sharedMachineSetupTokenAuthority } from '@/dae
 import { readPersonalClaudeCredential } from './personalClaudeCredential';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import { claudeRemoteLauncher } from './claudeRemoteLauncher';
+import { BACKGROUND_WORK_STOPPED_FOR_RESTART_NOTICE, CREDENTIAL_RESTART_EXIT_BUDGET_MS, claudeRemoteLauncher } from './claudeRemoteLauncher';
 import type { Session } from './session';
 import type { EnhancedMode } from './loop';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
@@ -128,8 +128,9 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
         expect(notices).toEqual([[{ type: 'message', message: RESUME_REBOUND_NOTICE, setupTokenRotation: { version: 1, state: 'resume-rebound' } }]]);
         expect(process.env.HAPPY_SETUP_TOKEN_RESUME_REBOUND).toBeUndefined();
     });
-    it('holds the actual SDK input until start admission is granted', async () => {
+    it.each([false, true])('holds the actual SDK input until start admission is granted (wait=%s)', async (waiting) => {
         let admit!: (value: { state: 'allowed'; validForMs: number }) => void;
+        if (waiting) vi.mocked(requestSetupTokenStart).mockResolvedValueOnce({ state: 'wait', retryAfterMs: 15, preferredAccountIds: [] });
         vi.mocked(requestSetupTokenStart).mockImplementationOnce(() => new Promise(resolve => { admit = resolve; }));
         const inputs = vi.fn();
         const queue = new MessageQueue2<EnhancedMode>(hashObject);
@@ -161,11 +162,14 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
         };
 
         const running = claudeRemoteLauncher(session as unknown as Session);
-        await vi.waitFor(() => expect(requestSetupTokenStart).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(requestSetupTokenStart).toHaveBeenCalledTimes(waiting ? 2 : 1));
+        const progress = () => client.sendSessionEvent.mock.calls.map(([event]) => event.setupTokenAdmission).filter(Boolean);
+        expect(progress()).toEqual(waiting ? ['start-budget'] : []);
         expect(inputs).not.toHaveBeenCalled();
         admit({ state: 'allowed', validForMs: 15000 });
         await running;
         expect(inputs).toHaveBeenCalledTimes(1);
+        expect(progress()).toEqual(waiting ? ['start-budget', 'clear'] : []);
     });
     // Saycode specs/shared-pc-start-budget — an unbound shared-PC session asks with its shared-account authority.
     function sharedSessionFixture(inputs: () => void) {
@@ -201,7 +205,7 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
             consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(), onAbort: vi.fn(),
         };
     }
-    it('claims a proved human input before SDK startup and bypasses the old start budget', async () => {
+    it.each([false, true])('claims a proved human input before SDK startup and bypasses the old start budget (capacity wait: %s)', async (waiting) => {
         const inputs = vi.fn(), session = sharedSessionFixture(inputs);
         const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: session.client.sessionId,
             requestId: randomUUID(), contentHash: createHash('sha256').update('hello').digest('hex'), proof: 'signed.proof' };
@@ -211,12 +215,15 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
             if (operation === 'reserve') return { state: 'reserved', managedAccountId: '00000000-0000-4000-8000-00000000000a', credentialGeneration: 1, epoch: 1, validForMs: 15000 };
             return { state: operation === 'claim' ? 'claimed' : operation === 'finish' ? 'finished' : String(extra?.deliveryState) };
         });
+        if (waiting) vi.mocked(requestSetupTokenCapacity).mockResolvedValueOnce({ state: 'wait', reason: 'capacity', retryAfterMs: 10 });
         try {
             await claudeRemoteLauncher(session as unknown as Session);
             expect(inputs).toHaveBeenCalledOnce();
+            const progress = session.client.sendSessionEvent.mock.calls.map(([event]) => event.setupTokenAdmission).filter(Boolean);
+            expect(progress).toEqual(waiting ? ['capacity', 'clear'] : []);
             expect(requestSetupTokenStart).not.toHaveBeenCalled();
             const calls = vi.mocked(requestSetupTokenCapacity).mock.calls;
-            expect(calls.map(call => call[2])).toEqual(['reserve', 'claim', 'delivery', 'delivery', 'finish']);
+            expect(calls.map(call => call[2])).toEqual([...(waiting ? ['reserve'] : []), 'reserve', 'claim', 'delivery', 'delivery', 'finish']);
             const claim = calls.findIndex(call => call[2] === 'claim');
             expect(vi.mocked(requestSetupTokenCapacity).mock.invocationCallOrder[claim]).toBeLessThan(vi.mocked(query).mock.invocationCallOrder[0]);
         } finally {
@@ -628,6 +635,8 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
         expect(requestSetupTokenStart).toHaveBeenCalledTimes(2);
         expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message',
             message: describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_UNAVAILABLE')), isError: true });
+        // An organization start refusal is not a crash: no closed reason is guessed for it.
+        expect(client.failClaudeLaunchTurn).toHaveBeenCalledWith(undefined);
     });
     it('queues a batch held back after start admission once when switching to local mode', async () => {
         vi.mocked(requestSetupTokenStart)
@@ -1075,6 +1084,8 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
             const errors = client.sendSessionEvent.mock.calls.map(([event]) => event).filter(event => event.isError);
             expect(errors).toEqual([{ type: 'message', message: USAGE_LIMIT_STOPPED_NOTICE, isError: true }]);
             expect(errors[0].message).not.toBe(describeClaudeLaunchFailure(exit));
+            // Saycode specs/channel-turn-failure-reasons — the messenger hears the limit, not a crash.
+            expect(client.failClaudeLaunchTurn).toHaveBeenCalledWith({ failureReason: 'usage_limit' });
         } finally { await handlers.get('switch')?.(); await launched; }
     });
 
@@ -1280,6 +1291,163 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
         expect(generations[1].prompts[0]).toContain('after the switch');
         expect(requestSetupTokenRebind).not.toHaveBeenCalled();
     });
+    it.each([
+        ['stops when asked', true],
+        // An ambient watcher or a CLI that does not answer the stop: only closing the process ends it.
+        ['outlives the stop', false],
+    ] as const)('hands a message after a switch to the new account even when the old provider\'s background work %s', async (_work, honoursStop) => {
+        const queue = new MessageQueue2<EnhancedMode>(hashObject);
+        const handlers = new Map<string, () => Promise<unknown>>();
+        const client = {
+            sessionId: 'happy-session-1',
+            rpcHandlerManager: { registerHandler: (name: string, handler: () => Promise<unknown>) => handlers.set(name, handler) },
+            updateAgentState: vi.fn(), updateMetadata: vi.fn((update: (current: object) => object) => update({})), getMetadata: () => ({}),
+            setClaudeRuntimeAccount: vi.fn(), sendClaudeSessionMessage: vi.fn(), sendStreamDelta: vi.fn(),
+            setPendingTurnRequestId: vi.fn(), sendFinalAnswerForChannelTurn: vi.fn(),
+            applyClaudeTurnResult: vi.fn(), noteContextUsageSignal: vi.fn(), closeClaudeSessionTurn: vi.fn(), sendSessionEvent: vi.fn(),
+        };
+        const server = { task_id: 'server-1', task_type: 'local_bash', description: 'dev server' };
+        const generations: Array<{ token?: string; prompts: string[] }> = [];
+        let inputEnded = false;
+        const stopsBeforeInputEnded: boolean[] = [];
+        let workStopped!: () => void;
+        const stopped = new Promise<void>(resolve => { workStopped = resolve; });
+        vi.mocked(query).mockImplementation(({ prompt, options }) => {
+            const generation = { token: options?.env?.CLAUDE_CODE_OAUTH_TOKEN, prompts: [] as string[] };
+            generations.push(generation);
+            const first = generations.length === 1;
+            const response = (async function* () {
+                yield { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [], apiKeySource: 'none' };
+                for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
+                    generation.prompts.push(JSON.stringify(message.message.content));
+                    yield assistant(`msg-${generations.length}`);
+                    if (first) yield { type: 'system', subtype: 'background_tasks_changed', tasks: [server] };
+                    yield { type: 'result', subtype: 'success', result: 'done', is_error: false, uuid: `result-${generations.length}` };
+                    if (first) {
+                        setTimeout(() => {
+                            process.env.CLAUDE_CODE_OAUTH_TOKEN = 'sk-ant-oat01-second';
+                            process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = '{"account":"second"}';
+                            queue.push('after the switch', { permissionMode: 'default', model: 'claude-sonnet-5' });
+                        }, 10);
+                        continue;
+                    }
+                    void handlers.get('switch')!();
+                    return;
+                }
+                if (!first) return;
+                inputEnded = true;
+                // Like Claude Code: an ended input does not end a process whose background work runs.
+                const signal = options!.abortController!.signal;
+                await Promise.race([stopped, new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))]);
+                yield { type: 'system', subtype: 'background_tasks_changed', tasks: [] };
+            })();
+            return Object.assign(response, {
+                mcpServerStatus: async () => [], setPermissionMode: async () => {},
+                // Control requests travel on the provider's input: a stop after its end never arrives.
+                stopTask: async (_taskId: string) => { stopsBeforeInputEnded.push(!inputEnded); if (honoursStop && !inputEnded) workStopped(); },
+            }) as unknown as ReturnType<typeof query>;
+        });
+        queue.push('hello', { permissionMode: 'default', model: 'claude-sonnet-5' });
+        const session: Record<string, unknown> = {
+            lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 },
+            cancelLessonReview: vi.fn(),
+            sessionId: 'claude-1', path: process.cwd(), queue, client, mcpServers: {},
+            api: { push: () => ({ sendSessionNotification: vi.fn() }) },
+            consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(), onAbort: vi.fn(),
+        };
+
+        vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+            const launcher = claudeRemoteLauncher(session as unknown as Session);
+            await vi.waitFor(() => expect(inputEnded).toBe(true));
+            if (!honoursStop) await vi.advanceTimersByTimeAsync(CREDENTIAL_RESTART_EXIT_BUDGET_MS);
+            await launcher;
+        } finally {
+            vi.useRealTimers();
+        }
+
+        expect(stopsBeforeInputEnded).toEqual([true]);
+        expect(generations.map(generation => generation.token)).toEqual(['sk-ant-oat01-first', 'sk-ant-oat01-second']);
+        expect(generations[1].prompts[0]).toContain('after the switch');
+        expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: BACKGROUND_WORK_STOPPED_FOR_RESTART_NOTICE });
+        // Closing the provider for the new account is not the member's stop.
+        expect(client.sendSessionEvent).not.toHaveBeenCalledWith({ type: 'message', message: 'Aborted by user' });
+        // A turn the closed provider may still have had open does not stay open.
+        if (!honoursStop) expect(client.closeClaudeSessionTurn).toHaveBeenCalledWith('cancelled');
+    }, 15_000);
+    it('lets a turn the old provider opened itself outlive the exit budget when it had no background work to stop', async () => {
+        const queue = new MessageQueue2<EnhancedMode>(hashObject);
+        const handlers = new Map<string, () => Promise<unknown>>();
+        const client = {
+            sessionId: 'happy-session-1',
+            rpcHandlerManager: { registerHandler: (name: string, handler: () => Promise<unknown>) => handlers.set(name, handler) },
+            updateAgentState: vi.fn(), updateMetadata: vi.fn(), getMetadata: () => ({}),
+            setClaudeRuntimeAccount: vi.fn(), sendClaudeSessionMessage: vi.fn(), sendStreamDelta: vi.fn(),
+            setPendingTurnRequestId: vi.fn(), sendFinalAnswerForChannelTurn: vi.fn(),
+            applyClaudeTurnResult: vi.fn(), noteContextUsageSignal: vi.fn(), closeClaudeSessionTurn: vi.fn(), sendSessionEvent: vi.fn(),
+        };
+        const generations: Array<{ token?: string; prompts: string[] }> = [];
+        let ownTurnStarted = false, ownTurnFinished = false, firstAborted = false;
+        let finishOwnTurn!: () => void;
+        const ownTurn = new Promise<void>(resolve => { finishOwnTurn = resolve; });
+        vi.mocked(query).mockImplementation(({ prompt, options }) => {
+            const generation = { token: options?.env?.CLAUDE_CODE_OAUTH_TOKEN, prompts: [] as string[] };
+            generations.push(generation);
+            const first = generations.length === 1;
+            if (first) options!.abortController!.signal.addEventListener('abort', () => { firstAborted = true; }, { once: true });
+            const response = (async function* () {
+                yield { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [], apiKeySource: 'none' };
+                for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
+                    generation.prompts.push(JSON.stringify(message.message.content));
+                    yield assistant(`msg-${generations.length}`);
+                    yield { type: 'result', subtype: 'success', result: 'done', is_error: false, uuid: `result-${generations.length}` };
+                    if (first) {
+                        setTimeout(() => {
+                            process.env.CLAUDE_CODE_OAUTH_TOKEN = 'sk-ant-oat01-second';
+                            process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = '{"account":"second"}';
+                            queue.push('after the switch', { permissionMode: 'default', model: 'claude-sonnet-5' });
+                        }, 10);
+                        continue;
+                    }
+                    void handlers.get('switch')!();
+                    return;
+                }
+                if (!first) return;
+                // A turn of its own (an earlier wait reporting back) still runs when the input ends, longer than the budget.
+                yield { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [], apiKeySource: 'none' };
+                ownTurnStarted = true;
+                await ownTurn;
+                yield assistant('msg-own');
+                yield { type: 'result', subtype: 'success', result: 'reported', is_error: false, uuid: 'result-own' };
+                ownTurnFinished = true;
+            })();
+            return Object.assign(response, { mcpServerStatus: async () => [], setPermissionMode: async () => {}, stopTask: async () => {} }) as unknown as ReturnType<typeof query>;
+        });
+        queue.push('hello', { permissionMode: 'default', model: 'claude-sonnet-5' });
+        const session: Record<string, unknown> = {
+            lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 },
+            cancelLessonReview: vi.fn(),
+            sessionId: 'claude-1', path: process.cwd(), queue, client, mcpServers: {},
+            api: { push: () => ({ sendSessionNotification: vi.fn() }) },
+            consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(), onAbort: vi.fn(),
+        };
+
+        vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+            const launcher = claudeRemoteLauncher(session as unknown as Session);
+            await vi.waitFor(() => expect(ownTurnStarted).toBe(true));
+            await vi.advanceTimersByTimeAsync(CREDENTIAL_RESTART_EXIT_BUDGET_MS * 2);
+            expect(firstAborted).toBe(false);
+            finishOwnTurn();
+            await launcher;
+        } finally {
+            vi.useRealTimers();
+        }
+
+        expect(ownTurnFinished).toBe(true);
+        expect(generations[1].prompts[0]).toContain('after the switch');
+        expect(client.sendSessionEvent).not.toHaveBeenCalledWith({ type: 'message', message: BACKGROUND_WORK_STOPPED_FOR_RESTART_NOTICE });
+    }, 15_000);
     it('retries a switch that failed at the turn boundary before the next message reaches the used-up account', async () => {
         vi.mocked(requestSetupTokenRebind).mockResolvedValueOnce({ ok: false, reason: 'REQUEST_FAILED' });
         const queue = new MessageQueue2<EnhancedMode>(hashObject);

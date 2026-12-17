@@ -65,10 +65,16 @@ export type ClaudeTitleModel = (requested: string | undefined, launched: string 
  */
 export function createClaudeTitleBridge(opts: { runQuery?: RunQuery; waitMs?: number; titleModel?: ClaudeTitleModel } = {}) {
     const runQuery = opts.runQuery ?? (query as RunQuery);
-    const waitMs = opts.waitMs ?? DEFAULT_WAIT_MS;
+    // On Windows the main CLI can still be initializing after the normal title deadline.
+    const waitMs = opts.waitMs ?? (process.platform === 'win32' ? 120_000 : DEFAULT_WAIT_MS);
     const titleModel = opts.titleModel ?? ((requested, launched) => requested ?? launched);
     let provided: QueryOptions | null = null;
-    const waiters = new Set<(options: QueryOptions) => void>();
+    const waiters = new Set<(options: QueryOptions | null) => void>();
+    let deferred: QueryOptions | null = null;
+    const publish = (options: QueryOptions) => {
+        provided = options;
+        for (const waiter of [...waiters]) waiter(options);
+    };
 
     const waitForOptions = (signal: AbortSignal) => new Promise<QueryOptions>((resolve, reject) => {
         if (provided) { resolve(provided); return; }
@@ -78,7 +84,8 @@ export function createClaudeTitleBridge(opts: { runQuery?: RunQuery; waitMs?: nu
             waiters.delete(onProvide);
             if (error) reject(error); else resolve(options!);
         };
-        const onProvide = (options: QueryOptions) => done(null, options);
+        const onProvide = (options: QueryOptions | null) => options
+            ? done(null, options) : done(new Error('Claude title query ended before output'));
         const onAbort = () => done(new Error('Claude title query aborted'));
         const timer = setTimeout(() => done(new Error('Claude title query launch unavailable')), waitMs);
         if (signal.aborted) { onAbort(); return; }
@@ -88,6 +95,7 @@ export function createClaudeTitleBridge(opts: { runQuery?: RunQuery; waitMs?: nu
 
     const run: OffTurnTitleRunner = async ({ prompt, model, signal }) => {
         const base = await waitForOptions(signal);
+        if (signal.aborted) throw new Error('Claude title query aborted');
         // Decided once the launch is known, not when the message was queued: what applies may have changed.
         const chosen = titleModel(model, base.model);
         const dir = await mkdtemp(join(tmpdir(), 'happy-claude-title-'));
@@ -110,12 +118,21 @@ export function createClaudeTitleBridge(opts: { runQuery?: RunQuery; waitMs?: nu
     };
 
     return {
-        provide(options: QueryOptions): void {
-            provided = options;
-            for (const waiter of [...waiters]) waiter(options);
+        provide(options: QueryOptions, afterOutput = false): void {
+            if (afterOutput) { deferred = options; return; }
+            publish(options);
+        },
+        firstOutput(): void {
+            if (!deferred) return;
+            const options = deferred;
+            deferred = null;
+            publish(options);
         },
         clear(): void {
             provided = null;
+            if (!deferred) return;
+            deferred = null;
+            for (const waiter of [...waiters]) waiter(null);
         },
         run,
     };

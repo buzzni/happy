@@ -833,6 +833,21 @@ describe('closeClaudeTurnWithStatus', () => {
     });
 });
 
+describe('closeClaudeTurnWithStatus failure reason', () => {
+    // Saycode specs/channel-turn-failure-reasons — R2·R8.
+    it('carries the failure reason and reset time on a failed turn-end', () => {
+        const result = closeClaudeTurnWithStatus({ currentTurnId: 'turn-1' }, 'failed', false, { failureReason: 'usage_limit', resetsAt: 1765000000 });
+        expect(result.envelopes[0].ev).toEqual({ t: 'turn-end', status: 'failed', failureReason: 'usage_limit', resetsAt: 1765000000 });
+    });
+
+    it('never puts a failure reason on a turn that did not fail', () => {
+        for (const status of ['completed', 'cancelled'] as const) {
+            const result = closeClaudeTurnWithStatus({ currentTurnId: 'turn-1' }, status, false, { failureReason: 'usage_limit' });
+            expect(result.envelopes[0].ev).toEqual({ t: 'turn-end', status });
+        }
+    });
+});
+
 describe('failClaudeLaunchTurn', () => {
     // Desktop specs/headless-standalone-server R21: a launch that dies before its first SDK message
     // opened no turn, so the ordinary close was a no-op and every client stayed on "responding".
@@ -852,6 +867,12 @@ describe('failClaudeLaunchTurn', () => {
     it('answers a waiting channel request with its id', () => {
         const result = failClaudeLaunchTurn({ currentTurnId: null, pendingRequestId: 'core-req-9' });
         expect(result.envelopes.at(-1)?.ev).toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-9' });
+    });
+
+    // Saycode specs/channel-turn-failure-reasons — R8: the launch failure's cause, when the launcher knows it.
+    it('names why the launch failed on its turn-end', () => {
+        const result = failClaudeLaunchTurn({ currentTurnId: 'turn-1' }, { failureReason: 'runtime_crashed' });
+        expect(result.envelopes.at(-1)?.ev).toEqual({ t: 'turn-end', status: 'failed', failureReason: 'runtime_crashed' });
     });
 
     it('leaves the ordinary close a no-op for a run with nothing open', () => {

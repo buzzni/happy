@@ -1,3 +1,5 @@
+import { assertEnterpriseRelayReady, enterpriseRelayEnabled } from "@/app/auth/enterpriseRelayAccess";
+import { enterpriseRelayAccessRoutes } from "./routes/enterpriseRelayAccessRoutes";
 import fastify from "fastify";
 import { log, logger, warn } from "@/utils/log";
 import { serializerCompiler, validatorCompiler, ZodTypeProvider } from "fastify-type-provider-zod";
@@ -79,6 +81,8 @@ export async function startApi(opts: StartApiOptions = {}) {
     if (!!usageIngestUrl !== !!usageIngestSecret) {
         throw new Error('SAYCODE_USAGE_INGEST_URL and SAYCODE_USAGE_INGEST_SECRET must be configured together');
     }
+
+    await assertEnterpriseRelayReady();
 
     // Start API
     const app = fastify({
@@ -167,6 +171,10 @@ export async function startApi(opts: StartApiOptions = {}) {
         verifierKeys: process.env.HAPPY_WORK_MACHINE_CONTROL_VERIFIER_KEYS,
     });
 
+    if (enterpriseRelayEnabled() && (managedControl || workMachineControl)) {
+        throw new Error("Enterprise relay access requires managed control and work-machine execution to be disabled");
+    }
+
     // The one configured issuer, handed to the session-data decorator. Building
     // a second here would verify against a second key.
     enableSessionScopeAuthentication(typed, () => managedControl?.scopedTokens ?? null);
@@ -184,6 +192,7 @@ export async function startApi(opts: StartApiOptions = {}) {
     // bearer it accepts is a managed one, not a control-plane assertion.
     managedApprovalRoutes(typed);
     managedFollowUpRoutes(typed);
+    enterpriseRelayAccessRoutes(typed);
     authRoutes(typed, { workMachineIngressVerifier: workMachineControl ?? undefined });
     // Self-host / Desktop-embedded only: the cloud serves this path from web-ui.
     const idleReaperMode = readSessionIdleReaperMode(process.env);

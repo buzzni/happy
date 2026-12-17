@@ -65,7 +65,7 @@ async function runSelfUpdate(path: string, options: { platform?: NodeJS.Platform
     catch (error) { return { ok: false as const, message: (error as Error).message }; }
 }
 
-describe.skipIf(process.platform === 'win32')('Codex CLI self-update', () => {
+describe('Codex CLI self-update', () => {
     it('recognises only the provider failure that asks for a newer Codex', () => {
         expect(codexUpgradeRequired('This model requires a newer version of Codex. Please upgrade.')).toBe(true);
         expect(codexUpgradeRequired('rate limited')).toBe(false);
@@ -77,12 +77,48 @@ describe.skipIf(process.platform === 'win32')('Codex CLI self-update', () => {
         const version = (text: string) => ({ text, parts: text.split('.').map(Number) as [number, number, number], prerelease: false });
         expect(codexUpgradeRequired(refusal, version('0.163.0'))).toBe(true);
         expect(codexUpgradeRequired(refusal.replace('gpt-6.2-sol', 'gpt-6.2-astra'), version('0.165.9'))).toBe(true);
+        // gpt-6.3-astra first appears in 0.177.1; 0.177.0 still refuses it (2026-12-12).
+        expect(codexUpgradeRequired(refusal.replace('gpt-6.2-sol', 'gpt-6.3-astra'), version('0.177.0'))).toBe(true);
+        expect(codexUpgradeRequired(refusal.replace('gpt-6.2-sol', 'gpt-6.3-astra'), version('0.177.1'))).toBe(false);
         // A plan that does not include the model: a newer codex would not change the answer.
         expect(codexUpgradeRequired(refusal, version('0.166.0'))).toBe(false);
         expect(codexUpgradeRequired(refusal.replace('gpt-6.2-sol', 'gpt-6.1-sol'), version('0.163.0'))).toBe(false);
         expect(codexUpgradeRequired(refusal, null)).toBe(false);
     });
 
+});
+
+describe.runIf(process.platform === 'win32')('Windows npm Codex CLI', () => {
+    it.each([
+        ['0.172.0', '0.177.1', true, true],
+        ['0.172.0', '0.172.0', true, false],
+        ['0.172.0-alpha.1', '0.177.1', false, false],
+    ] as const)('checks %s to %s using the connected npm prefix', async (before, after, attempted, upgraded) => {
+        const root = mkdtempSync(join(tmpdir(), '세이코드 계정 '))
+        tempDirs.push(root)
+        const pkg = join(root, 'node_modules', '@openai', 'codex')
+        mkdirSync(pkg, { recursive: true })
+        writeFileSync(join(pkg, 'package.json'), '{}')
+        const marker = join(root, 'attempted')
+        writeFileSync(join(root, 'codex.cmd'), [
+            '@echo off',
+            'if "%~1"=="update" (',
+            '  echo yes>"%~dp0attempted"',
+            '  if not "%npm_config_prefix%\\"=="%~dp0" exit /b 2',
+            '  exit /b 0',
+            ')',
+            'if not "%~1"=="--version" exit /b 3',
+            'if exist "%~dp0attempted" (echo codex-cli ' + after + ') else (echo codex-cli ' + before + ')',
+        ].join('\r\n'))
+        const updater = createCodexSelfUpdater({ env: { PATH: root, SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec } })
+        expect((await updater.runningVersion)?.text).toBe(before)
+        if (upgraded) expect((await updater.update()).text).toBe(after)
+        else await expect(updater.update()).rejects.toThrow(attempted ? 'still' : 'prerelease')
+        expect(existsSync(marker)).toBe(attempted)
+    })
+})
+
+describe.skipIf(process.platform === 'win32')('POSIX Codex CLI installations', () => {
     it('points npm at the folder of the npm-installed codex it runs, and succeeds once that codex is newer', async () => {
         const codex = fakeCodex('npm', '0.165.0', '0.166.0');
         expect(await runSelfUpdate(codex.bin)).toEqual({ ok: true });

@@ -1,0 +1,132 @@
+name: Enterprise CLI Bundle
+
+# Builds the offline enterprise CLI bundles (macOS arm64 tarball, Windows x64 ZIP and
+# cli-bundles.json) with packages/happy-cli/scripts/build-enterprise-bundle.mjs and uploads them
+# as one artifact. A+ Dev Studio's enterprise release downloads that artifact by run ID
+# (repository variables ENTERPRISE_CLI_RUN_ID and ENTERPRISE_CLI_ARTIFACT).
+#
+# A release tag builds the bundles of the published CLI version. Pull requests that touch the
+# builder rebuild them as a check. Artifacts expire with the repository's retention setting, so
+# rerun this workflow on the tag when an older run's artifact is gone.
+
+on:
+  push:
+    tags:
+      - 'happy-cli-v*'
+  pull_request:
+    branches: [ main, desktop-cli ]
+    paths:
+      - 'packages/happy-cli/scripts/build-enterprise-bundle.mjs'
+      - 'packages/happy-cli/scripts/build-enterprise-bundle.test.mjs'
+      - 'packages/happy-cli/scripts/enterprise-claude-swap.json'
+      - '.github/workflows/enterprise-cli-bundle.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The workspace also installs codium's Electron dev dependency; the bundle never uses it.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # The complete CLI type graph exceeds Node's ~2 GB default heap.
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    outputs:
+      artifact: ${{ steps.version.outputs.artifact }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install pnpm
+      uses: pnpm/action-setup@v4
+
+    - name: Setup Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: 'pnpm'
+
+    - name: Install bsdtar
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libarchive-tools zip
+
+    - name: Resolve version
+      id: version
+      run: |
+        VERSION=$(node -p "require('./packages/happy-cli/package.json').version")
+        if [[ "$GITHUB_REF" == refs/tags/happy-cli-v* && "${GITHUB_REF#refs/tags/happy-cli-v}" != "$VERSION" ]]; then
+          echo "::error::tag/version mismatch — tag=${GITHUB_REF#refs/tags/happy-cli-v} package.json=$VERSION"
+          exit 1
+        fi
+        echo "artifact=enterprise-cli-$VERSION" >> "$GITHUB_OUTPUT"
+
+    - name: Install monorepo dependencies
+      run: pnpm install --frozen-lockfile
+
+    - name: Build enterprise bundles
+      run: corepack pnpm --filter @buzzni/happy-cli run bundle:enterprise --out "$RUNNER_TEMP/enterprise-cli"
+
+    - name: Check bundles
+      run: BUNDLE_TEST_OUT="$RUNNER_TEMP/enterprise-cli" node --test packages/happy-cli/scripts/build-enterprise-bundle.test.mjs
+
+    - name: Upload bundles
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.version.outputs.artifact }}
+        path: ${{ runner.temp }}/enterprise-cli/
+        if-no-files-found: error
+
+  # Runs the macOS arm64 bundle itself (CLI, bundled Node, ripgrep, difftastic, node-pty), which
+  # the Linux build host skips. It checks the uploaded bytes, not a fresh build.
+  verify-macos:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+
+    - name: Download bundles
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ needs.build.outputs.artifact }}
+        path: ${{ runner.temp }}/enterprise-cli
+
+    - name: Check bundles on macOS arm64
+      run: BUNDLE_TEST_OUT="$RUNNER_TEMP/enterprise-cli" node --test packages/happy-cli/scripts/build-enterprise-bundle.test.mjs
+
+  # Runs the Windows x64 bundle itself (aplus-dev-studio#6800): the launcher from a folder named with Korean, a space
+  # and `&`, and claude-swap on the bundled Python with no other Python or uv on PATH.
+  verify-windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+
+    - name: Download bundles
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ needs.build.outputs.artifact }}
+        path: ${{ runner.temp }}/enterprise-cli
+
+    - name: Check bundles on Windows x64
+      shell: bash
+      run: BUNDLE_TEST_OUT="$RUNNER_TEMP/enterprise-cli" node --test packages/happy-cli/scripts/build-enterprise-bundle.test.mjs

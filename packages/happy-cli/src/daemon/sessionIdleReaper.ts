@@ -309,6 +309,10 @@ export function evaluateIdleStopGuard(input: {
    *  call site fails to compile, instead of silently reverting to treating
    *  every daemon-spawned session as protectable local state. */
   startedBy: TrackedSession['startedBy'];
+  /** Saycode Desktop specs/terminal-native-agent: spawned to lend its native screen to `scode` — the daemon-spawned
+   *  session that does have a person at the terminal, so its local report (Claude Code) or its attached-screen report
+   *  (Codex) is protected. */
+  terminalAttach?: boolean;
   /** When this daemon adopted the session from a previous daemon, if it did. */
   adoptedAt?: number;
   now: number;
@@ -362,8 +366,13 @@ export function evaluateIdleStopGuard(input: {
   if (sessionAgeMs !== undefined && sessionAgeMs < config.minSessionAgeMs) {
     return deny('min-session-age');
   }
-  if (config.protectLocalSessions && activity.mode === 'local' && startedBy !== 'daemon') {
+  if (config.protectLocalSessions && activity.mode === 'local' && (startedBy !== 'daemon' || input.terminalAttach === true)) {
     return deny('local-session');
+  }
+  // The native Codex screen attaches to a session that stays remote (the app sends to it too): the person at it shows
+  // in the runner's report that a screen is attached, which only a session started for `scode` can lend.
+  if (config.protectLocalSessions && input.terminalAttach === true && runtime?.terminalScreen === true) {
+    return deny('terminal-screen');
   }
   // Unknown or stale runtime within the hard cap is treated as not-idle: absence
   // of a fresh activity report is not evidence that the session is abandoned.

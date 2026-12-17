@@ -1,0 +1,30 @@
+{
+  "comment": "Saycode Desktop specs/terminal-remote-work-pc — shared copy of the Desktop's tests/fixtures/terminal-broker/relay-v1.json. A `happy scode` request in daemon state, the scode-relay machine RPC, and the answers the daemon takes.",
+  "requests": [
+    {
+      "v": 1, "id": "AbCdEfGhIjKlMnOp_-12", "createdAt": 1765700000000, "expiresAt": 1765700360000,
+      "request": { "v": 1, "type": "open", "agent": "codex", "cwd": "/home/홍길동/작업 폴더", "terminal": { "program": "vscode" } },
+      "inspection": { "realPath": "/home/홍길동/작업 폴더", "homeDirs": ["/home/홍길동"], "repository": { "toplevel": "/home/홍길동/작업 폴더", "commonDir": "/home/홍길동/작업 폴더/.git" } }
+    },
+    {
+      "v": 1, "id": "ZyXwVuTsRqPoNmLk", "createdAt": 1765700000000, "expiresAt": 1765700360000,
+      "request": { "v": 1, "type": "resume", "sessionId": "cmabc_1-x", "terminal": { "program": null } }
+    },
+    {
+      "v": 1, "id": "WinPath1234567890", "createdAt": 1765700000000, "expiresAt": 1765700360000,
+      "request": { "v": 1, "type": "open", "agent": "claude", "cwd": "C:\\Users\\김검증\\한글 프로젝트 & 자료", "prompt": "실패하는 테스트를 고쳐 줘", "terminal": { "program": null } },
+      "inspection": { "realPath": "C:\\Users\\김검증\\한글 프로젝트 & 자료", "homeDirs": ["C:\\Users\\김검증"], "repository": null }
+    }
+  ],
+  "invalidRequests": [
+    { "v": 1, "id": "AbCdEfGhIjKlMnOp", "createdAt": 1, "expiresAt": 2, "request": { "v": 1, "type": "open", "agent": "codex", "cwd": "/home/a", "terminal": { "program": null }, "shell": "rm -rf ~" } },
+    { "v": 1, "id": "short", "createdAt": 1, "expiresAt": 2, "request": { "v": 1, "type": "resume", "sessionId": "cm", "terminal": { "program": null } } },
+    { "v": 1, "id": "AbCdEfGhIjKlMnOp", "createdAt": 1, "expiresAt": 2, "request": { "v": 1, "type": "exec", "terminal": { "program": null } } }
+  ],
+  "rpc": [
+    { "op": "seen", "id": "AbCdEfGhIjKlMnOp_-12" },
+    { "op": "claim", "id": "AbCdEfGhIjKlMnOp_-12" },
+    { "op": "answer", "id": "AbCdEfGhIjKlMnOp_-12", "claimToken": "token", "result": { "type": "ready", "sessionId": "cm-remote-1", "agent": "codex" } },
+    { "op": "answer", "id": "AbCdEfGhIjKlMnOp_-12", "claimToken": "token", "result": { "type": "refused", "reason": "folder-not-allowed" } }
+  ]
+}

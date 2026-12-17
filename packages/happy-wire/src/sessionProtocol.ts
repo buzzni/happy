@@ -162,12 +162,32 @@ export const sessionStartEventSchema = z.object({
 export const sessionTurnEndStatusSchema = z.enum(['completed', 'failed', 'cancelled']);
 export type SessionTurnEndStatus = z.infer<typeof sessionTurnEndStatusSchema>;
 
+/**
+ * Why a turn failed, classified by the runtime from structured signals only (Saycode
+ * specs/channel-turn-failure-reasons — R2). A closed code, never provider text: a messenger reply
+ * explains it in Saycode's own words.
+ */
+export const SESSION_TURN_FAILURE_REASONS = [
+  'usage_limit', 'auth_required', 'billing', 'provider_unavailable', 'runtime_crashed', 'model_unavailable',
+] as const;
+export const sessionTurnFailureReasonSchema = z.enum(SESSION_TURN_FAILURE_REASONS);
+export type SessionTurnFailureReason = z.infer<typeof sessionTurnFailureReasonSchema>;
+/** What a runtime attaches to a failed `turn-end` when a structured signal names the cause. */
+export type SessionTurnFailure = { failureReason: SessionTurnFailureReason; resetsAt?: number };
+
 export const sessionTurnEndEventSchema = z.object({
   t: z.literal('turn-end'),
   inputEvidence: inputEvidenceSchema.optional(),
   status: sessionTurnEndStatusSchema,
   /** Same handle as the matching `turn-start`; see that schema. */
   requestId: z.string().min(1).max(128).optional(),
+  /**
+   * Optional, and dropped rather than refused when not understood: a newer runtime's reason must
+   * not cost an older reader the terminal itself, which would leave the turn open.
+   */
+  failureReason: sessionTurnFailureReasonSchema.optional().catch(undefined),
+  /** When a usage limit lifts, in epoch seconds. */
+  resetsAt: z.number().int().positive().optional().catch(undefined),
 });
 
 /**

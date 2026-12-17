@@ -44,6 +44,8 @@ export function createToolPolicyRuntime(input: {
     orgRules?: () => OrgToolRules | null;
     chromeScope?: () => ConfirmedOrgScope | null;
     orgAudit?: (entry: { tool: string; decision: string; reasonCode: string; ruleId: string }) => void;
+    /** aplus-dev-studio-desktop specs/org-integration-control R12c — see `createToolPolicyGate`. */
+    integrationCheck?: (serverName: string) => Promise<string | null>;
     grantTtlMs: number | null;
     /** The session's RPC handlers; every adapter shares the one grant store these revoke from. */
     rpc: Parameters<typeof registerToolPolicyGrantRpcs>[0];
@@ -98,6 +100,7 @@ export function createToolPolicyRuntime(input: {
         terminalPrompt: input.terminalPrompt,
         ...(input.orgRules ? { orgRules: input.orgRules } : {}),
         ...(input.orgAudit ? { orgAudit: input.orgAudit } : {}),
+        ...(input.integrationCheck ? { integrationCheck: input.integrationCheck } : {}),
         // A call without a provider id (no `_meta`) still gets a request id no other call shares.
         newRequestId: () => `policy-${randomUUID()}`,
     });

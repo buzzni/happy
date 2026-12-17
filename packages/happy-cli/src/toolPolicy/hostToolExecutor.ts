@@ -25,6 +25,8 @@ export function createHostedTools(options: {
     servers(): Promise<Record<string, unknown>>;
     cwd: string;
     allowed?: () => boolean;
+    /** aplus-dev-studio-desktop specs/org-integration-control R12b — whether the organization allows this source. */
+    integrationAllowed?: (source: string, raw: unknown) => boolean;
     admit?: <T>(work: () => Promise<T>) => Promise<T>;
     executeMcp?: typeof executeHostMcp;
     executeCommand?: typeof executeHostCommand;
@@ -39,7 +41,9 @@ export function createHostedTools(options: {
                 const servers = await options.servers();
                 return { sources: Object.entries(servers).filter(([name]) => name !== 'happy').slice(0, 128).map(([name, value]) => {
                     const row = value && typeof value === 'object' ? value as Record<string, unknown> : {};
-                    return { name, status: row.enabled === false || row.disabled === true ? 'disabled' : 'approval-required' };
+                    const status = row.enabled === false || row.disabled === true ? 'disabled'
+                        : options.integrationAllowed && !options.integrationAllowed(name, value) ? 'organization-blocked' : 'approval-required';
+                    return { name, status };
                 }), command: { available: true, approval: 'required', boundary: 'host' } };
             }
             const access = options.access();
@@ -60,6 +64,7 @@ export function createHostedTools(options: {
                 const servers = await options.servers();
                 if (!Object.hasOwn(servers, input.source)) throw new Error('HOST_TOOL_NOT_CONFIGURED');
                 const raw = servers[input.source] as Record<string, unknown> | null;
+                if (options.integrationAllowed && !options.integrationAllowed(input.source, raw)) throw new Error('HOST_TOOL_ORGANIZATION_INTEGRATION_NOT_ALLOWED');
                 if (input.action === 'call' && raw && typeof raw === 'object') {
                     if ((Array.isArray(raw.disabled_tools) && raw.disabled_tools.includes(input.tool))
                         || (Array.isArray(raw.enabled_tools) && !raw.enabled_tools.includes(input.tool))) throw new Error('HOST_TOOL_DISABLED');

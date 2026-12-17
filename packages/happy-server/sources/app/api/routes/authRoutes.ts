@@ -1,3 +1,4 @@
+import { activeRelayBinding, bindRelayAccount, enterpriseRelayEnabled, hashRelayRequest, verifyRelayProof } from "@/app/auth/enterpriseRelayAccess";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { type Fastify } from "../types";
@@ -115,7 +116,9 @@ export function authRoutes(app: Fastify, options: {
     };
     const logKey = (publicKeyHex: string) => policy.hardened ? `fp:${keyFingerprint(publicKeyHex)}` : publicKeyHex;
 
+    const enterprise = enterpriseRelayEnabled();
     app.post('/v1/auth', {
+        ...(enterprise ? { preParsing: hashRelayRequest, bodyLimit: 4096 } : {}),
         schema: {
             body: z.object({
                 publicKey: z.string(),
@@ -124,6 +127,8 @@ export function authRoutes(app: Fastify, options: {
             })
         }
     }, async (request, reply) => {
+        const proof = enterprise ? verifyRelayProof(request, 'auth') : null;
+        if (enterprise && !proof) return reply.code(401).send({ error: 'Invalid Studio proof' });
         if (refuseUnauthenticated(request, reply, request.body)) return reply;
         const tweetnacl = (await import("tweetnacl")).default;
         const publicKey = decodeAuthField(request.body.publicKey);
@@ -139,6 +144,12 @@ export function authRoutes(app: Fastify, options: {
 
         // Create or update user in database
         const publicKeyHex = privacyKit.encodeHex(publicKey);
+        if (proof) {
+            const accountId = await bindRelayAccount(publicKeyHex, proof);
+            const binding = accountId ? await activeRelayBinding(accountId, proof.subject) : null;
+            if (!accountId || !binding) return reply.code(403).send({ error: 'Relay access denied' });
+            return reply.send({ success: true, token: await auth.createToken(accountId, undefined, binding) });
+        }
         if (policy.allowedPublicKeysHex && !policy.allowedPublicKeysHex.has(publicKeyHex.toLowerCase())) {
             return reply.code(403).send({ error: 'Account not allowed' });
         }
@@ -159,6 +170,7 @@ export function authRoutes(app: Fastify, options: {
         });
     });
 
+    if (!enterprise) {
     app.post('/v1/auth/request', {
         schema: {
             body: z.object({
@@ -454,6 +466,7 @@ export function authRoutes(app: Fastify, options: {
      * browser could mint its own replacement forever and logout — which works by
      * refusing to reissue — would stop cutting anything off.
      */
+    }
     app.post('/v1/auth/browser-sync', {
         preHandler: [app.authenticate, requireAccountPrincipal],
         schema: {
@@ -487,7 +500,13 @@ export function authRoutes(app: Fastify, options: {
             }
             workMachineIngress = true;
         }
-        const minted = await auth.createBrowserSyncToken(request.userId, issuedAt, undefined, workMachineIngress);
+        const binding = enterprise
+            ? (await auth.verifyToken(request.headers.authorization!.slice(7)))?.relayBinding
+            : undefined;
+        if (enterprise && (!binding || !binding.subject.startsWith('user:'))) {
+            return reply.code(403).send({ error: 'Forbidden', reason: 'account-bearer-required' });
+        }
+        const minted = await auth.createBrowserSyncToken(request.userId, issuedAt, undefined, workMachineIngress, binding);
         if (!minted) {
             // The issuer refused. Reporting success with no usable credential
             // would surface later as a socket that cannot connect, for reasons

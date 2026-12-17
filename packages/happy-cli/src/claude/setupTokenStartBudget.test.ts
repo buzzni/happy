@@ -1,3 +1,4 @@
+import { logger } from '@/ui/logger'
 import { expect, it, vi } from 'vitest'
 import { waitForSetupTokenStart, waitForSharedSetupTokenStart } from './setupTokenStartBudget'
 const allowed = { state: 'allowed' as const, validForMs: 15000 }
@@ -10,7 +11,7 @@ it('waits for admission and reuses the same logical start identity', async () =>
   expect(await waitForSetupTokenStart({ request, notify, signal: new AbortController().signal })).toBe(true)
   expect(request).toHaveBeenCalledTimes(2)
   expect(request.mock.calls[0][0]).toBe(request.mock.calls[1][0])
-  expect(notify).toHaveBeenCalledTimes(1)
+  expect(notify.mock.calls).toEqual([['start-budget']])
 })
 it('cancels waiting without requesting another permit', async () => {
   const controller = new AbortController()
@@ -130,4 +131,27 @@ it('does not ask again once the turn is cancelled during the pause', async () =>
   const request = vi.fn(async () => { setTimeout(() => controller.abort(), 0); throw new Error('SETUP_TOKEN_START_STUDIO_TIMEOUT') })
   expect(await waitForSetupTokenStart({ request, notify: vi.fn(), signal: controller.signal })).toBe(false)
   expect(request).toHaveBeenCalledTimes(1)
+})
+
+it('records admission budget wait separately from request time without request data', async () => {
+  const debug = vi.spyOn(logger, 'debug').mockImplementation(() => {})
+  try {
+    const request = vi.fn().mockResolvedValueOnce({ state: 'wait', retryAfterMs: 12, preferredAccountIds: ['상담-계정-private'] }).mockResolvedValue(allowed)
+    expect(await waitForSetupTokenStart({ requestId: 'private-input', request, notify: vi.fn(), signal: new AbortController().signal })).toBe(true)
+    const lines = debug.mock.calls.map(c => String(c[0])).filter(s => s.startsWith('[timing] setup-token-admission '))
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toContain('step=start result=wait retryAfterMs=12')
+    expect(lines[1]).toMatch(/step=pause reason=account plannedMs=12 result=done elapsedMs=\d+/)
+    expect(lines[2]).toContain('step=start result=allowed')
+    expect(lines.join(' ')).not.toContain('private')
+  } finally { debug.mockRestore() }
+})
+
+it('does not claim a frequency limit for an unavailable account or an ambiguous 30s wait', async () => {
+  for (const [retryAfterMs, preferredAccountIds] of [[30000, []], [45000, ['a']]] as const) {
+    const controller = new AbortController()
+    const notify = vi.fn(() => controller.abort())
+    await waitForSetupTokenStart({ request: async () => ({ state: 'wait', retryAfterMs, preferredAccountIds: [...preferredAccountIds] }), notify, signal: controller.signal })
+    expect(notify).toHaveBeenCalledWith('account')
+  }
 })

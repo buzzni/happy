@@ -1,4 +1,5 @@
 import { testPersonalEndpoint } from '@/daemon/personalEndpointProbe';
+import { assertTerminalAttachSpawn } from '@/daemon/terminalAttachSpawn';
 import { callPersonalEndpointBroker, parsePersonalEndpointSelection, type PersonalEndpointSelection } from '@/daemon/personalLlmEndpoint';
 import { readPersonalClaudeCredentials } from '@/claude/personalClaudeCredential';
 import { registerOwnedSpawnRpc, type OwnedSpawnRpc } from '@/daemon/ownedSpawnRpc';
@@ -52,7 +53,7 @@ import {
     MACHINE_RESOURCE_METRICS_RPC,
     createMachineResourceService,
 } from '@/daemon/machineResourceService';
-import { AI_AUTH_SELECTION_CAPABILITY, parseAiAuthSelection } from '@/daemon/sessionEnv';
+import { AI_AUTH_SELECTION_CAPABILITY, parseAiAuthSelection, type AiAuthSelection } from '@/daemon/sessionEnv';
 import { agentPlanCapabilityForPlatform, parseAgentPlanSpawnParam } from '@/daemon/agentPlanGrantEnvelope';
 import { parseResumeAuthRequirement, type ResumeAuthRequirement } from '@/daemon/resumeSetupTokenRebind';
 import { parseOutputFormat, STRUCTURED_OUTPUT_CAPABILITY } from '@/claude/structuredOutput';
@@ -67,6 +68,8 @@ import type { DifficultyRoutingClassifierHost } from '@/daemon/difficultyRouting
 import { RpcHandlerManager } from './rpc/RpcHandlerManager';
 import { machineServerLane } from './rpc/serverLane';
 import { machineDelegationLane } from './rpc/delegationLane';
+import { SCODE_RELAY_METHOD } from '@/daemon/scodeDesktopRelay';
+import { REMOTE_FOLDERS_METHOD } from '@/daemon/remoteFolderApproval';
 import { AGENT_DELEGATION_CAPABILITY, delegationLaneAdmission, registerAgentDelegationRpc, type AgentDelegationHost } from '@/daemon/agentDelegationMethods';
 import { createMachineMetadataHandlers, probeLocalHttp, runFileWithoutShell } from '@/daemon/machineMetadataMethods';
 import { createWorkspaceCurrentPrHandler, createWorkspaceGitStatusHandler, WORKSPACE_CURRENT_PR_METHOD, WORKSPACE_GIT_STATUS_METHOD } from '@/daemon/workspaceGitStatus';
@@ -564,7 +567,7 @@ interface DaemonToServerEvents {
 
     'rpc-register': (data: { method: string }) => void;
     'rpc-unregister': (data: { method: string }) => void;
-    'rpc-call': (data: { method: string, params: any }, callback: (response: {
+    'rpc-call': (data: { method: string, params: any, timeoutMs?: number }, callback: (response: {
         ok: boolean
         result?: any
         error?: string
@@ -647,6 +650,10 @@ type MachineRpcHandlers = {
     orgSubagent?: ReturnType<typeof createOrgSubagentRuntime>;
     /** aplus-dev-studio specs/agent-app-session-prewarm D7 — a warm app session's turn grant. Absent = not advertised. */
     appWarmTurn?: (params: unknown) => Promise<AppWarmTurnDelivery>;
+    /** aplus-dev-studio-desktop specs/terminal-remote-work-pc — the person's Desktop claims and answers `happy scode` requests. */
+    scodeRelay?: (params: unknown) => Promise<unknown>;
+    /** aplus-dev-studio-desktop specs/approved-folder-roots R15 — the person's Desktop manages folders outside home here. */
+    remoteFolders?: (params: unknown) => Promise<unknown>;
     daemonSessionState?: (request: unknown) => Promise<DaemonSessionStateResponse>;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     /** The key a session reported when it started (persisted sessions), for `returnSessionKey`. Null when it never reported one. */
@@ -662,6 +669,8 @@ type MachineRpcHandlers = {
         /** Present = authoritative (empty withdraws every root); absent = keep the session's roots. */
         additionalDirectories?: string[];
         aiAuthRequirement?: ResumeAuthRequirement;
+        /** Saycode specs/unbound-session-org-resume: a fresh grant for a session that recorded no account. */
+        aiAuthSelection?: AiAuthSelection;
         personalEndpoint?: PersonalEndpointSelection;
         /** Checked at this boundary (launchMcpServers.ts); absent = no injected MCP servers. */
         launchMcpServers?: LaunchMcpRequest;
@@ -1015,6 +1024,8 @@ export class ApiMachineClient {
         /** Present = authoritative (empty withdraws every root); absent = keep the session's roots. */
         additionalDirectories?: string[];
         aiAuthRequirement?: ResumeAuthRequirement;
+        /** Saycode specs/unbound-session-org-resume: a fresh grant for a session that recorded no account. */
+        aiAuthSelection?: AiAuthSelection;
         personalEndpoint?: PersonalEndpointSelection;
         /** Checked at this boundary (launchMcpServers.ts); absent = no injected MCP servers. */
         launchMcpServers?: LaunchMcpRequest;
@@ -1337,7 +1348,16 @@ export class ApiMachineClient {
         orgSubagent,
         agentDelegation,
         appWarmTurn,
+        scodeRelay,
+        remoteFolders,
     }: MachineRpcHandlers) {
+        // Customer lane only: the Desktop that read the request from this PC's key-encrypted state answers it.
+        if (scodeRelay && !this.managedHandlers && !this.windowsStandaloneTrial) {
+            this.rpcHandlerManager.registerHandler(SCODE_RELAY_METHOD, scodeRelay, { customerBound: true });
+        }
+        if (remoteFolders && !this.managedHandlers && !this.windowsStandaloneTrial) {
+            this.rpcHandlerManager.registerHandler(REMOTE_FOLDERS_METHOD, remoteFolders, { customerBound: true });
+        }
         this.appWarmTurnRpcAvailable = !!appWarmTurn && !this.managedHandlers && !this.windowsStandaloneTrial;
         if (appWarmTurn && this.appWarmTurnRpcAvailable) this.rpcHandlerManager.registerHandler(APP_WARM_TURN_METHOD, appWarmTurn);
         if (sessionRetention && !this.windowsStandaloneTrial) {
@@ -1557,6 +1577,7 @@ export class ApiMachineClient {
                 appWarm,
                 launchMcpServers,
                 returnSessionKey,
+                terminalAttach,
             } = params || {};
             logger.debug(`[API MACHINE] Spawning session: dir=${directory}, hasUserCreds=${!!(happyToken && happySecret)}`);
 
@@ -1650,6 +1671,7 @@ export class ApiMachineClient {
             if (browserContinuation !== undefined && typeof browserContinuation !== 'boolean') {
                 throw new Error('Browser continuation must be a boolean');
             }
+            assertTerminalAttachSpawn({ terminalAttach, agent, exitAfterFirstTurn });
             if (returnSessionKey !== undefined && typeof returnSessionKey !== 'boolean') {
                 throw new Error('Return-session-key must be a boolean');
             }
@@ -1705,6 +1727,7 @@ export class ApiMachineClient {
                 ...(validAppProfile ? { appProfile: validAppProfile } : {}),
                 ...(validAppWarm ? { appWarm: validAppWarm } : {}),
                 ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
+                ...(terminalAttach ? { terminalAttach: true } : {}),
             });
 
             switch (result.type) {
@@ -2984,6 +3007,14 @@ export class ApiMachineClient {
         });
     }
 
+    /**
+     * Saycode app specs/mobile-webview-agent — an rpc-call to another client of this user (the phone's AI browser).
+     * The caller seals the params with this machine's data key; the server only routes them.
+     */
+    callUserRpc(payload: { method: string; params: unknown; timeoutMs: number }, ackTimeoutMs: number): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+        return this.socket.timeout(ackTimeoutMs).emitWithAck('rpc-call', payload);
+    }
+
     deliverAutomationConversation(input: AutomationConversationDeliverRequest): Promise<{ ok: boolean; value?: unknown; error?: string }> {
         return this.socket.timeout(15_000).emitWithAck('automation-conversation-deliver', input);
     }
@@ -3846,6 +3877,7 @@ export class ApiMachineClient {
                         expectedConnectors,
                         additionalDirectories,
                         aiAuthRequirement,
+                        aiAuthSelection,
                         personalEndpoint,
                         launchMcpServers,
                     } = params || {};
@@ -3876,6 +3908,7 @@ export class ApiMachineClient {
                     }
                     const validExpectedConnectors = readExpectedConnectors(expectedConnectors);
                     const validAiAuthRequirement = parseResumeAuthRequirement(aiAuthRequirement);
+                    const validAiAuthSelection = parseAiAuthSelection(aiAuthSelection);
                     const validLaunchMcpServers = parseLaunchMcpServers(launchMcpServers);
 
                     const handler = this.resumeSessionHandler;
@@ -3894,6 +3927,7 @@ export class ApiMachineClient {
                         ...(validAdditionalDirectories !== undefined ? { additionalDirectories: validAdditionalDirectories } : {}),
                         ...(personalEndpoint !== undefined ? { personalEndpoint: parsePersonalEndpointSelection(personalEndpoint) } : {}),
                         ...(validAiAuthRequirement ? { aiAuthRequirement: validAiAuthRequirement } : {}),
+                        ...(validAiAuthSelection ? { aiAuthSelection: validAiAuthSelection } : {}),
                         ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
                     });
                     switch (result.type) {

@@ -53,6 +53,7 @@
  * though all three are derived from the same seed.
  */
 import * as privacyKit from 'privacy-kit';
+import { parseRelayBinding, type RelayBinding } from './enterpriseRelayAccess';
 
 /** Bound into the signature: a different purpose is a different service. */
 export const BROWSER_SYNC_TOKEN_SERVICE = 'happy-browser-sync';
@@ -85,6 +86,7 @@ export type BrowserSyncClaims = {
     accountId: string;
     expiresAt: number;
     workMachineIngress?: true;
+    relayBinding?: RelayBinding;
 };
 
 export type BrowserSyncMintResult =
@@ -129,8 +131,10 @@ export function parseBrowserSyncClaims(raw: unknown): BrowserSyncClaims | null {
     }
 
     if (record.workMachineIngress !== undefined && record.workMachineIngress !== true) return null;
+    const relayBinding = parseRelayBinding(record.relayBinding);
     return {
         v: BROWSER_SYNC_TOKEN_VERSION,
+        ...(relayBinding && { relayBinding }),
         accountId,
         expiresAt,
         ...(record.workMachineIngress === true ? { workMachineIngress: true } : {}),

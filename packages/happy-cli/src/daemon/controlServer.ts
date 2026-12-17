@@ -104,6 +104,18 @@ export type ManagedReportClaim =
 import type { ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
 import { codexStartupHealth } from './codexStartupHealth';
+import type { PhoneRelayFailure, PhoneRelayResult } from './agentBrowserPhoneRelay';
+import type { ScodeDesktopRelay } from './scodeDesktopRelay';
+import { ScodeRelayRequestSchema } from '@/api/types';
+import { configuration } from '@/configuration';
+
+const PHONE_RELAY_STATUS: Record<PhoneRelayFailure, number> = {
+  METHOD_NOT_ALLOWED: 400,
+  PHONE_NOT_CONNECTED: 503,
+  PHONE_UNREACHABLE: 504,
+  PHONE_REFUSED: 502,
+  PHONE_RESPONSE_INVALID: 502,
+};
 
 export function startDaemonControlServer({
   sessionRetention,
@@ -120,6 +132,8 @@ export function startDaemonControlServer({
   allowedRoot = homedir(),
   approvedRoots,
   getMachineEncryption = () => null,
+  getAgentBrowserPhoneRelay = () => null,
+  getScodeDesktopRelay = () => null,
   managedRuntime = false,
   verifyManagedReport,
   standaloneDrain,
@@ -192,6 +206,10 @@ export function startDaemonControlServer({
    *  callers that don't wire this up (most tests, `preflightDaemonControlServer`)
    *  don't have to. */
   getMachineEncryption?: () => TerminalMachineEncryption | null;
+  /** Saycode app specs/mobile-webview-agent — null until this machine has a data key the phone can verify. */
+  getAgentBrowserPhoneRelay?: () => { call(method: string, params: unknown): Promise<PhoneRelayResult> } | null;
+  /** Saycode Desktop specs/terminal-remote-work-pc — null unless the person's Desktop can read this machine's state. */
+  getScodeDesktopRelay?: () => Pick<ScodeDesktopRelay, 'request'> | null;
   /** True on a verified managed runtime — closes the loopback spawn path. */
   managedRuntime?: boolean;
   /**
@@ -505,6 +523,8 @@ export function startDaemonControlServer({
           assistantTurns: z.number().int().min(0).optional(),
           providerTokens: z.number().int().min(0).optional(),
           launchedBackgroundJob: z.boolean().optional(),
+          /** Whether a native Codex screen is attached. Sent only by a session lending one to `scode`. */
+          terminalScreen: z.boolean().optional(),
           /** Last message seq delivered to the agent loop. Absent on older CLIs. */
           lastProcessedSeq: z.number().optional(),
           mode: z.enum(['local', 'remote']).optional(),
@@ -525,7 +545,7 @@ export function startDaemonControlServer({
         }
       }
     }, async (request, reply) => {
-      const { sessionId, reportSeq, thinking, hasOpenToolCall, pendingUserInput, lastUserInteractionAt, lastTurnEndAt, assistantTurns, providerTokens, launchedBackgroundJob, lastProcessedSeq, mode, hostPid, claudeSessionId, codexThreadId } = request.body;
+      const { sessionId, reportSeq, thinking, hasOpenToolCall, pendingUserInput, lastUserInteractionAt, lastTurnEndAt, assistantTurns, providerTokens, launchedBackgroundJob, terminalScreen, lastProcessedSeq, mode, hostPid, claudeSessionId, codexThreadId } = request.body;
 
       const refusal = await refuseUnverifiedManagedReport({
         kind: 'session-runtime',
@@ -548,6 +568,7 @@ export function startDaemonControlServer({
         ...(assistantTurns !== undefined ? { assistantTurns } : {}),
         ...(providerTokens !== undefined ? { providerTokens } : {}),
         ...(launchedBackgroundJob !== undefined ? { launchedBackgroundJob } : {}),
+        ...(terminalScreen !== undefined ? { terminalScreen } : {}),
         ...(lastProcessedSeq !== undefined ? { lastProcessedSeq } : {}),
         ...(mode !== undefined ? { mode } : {}),
         ...(claudeSessionId || codexThreadId ? { providerIdentity: { ...(claudeSessionId ? { claudeSessionId } : {}), ...(codexThreadId ? { codexThreadId } : {}) } } : {}),
@@ -1188,6 +1209,38 @@ export function startDaemonControlServer({
         catch { return reply.code(403).send({ error: 'DESKTOP_BROWSER_LOGIN_REQUIRED' }); }
       });
       attachBrowserCookieImportRoutes(app, desktopBrowserLogin);
+    }
+    // The session's phone_browser tool: this daemon seals with its machine key and relays to the phone's AI browser.
+    if (!managedRuntime) {
+      typed.post('/agent-browser/phone', {
+        schema: { body: z.object({ method: z.string().min(1).max(64), params: z.unknown().optional() }) }
+      }, async (request, reply) => {
+        const relay = getAgentBrowserPhoneRelay();
+        if (!relay) return reply.code(503).send({ code: 'PHONE_RELAY_UNAVAILABLE', error: 'This machine has no data key the phone can verify' });
+        const answer = await relay.call(request.body.method, request.body.params ?? {});
+        if (answer.ok) return { result: answer.result };
+        return reply.code(PHONE_RELAY_STATUS[answer.code]).send({ code: answer.code, ...(answer.detail ? { detail: answer.detail } : {}), error: `Phone browser request failed: ${answer.code}` });
+      });
+    }
+    // `happy scode` on this PC without its own Desktop: the person's Desktop elsewhere approves and starts it here.
+    if (!managedRuntime) {
+      typed.post('/scode/desktop-request', {
+        schema: { body: z.object({ request: ScodeRelayRequestSchema.shape.request, inspection: ScodeRelayRequestSchema.shape.inspection }).strict() },
+      }, async (request, reply) => {
+        const relay = getScodeDesktopRelay();
+        if (!relay) return reply.code(503).send({ code: 'SCODE_RELAY_UNAVAILABLE', error: 'No Desktop can read this machine\'s requests' });
+        const gone = new AbortController();
+        reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
+        const outcome = await relay.request(request.body, gone.signal);
+        switch (outcome.type) {
+          case 'ready': return { kind: 'ready', sessionId: outcome.sessionId, agent: outcome.agent, happyHomeDir: configuration.happyHomeDir };
+          case 'refused': return { kind: 'refused', reason: outcome.reason };
+          case 'timeout': return { kind: 'refused', reason: 'approval-timeout' };
+          case 'no-desktop': return { kind: 'no-desktop' };
+          case 'busy': return reply.code(503).send({ code: 'SCODE_RELAY_BUSY', error: 'Too many scode requests are waiting' });
+          case 'cancelled': return { kind: 'cancelled' };
+        }
+      });
     }
     attachLocalToolAgentRelayRoutes(app);
     if (browserLocalSetup && browserBridge) attachBrowserLocalSetupRoutes(app, browserLocalSetup, browserBridge);

@@ -10,7 +10,7 @@ import { createLessonProposalTurn } from '@/utils/lessonProposalTurn';
 import { reportAutomationContextExit, type AutomationContextExitEvidence } from '@/utils/automationContextExit';
 import { createFilesystemWriteAdmission, createSubprocessWriteAdmission } from '@/utils/workspaceTurnAdmission';
 import { takeWorkspaceContextControl } from '@/utils/workspaceContextControl';
-import { CodexAuthRecovery, describeCodexAuthRecoveryFailure } from './codexAuthRecovery';
+import { CodexAuthRecovery, codexDispatchFailureReason, describeCodexAuthRecoveryFailure } from './codexAuthRecovery';
 import { render } from "ink";
 import {
     createManagedGracefulStop,
@@ -44,6 +44,8 @@ import {
 } from './codexCapacityRetry';
 import type { ReasoningEffort } from './codexAppServerTypes';
 import { CodexPermissionHandler } from './utils/permissionHandler';
+import { createRunnerTerminalAttach } from './terminalAttach/runnerAttach';
+import { TERMINAL_ATTACH_ENV } from '@/daemon/terminalAttachSpawn';
 import { codexUpgradeRequired, createCodexSelfUpdater } from './codexSelfUpdate';
 import { ReasoningProcessor } from './utils/reasoningProcessor';
 import { DiffProcessor } from './utils/diffProcessor';
@@ -227,6 +229,8 @@ import { toolPolicyAdapterEnv } from '@/toolPolicy/policyClient';
 import { createToolPolicyRuntime, type ToolPolicyRuntime } from '@/toolPolicy/runtime';
 import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttendance, inputAttendanceFromMeta, TurnAttendanceState } from '@/api/turnAttendance';
 import { isDelegatedDifficultyRoutingMessage } from '@/difficultyRouting';
+import { blockedLaunchMcpServers, hostMcpEntryAllowed } from '@/integrationPolicy/identity';
+import { currentIntegrationRule } from '@/integrationPolicy/rule';
 
 /** See the Claude counterpart. */
 const CODEX_INITIAL_PROMPT_ACK_TIMEOUT_MS = 30_000;
@@ -706,10 +710,7 @@ export async function runCodex(opts: {
     const resetTurnScopedOptions = () => {
         currentPermissionMode = DEFAULT_CODEX_PERMISSION_MODE;
         permissionModePublisher.publish(currentPermissionMode);
-        currentModel = explicitInitialModel;
-        currentModelOrigin = initialModelOrigin;
-        currentEffort = initialEffortSeed;
-        sessionModelPinPublisher.reset();
+        // The model, effort and the pin they advertise stay: stop is not the user changing the model.
         // Cached append prompt and account preference survive turn-scoped abort resets.
         logger.debug('[Codex] Reset turn-scoped options after abort');
     };
@@ -1683,7 +1684,7 @@ export async function runCodex(opts: {
     }));
 
     session.setInputSteerAvailable(true);
-    registerCodexSteerHandler({
+    const steerFromInput = registerCodexSteerHandler({
         protocolTurnId: () => currentTurnId,
         admit: admitRpc,
         client: {
@@ -1726,6 +1727,36 @@ export async function runCodex(opts: {
 
     permissionHandler = new CodexPermissionHandler(session);
     permissionHandler.setAttendance(turnAttendance);
+    /** The mode a message written on the native screen runs in: the session's current settings. */
+    const screenTurnMode = (): EnhancedMode => ({
+        permissionMode: currentPermissionMode || 'default',
+        model: currentModel,
+        appendSystemPrompt: currentAppendSystemPrompt,
+        saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
+        saycodePromptBlocks: currentSaycodePromptBlocks,
+        effort: currentEffort,
+        orgModelOrigin: currentModelOrigin,
+    });
+    // Saycode Desktop specs/terminal-native-agent: a native Codex screen started with `scode` attaches to this
+    // conversation. Its messages, steers and stops go through the same paths as the app's.
+    const terminalAttach = process.env[TERMINAL_ATTACH_ENV] === '1' ? createRunnerTerminalAttach({
+        happyHomeDir: configuration.happyHomeDir,
+        sessionId: () => session.sessionId,
+        client,
+        permissions: permissionHandler,
+        submitTurn: async (text) => {
+            if (runtimeGate?.isClosed()) throw new Error('this session is shutting down');
+            session.sendSessionProtocolMessage(createEnvelope('user', { t: 'text', text }), randomUUID());
+            messageQueue.push(text, screenTurnMode(), []);
+        },
+        steer: async (text) => {
+            const result = await steerFromInput({ text });
+            return result.success ? { ok: true as const } : { ok: false as const, error: result.error };
+        },
+        interrupt: () => handleAbort({ pauseGoal: true }),
+        screenAttached: (attached) => session.setTerminalScreenAttached(attached),
+        log: (message) => logger.debug(message),
+    }) : null;
     /*
      * Organization requirements (aplus-dev-studio-desktop specs/codexcli-org-requirements R10): read from
      * the mcp-config answers this session already gets, enforced at the turn boundary (model, clipped
@@ -2230,6 +2261,8 @@ export async function runCodex(opts: {
         protectedToolAccess: () => toolPolicy?.protectedAccess,
         hostToolsAllowed: accountToken !== null,
         hostMcpServers: async () => accountToken !== null ? { ...launchMcpServers, ...await client.readHostMcpServers(process.cwd()) } : {},
+        // Desktop extension servers are judged by their extension (org-integration-control R13).
+        hostIntegrationAllowed: (source, raw) => hostMcpEntryAllowed(currentIntegrationRule(), launchMcpServers, source, raw),
         linkedPullRequestTools,
         ...(agentPlanSession ? { webSearch: agentPlanSession.webSearch } : {}),
         browserClientApprover: () => permissionHandler,
@@ -2333,7 +2366,9 @@ export async function runCodex(opts: {
     };
     // Under every server this session already has: an organization server that arrives later wins the name too,
     // and http goes through the bridge organization servers use (tool policy included).
-    const sessionLaunchMcpServers = launchMcpServersBeside(launchMcpServers, Object.keys(initialAplusMcpServers));
+    // org-integration-control R13: one the organization does not allow by its extension stays out of the session.
+    const launchBlocked = blockedLaunchMcpServers(currentIntegrationRule(), launchMcpServers, launchMcpServers);
+    const sessionLaunchMcpServers = launchMcpServersBeside(launchMcpServers, [...Object.keys(initialAplusMcpServers), ...launchBlocked]);
     if (Object.keys(launchMcpServers).length > 0) {
         logger.debug(`[launch-mcp] Codex adds ${Object.keys(sessionLaunchMcpServers).join(',') || '(none)'} of ${Object.keys(launchMcpServers).length}`);
     }
@@ -2344,6 +2379,16 @@ export async function runCodex(opts: {
     // `config.toml` servers are only known through the app-server's `config/read`; the client drops these names
     // there when the user's config holds them (Codex would keep the user's env and run our command).
     if (Object.keys(sessionLaunchMcpServers).length > 0) client.setLaunchMcpServerNames(Object.keys(sessionLaunchMcpServers));
+    // aplus-dev-studio-desktop specs/org-integration-control R15 — told once, again only when what is turned off changes.
+    let noticedIntegrationBlock = '';
+    const noticeIntegrationBlock = (blocked: string[]) => {
+        const notice = `조직 정책으로 다음 연동을 사용할 수 없습니다: ${blocked.map((name) => `${name} MCP`).join(', ')}`;
+        if (notice === noticedIntegrationBlock) return;
+        noticedIntegrationBlock = notice;
+        session.sendSessionEvent({ type: 'message', message: notice });
+    };
+    client.setIntegrationNoticeHandler(noticeIntegrationBlock);
+    if (launchBlocked.length > 0) noticeIntegrationBlock(launchBlocked.map((name) => `${name} 확장`));
     const listExternalServices = (mcpServers: Record<string, unknown>) => listExpectedMcpServices({
         expectedConnectors: readExpectedConnectors(),
         expectedMcpServices: readExpectedMcpServices(),
@@ -2578,6 +2623,120 @@ export async function runCodex(opts: {
             else launchControl!.bind(provider, storage, runtimeGate);
         }
 
+        /**
+         * A thread started ahead of its first turn, for the native screen (Saycode Desktop specs/terminal-native-agent).
+         * Codex writes no rollout until a turn, so until then it cannot be resumed: not with new instructions, not after a
+         * restart — and so it is not named on the session either.
+         */
+        let unturnedThreadId: string | null = null;
+        /**
+         * The Codex thread a turn in `mode` runs on: Saycode MCP servers and developer instructions brought up to
+         * date (the thread resumed when they changed), or a thread started when there is none yet.
+         */
+        const prepareTurnThread = async (
+            mode: EnhancedMode,
+            executionPolicy: ReturnType<typeof resolveCodexExecutionPolicy>,
+            measure: <T>(stage: CodexLatencyStage, action: () => T | Promise<T>) => T | Promise<T>,
+            opts: { aheadOfTurn?: boolean } = {},
+        ) => {
+            const checkpointGuidance = await checkpointComposition.agentReader?.guidance();
+            const mcpServerInstructions = await mcpServerInstructionsReader.read(mcpConfigSynchronizer.aplusServers);
+            const mcpSync = await measure('mcp-sync', () => mcpConfigSynchronizer.sync({
+                threadId: client.threadId,
+                resumeThread: client.threadId
+                    ? async ({ threadId, mcpServers }) => {
+                        const nextDeveloperInstructions = buildCodexDeveloperInstructions({
+                            connectorGuidance: buildConnectorGuidance(mcpServers),
+                            envKeyGuidance,
+                            mcpServerInstructions,
+                            checkpointGuidance,
+                            agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
+                            nextStepsPrompt: NEXT_STEPS_PROMPT,
+                            mode,
+                        });
+                        const resumed = await client.resumeThread({
+                            threadId,
+                            writableRoots: additionalDirectories,
+                            mcpServers,
+                            developerInstructions: nextDeveloperInstructions ?? null,
+                        });
+                        currentDeveloperInstructions = nextDeveloperInstructions;
+                        return resumed;
+                    }
+                    : undefined,
+            }));
+
+            const nextDeveloperInstructions = buildCodexDeveloperInstructions({
+                connectorGuidance: buildConnectorGuidance(mcpSync.mcpServers),
+                envKeyGuidance,
+                mcpServerInstructions,
+                checkpointGuidance,
+                agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
+                nextStepsPrompt: NEXT_STEPS_PROMPT,
+                mode,
+            });
+            if (client.threadId && nextDeveloperInstructions !== currentDeveloperInstructions) {
+                const threadId = client.threadId;
+                if (threadId === unturnedThreadId) {
+                    // It cannot be resumed before its first turn (e.g. the app's message brought other standing
+                    // instructions than the screen's mode it was opened in); the next turn applies them.
+                    logger.debug('[codex] Developer instructions change waits for the first turn of the thread opened ahead');
+                } else {
+                    await measure('thread-resume', () => client.resumeThread({
+                        threadId,
+                        writableRoots: additionalDirectories,
+                        mcpServers: mcpSync.mcpServers,
+                        developerInstructions: nextDeveloperInstructions ?? null,
+                    }));
+                    currentDeveloperInstructions = nextDeveloperInstructions;
+                }
+            }
+
+            // Start thread on first turn (thread persists across mode changes)
+            let activeThreadId = client.threadId;
+            const recallResumedThread = Boolean(activeThreadId) && activeThreadId !== unturnedThreadId;
+            if (!client.hasActiveThread() || !activeThreadId) {
+                const startedThread = await measure('thread-start', () => client.startThread({
+                    model: mode.model,
+                    cwd: process.cwd(),
+                    approvalPolicy: executionPolicy.approvalPolicy,
+                    sandbox: executionPolicy.sandbox,
+                    writableRoots: additionalDirectories,
+                    mcpServers: mcpSync.mcpServers,
+                    developerInstructions: nextDeveloperInstructions,
+                }));
+                activeThreadId = startedThread.threadId;
+                currentDeveloperInstructions = nextDeveloperInstructions;
+                if (opts.aheadOfTurn) {
+                    unturnedThreadId = startedThread.threadId;
+                } else {
+                    session.updateMetadata((currentMetadata) => ({
+                        ...currentMetadata,
+                        codexThreadId: startedThread.threadId,
+                    }));
+                }
+            }
+            terminalAttach?.ensureStarted(activeThreadId);
+            return { activeThreadId, recallResumedThread, mcpSync };
+        };
+
+        // Saycode Desktop specs/terminal-native-agent: the native Codex screen opens before anything is written, as
+        // Claude Code's does, and it attaches to a thread. So a conversation started for it opens one now, in the mode
+        // a message written on that screen runs in; a resumed conversation opens on its own.
+        if (terminalAttach && client.threadId) {
+            terminalAttach.ensureStarted(client.threadId);
+        } else if (terminalAttach) {
+            const openAhead = async () => {
+                const mode = screenTurnMode();
+                const executionPolicy = resolveCodexExecutionPolicy(mode.permissionMode, client.sandboxEnabled, orgGate?.approvalCeiling() ?? null);
+                await prepareTurnThread(mode, executionPolicy, <T>(_stage: CodexLatencyStage, action: () => T | Promise<T>) => action(), { aheadOfTurn: true });
+            };
+            await (runtimeGate ? runtimeGate.admit(openAhead) : openAhead()).catch((error: unknown) => {
+                // The first turn starts the thread instead, and the screen attaches then.
+                logger.warn('[codex] Conversation for the native screen was not opened ahead of its first turn', error);
+            });
+        }
+
         // aplus specs/codex-cli-update-recovery: one update and one retry per input when Codex is too old.
         const codexSelfUpdate = createCodexSelfUpdater();
         while (!shouldExit) {
@@ -2806,77 +2965,11 @@ export async function runCodex(opts: {
                         continue;
                     }
 
-                    const checkpointGuidance = await checkpointComposition.agentReader?.guidance();
-                    // The same gate buildCodexDeveloperInstructions applies to the guidance below.
+                    // The same gate buildCodexDeveloperInstructions applies to the turn's instructions.
                     turnCards.set(isSaycodePromptBlockEnabled('nextSteps', message.mode.saycodePromptBlocks, message.mode.saycodeSystemPromptEnabled));
                     // A capability of this turn's client, not under the Saycode instructions switch.
                     turnCards.setArchives(message.mode.saycodePromptBlocks?.archiveRequest === true);
-                    const mcpServerInstructions = await mcpServerInstructionsReader.read(mcpConfigSynchronizer.aplusServers);
-                    const mcpSync = await measure('mcp-sync', () => mcpConfigSynchronizer.sync({
-                        threadId: client.threadId,
-                        resumeThread: client.threadId
-                            ? async ({ threadId, mcpServers }) => {
-                                const nextDeveloperInstructions = buildCodexDeveloperInstructions({
-                                    connectorGuidance: buildConnectorGuidance(mcpServers),
-                                    envKeyGuidance,
-                                    mcpServerInstructions,
-                                    checkpointGuidance,
-                                    agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
-                                    nextStepsPrompt: NEXT_STEPS_PROMPT,
-                                    mode: message.mode,
-                                });
-                                const resumed = await client.resumeThread({
-                                    threadId,
-                                    writableRoots: additionalDirectories,
-                                    mcpServers,
-                                    developerInstructions: nextDeveloperInstructions ?? null,
-                                });
-                                currentDeveloperInstructions = nextDeveloperInstructions;
-                                return resumed;
-                            }
-                            : undefined,
-                    }));
-
-                    const nextDeveloperInstructions = buildCodexDeveloperInstructions({
-                        connectorGuidance: buildConnectorGuidance(mcpSync.mcpServers),
-                        envKeyGuidance,
-                        mcpServerInstructions,
-                        checkpointGuidance,
-                        agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
-                        nextStepsPrompt: NEXT_STEPS_PROMPT,
-                        mode: message.mode,
-                    });
-                    if (client.threadId && nextDeveloperInstructions !== currentDeveloperInstructions) {
-                        const threadId = client.threadId;
-                        await measure('thread-resume', () => client.resumeThread({
-                            threadId,
-                            writableRoots: additionalDirectories,
-                            mcpServers: mcpSync.mcpServers,
-                            developerInstructions: nextDeveloperInstructions ?? null,
-                        }));
-                        currentDeveloperInstructions = nextDeveloperInstructions;
-                    }
-
-                    // Start thread on first turn (thread persists across mode changes)
-                    let activeThreadId = client.threadId;
-                    const recallResumedThread = Boolean(activeThreadId);
-                    if (!client.hasActiveThread() || !activeThreadId) {
-                        const startedThread = await measure('thread-start', () => client.startThread({
-                            model: message.mode.model,
-                            cwd: process.cwd(),
-                            approvalPolicy: executionPolicy.approvalPolicy,
-                            sandbox: executionPolicy.sandbox,
-                            writableRoots: additionalDirectories,
-                            mcpServers: mcpSync.mcpServers,
-                            developerInstructions: nextDeveloperInstructions,
-                        }));
-                        activeThreadId = startedThread.threadId;
-                        currentDeveloperInstructions = nextDeveloperInstructions;
-                        session.updateMetadata((currentMetadata) => ({
-                            ...currentMetadata,
-                            codexThreadId: startedThread.threadId,
-                        }));
-                    }
+                    const { activeThreadId, recallResumedThread, mcpSync } = await prepareTurnThread(message.mode, executionPolicy, measure);
 
                     // §6.3-4: every thread a plan turn runs on is marked, however it was started, resumed or forked.
                     // A failed write does not stop the turn (the Studio refuses an envelope-less continuation too),
@@ -3079,6 +3172,8 @@ export async function runCodex(opts: {
                         continue;
                     }
                     latestCodexFailure = null;
+                    // Saycode Desktop specs/terminal-native-agent: a screen attached to this conversation shows what the person wrote.
+                    terminalAttach?.noteTurnInput(turnPrompt, message.message);
                     const result = await client.sendTurnAndWait(turnPrompt, {
                         beforeDispatch: () => {
                             if (message.mode.skill && (owningForegroundSignal.aborted || skillWasStopped())) {
@@ -3101,6 +3196,11 @@ export async function runCodex(opts: {
                             dispatchedWithoutStart = true;
                             preparedContinuation?.commit();
                             preparedContinuation = null;
+                            // The thread opened ahead becomes resumable with its first turn: now it is named on the session.
+                            if (activeThreadId === unturnedThreadId) {
+                                unturnedThreadId = null;
+                                session.updateMetadata((currentMetadata) => ({ ...currentMetadata, codexThreadId: activeThreadId }));
+                            }
                         },
                         ...(memoryRecall?.reason === 'context_returned' ? { onSubmitted: () => recallHost?.markSubmitted(activeThreadId, memoryRecall.startupIncluded === true) } : {}),
                         ...(memoryIngest ? { onCompleted: memoryIngest.onCompleted,
@@ -3267,7 +3367,8 @@ export async function runCodex(opts: {
                     // would have produced from a real turn_aborted, reusing its guard logic
                     // (harmless no-op if currentTurnId is already null).
                     logger.warn('Error in codex session:', error);
-                    const failureMessage = describeCheckpointFailure(error) ?? describeCodexAuthRecoveryFailure(error) ?? 'Process exited unexpectedly';
+                    const checkpointFailure = describeCheckpointFailure(error);
+                    const failureMessage = checkpointFailure ?? describeCodexAuthRecoveryFailure(error) ?? 'Process exited unexpectedly';
                     messageBuffer.addMessage(failureMessage, 'status');
                     session.sendSessionEvent({ type: 'message', message: failureMessage });
                     // Carries the correlation in and reads it back, like the normal event path. A
@@ -3284,7 +3385,8 @@ export async function runCodex(opts: {
                         providerTurnToProtocol: codexProviderTurnToProtocol,
                     };
                     const closed = mapCodexMcpMessageToSessionEnvelopes(
-                        { type: 'turn_aborted', status: 'failed' },
+                        // A checkpoint failure is Saycode's own, not a cause a messenger can explain (specs/channel-turn-failure-reasons).
+                        { type: 'turn_aborted', status: 'failed', failureReason: checkpointFailure ? undefined : codexDispatchFailureReason(error) },
                         failureState,
                     );
                     if (dispatchedWithoutStart && !closed.envelopes.length) {
@@ -3446,6 +3548,7 @@ export async function runCodex(opts: {
             }
             logger.debug('[codex]: client.disconnect begin');
             offTurnTitle.cancel();
+            await terminalAttach?.close();
             await client.disconnect();
             // Closes the project store this session opened. Its own catch: memory
             // cleanup must not be the thing that fails a shutdown.

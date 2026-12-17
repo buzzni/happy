@@ -66,6 +66,7 @@ beforeEach(async () => {
           const b = signed.body
           if (!rotationIsFresh(b, Date.now()) || b.runId !== body.runId || b.machineId !== body.machineId
             || b.sessionCreateBodyHash !== await sessionCreateBodyHash(body.createBody)) throw new Error('scope mismatch')
+          const issuedAt = Date.now() // one clock read: two can be 1ms apart and break the 60s lifetime limit
           const executionTicket = await signRotationDocument(SessionExecutionTicketBodySchema.parse({
             version: 1, type: 'saycode-session-execution', audience: origin, studioOrigin: origin, keyId: executionAuthority.keyId,
             companyId: b.companyId, machineId: b.machineId, approvalId: b.approvalId, deviceKeyId: b.deviceKeyId,
@@ -73,7 +74,7 @@ beforeEach(async () => {
             launchId: b.launchId, operationId: b.operationId,
             initialNonce: corruptCompanyNonce ? rotationBase64url(new Uint8Array(32).fill(99)) : b.initialNonce,
             deviceSigningPublicKey: rotationBase64url(companyDevice.publicKey), sessionTagHash: b.sessionTagHash,
-            sessionCreateBodyHash: b.sessionCreateBodyHash, issuedAt: Date.now(), expiresAt: Date.now() + 60000,
+            sessionCreateBodyHash: b.sessionCreateBodyHash, issuedAt, expiresAt: issuedAt + 60000,
           }), companyIssuer.secretKey)
           res.end(JSON.stringify({ targetProof: 'fixture-target-proof', executionBindingRequired: true, executionAuthority,
             executionTicket, executionAuthorityDigest: await sessionExecutionAuthorityDigest(executionTicket.body) })); return

@@ -90,6 +90,54 @@ describe('Codex terminal paths that produce no turn', () => {
     });
 });
 
+// Saycode specs/channel-turn-failure-reasons — R2·R8: the failed terminal names a structured cause.
+describe('Codex turn-end failure reason', () => {
+    const end = (message: Record<string, unknown>, open = true) => {
+        const state = (open ? { currentTurnId: 'turn-A', currentRequestId: 'core-req-1' } : { currentTurnId: null, pendingRequestId: 'core-req-1' }) as never as
+            Parameters<typeof mapCodexMcpMessageToSessionEnvelopes>[1];
+        return mapCodexMcpMessageToSessionEnvelopes(message, state).envelopes.find(envelope => envelope.ev.t === 'turn-end')?.ev;
+    };
+
+    it('reads the reason from codexErrorInfo, as a string or as a keyed object', () => {
+        for (const [info, failureReason] of [
+            ['usageLimitExceeded', 'usage_limit'],
+            ['unauthorized', 'auth_required'],
+            ['serverOverloaded', 'provider_unavailable'],
+            ['internalServerError', 'provider_unavailable'],
+            [{ httpConnectionFailed: { httpStatusCode: 502 } }, 'provider_unavailable'],
+            [{ responseStreamDisconnected: { httpStatusCode: null } }, 'provider_unavailable'],
+        ] as const) {
+            expect(end({ type: 'task_complete', status: 'failed', error: { message: 'private', codexErrorInfo: info } }))
+                .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1', failureReason });
+        }
+    });
+
+    it('calls a connection failure an outage only when the server failed, not when it refused the request', () => {
+        for (const httpStatusCode of [400, 401, 404, 429]) {
+            expect(end({ type: 'task_complete', status: 'failed', error: { message: 'private', codexErrorInfo: { httpConnectionFailed: { httpStatusCode } } } }))
+                .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1' });
+        }
+        expect(end({ type: 'task_complete', status: 'failed', error: { message: 'private', codexErrorInfo: { responseStreamConnectionFailed: { httpStatusCode: 503 } } } }))
+            .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1', failureReason: 'provider_unavailable' });
+    });
+
+    it('carries the reason the runtime gave a dispatch failure, on an open turn and on one it opens', () => {
+        expect(end({ type: 'turn_aborted', status: 'failed', failureReason: 'runtime_crashed' }))
+            .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1', failureReason: 'runtime_crashed' });
+        expect(end({ type: 'turn_aborted', status: 'failed', failureReason: 'usage_limit' }, false))
+            .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1', failureReason: 'usage_limit' });
+    });
+
+    it('names nothing without a known signal, and nothing on a turn that did not fail', () => {
+        expect(end({ type: 'task_complete', status: 'failed', error: { message: 'private', codexErrorInfo: 'badRequest' } }))
+            .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1' });
+        expect(end({ type: 'turn_aborted', status: 'failed', failureReason: 'not a reason' }))
+            .toEqual({ t: 'turn-end', status: 'failed', requestId: 'core-req-1' });
+        expect(end({ type: 'task_complete', failureReason: 'usage_limit', error: null }))
+            .toEqual({ t: 'turn-end', status: 'completed', requestId: 'core-req-1' });
+    });
+});
+
 it('preserves typed browser quota failures in legacy Codex tool receipts', () => {
  const result=mapCodexProcessorMessageToSessionEnvelopes({type:'tool-call-result',callId:'browser-quota',output:{content:JSON.stringify({error:{code:'QUOTA_EXCEEDED',quotaKind:'spaces'}})}} as any,{currentTurnId:'turn'});
  expect(result.find(e=>e.ev.t==='tool-call-end')?.ev).toMatchObject({browserQuotaKind:'spaces'});

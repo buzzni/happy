@@ -35,7 +35,7 @@ kubectl run happy-migrate --rm -i --restart=Never \
     --image=happy-server:local \
     --image-pull-policy=Never \
     --env="DATABASE_URL=postgresql://happy:happy@happy-postgres:5432/happy" \
-    -- sh -c "cd /repo && npx prisma migrate deploy --schema=packages/happy-server/prisma/schema.prisma" \
+    -- sh -c "node_modules/.bin/prisma migrate deploy --schema=prisma/schema.prisma" \
     2>/dev/null || true
 
 # 5. Restart server pods to pick up fresh image

@@ -8,6 +8,7 @@
 
 
 import { rootDaemonWarning } from '@/daemon/rootDaemonWarning'
+import { adoptInheritedRootSandbox, parseRootClaudeMode, readRootClaudeMode, ROOT_SANDBOX_ADOPTED_NOTICE } from '@/claude/utils/rootClaudeMode'
 import { takeStandaloneLaunchBootstrap } from '@/daemon/standaloneLaunchProtocol'
 import { configuration } from '@/configuration'
 import chalk from 'chalk'
@@ -15,7 +16,7 @@ import { runClaude, StartOptions } from '@/claude/runClaude'
 import { runCodex } from '@/codex/runCodex'
 import { assertProviderExecArguments } from '@/launcher/providerEntry'
 import { logger } from './ui/logger'
-import { readCredentials, readSettings } from './persistence'
+import { readCredentials, readSettings, updateSettings } from './persistence'
 import { authAndSetupMachineIfNeeded } from './ui/auth'
 import packageJson from '../package.json'
 import { z } from 'zod'
@@ -32,6 +33,7 @@ import { listDaemonSessions, stopDaemonSession } from './daemon/controlClient'
 import { handleAuthCommand } from './commands/auth'
 import { handleConnectCommand } from './commands/connect'
 import { handleSandboxCommand } from './commands/sandbox'
+import { handleRootModeCommand } from './commands/rootMode'
 import { handleBrowserCommand } from './commands/browser'
 import { handleServerCommand } from './commands/server'
 import { handleDeviceCommand } from './commands/device'
@@ -194,6 +196,14 @@ Conversation history is preserved on the server, but in-flight tool calls are in
       if (process.env.DEBUG) {
         console.error(error)
       }
+      process.exit(1)
+    }
+    return;
+  } else if (subcommand === 'root-mode') {
+    try {
+      await handleRootModeCommand(args.slice(1));
+    } catch (error) {
+      console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')
       process.exit(1)
     }
     return;
@@ -643,6 +653,8 @@ Conversation history is preserved on the server, but in-flight tool calls are in
         await stopDaemon({ intent: 'restart', reason: 'user-restart', onProgress: printProgress })
       }
 
+      await keepInheritedRootSandbox()
+
       // Spawn detached daemon process.
       // stdio is captured, never ignored: if start-sync dies before its logger
       // is up it leaves no daemon log at all, and its stderr is then the only
@@ -669,7 +681,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
 
       if (started) {
         console.log('Daemon started successfully');
-        const rootWarning = rootDaemonWarning(process.getuid?.());
+        const rootWarning = rootDaemonWarning(process.getuid?.(), readRootClaudeMode());
         if (rootWarning) console.warn(rootWarning);
       } else {
         console.error('Failed to start daemon');
@@ -695,6 +707,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
       if (daemonEnv.HAPPY_APLUS_STUDIO_ORIGIN) {
         process.env.HAPPY_APLUS_STUDIO_ORIGIN = daemonEnv.HAPPY_APLUS_STUDIO_ORIGIN
       }
+      await keepInheritedRootSandbox()
       await startDaemon()
       process.exit(0)
     } else if (daemonSubcommand === 'stop') {
@@ -870,6 +883,8 @@ ${chalk.bold('Usage:')}
   happy acp               Start a generic ACP-compatible agent
   happy connect           Connect AI vendor API keys
   happy sandbox           Configure and manage OS-level sandboxing
+  happy root-mode         Choose how Claude runs when the daemon is root
+                            (ask | sandbox | off)
   happy browser           Pair the Chrome extension that lets a session
                             drive your logged-in browser
   happy notify            Send push notification
@@ -1086,6 +1101,21 @@ ${chalk.bold('Examples:')}
 }
 
 /** Prints drain progress when something changed, or every 5 seconds — not every poll. */
+/**
+ * PR #1474 review — a root daemon started with IS_SANDBOX=1 keeps running Claude that way (adoptInheritedRootSandbox).
+ * Checked by `daemon start` before it spawns the daemon, which drops IS_SANDBOX, and by a daemon started directly.
+ */
+async function keepInheritedRootSandbox(): Promise<void> {
+  if (!adoptInheritedRootSandbox({ uid: process.getuid?.(), env: process.env, saved: readRootClaudeMode() })) return
+  try {
+    await updateSettings(current => parseRootClaudeMode(current.rootClaudeMode) ? current : { ...current, rootClaudeMode: 'sandbox' })
+    console.warn(ROOT_SANDBOX_ADOPTED_NOTICE)
+  } catch (error) {
+    // Unsaved, Claude chats on this root daemon are refused; say what to run rather than start silently.
+    console.warn('Could not keep IS_SANDBOX=1 as the root Claude mode. Run `happy root-mode sandbox` on this machine:', error instanceof Error ? error.message : error)
+  }
+}
+
 function createStopProgressPrinter(): (progress: StopDaemonProgress) => void {
   let last = ''
   return (progress) => {

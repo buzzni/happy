@@ -54,7 +54,7 @@ type Slot = { number: number; email: string; organizationUuid?: string; usageSta
 
 // A stateful stand-in for cswap. `marked` keeps managed metadata like the token runtime; an
 // unmarked build drops it, as upstream does.
-function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
+function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { windowsSwapIdentity?: () => Promise<string | null>; readWindowsSwapRoster?: () => Promise<string>; runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
   const kind = options.runtime ?? 'marked'
   const state = { slots: [...initial], active: activeAccountNumber }
   const calls: Array<{ command: string; args: string[] }> = []
@@ -74,6 +74,7 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
     }
     if (command === 'cswap' && kind === 'missing') throw Object.assign(new Error('not found'), { kind: 'COMMAND_NOT_AVAILABLE' })
     if (command === 'cswap' && args[0] === '--version') return { stdout: `cswap ${options.cswapVersion ?? '0.27.0b1'}`, stderr: '' }
+    if (command === 'uv' && options.noUv) throw new AiCredentialRuntimeError('COMMAND_NOT_AVAILABLE')
     if (command === 'uv' && args[0] === 'python' && options.noUvPython) {
       if (args[1] === 'dir') return { stdout: 'C:\\Users\\operator\\AppData\\Roaming\\uv\\python\r\n', stderr: '' }
       throw Object.assign(new Error('No interpreter found for Python >=3.12'), { kind: 'COMMAND_FAILED' })
@@ -130,11 +131,13 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
     return { stdout: '', stderr: '' }
   })
   const runtime = createAiCredentialRuntime({
+    windowsSwapIdentity: options.windowsSwapIdentity,
+    readWindowsSwapRoster: options.readWindowsSwapRoster,
     machineSetupTokenStart: options.machineStart ?? (async () => {}),
     machineSetupTokenAuthority: options.machineAuthority ?? (async () => {}),
     lockCredentialFile: (_path, work) => work(),
     homeDir: join('/home', 'operator'), platform: options.platform, machineId: options.machineId ?? 'machine-1', now: () => options.clock?.now ?? NOW, env: options.env ?? {}, execFile,
-    ...(options.binding === false ? {} : { setupTokenBinding: studioVerifier(options.machineId) }),
+    ...(options.binding === false ? {} : { setupTokenBinding: options.binding === 'key-unavailable' ? { available: async () => false, verify: async () => null } : studioVerifier(options.machineId) }),
     ...(options.inUse ? { setupTokenAccountsInUse: options.inUse } : {}),
     ...(options.sharedChoose ? { sharedChoose: options.sharedChoose } : {}),
     ...(options.durability === 'missing' ? {} : {
@@ -152,7 +155,7 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
     makeTempDir: vi.fn(async () => '/tmp/happy-setup-token-fixed'),
     supervisor: { enable: vi.fn(async () => undefined), stop: vi.fn(async () => undefined), status: vi.fn(() => ({ state: 'running' as const, lastErrorKind: null })) },
   })
-  return { runtime, calls, state, files, syncEvents }
+  return { runtime, calls, state, files, syncEvents, execFile }
 }
 const inference = (calls: Array<{ command: string; args: string[] }>) => calls.filter(call => call.command === 'claude')
 const installs = (calls: Array<{ command: string; args: string[] }>) => calls.filter(call => call.command === 'uv' && call.args[0] === 'tool')
@@ -646,9 +649,63 @@ describe('managed Claude setup-token runtime', () => {
     expect(crossSpawn).toHaveBeenLastCalledWith(expect.any(String), expect.any(Array), expect.objectContaining({ env }))
   })
 
+  it.each(['spawn', 'resume'])('keeps a blocked status read off the bound %s path while fencing writes', async action => {
+    const { runtime, execFile } = fakeMachine([], null)
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    const choice = () => ({ kind: 'claude-setup-token' as const, managedAccountId: A,
+      groupScope: 'company-1', credentialGeneration: 1, bindingGrant: bindingGrant() })
+    const resume = action === 'resume'
+      ? readSetupTokenResumeSelection(captureSaycodeAgentEnvironment(await runtime.sessionEnvironment('claude', choice())))!
+      : undefined
+    const run = execFile.getMockImplementation()!
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    execFile.mockClear().mockImplementationOnce(async (...args) => { await blocked; return run(...args) })
+    const status = runtime.status({ provider: 'claude' })
+    const duplicate = runtime.status({ provider: 'claude' })
+    const start = vi.fn(() => 'started')
+    const launch = runtime.sessionEnvironment('claude', resume?.selection ?? choice(), resume?.binding)
+      .then(env => runtime.launchSession(env, start))
+    try {
+      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce())
+      expect(await launch).toBe('started')
+      const lists = () => execFile.mock.calls.filter(([, args]) => args[0] === 'list').length
+      expect(lists()).toBe(3) // One status read plus independent prepare and launch checks.
+      let changed = false
+      const write = runtime.groupSync(sync(2, payload(managed(A, 2, fakeToken('b'))))).then(() => { changed = true })
+      await new Promise(resolve => setImmediate(resolve))
+      expect(changed).toBe(false)
+      const stale = runtime.sessionEnvironment('claude', resume?.selection ?? choice(), resume?.binding)
+      const refused = expect(stale).rejects.toThrow()
+      release()
+      await Promise.all([status, duplicate, write, refused])
+      expect(changed).toBe(true)
+    } finally {
+      release()
+      await Promise.allSettled([status, duplicate, launch])
+    }
+  })
+
+  it('reuses Windows feature metadata at launch, but rejects a disabled slot after preparation', async () => {
+    const { runtime, calls, state } = fakeMachine([], null, { windowsSwapIdentity: async () => '윈도우 & 작업 PC' })
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    await runtime.capabilities()
+    calls.length = 0
+    const env = await runtime.sessionEnvironment('claude', { kind: 'claude-setup-token', managedAccountId: A,
+      groupScope: 'company-1', credentialGeneration: 1, bindingGrant: bindingGrant() })
+    state.slots[0]!.disabled = true
+    const start = vi.fn()
+    await expect(runtime.launchSession(env, start)).rejects.toThrow('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE')
+    expect(start).not.toHaveBeenCalled()
+    expect(calls.filter(row => row.command === 'cswap').map(row => row.args[0])).toEqual(['list', 'export', 'list', 'export'])
+  })
+
   it('reads the slot roster and token export together for a launch, each helper start being expensive on Windows', async () => {
     const overlap = { exportStarted: false, listSawExport: [] as boolean[] }
-    const { runtime } = fakeMachine([], null, { overlap })
+    const readWindowsSwapRoster = async () => JSON.stringify({ sequence: [1], accounts: {
+      1: { email: managedSetupTokenEmail(A), managedAccountId: A, credentialType: 'setup_token' },
+    } })
+    const { runtime } = fakeMachine([], null, { overlap, readWindowsSwapRoster })
     await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
     overlap.exportStarted = false
     overlap.listSawExport.length = 0
@@ -657,7 +714,9 @@ describe('managed Claude setup-token runtime', () => {
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe(fakeToken('a'))
     overlap.exportStarted = false
     await runtime.launchSession(env, () => undefined)
-    expect(overlap.listSawExport.slice(-2)).toEqual([true, true])
+    expect(overlap.listSawExport).toEqual([true, true])
+    expect(await runtime.setupTokenAccounts()).toEqual([{ managedAccountId: A, disabled: false }])
+    expect(overlap.listSawExport).toHaveLength(2)
   })
 
   it('cancels the token export still running when the roster read fails', async () => {
@@ -910,6 +969,23 @@ describe('managed Claude setup-token runtime', () => {
     const { runtime, calls } = fakeMachine([], null, { cswapVersion: '0.26.0', noUvPython: true })
     await expect(runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))).rejects.not.toMatchObject({ failureCause: 'Error:ENOENT' })
     expect(installs(calls)).toEqual([])
+  })
+
+  // 2026-12-14 sean: Desktop installed cswap with its own uv, which the daemon cannot find. The daemon still ran
+  // `uv --version` before every apply, so each new assignment failed with COMMAND_NOT_AVAILABLE.
+  it('applies with an installed current claude-swap when uv itself is missing', async () => {
+    const { runtime, state, calls } = fakeMachine([], null, { cswapVersion: '0.27.0b2', noUv: true })
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    expect(state.slots).toEqual([expect.objectContaining({ managedAccountId: A, credentialGeneration: 1 })])
+    expect(calls.some(call => call.command === 'uv')).toBe(false)
+  })
+
+  it('still needs uv when claude-swap must be installed', async () => {
+    const { runtime, state, calls } = fakeMachine([], null, { cswapVersion: '0.26.0', noUv: true })
+    await expect(runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))).rejects.toMatchObject({ kind: 'COMMAND_NOT_AVAILABLE' })
+    expect(state.slots).toEqual([])
+    // The daemon log names the missing uv itself, not a later Python lookup.
+    expect(calls.filter(call => call.command === 'uv').map(call => call.args)).toEqual([['--version']])
   })
 
   it('never takes over a personally imported slot with the same synthetic email but no managed metadata', async () => {
@@ -1438,12 +1514,31 @@ describe('managed Claude setup-token runtime', () => {
       }
     })
 
+    // Saycode specs/unbound-session-org-resume: Desktop mints a resume grant only for a daemon that takes one.
+    it('advertises that a resume takes a fresh organization grant only where a grant can be verified', async () => {
+      expect(await fakeMachine([], null).runtime.capabilities()).toMatchObject({ newSessionProfileBinding: true, setupTokenResumeSelectionVersion: 1 })
+      expect(await fakeMachine([], null, { binding: false }).runtime.capabilities()).not.toHaveProperty('setupTokenResumeSelectionVersion')
+    })
+
     it('advertises binding only with the marked runtime and a verifiable Studio key', async () => {
       expect(await fakeMachine([], null).runtime.capabilities()).toMatchObject({ newSessionProfileBinding: true, setupTokenSessionBindingVersion: 1 })
       for (const machine of [fakeMachine([], null, { binding: false }), fakeMachine([], null, { runtime: 'unmarked' })]) {
         const capabilities = await machine.runtime.capabilities()
         expect(capabilities).toMatchObject({ newSessionProfileBinding: false })
         expect(capabilities).not.toHaveProperty('setupTokenSessionBindingVersion')
+      }
+    })
+
+    // Desktop shows "update the app" for a refusal without a reason; none of these is fixed by an update.
+    it('names why it cannot bind a new session', async () => {
+      expect(await fakeMachine([], null).runtime.capabilities()).not.toHaveProperty('newSessionProfileBindingReason')
+      for (const [options, reason] of [
+        [{ runtime: 'missing' }, 'TOKEN_RUNTIME_MISSING'],
+        [{ runtime: 'unmarked' }, 'TOKEN_RUNTIME_UNSUPPORTED'],
+        [{ binding: false }, 'STUDIO_ORIGIN_MISSING'],
+        [{ binding: 'key-unavailable' }, 'BINDING_KEY_UNAVAILABLE'],
+      ] as const) {
+        expect(await fakeMachine([], null, options).runtime.capabilities()).toMatchObject({ newSessionProfileBinding: false, newSessionProfileBindingReason: reason })
       }
     })
   })
