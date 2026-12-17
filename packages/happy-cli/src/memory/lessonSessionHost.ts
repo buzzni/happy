@@ -255,6 +255,7 @@ export function createLazyLessonSessionHost(
         // depend on the network and must not wait for it.
         sessionKind: readLessonSessionKind(input.env ?? process.env),
         turn: {
+            get supportsLessonLookup() { return ready?.turn?.supportsLessonLookup; },
             async recall(args) {
                 const host = (await awaitReady(args.signal))?.turn;
                 if (disposed || args.signal?.aborted) return { outcome: 'unsupported' as const };

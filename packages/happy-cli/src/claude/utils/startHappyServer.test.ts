@@ -1183,3 +1183,41 @@ it('keeps a host command behind human approval at the MCP endpoint', async () =>
         expect(approve.mock.calls[0]?.[0]).toMatchObject({ policy: { humanOnly: true }, args: { boundary: 'host' } });
     } finally { access.dispose(); server.stop(); }
 });
+
+describe('turn-scoped project lesson detail', () => {
+    it.each(['scoped', 'mandatory', 'option'])('omits detail in protected sessions (%s)', async mode => {
+        // Test the tool gate independently of the privileged Linux ABP socket directory.
+        if (mode === 'option' && process.platform !== 'win32') vi.stubGlobal('process', { ...process, platform: 'darwin' });
+        if (mode === 'scoped') vi.stubEnv('HAPPY_WRITE_SCOPE_SESSION', '1');
+        if (mode === 'mandatory') vi.stubEnv('HAPPY_SANDBOX_POLICY_MODE', 'mandatory');
+        const readProjectLesson = vi.fn(async () => null);
+        let server: Awaited<ReturnType<typeof startHappyServer>> | undefined;
+        try {
+            server = await startHappyServer(makeFakeClient(false), { readProjectLesson, mandatorySandbox: mode === 'option' });
+            expect(server.toolNames).not.toContain('read_project_lesson');
+            const reply = await callTool(server, 1, 'read_project_lesson', { lessonId: 'b96f00e6-112e-4a8d-8117-23f28d3f9e34' });
+            expect(reply.error || reply.result?.isError).toBeTruthy();
+            expect(readProjectLesson).not.toHaveBeenCalled();
+        } finally {
+            server?.stop();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it('exposes a single-id lookup only when the runner supplies it', async () => {
+        const without = await startHappyServer(makeFakeClient(false));
+        try { expect(without.toolNames).not.toContain('read_project_lesson'); } finally { without.stop(); }
+        const lessonId = 'b96f00e6-112e-4a8d-8117-23f28d3f9e34';
+        const readProjectLesson = vi.fn(async (): Promise<unknown> => ({ lessonId, steps: ['Verify'] }));
+        const server = await startHappyServer(makeFakeClient(false), { readProjectLesson });
+        try {
+            expect(server.toolNames).toContain('read_project_lesson');
+            const response = await callTool(server, 1, 'read_project_lesson', { lessonId });
+            expect(readProjectLesson).toHaveBeenCalledWith(lessonId);
+            expect(JSON.parse(response.result.content[0].text)).toEqual({ lessonId, steps: ['Verify'] });
+            readProjectLesson.mockResolvedValueOnce(null);
+            const denied = await callTool(server, 2, 'read_project_lesson', { lessonId });
+            expect(JSON.parse(denied.result.content[0].text)).toEqual({ outcome: 'unavailable' });
+        } finally { server.stop(); }
+    });
+});

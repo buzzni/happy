@@ -20,6 +20,7 @@ function fixture() {
         settings: { read: vi.fn().mockResolvedValue(settings), write: vi.fn() },
         identity: () => identity,
         budgetMs: 10,
+        detailBudgetMs: 30,
         ackBudgetMs: 10,
         onOutcome: vi.fn(),
     };
@@ -364,5 +365,123 @@ describe('lesson revision in the delivered block', () => {
         const result = await host.recall({ turnId: 'rev', query: 'port already bound' });
         if (result.outcome !== 'selected') throw new Error('expected a selected block');
         expect(result.block).toContain('[lesson:l] (revision 1)');
+    });
+});
+
+describe('negotiated lesson delivery', () => {
+    it.each(['generation', 'settings', 'revision'])('discards stale detail on a changed %s', async change => {
+        const { deps, host } = fixture();
+        Object.assign(deps.host, { lessonBlockMaxBytes: 3072 });
+        deps.host.service.recall.mockResolvedValue({ outcome: 'selected', traceId: 'trace', lessonIds: ['l'],
+            lessons: [{ ...lesson, injectionMode: 'direct' }] });
+        const result = await host.recall({ turnId: 't', query: 'port', enableLessonLookup: true });
+        if (result.outcome !== 'selected') throw Error(result.outcome);
+        const get = vi.fn(async () => {
+            if (change === 'generation') deps.issuer.resolve.mockResolvedValueOnce({ ...verified, generation: 2 });
+            if (change === 'settings') deps.settings.read.mockResolvedValueOnce({ ...settings, revision: 2 });
+            return { outcome: 'found', lesson: change === 'revision' ? { ...lesson, revision: 2 } : lesson };
+        });
+        Object.assign(deps.host.service, { get });
+        expect(await result.readLesson!('l')).toBeNull();
+        expect(get).toHaveBeenCalledOnce();
+    });
+
+    it('releases a late detail binding without starting a read', async () => {
+        const { deps, host } = fixture();
+        const get = vi.fn();
+        Object.assign(deps.host, { lessonBlockMaxBytes: 3072 });
+        Object.assign(deps.host.service, { get });
+        deps.host.service.recall.mockResolvedValue({ outcome: 'selected', traceId: 'trace', lessonIds: ['l'],
+            lessons: [{ ...lesson, injectionMode: 'direct' }] });
+        const result = await host.recall({ turnId: 't', query: 'port', enableLessonLookup: true });
+        if (result.outcome !== 'selected') throw Error(result.outcome);
+        const release = vi.fn();
+        let complete!: (value: { handle: object; release: () => void }) => void;
+        deps.issuer.issue.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+        expect(await result.readLesson!('l')).toEqual({ outcome: 'timeout' });
+        complete({ handle: {}, release });
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(release).toHaveBeenCalledOnce();
+        expect(get).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('acknowledges oversized previews only with negotiated fields (v2: %s)', async (v2) => {
+        const { deps, host } = fixture();
+        if (v2) Object.assign(deps.host, { lessonBlockMaxBytes: 3072 });
+        deps.host.service.recall.mockResolvedValue({ outcome: 'selected', traceId: 'trace', lessonIds: ['l'],
+            lessons: [{ ...lesson, injectionMode: 'direct', steps: ['가'.repeat(2000)] }] });
+        const result = await host.recall({ turnId: 't', query: 'port', enableLessonLookup: true });
+        if (result.outcome !== 'selected') throw Error(result.outcome);
+        expect(result.block).not.toContain('•');
+        expect(await host.acknowledge(result.ticket)).toBe(true);
+        const ack = deps.host.service.ackDelivery.mock.calls[0][0];
+        if (v2) expect(ack.renderedBodies).toBe(false);
+        else expect(ack).not.toHaveProperty('renderedBodies');
+    });
+
+    it.each(['abort', 'timeout'])('releases the binding while a detail read is still pending on %s', async (reason) => {
+        const { deps, host } = fixture();
+        Object.assign(deps.host, { lessonBlockMaxBytes: 3072 });
+        deps.host.service.recall.mockResolvedValue({
+            outcome: 'selected', traceId: 'trace', lessonIds: ['l'], lessons: [{ ...lesson, injectionMode: 'direct' }],
+        });
+        const controller = new AbortController();
+        const result = await host.recall({ turnId: 't', query: 'port', signal: controller.signal, enableLessonLookup: true });
+        if (result.outcome !== 'selected') throw Error(result.outcome);
+        const release = vi.fn();
+        deps.issuer.issue.mockResolvedValueOnce({ handle: {}, release });
+        let finish!: (value: unknown) => void;
+        const pending = new Promise(resolve => { finish = resolve; });
+        const started = new Promise<void>(resolve => {
+            Object.assign(deps.host.service, { get: () => { resolve(); return pending; } });
+        });
+        const read = result.readLesson!('l');
+        await started;
+        if (reason === 'abort') controller.abort();
+        else await read;
+        expect(release).toHaveBeenCalledOnce();
+        finish({ outcome: 'found', lesson });
+        expect(await read).toEqual(reason === 'timeout' ? { outcome: 'timeout' } : null);
+        expect(release).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the whole procedure and scopes detail to the selected revision and live settings', async () => {
+        const { deps, host } = fixture();
+        const direct = { ...lesson, injectionMode: 'direct', steps: Array(5).fill('검'.repeat(100)) };
+        const get = vi.fn().mockResolvedValue({ outcome: 'found', lesson: { ...direct, sourceEventIds: ['private'] } });
+        Object.assign(deps.host, { lessonBlockMaxBytes: 3072 });
+        Object.assign(deps.host.service, { get });
+        deps.host.service.recall.mockResolvedValue({ outcome: 'selected', traceId: 'trace', lessonIds: ['l'], lessons: [direct] });
+        const controller = new AbortController();
+        const result = await host.recall({ turnId: 't', query: 'port', signal: controller.signal, enableLessonLookup: true });
+        if (result.outcome !== 'selected') throw Error(result.outcome);
+        expect(result.block.match(/•/g)).toHaveLength(5);
+        expect(result.block).toContain('Probe the port');
+        expect(result.ticket.renderedBodies).toBe(true);
+        expect(await result.readLesson!('other')).toBeNull();
+        expect(get).not.toHaveBeenCalled();
+        const full = await result.readLesson!('l');
+        expect(full).toMatchObject({ lessonId: 'l', steps: direct.steps });
+        expect(full).not.toHaveProperty('sourceEventIds');
+        expect(get).toHaveBeenCalledWith(expect.objectContaining({ selection: { traceId: 'trace', turnId: 't', revision: 1 } }));
+        deps.settings.read.mockResolvedValueOnce({ ...settings, recallEnabled: false });
+        expect(await result.readLesson!('l')).toBeNull();
+        controller.abort();
+        expect(await result.readLesson!('l')).toBeNull();
+        expect(get).toHaveBeenCalledTimes(1);
+    });
+
+    it('offers lookup only on negotiated direct previews', async () => {
+        const { deps, host } = fixture();
+        Object.assign(deps.host, { lessonBlockMaxBytes: 3072 });
+        for (const mode of ['direct', 'summary', 'reference']) {
+            const preview = { ...lesson, injectionMode: mode, truncated: true };
+            deps.host.service.recall.mockResolvedValue({ outcome: 'selected', traceId: 'trace', lessonIds: ['l'], lessons: [preview] });
+            const result = await host.recall({ turnId: 't', query: 'port', enableLessonLookup: true });
+            if (result.outcome !== 'selected') throw Error(result.outcome);
+            expect(result.block).not.toContain('mem-lesson-get');
+            expect(result.block.includes('read_project_lesson')).toBe(mode === 'direct');
+            if (mode !== 'direct') expect(result.readLesson).toBeUndefined();
+        }
     });
 });
