@@ -47,8 +47,7 @@ async function readKeys(directory: string, machineId: string, verifyAcl = true):
  * The caller supplies HAPPY_HOME and the authenticated local machine ID, never a remote path.
  */
 /** The per-machine key directory under HAPPY_HOME; org pins and assignment state live beside keys.json.
- * Short because Desktop's homes are already deep on Windows (%LOCALAPPDATA%\Saycode-Secrets-<SID>\machine-links\machines\<64 hex>)
- * and the ACL check opens every entry, which fails past MAX_PATH. 64 bits of the hash: one machine per home. */
+ * The short name remains part of the persisted layout under deep Desktop homes. 64 bits of the hash: one machine per home. */
 export const deviceDirectory = (home: string, machineId: string) => join(home, 'd-' + createHash('sha256').update(machineId).digest('hex').slice(0, 16));
 /** CLI ≤ 1.1.10-aplus.339 named it device-<64 hex>; migrateLegacyDeviceState renames it. */
 export const legacyDeviceDirectoryName = (machineId: string) => 'device-' + createHash('sha256').update(machineId).digest('hex');
@@ -90,8 +89,7 @@ export async function loadOrCreateDeviceKeys(home: string, machineId: string): P
     if (created) {
         // Establish and verify Windows protection before writing any private bytes.
         await protectStandaloneObservationDirectory(directory, true);
-        // mkdir grants exactly one initializer. Keep its unpublished path no longer than keys.json
-        // so Windows PowerShell ACL checks can protect it whenever the committed path fits MAX_PATH.
+        // mkdir grants exactly one initializer. Recovery recognizes this unpublished filename.
         const temporary = join(directory, '.keys.tmp');
         const signing = nacl.sign.keyPair();
         const recipient = nacl.box.keyPair();
