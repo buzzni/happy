@@ -729,6 +729,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         },
         move: async () => !!await setupTokenSwitching?.switchForStartBudget(),
         notify: showAdmission,
+        // aplus-dev-studio specs/setup-token-turn-admission: one round trip while the policy is off; otherwise the flow below.
+        turn: { moveFromExhausted: async () => !!await setupTokenSwitching?.switchForExhaustedStart() },
     });
     const queueCapacity = (action: () => Promise<void>) => {
         capacityWork = capacityWork.then(action).catch(error => {
