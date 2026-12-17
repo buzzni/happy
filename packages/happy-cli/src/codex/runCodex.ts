@@ -720,6 +720,8 @@ export async function runCodex(opts: {
     // candidate write without interrupting the conversation it was queued behind.
     let lessonReviewAbort = new AbortController();
     let activeLessonTurn: {
+        detail: AbortController;
+        readLesson?: (lessonId: string) => Promise<unknown>;
         turnId: string;
         userMessages: string[];
         controller: AbortController;
@@ -1252,6 +1254,7 @@ export async function runCodex(opts: {
         if (runtimeGate?.isFrozen()) return;
         // aplus-dev-studio-desktop#2111 — before any await, so the mark is in place when this RPC answers.
         session.markCurrentTurnAborted?.(); // optional: test doubles of the session omit it; the abort must not depend on it
+        activeLessonTurn?.detail.abort();
         preemptLessonReview();
         // A skill may be between native requests while Stop is still awaiting an interrupt.
         skillStopRevision++;
@@ -2257,7 +2260,15 @@ export async function runCodex(opts: {
     // Flipped per turn from that turn's prompt blocks (specs/desktop-next-steps-card).
     const turnCards = createTurnCardSwitch('codex');
     // Start Happy MCP server (HTTP) and prepare STDIO bridge config for Codex
+    const enableLessonLookup = accountToken !== null && !!lessonTurn && lessonTurn.supportsLessonLookup !== false && lessonSessionKind === 'foreground'
+        && process.env.HAPPY_WRITE_SCOPE_SESSION !== '1' && process.env.HAPPY_SANDBOX_POLICY_MODE !== 'mandatory';
     const happyServer = await startHappyServer(session, {
+        ...(enableLessonLookup ? { readProjectLesson: async (id: string) => {
+            const frame = activeLessonTurn;
+            if (!frame?.readLesson || frame.detail.signal.aborted || !frame.acceptingSteer) return null;
+            const result = await frame.readLesson(id);
+            return activeLessonTurn === frame && frame.acceptingSteer && !frame.detail.signal.aborted ? result : null;
+        } } : {}),
         protectedToolAccess: () => toolPolicy?.protectedAccess,
         hostToolsAllowed: accountToken !== null,
         hostMcpServers: async () => accountToken !== null ? { ...launchMcpServers, ...await client.readHostMcpServers(process.cwd()) } : {},
@@ -3050,6 +3061,8 @@ export async function runCodex(opts: {
                     lessonProposalTurn.cancel();
                     codexTurnId = `${session.sessionId}:${randomUUID()}`;
                     const lessonFrame = {
+                        // Steering invalidates proposal evidence, not the provider's selected lesson.
+                        detail: new AbortController(),
                         turnId: codexTurnId, userMessages: [message.message],
                         controller: lessonReviewAbort, acceptingSteer: false, pendingSteer: false,
                     };
@@ -3058,9 +3071,12 @@ export async function runCodex(opts: {
                         ? await measure('lesson-recall', () => lessonTurn.recall({
                             turnId: codexTurnId,
                             query: message.message,
+                            enableLessonLookup,
+                            detailSignal: lessonFrame.detail.signal,
                             signal: owningReviewSignal,
                         }))
                         : null;
+                    if (lessonRecall?.outcome === 'selected') activeLessonTurn.readLesson = lessonRecall.readLesson;
                     let reviewInstruction = lessonSessionKind === 'foreground' && !owningReviewSignal.aborted && lessonReview?.prepareReviewTurn
                         ? await measure('lesson-proposal', () => lessonProposalTurn.prepare(codexTurnId!, () => lessonReview.prepareReviewTurn!())) : '';
                     if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
@@ -3214,6 +3230,7 @@ export async function runCodex(opts: {
                             : message.mode.effort,
                         extraInputItems: [...imageInputs.inputItems, ...skillInputs],
                     }).catch(error => { memoryIngest?.onSettled(); throw error; }).finally(async () => {
+                        lessonFrame.detail.abort();
                         // Recorded even after a failed turn: it may already have changed files. A
                         // missing record only makes a later restore more cautious.
                         await checkpointComposition.localHistory?.afterTurn().catch((error) => {
@@ -3409,6 +3426,7 @@ export async function runCodex(opts: {
                     }
                     session.setPendingInputEvidence(null);
                     dispatchedWithoutStart = false;
+                    activeLessonTurn?.detail.abort();
                     activeLessonTurn = null;
                     lessonProposalTurn.cancel();
                     // specs/linux-checkpoint-enforcement-backend R4 — the checkpoint turn is opened before
