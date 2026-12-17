@@ -32,7 +32,7 @@ export function protectedBrowserRequest(options: {
         }
         const toolName = { tabs_list: 'browser_tabs', tabs_open: 'browser_open_tab', tabs_close: 'browser_close_tab' }[method] ?? `browser_${method}`;
         const connectionId = selected.connectionId;
-        const chrome = viewerKey && selected.pairingId && selected.chromeBasicAccess && isChromeBasicOperation(method, args)
+        const chrome = viewerKey && selected.pairingId && selected.chromeBasicAccess && isChromeBasicOperation(method, args, selected.chromeBasicAccess.policyRevision)
             ? { current: selected.chromeBasicAccess,
                 remember: (grant: ChromeBasicGrant, signal: AbortSignal) => {
                     const callerGrant = readMcpCallerGrant();

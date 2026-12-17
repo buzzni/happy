@@ -14,8 +14,9 @@ export function attachBrowserLocalSetupRoutes(app: FastifyInstance, setup: Brows
     const preHandler = async (_request: FastifyRequest, reply: FastifyReply) => {
         if (bridge.heldPort !== null) return reply.code(503).send({ ok: false, error: 'BRIDGE_PORT_IN_USE' })
     }
-    typed.post('/browser/local-setup/begin', { preHandler, schema: { body: z.object({ viewerKey: scope, profile: z.string().min(1).max(128), extensionId: z.string().regex(/^[a-p]{32}$/).optional() }).strict() } },
-        async request => setup.begin(request.body.viewerKey, request.body.profile, request.body.extensionId))
+    typed.post('/browser/local-setup/begin', { preHandler, schema: { body: z.object({ viewerKey: scope, profile: z.string().min(1).max(128), extensionId: z.string().regex(/^[a-p]{32}$/).optional(),
+        control: z.object({ studioOrigin: z.string().url().max(512), studioToken: z.string().regex(/^aps_[A-Za-z0-9_-]{43}$/) }).strict().optional() }).strict() } },
+        async request => setup.begin(request.body.viewerKey, request.body.profile, request.body.extensionId, request.body.control))
     typed.post('/browser/local-setup/status', { preHandler, schema: { body: z.object({ viewerKey: scope }).strict() } },
         async request => setup.status(request.body.viewerKey))
     typed.post('/browser/local-setup/revoke', { preHandler, schema: { body: z.object({ viewerKey: scope }).strict() } },

@@ -173,3 +173,17 @@ describe('protected tool access review regressions', () => {
     });
 
 });
+
+it('honors computer control only with fresh Desktop consent and an allowing policy', async () => {
+    const { grants, requestPolicyApproval } = fixture();
+    let mayUseComputer = true;
+    const access = createProtectedToolAccess({ grants, approver: () => ({ requestPolicyApproval }), unattended: () => false,
+        checkPolicy: () => ({ revision: 'current', mayUseComputer }) });
+    const scope = { toolName: 'mcp__happy__local_tool_control', binding: 'desktop', target: { tool: 'buzzni.computer-control', generalControl: true }, args: { action: 'run', operation: 'click' } };
+    const signal = new AbortController().signal;
+    await access.authorize(scope, signal);
+    expect(requestPolicyApproval).not.toHaveBeenCalled();
+    mayUseComputer = false;
+    await access.authorize(scope, signal);
+    expect(requestPolicyApproval).toHaveBeenCalledTimes(1);
+})

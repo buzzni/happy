@@ -16,7 +16,7 @@
  */
 
 import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto'
-import { isChromeBasicOperation, SETTINGS_CHROME_APPROVAL, type ChromeBasicAccess, type ChromeBasicGrant } from './chromeBasicAccess'
+import { GENERAL_CHROME_APPROVAL, isChromeBasicOperation, SETTINGS_CHROME_APPROVAL, type ChromeBasicAccess, type ChromeBasicGrant } from './chromeBasicAccess'
 
 export interface BridgeSocket {
     send(data: string): void
@@ -55,11 +55,14 @@ interface Connection {
     pending: Map<number, PendingRequest>
 }
 
-type BrowserSetupPairing = { pairingId: string; profile: string; basicAccess?: ChromeBasicAccess; settingsApprovalGeneration?: string }
+type BrowserSetupPairing = { pairingId: string; profile: string; basicAccess?: ChromeBasicAccess; settingsApprovalGeneration?: string; generalControlGeneration?: string }
 export type BrowserSetupPolicy = Record<string, BrowserSetupPairing | null>
 
 export function getPairingBasicAccess(pairing: BrowserSetupPairing): ChromeBasicAccess {
     const current = pairing.basicAccess ?? { generation: pairing.pairingId }
+    if (pairing.basicAccess && current.generation === pairing.generalControlGeneration) {
+        return { generation: current.generation, policyRevision: GENERAL_CHROME_APPROVAL }
+    }
     return pairing.basicAccess && current.generation === pairing.settingsApprovalGeneration
         ? { generation: current.generation, policyRevision: SETTINGS_CHROME_APPROVAL } : current
 }
@@ -336,7 +339,7 @@ export class BrowserBridge {
         }
         if (opts.chromeBasicGrant) {
             const current = opts.viewerKey && this.chromeBasicAccess(opts.viewerKey, connection.connectionId)
-            if (!current || opts.expectedConnectionId !== connection.connectionId || !isChromeBasicOperation(method, params)
+            if (!current || opts.expectedConnectionId !== connection.connectionId || !isChromeBasicOperation(method, params, current.policyRevision)
                 || !sameChromeBasicGrant(current, opts.chromeBasicGrant)) {
                 return Promise.reject(new BridgeRequestError('CHROME_BASIC_ACCESS_CHANGED', 'Chrome approval changed; ask again before continuing'))
             }

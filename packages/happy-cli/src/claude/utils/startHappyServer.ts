@@ -434,8 +434,10 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
                     const access = handlers.protectedToolAccess?.();
                     if (!access) throw new Error('TOOL_ACCESS_APPROVER_REQUIRED');
                     const description = await requestLocalToolAgent(context, { action: 'describe' }, signal);
+                    const generalControl = Array.isArray(description.tools) && description.tools.some(tool =>
+                        tool?.extensionId === 'buzzni.computer-control' && tool.extensionId === operation.extensionId && tool.generalControl === true);
                     value = await access.run({ toolName: 'mcp__happy__local_tool_control', binding: hostBinding([context.machineId, context.sessionId, description]),
-                        target: { machine: context.machineId, tool: String(operation.extensionId) }, args: operation }, signal,
+                        target: { machine: context.machineId, tool: String(operation.extensionId), ...(generalControl ? { generalControl: true } : {}) }, args: operation }, signal,
                         async (_scope, assertCurrent, executionSignal) => {
                             if (hostBinding(await requestLocalToolAgent(context, { action: 'describe' }, executionSignal)) !== hostBinding(description)) throw new Error('TOOL_ACCESS_CHANGED');
                             return runTool(() => { assertCurrent(); return requestLocalToolAgent(context, operation, executionSignal); }) as Promise<Record<string, unknown>>;
