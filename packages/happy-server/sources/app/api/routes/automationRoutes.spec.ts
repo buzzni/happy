@@ -138,14 +138,14 @@ describe('automationRoutes', () => {
         expect(mocks.listAutomations).not.toHaveBeenCalled();
     });
 
-    it('serializes a degraded connector code in automation run history', async () => {
+    it('serializes a degraded connector code and a refused delivery code in automation run history', async () => {
         mocks.listAutomationRuns.mockResolvedValue({
             ok: true,
             value: [{
                 id: 'run-1', automationId: 'automation-1', generation: 1,
                 scheduledFor: new Date(1), machineId: 'machine-1', status: 'COMPLETED',
                 sessionId: 'session-1', outcome: 'WOKE', detailCiphertext: null,
-                failureCode: null, degradedCode: 'GRANT_MISSING', queueDepth: 2,
+                failureCode: null, degradedCode: 'GRANT_MISSING', deliveryCode: 'NOT_OWNER', queueDepth: 2,
                 queuePosition: 1, queueTotal: 3, queueEstimatedAt: new Date(5), claimedAt: new Date(2),
                 startedAt: new Date(3), completedAt: new Date(4), lateReport: false,
             }],
@@ -159,7 +159,7 @@ describe('automationRoutes', () => {
 
         expect(response.statusCode).toBe(200);
         expect(response.json().runs[0]).toMatchObject({
-            degradedCode: 'GRANT_MISSING', queueDepth: 2, queuePosition: 1, queueTotal: 3,
+            degradedCode: 'GRANT_MISSING', deliveryCode: 'NOT_OWNER', queueDepth: 2, queuePosition: 1, queueTotal: 3,
             queueEstimatedAt: 5,
         });
     });

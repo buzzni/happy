@@ -723,6 +723,8 @@ model AutomationRun {
     /// Bounded public waiting state; cleared when the scheduler claim becomes terminal.
     holdCode          String?
     degradedCode      String?
+    /// Closed code of a result delivery the channel host refused (Saycode specs/automation-result-delivery-shared-pc R4).
+    deliveryCode      String?
     // Slots one missed-run row stands for (scheduled-missed-run-policy); null on ordinary runs.
     missedCount       Int?
     queueDepth         Int?
