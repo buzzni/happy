@@ -381,6 +381,8 @@ export class CodexAppServerClient {
     private usageCoverage = new Map<string, { snapshot: boolean; response: boolean }>();
     private usageCoverageGapThreads = new Set<string>();
     private processEpoch = 0;
+    /** Bumped when the main thread's context loses earlier inputs in place: a compaction or a rollback. */
+    private threadContextEpoch = 0;
     private connected = false;
     private sandboxConfig?: SandboxConfig;
     private readonly sandboxPolicyMode: SandboxPolicyMode;
@@ -2491,6 +2493,7 @@ export class CodexAppServerClient {
 
     async compactThread(opts: { threadId: string }): Promise<CompactConversationResponse> {
         const params: CompactConversationParams = { threadId: opts.threadId };
+        if (opts.threadId === this._threadId) this.threadContextEpoch += 1;
         return await this.request('thread/compact/start', params) as CompactConversationResponse;
     }
 
@@ -2502,6 +2505,7 @@ export class CodexAppServerClient {
             threadId: opts.threadId,
             numTurns: opts.numTurns,
         };
+        if (opts.threadId === this._threadId) this.threadContextEpoch += 1;
         return await this.request('thread/rollback', params) as RollbackConversationResponse;
     }
 
@@ -3325,6 +3329,15 @@ export class CodexAppServerClient {
 
     // ─── State queries ──────────────────────────────────────────
 
+    /**
+     * Names the model context later turns build on: the main thread, the app-server process holding it, and its
+     * compactions and rollbacks. A different value means inputs sent before may no longer be in that context
+     * (carryOverPromptBlocks.ts).
+     */
+    threadContext(): string {
+        return `${this._threadId}:${this.processEpoch}:${this.threadContextEpoch}`;
+    }
+
     hasActiveThread(): boolean {
         return this._threadId !== null;
     }
@@ -3717,6 +3730,11 @@ export class CodexAppServerClient {
             // Deltas are too many to log.
             if (!/delta$/i.test(method)) logger.debug(`[CodexAppServer] Diverted ${method} from thread ${threadId}`);
             return;
+        }
+        // The main thread's compaction summarizes earlier inputs (`thread/compacted`, or a `contextCompaction` item).
+        if (threadId === this._threadId && (method === 'thread/compacted'
+            || ((method === 'item/started' || method === 'item/completed') && params?.item?.type === 'contextCompaction'))) {
+            this.threadContextEpoch += 1;
         }
         if (method === 'turn/completed' || method === 'turn/aborted') {
             const turnId = this.extractTurnId(params);

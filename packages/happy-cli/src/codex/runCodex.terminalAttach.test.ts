@@ -91,6 +91,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         supportsGoalActions = () => false;
         get threadId() { return threadId; }
         hasActiveThread = () => threadId !== null;
+        threadContext = () => 'thread-context';
         readThread = vi.fn(async () => ({ thread: { id: threadId, turns: [] } }));
         async connect() {}
         async listSkills() { return undefined; }

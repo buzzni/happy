@@ -7752,3 +7752,26 @@ describe('ChatGPT plan observation (aplus specs/org-member-ai-plan-usage H3)', (
         await client.disconnect();
     });
 });
+
+describe('CodexAppServerClient thread context (Saycode specs/personal-memory-next-stages R18)', () => {
+    it('changes when the main thread is compacted or rolled back, not for another thread', async () => {
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient();
+        (client as any)._threadId = 'own-thread';
+        const initial = client.threadContext();
+        (client as any).handleNotification('thread/compacted', { threadId: 'other-thread', turnId: 'turn-1' });
+        (client as any).handleNotification('item/completed', { threadId: 'other-thread', turnId: 'turn-1', item: { id: 'c1', type: 'contextCompaction' } });
+        expect(client.threadContext()).toBe(initial);
+        (client as any).handleNotification('thread/compacted', { threadId: 'own-thread', turnId: 'turn-1' });
+        const compacted = client.threadContext();
+        expect(compacted).not.toBe(initial);
+        (client as any).handleNotification('item/started', { threadId: 'own-thread', turnId: 'turn-2', item: { id: 'c2', type: 'contextCompaction' } });
+        expect(client.threadContext()).not.toBe(compacted);
+        const beforeRollback = client.threadContext();
+        vi.spyOn(client as any, 'request').mockResolvedValue({ thread: { id: 'own-thread' } });
+        await client.rollbackThread({ threadId: 'own-thread', numTurns: 1 });
+        expect(client.threadContext()).not.toBe(beforeRollback);
+        (client as any)._threadId = 'next-thread';
+        expect(client.threadContext()).not.toBe(beforeRollback);
+    });
+});
