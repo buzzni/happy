@@ -575,6 +575,48 @@ describe('runServerAutomationTick', () => {
     expect(store.state().schedules[0]!.nextRunAt).toBe(input.now + 900_000)
   })
 
+  it.each(['gemini', 'opencode'] as const)('starts a deferred manual %s run when the previous process stays alive but its turn has ended', async agent => {
+    const { input, store, transport, now, spawnSession, decryptPayload } = setup({
+      claim: { ok: true, value: { runId: 'run-idle', claimToken: 'claim-idle' } },
+    })
+    const requestedAt = now - 1_000
+    const cache = input.cache.read()
+    input.cache.read = () => ({ ...cache, automations: [{ ...cacheRecord(), revision: 3, runRequestedAt: requestedAt }] })
+    input.decryptPayload = (row, key) => ({ ...decryptPayload(row, key), agent })
+    store.write({ ...store.read(), schedules: [{
+      automationId: 'automation-1', generation: 2, nextRunAt: now + 900_000, lastSessionId: 'previous',
+    }] })
+    input.isSessionRunning = () => true
+    const idle = { thinking: false, hasOpenToolCall: false, lastTurnEndAt: now - 5_000, updatedAt: now }
+    for (const report of [
+      undefined, { ...idle, lastTurnEndAt: undefined }, { ...idle, thinking: true }, { ...idle, hasOpenToolCall: true },
+      { ...idle, pendingUserInput: true }, { ...idle, launchedBackgroundJob: true }, { ...idle, lastUserInteractionAt: now },
+      { ...idle, lastTurnEndAt: now - 200_000, updatedAt: now - 180_000 },
+    ]) {
+      input.getSessionRuntime = () => report
+      await runServerAutomationTick(input)
+      input.now += 1_000
+    }
+    expect(transport.claim).not.toHaveBeenCalled()
+    input.getSessionRuntime = id => id === 'previous' ? { ...idle, updatedAt: input.now } : undefined
+    await runServerAutomationTick(input)
+    await runServerAutomationTick(input)
+    expect(transport.claim.mock.calls.map(([claim]) => claim.scheduledFor)).toEqual([requestedAt])
+    expect(spawnSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the overlap guard for a regular occurrence even after a clean turn end', async () => {
+    const { input, store, transport, now, decryptPayload } = setup()
+    input.decryptPayload = (row, key) => ({ ...decryptPayload(row, key), agent: 'gemini' as const })
+    store.write({ ...store.read(), schedules: [{
+      automationId: 'automation-1', generation: 2, nextRunAt: now, lastSessionId: 'previous',
+    }] })
+    input.isSessionRunning = () => true
+    input.getSessionRuntime = () => ({ thinking: false, hasOpenToolCall: false, lastTurnEndAt: now - 5_000, updatedAt: now })
+    await runServerAutomationTick(input)
+    expect(transport.claim).not.toHaveBeenCalled()
+  })
+
   it('uses a newer request instead of the old deferred time after a second click', async () => {
     const { input, store, transport, now } = setup()
     const cache = input.cache.read()
