@@ -2386,10 +2386,14 @@ export async function runServerAutomationTick(
         recordsMissedRuns: cache.missedRunRecord === true, catchesUp: cache.catchUpClaim === true,
       }, automation, payload, schedule, now)
       if (missed === 'retry' || missed === 'recorded') continue
+      // A busy session moves the next local check. The server's run-now window and
+      // occurrence identity still use the original request time, until a newer request supersedes it.
+      const scheduledFor = automation.runRequestedAt != null && schedule.deferredRunRequestAt === automation.runRequestedAt
+        ? automation.runRequestedAt : schedule.nextRunAt
       const claim = await input.transport.claim({
         automationId: automation.automationId,
         generation: automation.generation,
-        scheduledFor: schedule.nextRunAt,
+        scheduledFor,
         ...(missed === 'catch-up' ? { catchUp: true as const } : {}),
       })
       if (!claim.ok || !claim.value) {
@@ -2401,9 +2405,9 @@ export async function runServerAutomationTick(
           input.logDebug?.(`[server-automation] ${automation.automationId} once claim denied; original occurrence retained for reconfirmation`)
           continue
         }
-        if (claim.error === 'already-claimed') markOnceOccurrenceSpent(input, automation.automationId, payload, schedule.nextRunAt)
+        if (claim.error === 'already-claimed') markOnceOccurrenceSpent(input, automation.automationId, payload, scheduledFor)
         if (claim.error === 'claim-denied' || claim.error === 'already-claimed'
-          || (claim.error === 'active-run' && schedule.runRequestRevision == null)) {
+          || (claim.error === 'active-run' && scheduledFor !== automation.runRequestedAt)) {
           advanceSchedule(input, automation.automationId, payload, now)
           deferInactiveGithubIssueProgressMarkerCleanup(input, automation, payload)
           if (payload.githubTrigger) schedulePendingGithubEvent(input, automation, now)
@@ -2415,7 +2419,7 @@ export async function runServerAutomationTick(
         continue
       }
 
-      markOnceOccurrenceSpent(input, automation.automationId, payload, schedule.nextRunAt)
+      markOnceOccurrenceSpent(input, automation.automationId, payload, scheduledFor)
       advanceSchedule(input, automation.automationId, payload, now)
       runId = claim.value.runId as string
       claimToken = claim.value.claimToken as string
