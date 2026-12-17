@@ -96,7 +96,7 @@ function clientTurnPromptBlockMatches(prompt: string | undefined): Array<{ block
     .filter(({ block }) => stripClientTurnPromptBlocks(block) === undefined);
 }
 
-function clientTurnPromptBlocks(prompt: string | undefined): string[] {
+export function clientTurnPromptBlocks(prompt: string | undefined): string[] {
   return clientTurnPromptBlockMatches(prompt).map(({ block }) => block);
 }
 
@@ -126,7 +126,7 @@ export function clientTurnPromptChange(
   };
 }
 
-const clientTurnBlockToken = (block: string) => /^<!-- saycode:client-turn-prompt:([a-z0-9]+-[a-z0-9]+):start -->/.exec(block)?.[1] ?? '?';
+export const clientTurnBlockToken = (block: string) => /^<!-- saycode:client-turn-prompt:([a-z0-9]+-[a-z0-9]+):start -->/.exec(block)?.[1] ?? '?';
 
 /**
  * Takes out the client-turn blocks the client marked as belonging to one turn (`turnOnlyPromptTokens`).
