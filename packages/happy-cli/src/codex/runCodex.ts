@@ -3230,9 +3230,9 @@ export async function runCodex(opts: {
                             : message.mode.effort,
                         extraInputItems: [...imageInputs.inputItems, ...skillInputs],
                     }).catch(error => { memoryIngest?.onSettled(); throw error; }).finally(async () => {
-                        lessonFrame.detail.abort();
                         // Recorded even after a failed turn: it may already have changed files. A
                         // missing record only makes a later restore more cautious.
+                        lessonFrame.detail.abort();
                         await checkpointComposition.localHistory?.afterTurn().catch((error) => {
                             logger.debug('[Codex] local history record after turn failed', error);
                         });
