@@ -205,7 +205,13 @@ function readAdvertisement(message: Record<string, unknown>): ChannelHostAdverti
     return {
         protocolVersion: CHANNEL_HOST_PROTOCOL_VERSION, custody, isolation, providers: [...providers], hostKey, fingerprint,
         ...(message.deliver === 1 ? { deliver: 1 as const } : {}),
+        ...(message.deliverPrincipal === 1 ? { deliverPrincipal: 1 as const } : {}),
     };
+}
+
+/** The user a bound host serves (Saycode specs/automation-result-delivery-shared-pc R6); null when unbound or malformed. */
+function readBoundUserId(value: unknown): string | null {
+    return typeof value === 'string' && value.length > 0 && value.length <= 200 ? value : null;
 }
 
 const DELIVERY_STATUSES = new Set<AutomationDeliveryOutcome>(['sent', 'failed', 'unknown']);
@@ -237,6 +243,8 @@ export function createChannelHostSupervisor(deps: {
         startedAt: number;
         ready: boolean;
         canDeliver: boolean;
+        /** The `ready` advertisement, so a later `binding` can update it. */
+        advertisement: ChannelHostAdvertisement | undefined;
         unavailableReason: string | null;
         exited: Promise<void>;
         pending: Map<string, (result: ChannelHostCallResult) => void>;
@@ -257,6 +265,7 @@ export function createChannelHostSupervisor(deps: {
     };
 
     const setReady = (target: Running, advertisement: ChannelHostAdvertisement | undefined) => {
+        target.advertisement = advertisement;
         target.ready = advertisement !== undefined;
         target.canDeliver = advertisement?.deliver === 1;
         deps.onAdvertisement(advertisement);
@@ -298,6 +307,11 @@ export function createChannelHostSupervisor(deps: {
             deps.log(`unavailable:${reason}`);
             target.unavailableReason = reason;
             setReady(target, undefined);
+        } else if (message.t === 'binding') {
+            if (!target.advertisement) return;
+            const { boundUserId: _previous, ...rest } = target.advertisement;
+            const boundUserId = readBoundUserId(message.boundUserId);
+            setReady(target, boundUserId ? { ...rest, boundUserId } : rest);
         } else if (message.t === 'settings-result' && isNonEmptyString(message.id)) {
             const resolve = target.pending.get(message.id);
             if (!resolve) return;
@@ -358,6 +372,7 @@ export function createChannelHostSupervisor(deps: {
             startedAt: Date.now(),
             ready: false,
             canDeliver: false,
+            advertisement: undefined,
             unavailableReason: null,
             exited: new Promise<void>((resolve) => { markExited = resolve; }),
             pending: new Map(),

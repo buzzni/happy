@@ -24,7 +24,7 @@ const stateSchema = z.object({
   version: z.literal(1),
   incidents: z.record(id, z.object({ signature: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), firstAt: time, alertedAt: time })),
   delivered: z.array(z.object({ key: z.string().min(1).max(260), at: time })).max(1_000),
-  awaiting: z.array(z.object({ runId: id, automationId: id, sessionId: id, at: time })).max(1_000),
+  awaiting: z.array(z.object({ runId: id, automationId: id, sessionId: id, at: time, principalUserId: id.optional() })).max(1_000),
 })
 
 const empty = (): AutomationDeliveryState => ({ version: 1, incidents: {}, delivered: [], awaiting: [] })

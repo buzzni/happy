@@ -52,8 +52,9 @@ function harness(options: { delivery?: AutomationDelivery; outcome?: 'sent' | 'f
     fail: (runId: string, failureCode: string | null = 'GRANT_EXCHANGE_FAILED') => coordinator.runFailed({
       automationId: 'automation-1', runId, payload: current, failureCode,
     }),
-    start: (runId: string) => coordinator.runStarted({
+    start: (runId: string, principalUserId?: string) => coordinator.runStarted({
       automationId: 'automation-1', runId, payload: current, sessionId: 'session-1', awaitsTurn: true,
+      ...(principalUserId ? { principalUserId } : {}),
     }),
     finish: (runId: string, status: 'completed' | 'failed' | 'cancelled', finalAnswer: string | null = null, silent = false) =>
       coordinator.turnFinished({ sessionId: 'session-1', result: { runId, status, finalAnswer, silent } }),
@@ -123,6 +124,29 @@ describe('createAutomationDeliveryCoordinator', () => {
       text: '🗓 Morning report\n\nThree new issues.', dedupeKey: 'run-1:result',
     }])
     expect(h.state().awaiting).toEqual([])
+  })
+
+  // Saycode specs/automation-result-delivery-shared-pc R2 — the principal Studio judged for this run goes with its
+  // result and alerts, kept with the awaited turn so a daemon restart in between does not lose it.
+  it('names the run principal Studio judged on the result and on a failure alert', async () => {
+    const h = harness()
+    h.start('run-1', 'U-creator')
+    expect(h.state().awaiting).toEqual([expect.objectContaining({ runId: 'run-1', principalUserId: 'U-creator' })])
+    await h.finish('run-1', 'completed', 'Three new issues.')
+    expect(h.sent[0]).toMatchObject({ kind: 'result', principalUserId: 'U-creator' })
+    await h.coordinator.runFailed({ automationId: 'automation-1', runId: 'run-2', payload: payload({ version: 1, locale: 'en', result: target, failure: 'same' }),
+      failureCode: 'TURN_FAILED', principalUserId: 'U-creator' })
+    expect(h.sent[1]).toMatchObject({ kind: 'failure', principalUserId: 'U-creator' })
+  })
+
+  it('names no principal when the run never reached Studio, and never takes one from the payload', async () => {
+    const h = harness()
+    h.setPayload({ ...payload({ version: 1, locale: 'en', result: target, failure: 'same' }), principalUserId: 'U-forged' } as ServerAutomationPayload)
+    h.start('run-1')
+    await h.finish('run-1', 'completed', 'answer')
+    await h.fail('run-2')
+    expect(h.sent).toHaveLength(2)
+    for (const request of h.sent) expect(request).not.toHaveProperty('principalUserId')
   })
 
   it('sends nothing for a silent, empty or cancelled turn', async () => {

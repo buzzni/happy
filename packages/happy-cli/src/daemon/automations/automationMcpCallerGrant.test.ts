@@ -83,6 +83,26 @@ describe('exchangeAutomationMcpCallerGrant', () => {
     }
   })
 
+  // Saycode specs/automation-result-delivery-shared-pc R1·R2 — Studio names the run principal it judged, so a shared
+  // PC's channel host can send this run's messenger result to that person only.
+  it("carries Studio's judged run principal, and drops a malformed one", async () => {
+    const respond = (extra: Record<string, unknown>) => vi.fn(async () => new Response(JSON.stringify({
+      grant: 'SIGNED-GRANT', projectId: 'P-1', expiresAt: Date.now() + 60_000,
+      bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [], ...extra,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    const exchange = () => exchangeAutomationMcpCallerGrant({
+      configUrl: 'https://saycode.ai/api/me/mcp-config', machineToken: 'machine-token', machineId: 'M-1', runId: 'R-1', claimToken: 'claim-token',
+    })
+    vi.stubGlobal('fetch', respond({ principalUserId: 'U-creator' }))
+    await expect(exchange()).resolves.toMatchObject({ ok: true, value: { principalUserId: 'U-creator' } })
+    for (const principalUserId of [42, '', 'x'.repeat(201)]) {
+      vi.stubGlobal('fetch', respond({ principalUserId }))
+      const result = await exchange()
+      expect(result).toMatchObject({ ok: true, value: { mcpCallerGrant: 'SIGNED-GRANT' } })
+      expect(result.ok && result.value && 'principalUserId' in result.value).toBe(false)
+    }
+  })
+
   // specs/automation-company-owner-identity R2 — 회사 happy 계정 소유
   // 자동화는 개인 커넥터 대상 사용자가 없어 서버가 no-grant 로 응답한다.
   // 후속 R12~R14에서는 no-grant도 정책과 함께 전달되어 executor가 fail-closed

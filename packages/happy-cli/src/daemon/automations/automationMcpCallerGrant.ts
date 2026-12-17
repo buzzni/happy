@@ -9,6 +9,11 @@ export type AutomationMcpSpawnContext = {
   requiredConnectors: string[]
   /** specs/agent-browser-shared-profiles — the run principal's session-user attestation (shared Agent Browser machines). */
   browserAttestation?: string
+  /**
+   * Saycode specs/automation-result-delivery-shared-pc R1·R2 — the Studio user Studio judged this run's principal.
+   * Only carried to the channel host with this run's messenger result; it grants nothing here.
+   */
+  principalUserId?: string
 }
 
 export type AutomationMcpCallerGrantResult =
@@ -52,6 +57,10 @@ function parseExchangeResponse(value: unknown): { context: AutomationMcpSpawnCon
       // A malformed one is dropped: the run still goes, only without the browser.
       ...(typeof row.browserAttestation === 'string' && row.browserAttestation && row.browserAttestation.length <= 4096
         ? { browserAttestation: row.browserAttestation }
+        : {}),
+      // A malformed one is dropped too: a shared PC then sends the result nowhere, an own PC is unaffected.
+      ...(typeof row.principalUserId === 'string' && row.principalUserId && row.principalUserId.length <= 200
+        ? { principalUserId: row.principalUserId }
         : {}),
       mcpConfigProjectId: row.projectId,
       bindingStatus,

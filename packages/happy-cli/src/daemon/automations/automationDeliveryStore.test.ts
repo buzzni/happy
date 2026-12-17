@@ -10,7 +10,8 @@ const state = {
   version: 1 as const,
   incidents: { 'automation-1': { signature: 'TURN_FAILED', firstAt: 1, alertedAt: 2 } },
   delivered: [{ key: 'run-1:failure', at: 2 }],
-  awaiting: [{ runId: 'run-2', automationId: 'automation-1', sessionId: 'session-1', at: 3 }],
+  // The run principal Studio judged (Saycode specs/automation-result-delivery-shared-pc R2) survives a daemon restart.
+  awaiting: [{ runId: 'run-2', automationId: 'automation-1', sessionId: 'session-1', at: 3, principalUserId: 'U-creator' }],
 }
 
 describe('createAutomationDeliveryStore', () => {

@@ -313,6 +313,43 @@ describe('createChannelHostSupervisor', () => {
         expect(supervisor.canDeliver()).toBe(true);
     });
 
+    // Saycode specs/automation-result-delivery-shared-pc R6 — a host that checks the run principal on a shared PC says
+    // so, and says whom it serves once bound, so Desktop offers delivery there only to that person.
+    it('advertises a principal-checking host and the user it serves, updated as it binds and unbinds', async () => {
+        const supervisor = make();
+        supervisor.start();
+        children[0].send({ ...ready, deliver: 1, deliverPrincipal: 1 });
+        await flush();
+        expect(advertisements.at(-1)).toEqual({ ...advertisement, deliver: 1, deliverPrincipal: 1 });
+        children[0].send({ t: 'binding', boundUserId: 'U-bound' });
+        await flush();
+        expect(advertisements.at(-1)).toEqual({ ...advertisement, deliver: 1, deliverPrincipal: 1, boundUserId: 'U-bound' });
+        children[0].send({ t: 'binding', boundUserId: null });
+        await flush();
+        expect(advertisements.at(-1)).toEqual({ ...advertisement, deliver: 1, deliverPrincipal: 1 });
+        for (const boundUserId of [42, '', 'x'.repeat(201)]) children[0].send({ t: 'binding', boundUserId });
+        await flush();
+        expect(advertisements.at(-1)).toEqual({ ...advertisement, deliver: 1, deliverPrincipal: 1 });
+    });
+
+    it('ignores a binding from a host that has not said ready', async () => {
+        const supervisor = make();
+        supervisor.start();
+        children[0].send({ t: 'binding', boundUserId: 'U-bound' });
+        await flush();
+        expect(advertisements).toEqual([]);
+    });
+
+    it('carries the run principal to the host with the delivery', async () => {
+        const supervisor = make();
+        supervisor.start();
+        children[0].send({ ...ready, deliver: 1, deliverPrincipal: 1 });
+        await flush();
+        void supervisor.deliver({ ...deliverRequest, principalUserId: 'U-bound' });
+        await flush();
+        expect(children[0].written.find((line) => line.t === 'deliver')).toMatchObject({ request: { principalUserId: 'U-bound' } });
+    });
+
     it('never asks an older host to deliver, since it would drop the message without an answer', async () => {
         const supervisor = make();
         expect(supervisor.canDeliver()).toBe(false);
