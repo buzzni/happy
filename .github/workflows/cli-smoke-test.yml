@@ -253,6 +253,13 @@ jobs:
     - name: Build package
       run: pnpm --filter @buzzni/happy-cli build
 
+    - name: Verify extension launch paths and hidden console defaults
+      run: >-
+        pnpm --filter @buzzni/happy-cli exec vitest run --project unit
+        src/aplus/launchMcpServers.test.ts
+        src/utils/windowsHiddenConsole.test.ts
+        -t "Chrome Tools|withWindowsHideDefault"
+
     - name: Verify Desktop login scope, app loss and idle reconnect
       timeout-minutes: 5
       run: >-

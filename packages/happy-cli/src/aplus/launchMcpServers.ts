@@ -12,8 +12,8 @@
  * them: log lines and drop reports carry names and counts only, and the seed is not one of the keys
  * `captureSaycodeAgentEnvironment` records.
  */
-import { readFileSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { join, win32 } from 'node:path'
 import { logger } from '@/ui/logger'
 import { CUA_DRIVER_SERVER } from '@/toolPolicy/cuaShadow'
 import { LAUNCH_MCP_SERVERS_ENV, takeLaunchMcpServersSeed } from './launchMcpSeed'
@@ -194,7 +194,26 @@ export function consumeLaunchMcpServersSeed(env: NodeJS.ProcessEnv): Record<stri
         logger.debug('[launch-mcp] seed does not parse; no servers added')
         return {}
     }
-    return parseLaunchMcpServers(parsed)?.servers ?? {}
+    const servers = parseLaunchMcpServers(parsed)?.servers ?? {}
+    if (process.platform === 'win32' && servers['chrome-tools']) {
+        servers['chrome-tools'] = windowsChromeToolsLaunch(servers['chrome-tools'], env)
+    }
+    return servers
+}
+
+// Pass each path as its own UTF-16 argument. No batch file or interpolated cmd.exe line.
+// The console remains hidden through the session's windowsHiddenConsoleInstall default.
+export function windowsChromeToolsLaunch(server: LaunchMcpServer, env: NodeJS.ProcessEnv,
+    isFile = (file: string) => { try { return statSync(file).isFile() } catch { return false } }): LaunchMcpServer {
+    if (server.transport !== 'stdio' || server.extensionId !== 'buzzni.chrome-tools' || server.command !== 'npx') return server
+    for (const entry of (env.PATH ?? env.Path ?? '').split(';')) {
+        const root = entry.trim().replace(/^"(.*)"$/, '$1')
+        if (!/^[a-z]:[\\/]/i.test(root)) continue
+        const command = win32.join(root, 'node.exe')
+        const cli = win32.join(root, 'node_modules', 'npm', 'bin', 'npx-cli.js')
+        if (isFile(command) && isFile(cli)) return { ...server, command, args: [cli, ...(server.args ?? [])] }
+    }
+    return server
 }
 
 function jsonFile(path: string): unknown {
