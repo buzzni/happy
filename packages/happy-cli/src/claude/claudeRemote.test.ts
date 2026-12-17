@@ -2857,6 +2857,133 @@ describe('client-turn prompt blocks on a running provider', () => {
         expect(sent).toEqual(['first', 'again']);
     });
 
+    describe('carry-over blocks (Saycode specs/personal-memory-next-stages R16–R19)', () => {
+        const memory = wrapClientTurnPrompt('PERSONAL MEMORY')!;
+        const memoryToken = memory.split('\n')[0].replace('<!-- saycode:client-turn-prompt:', '').replace(':start -->', '');
+        const withMemory: EnhancedMode = { ...started, appendSystemPrompt: `${started.appendSystemPrompt}\n\n${memory}`, carryOverPromptTokens: [memoryToken] };
+
+        /** Like `sentFor`, with SDK events the provider emits before each input's result. */
+        async function sentWithEvents(inputs: Array<{ message: unknown; mode: EnhancedMode; before?: unknown[]; result?: Record<string, unknown> }>) {
+            const sent: unknown[] = [];
+            vi.mocked(query).mockImplementation((args: any) => ({
+                setPermissionMode: vi.fn(),
+                mcpServerStatus: vi.fn(async () => []),
+                async *[Symbol.asyncIterator]() {
+                    let turn = 0;
+                    for await (const message of args.prompt) {
+                        sent.push((message as any).message.content);
+                        const input = inputs[turn++];
+                        for (const event of input?.before ?? []) yield event as any;
+                        yield (input?.result ?? { type: 'result', subtype: 'success' }) as any;
+                    }
+                },
+            }) as any);
+            let index = 0;
+            await claudeRemote({
+                sessionId: null,
+                path: process.cwd(),
+                allowedTools: [],
+                hookSettingsPath: '/tmp/happy-test-settings.json',
+                nextMessage: async () => (inputs[index++] as any) ?? null,
+                onReady: vi.fn(),
+                canCallTool: async () => ({ behavior: 'allow' }) as any,
+                isAborted: () => false,
+                onSessionFound: vi.fn(),
+                onThinkingChange: vi.fn(),
+                onMessage: vi.fn(),
+            });
+            return sent;
+        }
+
+        it('sends a marked block once while it stays the same, though the provider started without it', async () => {
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory },
+                { message: 'two', mode: withMemory },
+                { message: 'three', mode: withMemory },
+            ])).toEqual(['first', `${memory}\n\none`, 'two', 'three']);
+        });
+
+        it('keeps sending the same block when the client did not mark it', async () => {
+            const unmarked: EnhancedMode = { ...withMemory, carryOverPromptTokens: undefined };
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: unmarked },
+                { message: 'two', mode: unmarked },
+            ])).toEqual(['first', `${memory}\n\none`, `${memory}\n\ntwo`]);
+        });
+
+        it('sends it again after the provider compacted its context', async () => {
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory, before: [{ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 1 } }] },
+                { message: 'two', mode: withMemory },
+            ])).toEqual(['first', `${memory}\n\none`, `${memory}\n\ntwo`]);
+        });
+
+        it('does not count a turn that ended in an error as delivered', async () => {
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory, result: { type: 'result', subtype: 'error_during_execution', is_error: true } },
+                { message: 'two', mode: withMemory },
+                { message: 'three', mode: withMemory },
+            ])).toEqual(['first', `${memory}\n\none`, `${memory}\n\ntwo`, 'three']);
+        });
+
+        it('sends it again after a steer joined the turn that carried it', async () => {
+            const sent: unknown[] = [];
+            let steer: ((text: string) => Promise<boolean>) | null = null;
+            vi.mocked(query).mockImplementation((args: any) => ({
+                setPermissionMode: vi.fn(),
+                mcpServerStatus: vi.fn(async () => []),
+                async *[Symbol.asyncIterator]() {
+                    const prompt = (args.prompt as AsyncIterable<any>)[Symbol.asyncIterator]();
+                    for (;;) {
+                        const next = await prompt.next();
+                        if (next.done) return;
+                        sent.push(next.value.message.content);
+                        if (sent.length === 2) {
+                            expect(await steer!('apply this now')).toBe(true);
+                            sent.push((await prompt.next()).value.message.content);
+                        }
+                        yield { type: 'result', subtype: 'success' } as any;
+                    }
+                },
+            }) as any);
+            const inputs = [
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory },
+                { message: 'two', mode: withMemory },
+            ];
+            let index = 0;
+            await claudeRemote({
+                sessionId: null,
+                path: process.cwd(),
+                allowedTools: [],
+                hookSettingsPath: '/tmp/happy-test-settings.json',
+                nextMessage: async () => (inputs[index++] as any) ?? null,
+                onReady: vi.fn(),
+                canCallTool: async () => ({ behavior: 'allow' }) as any,
+                isAborted: () => false,
+                onSessionFound: vi.fn(),
+                onThinkingChange: vi.fn(),
+                onMessage: vi.fn(),
+                onActiveInputReady: (sender) => { if (sender) steer = sender; },
+            });
+
+            expect(sent).toEqual(['first', `${memory}\n\none`, 'apply this now', `${memory}\n\ntwo`]);
+        });
+
+        it('sends it again after a turn that did not carry it', async () => {
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory },
+                { message: 'someone else', mode: started },
+                { message: 'two', mode: withMemory },
+            ])).toEqual(['first', `${memory}\n\none`, 'someone else', `${memory}\n\ntwo`]);
+        });
+    });
+
     it('keeps an attachment turn structured and a slash command first', async () => {
         const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAA' } };
         const { sent } = await sentFor([

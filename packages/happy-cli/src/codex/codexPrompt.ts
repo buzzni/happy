@@ -18,6 +18,8 @@ export interface CodexEnhancedMode {
     model?: string;
     /** Happy app instructions appended to the first Codex prompt for option chips. */
     appendSystemPrompt?: string;
+    /** Tokens of the client-turn blocks a completed turn need not resend while unchanged (carryOverPromptBlocks.ts); not part of the mode hash. */
+    carryOverPromptTokens?: string[];
     /** Explicit policy for Saycode-owned instructions. Missing preserves legacy enabled behavior. */
     saycodeSystemPromptEnabled?: boolean;
     /** Per-block overrides; default-on blocks do not inherit the master policy. */

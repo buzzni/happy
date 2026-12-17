@@ -138,8 +138,10 @@ import {
     resolveInitialSaycodeAppendSystemPrompt,
     resolveMessagePromptBlocks,
     resolveSaycodeAppendSystemPromptForMessage,
+    splitClientTurnPromptBlocks,
     withoutTurnScopedBlocks,
 } from '@/prompt/promptProvenance';
+import { createCarryOverPromptBlocks, type CarryOverTurn } from '@/prompt/carryOverPromptBlocks';
 import { buildCodexThreadBackfillEnvelopes } from './utils/threadImageBackfill';
 import type { LessonReviewWorker } from '@/memory/lessonReviewWorker';
 import { createLazyLessonSessionHost } from '@/memory/lessonSessionHost';
@@ -908,6 +910,7 @@ export async function runCodex(opts: {
             permissionMode: messagePermissionMode || 'default',
             model: messageModel,
             appendSystemPrompt: messageAppendSystemPrompt,
+            carryOverPromptTokens: message.meta?.carryOverPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
             saycodePromptBlocks: messagePromptBlocks.turn,
             effort: messageEffort,
@@ -2501,6 +2504,13 @@ export async function runCodex(opts: {
     });
 
     let appendSystemPromptInjected = false;
+    /*
+     * Client-turn blocks marked as carrying over (Desktop's personal memory in a private project) that a completed turn
+     * already put in the thread: left out of later inputs until they change, a turn goes without them, or the thread
+     * context changes — another thread, a new app-server process, a compaction (Saycode specs/personal-memory-next-stages R16–R19).
+     */
+    const carryOver = createCarryOverPromptBlocks();
+    let carryOverContext: string | null = null;
     // Assigned inside the `try` once the loop's stop gate exists; called from
     // its `finally`. Until then there is no stop to report.
     let reportManagedStop: () => Promise<void> = async () => undefined;
@@ -3130,9 +3140,16 @@ export async function runCodex(opts: {
                         skillInputs.push(skill);
                     }
                     if (canApplyContinuation && literalTurnText) preparedContinuation = deferredContinuation.prepare(message.message, { literalText: true });
+                    if (client.threadContext() !== carryOverContext) {
+                        carryOver.reset();
+                        carryOverContext = client.threadContext();
+                    }
+                    // The legacy first turn takes the whole append prompt; otherwise only this turn's client-turn blocks go in.
+                    const carryOverTurn: CarryOverTurn | null = includeAppendSystemPrompt ? null
+                        : carryOver.prepare(splitClientTurnPromptBlocks(message.mode.appendSystemPrompt).turn, message.mode.carryOverPromptTokens);
                     const turnPrompt = (reviewInstruction ? `${reviewInstruction}\n\n` : '') + buildCodexTurnPrompt({
                         message: preparedContinuation?.text ?? message.message,
-                        mode: message.mode,
+                        mode: carryOverTurn ? { ...message.mode, appendSystemPrompt: carryOverTurn.send } : message.mode,
                         includeAppendSystemPrompt,
                         hasTitle: titleCoveredForTurn({
                             hasTitle: session.hasTitle(),
@@ -3229,7 +3246,7 @@ export async function runCodex(opts: {
                             ? (isSupportedCodexReasoningEffort(appliedRoute.effort) ? appliedRoute.effort : undefined)
                             : message.mode.effort,
                         extraInputItems: [...imageInputs.inputItems, ...skillInputs],
-                    }).catch(error => { memoryIngest?.onSettled(); throw error; }).finally(async () => {
+                    }).catch(error => { memoryIngest?.onSettled(); carryOver.reset(); throw error; }).finally(async () => {
                         // Recorded even after a failed turn: it may already have changed files. A
                         // missing record only makes a later restore more cautious.
                         lessonFrame.detail.abort();
@@ -3238,6 +3255,9 @@ export async function runCodex(opts: {
                         });
                     });
                     latency?.finish(result.aborted ? 'cancelled' : 'completed');
+                    // Only a turn that completed put its carried-over blocks in the thread.
+                    if (!result.aborted && !latestCodexFailure) carryOverTurn?.settle();
+                    else carryOver.reset();
                     lessonFrame.acceptingSteer = false;
                     if (lessonFrame.pendingSteer) preemptLessonReview();
                     if (latestCodexFailure && !upgradeRetry && codexUpgradeRequired(latestCodexFailure, await codexSelfUpdate.runningVersion)) {
