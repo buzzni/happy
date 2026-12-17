@@ -3,8 +3,8 @@
  *
  * Its own file rather than a field of the automation runtime state: an older daemon parses that
  * state strictly, and a field it does not know must never be a reason for it to drop the reports
- * it still owes the server. What is kept here is ids, closed codes and times — never a task name,
- * an answer or a target (`automationDelivery.ts`).
+ * it still owes the server. What is kept here is ids, closed codes, times and a digest of where a
+ * result was to go — never a task name, an answer or a target itself (`automationDelivery.ts`).
  *
  * A file that does not parse is read as empty and left as it is until the next write: losing the
  * ledger costs one repeated alert at most, while refusing to start would cost the whole daemon.
@@ -24,7 +24,7 @@ const stateSchema = z.object({
   version: z.literal(1),
   incidents: z.record(id, z.object({ signature: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), firstAt: time, alertedAt: time })),
   delivered: z.array(z.object({ key: z.string().min(1).max(260), at: time })).max(1_000),
-  awaiting: z.array(z.object({ runId: id, automationId: id, sessionId: id, at: time, principalUserId: id.optional() })).max(1_000),
+  awaiting: z.array(z.object({ runId: id, automationId: id, sessionId: id, at: time, principalUserId: id.optional(), targetDigest: z.string().regex(/^[0-9a-f]{32}$/).optional() })).max(1_000),
 })
 
 const empty = (): AutomationDeliveryState => ({ version: 1, incidents: {}, delivered: [], awaiting: [] })

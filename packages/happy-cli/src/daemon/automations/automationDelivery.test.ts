@@ -139,6 +139,18 @@ describe('createAutomationDeliveryCoordinator', () => {
     expect(h.sent[1]).toMatchObject({ kind: 'failure', principalUserId: 'U-creator' })
   })
 
+  // Saycode specs/automation-result-delivery-shared-pc R5 — a result goes where it was meant to when the run started.
+  it('drops a result whose target changed after the run started, and keeps one whose target did not', async () => {
+    const h = harness()
+    h.start('run-1')
+    expect(h.state().awaiting[0].targetDigest).toMatch(/^[0-9a-f]{32}$/)
+    h.setPayload(payload({ version: 1, locale: 'en', result: elsewhere, failure: 'same' }))
+    expect(await h.finish('run-1', 'completed', 'answer')).toBe('skipped')
+    h.start('run-2')
+    expect(await h.finish('run-2', 'completed', 'answer')).toBe('sent')
+    expect(h.sent.map((request) => request.connectionId)).toEqual(['connection-2'])
+  })
+
   it('names no principal when the run never reached Studio, and never takes one from the payload', async () => {
     const h = harness()
     h.setPayload({ ...payload({ version: 1, locale: 'en', result: target, failure: 'same' }), principalUserId: 'U-forged' } as ServerAutomationPayload)

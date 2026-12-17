@@ -28,6 +28,8 @@
  * this run only. The tries live in memory: a daemon restart in between drops them.
  */
 
+import { createHash } from 'node:crypto'
+
 import type { AutomationDeliveryTarget } from '@slopus/happy-wire'
 
 import type { AutomationTurnResult } from '@/api/automationTurnTracker'
@@ -60,7 +62,11 @@ export interface AutomationDeliveryState {
   incidents: Record<string, AutomationFailureIncident>
   delivered: Array<{ key: string; at: number }>
   /** `principalUserId`: the Studio user Studio judged the run's principal (Saycode specs/automation-result-delivery-shared-pc R2). */
-  awaiting: Array<{ runId: string; automationId: string; sessionId: string; at: number; principalUserId?: string }>
+  /**
+   * `targetDigest`: a digest of where the result was to go when the run started — never the target itself — so a later
+   * change of target does not redirect this run's result (Saycode specs/automation-result-delivery-shared-pc R5).
+   */
+  awaiting: Array<{ runId: string; automationId: string; sessionId: string; at: number; principalUserId?: string; targetDigest?: string }>
 }
 
 export interface AutomationDeliveryStore {
@@ -179,6 +185,10 @@ function resultTarget(payload: ServerAutomationPayload | null | undefined): Auto
   return payload?.delivery?.result ?? null
 }
 
+function targetDigest(target: AutomationDeliveryTarget): string {
+  return createHash('sha256').update(JSON.stringify([target.machineId, target.connectionId, target.grantKey])).digest('hex').slice(0, 32)
+}
+
 function failureTarget(payload: ServerAutomationPayload | null | undefined): AutomationDeliveryTarget | null {
   const failure = payload?.delivery?.failure
   return failure === 'same' ? resultTarget(payload) : failure ?? null
@@ -278,7 +288,7 @@ export function createAutomationDeliveryCoordinator(deps: {
   }
 
   const finishTurn = async (
-    entry: { runId: string; automationId: string; principalUserId?: string },
+    entry: { runId: string; automationId: string; principalUserId?: string; targetDigest?: string },
     result: AutomationTurnResult,
   ): Promise<AutomationDeliveryOutcome | 'skipped'> => {
     if (result.status === 'cancelled') return 'skipped'
@@ -290,7 +300,7 @@ export function createAutomationDeliveryCoordinator(deps: {
   }
 
   const deliverResult = async (
-    entry: { runId: string; automationId: string; principalUserId?: string },
+    entry: { runId: string; automationId: string; principalUserId?: string; targetDigest?: string },
     answer: string,
     retries: number,
   ): Promise<AutomationDeliveryOutcome | 'skipped'> => {
@@ -298,6 +308,11 @@ export function createAutomationDeliveryCoordinator(deps: {
     const payload = deps.payloadFor(entry.automationId)
     const target = resultTarget(payload)
     if (!payload || !target) return 'skipped'
+    // Changed since the run started: this run's result belongs to where it was meant to go, which is no longer chosen.
+    if (entry.targetDigest && entry.targetDigest !== targetDigest(target)) {
+      deps.logDebug?.(`[automation-delivery] run=${entry.runId} result skipped: the target changed since the run started`)
+      return 'skipped'
+    }
     const outcome = await deliver(target, 'result', entry.runId, buildAutomationDeliveryText({
       kind: 'result', locale: payload.delivery?.locale, name: payload.name, answer,
     }), entry.principalUserId)
@@ -323,15 +338,17 @@ export function createAutomationDeliveryCoordinator(deps: {
       }
       const arrived = early.get(runId)
       early.delete(runId)
+      const startedTarget = resultTarget(payload)
+      const pinned = { ...(principalUserId ? { principalUserId } : {}), ...(startedTarget ? { targetDigest: targetDigest(startedTarget) } : {}) }
       if (arrived && arrived.sessionId === sessionId && deps.now() - arrived.at < EARLY_RESULT_MS) {
-        void finishTurn({ runId, automationId, ...(principalUserId ? { principalUserId } : {}) }, arrived.result)
+        void finishTurn({ runId, automationId, ...pinned }, arrived.result)
           .catch((error) => deps.logDebug?.(`[automation-delivery] run=${runId} early result not handled: ${error}`))
         return
       }
       update((state) => ({
         ...state,
         awaiting: [...state.awaiting.filter((entry) => entry.runId !== runId),
-          { runId, automationId, sessionId, at: deps.now(), ...(principalUserId ? { principalUserId } : {}) }],
+          { runId, automationId, sessionId, at: deps.now(), ...pinned }],
       }))
     },
 
