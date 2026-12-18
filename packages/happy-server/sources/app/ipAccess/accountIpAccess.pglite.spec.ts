@@ -120,6 +120,22 @@ describe('organization account IP access', () => {
         expect((await profile(orgToken, '198.51.100.9')).statusCode).toBe(403);
     });
 
+    it('refuses a work PC credential from outside the list on REST when remote work is allowed, as on its socket (R18)', async () => {
+        const daemon = await auth.workMachineExecutionIssuer!.mint({
+            purpose: 'daemon', accountId: ORG_ACCOUNT, machineId: 'machine-1', deviceId: 'device-1', generation: 1, expiresAt: Date.now() + 60_000,
+        }, Date.now());
+        const asWorkPc = (ip: string) => profile(daemon, ip);
+
+        await push([{ cidr: '203.0.113.0/24' }], undefined, { remoteWorkBlocked: false });
+        const outside = await asWorkPc('198.51.100.9');
+        expect(outside.statusCode).toBe(403);
+        expect(outside.json()).toMatchObject({ code: 'ORGANIZATION_IP_NOT_ALLOWED', clientIp: '198.51.100.9' });
+        expect((await asWorkPc('203.0.113.41')).statusCode).not.toBe(403);
+
+        await push([{ cidr: '203.0.113.0/24' }]);
+        expect((await asWorkPc('198.51.100.9')).statusCode).not.toBe(403);
+    });
+
     it('lifts control when the web server pushes no list', async () => {
         await push([{ cidr: '203.0.113.0/24' }]);
         await push(null);

@@ -15,7 +15,7 @@ import { RelayAuthorizationUnavailable } from "@/app/auth/enterpriseRelayAccess"
 /**
  * specs/org-ip-access-control — an organization's sync account answers only from the addresses it
  * allows. Runs after an account bearer or browser credential is recognised; device-bound daemon
- * credentials use their own decorators and never reach it. Decided from memory, never the database.
+ * credentials are decided by the `onRequest` hook below (R18). Decided from memory, never the database.
  */
 function refuseOutsideAllowedIps(request: FastifyRequest, reply: FastifyReply, accountId: string): boolean {
     if (isInClusterServiceCall(request.headers, request.socket?.remoteAddress)) return false;
@@ -31,7 +31,25 @@ export async function verifyWorkMachineDaemonBearer(request: FastifyRequest) {
     return grant && grant.purpose === 'daemon' ? grant : null;
 }
 
+/**
+ * R18 — a work PC's device-bound credential (`wmx_`) is held only by a work PC. With remote work
+ * allowed its REST calls must come from a listed address too, like its sockets; with remote work
+ * blocked it stays exempt (R11). One hook covers every route that accepts the credential, before any
+ * of them reads or writes. An invalid credential is left to the route, which answers it as before.
+ */
+async function refuseWorkMachineCredentialOutsideAllowedIps(request: FastifyRequest, reply: FastifyReply) {
+    const token = request.headers.authorization?.match(/^Bearer (wmx_\S+)$/)?.[1];
+    if (!token || isInClusterServiceCall(request.headers, request.socket?.remoteAddress)) return;
+    const issuer = auth.workMachineExecutionIssuer;
+    const now = Date.now();
+    const grant = await issuer?.verify(token, 'daemon', now) ?? await issuer?.verify(token, 'session', now);
+    if (!grant) return;
+    const denial = ipAccessDenial(grant.accountId, requestClientIp(request.headers, request.socket?.remoteAddress), 'device');
+    if (denial) return reply.code(403).send(denial);
+}
+
 export function enableAuthentication(app: Fastify) {
+    app.addHook('onRequest', refuseWorkMachineCredentialOutsideAllowedIps);
     app.decorate('authenticate', async function (request: any, reply: any) {
         try {
             const authHeader = request.headers.authorization;
