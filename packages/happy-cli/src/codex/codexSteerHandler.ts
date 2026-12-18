@@ -1,5 +1,6 @@
 import type { TurnInputEvidence } from '@/api/turnInputEvidence';
 import { createEnvelope, type SessionEnvelope } from '@slopus/happy-wire';
+import { inputControlRefusal } from '@/inputControl/rule';
 
 type CodexSteerRpcResult = { success: true } | { success: false; error: string };
 type CodexSteerRpcHandler = (params: Record<string, unknown>) => Promise<CodexSteerRpcResult>;
@@ -40,6 +41,9 @@ export function registerCodexSteerHandler(input: CodexSteerHandlerInput): CodexS
         if (!text.trim()) {
             return { success: false, error: 'Steer text is required' };
         }
+        // The organization's input control judges a steer like a turn (aplus-dev-studio-desktop specs/org-input-control R9).
+        const blocked = inputControlRefusal(text);
+        if (blocked !== null) return { success: false, error: blocked };
 
         try {
             const work = async () => {
