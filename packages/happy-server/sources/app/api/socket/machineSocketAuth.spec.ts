@@ -136,3 +136,40 @@ describe('workMachinePacketGuard', () => {
         });
     });
 });
+
+// aplus-dev-studio specs/platform-speed-optimization V0-4(b) — every packet pays this lookup; its time is measured per decision.
+describe('workMachinePacketGuard decision timing', () => {
+    async function decide(db: Parameters<typeof workMachinePacketGuard>[0]) {
+        const decisions: [string, number][] = [];
+        const guard = workMachinePacketGuard(db, { accountId: 'account-1', socketMachineId: undefined, claims: null }, () => {},
+            (result, durationMs) => decisions.push([result, durationMs]));
+        await new Promise<void>(resolve => guard(['rpc-call', { method: 'machine-1:bash', params: 'sealed' }, () => {}], () => resolve()));
+        return decisions;
+    }
+
+    it('reports a refused packet with its lookup time', async () => {
+        const db = {
+            workMachineExecution: { findFirst: vi.fn(async () => ({ machineId: 'machine-1', frozenAt: null })) },
+            session: { findFirst: vi.fn(async () => null) },
+        } as never;
+        const decisions = await decide(db);
+        expect(decisions).toEqual([['refused', expect.any(Number)]]);
+        expect(decisions[0][1]).toBeGreaterThanOrEqual(0);
+    });
+
+    it('reports an allowed packet', async () => {
+        const db = {
+            workMachineExecution: { findFirst: vi.fn(async () => null) },
+            session: { findFirst: vi.fn(async () => null) },
+        } as never;
+        expect(await decide(db)).toEqual([['allowed', expect.any(Number)]]);
+    });
+
+    it('reports a failed lookup', async () => {
+        const db = {
+            workMachineExecution: { findFirst: vi.fn(async () => { throw new Error('db down'); }) },
+            session: { findFirst: vi.fn(async () => null) },
+        } as never;
+        expect(await decide(db)).toEqual([['failed', expect.any(Number)]]);
+    });
+});

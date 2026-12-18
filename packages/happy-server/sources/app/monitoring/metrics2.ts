@@ -131,6 +131,38 @@ export const websocketEventsCounter = new Counter({
     registers: [register]
 });
 
+// aplus-dev-studio specs/platform-speed-optimization V0-4(b) — what the relay sends, not only what it receives.
+// One count per emit (a room broadcast), not per recipient socket.
+export const relayOutboundEmitsCounter = new Counter({
+    name: 'relay_outbound_emits_total',
+    help: 'Socket emits requested by the event router, by event, payload kind and recipient filter',
+    labelNames: ['event', 'kind', 'filter'] as const,
+    registers: [register]
+});
+
+export const relayOutboundPayloadBytesCounter = new Counter({
+    name: 'relay_outbound_payload_bytes_total',
+    help: 'JSON size of event router emit payloads, once per emit; off with HAPPY_RELAY_OUTBOUND_BYTES=0',
+    labelNames: ['event', 'kind'] as const,
+    registers: [register]
+});
+
+export const workMachinePacketGuardDuration = new Histogram({
+    name: 'work_machine_packet_guard_duration_seconds',
+    help: 'Time each socket packet waits for the work machine authorization decision',
+    labelNames: ['result'] as const,
+    buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5],
+    registers: [register]
+});
+
+export function recordRelayOutboundEmit(event: 'update' | 'ephemeral', kind: string, filter: string, payload: unknown): void {
+    try {
+        relayOutboundEmitsCounter.inc({ event, kind, filter });
+        if (process.env.HAPPY_RELAY_OUTBOUND_BYTES === '0') return;
+        relayOutboundPayloadBytesCounter.inc({ event, kind }, Buffer.byteLength(JSON.stringify(payload) ?? ''));
+    } catch { /* Measurement never blocks delivery. */ }
+}
+
 export const httpRequestsCounter = new Counter({
     name: 'http_requests_total',
     help: 'Total number of HTTP requests',

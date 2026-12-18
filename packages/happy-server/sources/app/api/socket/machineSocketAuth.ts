@@ -176,6 +176,8 @@ export function workMachinePacketGuard(
     db: WorkMachineLookup,
     context: Omit<MachineSocketEvent, 'event' | 'payload' | 'now'>,
     onLookupFailed: () => void,
+    // aplus-dev-studio specs/platform-speed-optimization V0-4(b) — every packet waits for this decision.
+    onDecision: (result: 'allowed' | 'refused' | 'failed', durationMs: number) => void = () => {},
 ) {
     const refuseRpc = (packet: unknown[], error: string) => {
         const ack = packet[packet.length - 1];
@@ -185,11 +187,17 @@ export function workMachinePacketGuard(
         ? 'work-machine-execution-not-authorized' : 'work-machine-credential-required';
     return inArrivalOrder((packet: unknown[], next: (error?: Error) => void) => {
         const [event, payload] = packet;
+        const startedAt = performance.now();
+        const report = (result: 'allowed' | 'refused' | 'failed') => {
+            try { onDecision(result, performance.now() - startedAt); } catch { /* Measurement never changes the decision. */ }
+        };
         void workMachineSocketMayAct(db, { ...context, event: event as string, payload, now: Date.now() }).then((allowed) => {
+            report(allowed ? 'allowed' : 'refused');
             if (allowed) { next(); return; }
             refuseRpc(packet, refusal);
             next(new Error('Work machine execution is not authorized'));
         }, (error: unknown) => {
+            report('failed');
             onLookupFailed();
             refuseRpc(packet, 'work-machine-execution-lookup-failed');
             next(error instanceof Error ? error : new Error('Work machine execution lookup failed'));
