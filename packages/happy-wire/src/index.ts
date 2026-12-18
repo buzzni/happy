@@ -23,6 +23,7 @@ export * from './viewerChannel';
 
 export * from './orgSetupTokenApproval';
 export * from './orgRequirements';
+export * from './inputControl';
 export * from './scheduledTasks';
 export * from './sharedMachineRotation';
 export * from './sessionOwnership';

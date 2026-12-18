@@ -36,6 +36,7 @@ import { logger } from "@/ui/logger";
 import { SDKToLogConverter } from "./utils/sdkToLogConverter";
 import { EnhancedMode } from "./loop";
 import { orgRefusalTranscriptRecord } from "./claudeOrgRequirements";
+import { inputControlRefusal } from "@/inputControl/rule";
 import { RawJSONLines } from "@/claude/types";
 import { parseCompact } from "@/parsers/specialCommands";
 import { OutgoingMessageQueue } from "./utils/OutgoingMessageQueue";
@@ -276,6 +277,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         if (!text.trim()) {
             return { success: false, error: 'Steer text is required' };
         }
+        // The organization's input control judges a steer like a turn (aplus-dev-studio-desktop specs/org-input-control R9).
+        const blocked = inputControlRefusal(text);
+        if (blocked !== null) return { success: false, error: blocked };
         // Steering is input: refused once a standalone drain froze the runtime, tracked while it runs.
         const gate = session.standaloneDrain?.gate;
         if (gate?.isClosed()) return { success: false, error: 'This session is shutting down' };
@@ -437,7 +441,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     };
 
     /*
-     * A batch the organization gate refused (codexcli-org-requirements R10.2): the input is consumed by a
+     * A batch the organization gate refused (codexcli-org-requirements R10.2), or its input control
+     * (aplus-dev-studio-desktop specs/org-input-control R9): the input is consumed by a
      * turn that says why and ends failed, so every client — older ones and a messenger channel included —
      * sees a finished turn instead of a wait. Nothing reaches the provider.
      */
@@ -1512,13 +1517,16 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             }
                             // The organization gate sees the batch as it would run, and may refuse it
                             // (a failed turn with the reason) or clip its mode; then the wait goes on.
-                            if (msg && session.orgRequirements) {
-                                const org = session.orgRequirements.checkTurn(msg.mode);
-                                if (org.kind === 'refuse') {
+                            // Its input control (aplus-dev-studio-desktop specs/org-input-control R9) reads the
+                            // person's text and refuses the same way: nothing it blocks reaches the provider.
+                            const org = msg && session.orgRequirements ? session.orgRequirements.checkTurn(msg.mode) : null;
+                            if (msg) {
+                                const refusal = org?.kind === 'refuse' ? org.message : inputControlRefusal(msg.message);
+                                if (refusal !== null) {
                                     // Still the person's own input: it replaces a waiting retry and an account wait, as below.
                                     if (!msg.continuation) session.client.inputEvidence?.cancelContinuation('replaced');
                                     transientRetry.userTurnStarted(); setupTokenSwitching?.userTurnStarted();
-                                    refuseOrgTurn(msg, org.message);
+                                    refuseOrgTurn(msg, refusal);
                                     drain?.releaseClaim();
                                     // A run-once session's one turn was this refusal: it ended, nothing else will come.
                                     if (session.exitAfterFirstTurn) {
@@ -1530,8 +1538,10 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                     msg = null;
                                     continue;
                                 }
-                                if (org.mode !== msg.mode) msg = { ...msg, mode: org.mode };
-                                orgClamped = org.modeClamped;
+                                if (org?.kind === 'run') {
+                                    if (org.mode !== msg.mode) msg = { ...msg, mode: org.mode };
+                                    orgClamped = org.modeClamped;
+                                }
                             }
                             // Anything but the retry's own wake (a closed queue, a refused claim, an
                             // abort) is handled below, as it would be without a retry waiting.

@@ -18,6 +18,7 @@ import { workMachineMcpHeaders, type WorkMachineMcpProof } from './workMachineMc
 import { readMcpCallerGrant } from './mcpCallerGrantPipe'
 import { defaultIntegrationPolicyDir, noteSaycodeMcpServerNames, recordIntegrationPolicy } from '@/integrationPolicy/rule'
 import { noteIntegrationReportRequest } from '@/integrationPolicy/report'
+import { defaultInputControlPolicyDir, recordInputControlPolicy } from '@/inputControl/rule'
 
 type McpHttpServerEntry = {
     type: 'http'
@@ -229,7 +230,10 @@ export async function fetchAplusMcpConfigSnapshot(
     // aplus-dev-studio-desktop specs/org-integration-control R8a — the account's integration rule rides on the same answer.
     // Without a config URL or machine there is no Studio to ask: nothing is recorded.
     const unasked = !fetched.result.ok && (fetched.result.reason === 'not-configured' || fetched.result.reason === 'missing-machine-id')
-    if (!unasked) recordIntegrationPolicy(token, integration.body ? { kind: 'response', body: integration.body } : { kind: 'failed' }, defaultIntegrationPolicyDir())
+    const answer = integration.body ? { kind: 'response' as const, body: integration.body } : { kind: 'failed' as const }
+    if (!unasked) recordIntegrationPolicy(token, answer, defaultIntegrationPolicyDir())
+    // aplus-dev-studio-desktop specs/org-input-control R13 — and its input control rule, read before every turn.
+    if (!unasked) recordInputControlPolicy(token, answer, defaultInputControlPolicyDir())
     if (fetched.result.ok) noteSaycodeMcpServerNames(Object.keys(fetched.servers))
     const configUrl = context.configUrl ?? process.env.HAPPY_APLUS_MCP_CONFIG_URL
     if (integration.body && configUrl) noteIntegrationReportRequest(integration.body, { configUrl, token, machineId })

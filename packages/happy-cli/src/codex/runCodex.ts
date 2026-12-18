@@ -233,6 +233,7 @@ import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttend
 import { isDelegatedDifficultyRoutingMessage } from '@/difficultyRouting';
 import { blockedLaunchMcpServers, hostMcpEntryAllowed } from '@/integrationPolicy/identity';
 import { currentIntegrationRule } from '@/integrationPolicy/rule';
+import { inputControlRefusal } from '@/inputControl/rule';
 
 /** See the Claude counterpart. */
 const CODEX_INITIAL_PROMPT_ACK_TIMEOUT_MS = 30_000;
@@ -2991,6 +2992,21 @@ export async function runCodex(opts: {
                     // A capability of this turn's client, not under the Saycode instructions switch.
                     turnCards.setArchives(message.mode.saycodePromptBlocks?.archiveRequest === true);
                     const { activeThreadId, recallResumedThread, mcpSync } = await prepareTurnThread(message.mode, executionPolicy, measure);
+                    /*
+                     * The organization's input control (aplus-dev-studio-desktop specs/org-input-control R9), by the rule
+                     * this turn's own config lookup just brought: the person's text is judged before anything is built
+                     * from it. A refused one ends as a turn — the reason, then failed — like a requirements refusal, and
+                     * the `finally` below closes what this turn opened.
+                     */
+                    const inputRefusal = inputControlRefusal(message.message);
+                    if (inputRefusal !== null) {
+                        latency?.finish('control');
+                        session.setPendingInputEvidence({ inputs: message.inputs ?? [], inputCount: message.inputCount, continuation: message.continuation });
+                        session.inputEvidence.commitPending();
+                        for (const envelope of refusedTurnEnvelopes(inputRefusal, message.channelRequestId)) session.sendSessionProtocolMessage(envelope);
+                        messageBuffer.addMessage(inputRefusal, 'status');
+                        continue;
+                    }
 
                     // §6.3-4: every thread a plan turn runs on is marked, however it was started, resumed or forked.
                     // A failed write does not stop the turn (the Studio refuses an envelope-less continuation too),

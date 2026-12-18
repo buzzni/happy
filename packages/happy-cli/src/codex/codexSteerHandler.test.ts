@@ -1,6 +1,10 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createEnvelope, type SessionEnvelope } from '@slopus/happy-wire';
 import { TurnInputEvidence } from '@/api/turnInputEvidence';
+import { recordInputControlPolicy, resetInputControlPolicyForTest } from '@/inputControl/rule';
 import { registerCodexSteerHandler } from './codexSteerHandler';
 
 function createHarness(
@@ -94,6 +98,27 @@ describe('registerCodexSteerHandler', () => {
         const { handler } = createHarness(steerTurn, false);
         await expect(handler({ text: 'do something else' })).resolves.toEqual({ success: true });
         expect(steerTurn).toHaveBeenCalledWith('do something else');
+    });
+
+    /** aplus-dev-studio-desktop specs/org-input-control R9: a steer is judged like a turn, before the turn is touched. */
+    it('refuses a steer holding what the organization input control blocks, without reaching the turn', async () => {
+        resetInputControlPolicyForTest();
+        recordInputControlPolicy('token-a', { kind: 'response', body: { inputControl: { version: 1, categories: ['rrn'], keywords: [] } } },
+            join(mkdtempSync(join(tmpdir(), 'steer-input-control-')), 'policy'));
+        try {
+            const { handler, steerTurn, sendSessionProtocolMessage } = createHarness();
+
+            await expect(handler({ text: '이것도 900101-1234567' })).resolves.toEqual({
+                success: false,
+                error: '조직 보안 정책(입력 통제)으로 이 메시지를 AI에 보내지 않았어요. '
+                    + '찾은 항목: 주민·외국인등록번호 1건(900101-1••••••). 해당 내용을 지우고 다시 보내 주세요.',
+            });
+            expect(steerTurn).not.toHaveBeenCalled();
+            expect(sendSessionProtocolMessage).not.toHaveBeenCalled();
+            await expect(handler({ text: '다음 단계로 가 줘' })).resolves.toEqual({ success: true });
+        } finally {
+            resetInputControlPolicyForTest();
+        }
     });
 });
 
