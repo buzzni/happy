@@ -111,6 +111,8 @@ model AccountIpAccessRule {
     accountId String   @id
     /// [IpAccessEntries]
     entries   Json
+    /// false: people reach the account from anywhere; only work PCs and agents must use a listed address
+    remoteWorkBlocked Boolean @default(true)
     updatedAt DateTime @updatedAt
 }
 

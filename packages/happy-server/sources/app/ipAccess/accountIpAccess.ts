@@ -8,6 +8,11 @@
  * daemon credentials (work-machine execution, managed runtime) are exempt, account bearers and
  * browser credentials are not (R11 — a daemon holding an account bearer cannot be told from an app).
  *
+ * R18 — an organization may allow remote work (`remoteWorkBlocked: false`): people then reach it from
+ * anywhere, and only the connections that do the work — work PC and agent sockets, including
+ * device-bound work PC credentials — must come from a listed address. Managed runtimes and the
+ * cluster stay exempt either way.
+ *
  * The address matcher mirrors aplus-dev-studio `packages/web-ui/src/lib/ipAccessPolicy.ts`, which
  * also validates the list before it is sent. Change both together.
  */
@@ -19,6 +24,7 @@ export const ORGANIZATION_IP_NOT_ALLOWED_MESSAGE = '해당 조직에서 허용�
 export const ORGANIZATION_IP_NOT_ALLOWED_EVENT = 'organization-ip-not-allowed';
 
 export type IpAccessEntry = { cidr: string; note?: string };
+export type AccountIpRule = { entries: IpAccessEntry[]; remoteWorkBlocked: boolean };
 
 const IPV4_MAPPED_HIGH = 0xffffn;
 
@@ -128,21 +134,37 @@ export function isInClusterServiceCall(headers: Record<string, unknown>, remoteA
     return isIpAllowed(remoteAddress ?? '', INTERNAL_PEERS) && String(headers['x-forwarded-for'] ?? '').trim() === '';
 }
 
-/** Device-bound daemon credentials and the cluster's own sockets stay out of IP control; account bearers and browser credentials do not. */
-export function isIpAccessExemptSocket(data: Record<string, unknown> | undefined): boolean {
-    return Boolean(data?.workMachineExecution || data?.managedDaemon || data?.inClusterService);
+/**
+ * Who a connection is, for the IP decision: the cluster and managed runtimes (`exempt`), a work PC
+ * holding a device-bound credential (`device`), a work PC or agent on an account bearer (`work`, a
+ * machine- or session-scoped socket), or a person's app (`client`). REST callers are `client`: an
+ * account bearer there cannot be told from an app.
+ */
+export type IpAccessParty = 'client' | 'work' | 'device' | 'exempt';
+
+export function socketIpAccessParty(data: Record<string, unknown> | undefined): IpAccessParty {
+    if (data?.managedDaemon || data?.inClusterService) return 'exempt';
+    if (data?.workMachineExecution) return 'device';
+    return data?.clientType === 'machine-scoped' || data?.clientType === 'session-scoped' ? 'work' : 'client';
+}
+
+/** No rule lets everyone in. Remote work blocked checks everyone but device-bound work PCs (R11); allowed, only work PCs and agents (R18). */
+export function ruleAllows(rule: AccountIpRule | undefined, ip: string, party: IpAccessParty): boolean {
+    if (!rule || party === 'exempt') return true;
+    const checked = rule.remoteWorkBlocked ? party !== 'device' : party !== 'client';
+    return !checked || isIpAllowed(ip, rule.entries);
 }
 
 export type AccountIpRuleStore = {
-    readAll(): Promise<Map<string, IpAccessEntry[]>>;
-    write(accountId: string, entries: IpAccessEntry[] | null): Promise<void>;
+    readAll(): Promise<Map<string, AccountIpRule>>;
+    write(accountId: string, rule: AccountIpRule | null): Promise<void>;
 };
 
 const DEFAULT_REFRESH_MS = 30_000;
 const DEFAULT_INITIAL_ATTEMPTS = 5;
 const DEFAULT_RETRY_DELAY_MS = 2_000;
 
-type Rules = ReadonlyMap<string, IpAccessEntry[]>;
+type Rules = ReadonlyMap<string, AccountIpRule>;
 
 /**
  * Every rule held in memory: the table holds only IP-controlled organization accounts, so a request
@@ -163,16 +185,15 @@ export function createAccountIpAccess(store: AccountIpRuleStore) {
     }
 
     return {
-        allowed(accountId: string, ip: string): boolean {
-            const entries = rules.get(accountId);
-            return entries === undefined || isIpAllowed(ip, entries);
+        allowed(accountId: string, ip: string, party: IpAccessParty = 'client'): boolean {
+            return ruleAllows(rules.get(accountId), ip, party);
         },
         refresh,
-        async save(accountId: string, entries: IpAccessEntry[] | null): Promise<void> {
-            await store.write(accountId, entries);
+        async save(accountId: string, rule: AccountIpRule | null): Promise<void> {
+            await store.write(accountId, rule);
             generation += 1;
             const next = new Map(rules);
-            if (entries) next.set(accountId, entries); else next.delete(accountId);
+            if (rule) next.set(accountId, rule); else next.delete(accountId);
             rules = next;
         },
         /**
@@ -212,6 +233,8 @@ export type AccountIpAccess = ReturnType<typeof createAccountIpAccess>;
 export const AccountIpAccessUpdateSchema = z.object({
     accountId: z.string().min(1).max(200),
     entries: z.array(z.object({ cidr: z.string().min(1).max(100), note: z.string().max(500).optional() })).max(100).nullable(),
+    /** Absent from a web server that predates R18: remote work stays blocked. */
+    remoteWorkBlocked: z.boolean().optional(),
 });
 
 type DroppableSocket = {
@@ -219,12 +242,11 @@ type DroppableSocket = {
     disconnect(close?: boolean): unknown;
 };
 
-function dropOutside(sockets: DroppableSocket[], entries: IpAccessEntry[]): number {
+function dropOutside(sockets: DroppableSocket[], rule: AccountIpRule): number {
     let dropped = 0;
     for (const socket of sockets) {
-        if (isIpAccessExemptSocket(socket.data)) continue;
         const clientIp = typeof socket.data.clientIp === 'string' ? socket.data.clientIp : '';
-        if (isIpAllowed(clientIp, entries)) continue;
+        if (ruleAllows(rule, clientIp, socketIpAccessParty(socket.data))) continue;
         // No notice event here: a socket fetched across the cluster is driven through the adapter, and an
         // emit there does not reliably arrive before the disconnect. The client learns why when it
         // reconnects — the handshake refuses it with ORGANIZATION_IP_NOT_ALLOWED and the same `data`.
@@ -239,9 +261,10 @@ export async function applyAccountIpAccessUpdate(
     input: z.infer<typeof AccountIpAccessUpdateSchema>,
     deps: { access: AccountIpAccess; fetchAccountSockets: (accountId: string) => Promise<DroppableSocket[]> },
 ): Promise<{ ok: true; disconnected: number }> {
-    await deps.access.save(input.accountId, input.entries);
-    if (input.entries === null) return { ok: true, disconnected: 0 };
-    return { ok: true, disconnected: dropOutside(await deps.fetchAccountSockets(input.accountId), input.entries) };
+    const rule = input.entries === null ? null : { entries: input.entries, remoteWorkBlocked: input.remoteWorkBlocked ?? true };
+    await deps.access.save(input.accountId, rule);
+    if (rule === null) return { ok: true, disconnected: 0 };
+    return { ok: true, disconnected: dropOutside(await deps.fetchAccountSockets(input.accountId), rule) };
 }
 
 /**
@@ -254,6 +277,6 @@ export async function dropSocketsOutsideRules(
     fetchLocalSockets: (accountId: string) => Promise<DroppableSocket[]>,
 ): Promise<number> {
     let dropped = 0;
-    for (const [accountId, entries] of rules) dropped += dropOutside(await fetchLocalSockets(accountId), entries);
+    for (const [accountId, rule] of rules) dropped += dropOutside(await fetchLocalSockets(accountId), rule);
     return dropped;
 }
