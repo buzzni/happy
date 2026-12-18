@@ -1529,7 +1529,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             // The organization gate sees the batch as it would run, and may refuse it
                             // (a failed turn with the reason) or clip its mode; then the wait goes on.
                             // Its input control (aplus-dev-studio-desktop specs/org-input-control R9) reads the
-                            // person's text and refuses the same way: nothing it blocks reaches the provider.
+                            // person's text — not the title instruction or continuation runClaude added to it —
+                            // and refuses the same way: nothing it blocks reaches the provider.
                             const org = msg && session.orgRequirements ? session.orgRequirements.checkTurn(msg.mode) : null;
                             if (msg) {
                                 // Closing input cannot restart a provider while a long-running shell (e.g. a dev server)
@@ -1537,7 +1538,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 const shellRunning = backgroundTasks?.available && backgroundTasks.tasks?.some(task => task.kind === 'shell');
                                 const needsRestart = profileChanged(launched, msg.mode) && shellRunning;
                                 const isolatedCommand = shellRunning && msg.isolate && isCommandText(msg.message);
-                                const refusal = msg.mode.promptError ?? (org?.kind === 'refuse' ? org.message : inputControlRefusal(msg.message))
+                                const refusal = msg.mode.promptError ?? (org?.kind === 'refuse' ? org.message : inputControlRefusal(msg.inputText ?? msg.message))
                                     ?? (isolatedCommand ? 'This command needs a separate process. A background command is still running. Retry after it finishes.' : null)
                                     ?? (needsRestart ? 'Conversation instructions changed. A background command is still running. Retry after it finishes or stop it first.' : null);
                                 if (refusal !== null) {
