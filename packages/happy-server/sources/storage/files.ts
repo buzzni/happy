@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as http from 'http';
 import * as https from 'https';
 import { Client } from 'minio';
+import { s3CredentialOptions, EarlyRefreshIamAwsProvider } from './s3Credentials';
 
 const useLocalStorage = !process.env.S3_HOST;
 const dataDir = process.env.DATA_DIR || './data';
@@ -19,12 +20,15 @@ if (!useLocalStorage) {
     const s3Port = process.env.S3_PORT ? parseInt(process.env.S3_PORT, 10) : undefined;
     const s3UseSSL = process.env.S3_USE_SSL ? process.env.S3_USE_SSL === 'true' : true;
     const s3Region = process.env.S3_REGION || 'us-east-1';
+    // Static keys when set, otherwise IRSA web identity (see s3Credentials.ts).
+    // One provider for both clients: one set of temporary credentials.
+    let sharedProvider: EarlyRefreshIamAwsProvider | null = null;
+    const credentials = () => s3CredentialOptions(process.env, () => (sharedProvider ??= new EarlyRefreshIamAwsProvider()));
     s3client = new Client({
         endPoint: process.env.S3_HOST!,
         port: s3Port,
         useSSL: s3UseSSL,
-        accessKey: process.env.S3_ACCESS_KEY!,
-        secretKey: process.env.S3_SECRET_KEY!,
+        ...credentials(),
         region: s3Region,
     });
     // Managed objects go through their own connection pool.
@@ -40,8 +44,7 @@ if (!useLocalStorage) {
         endPoint: process.env.S3_HOST!,
         port: s3Port,
         useSSL: s3UseSSL,
-        accessKey: process.env.S3_ACCESS_KEY!,
-        secretKey: process.env.S3_SECRET_KEY!,
+        ...credentials(),
         region: s3Region,
         transportAgent: s3UseSSL
             ? new https.Agent({ keepAlive: false })
