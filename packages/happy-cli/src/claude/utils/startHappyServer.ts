@@ -762,6 +762,12 @@ export async function startHappyServer(
         try {
             const context = await localToolAgentContext(client.sessionId, client.getMetadata()?.machineId);
             if (!context) return false;
+            // A new personal chat starts before the server records its session, so describe cannot prove the caller yet:
+            // ask only whether this PC offers consented control (calls still prove the caller). Older Desktops answer INVALID_REQUEST.
+            try {
+                const offered = (await requestLocalToolAgent(context, { action: 'availability' }, AbortSignal.timeout(1000))).available;
+                if (typeof offered === 'boolean') return offered;
+            } catch (error) { if (!(error instanceof Error && error.message === 'INVALID_REQUEST')) return false; }
             // Every runner awaits startup; a slow Desktop must cost at most 2s, not the 3s+35s call budget.
             const result = await requestLocalToolAgent(context, { action: 'describe' }, AbortSignal.timeout(2000));
             return Array.isArray(result.tools) && result.tools.length > 0;
