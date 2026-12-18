@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { PolicyGrantStore } from './grants';
 import { APPROVAL_TIMEOUT_MS, type PolicyApprover } from './policyGate';
-import { chromePolicyRevision, SETTINGS_CHROME_APPROVAL, type ChromeBasicAccess, type ChromeBasicGrant } from '@/daemon/chromeBasicAccess';
+import { GENERAL_CHROME_APPROVAL, chromePolicyRevision, SETTINGS_CHROME_APPROVAL, type ChromeBasicAccess, type ChromeBasicGrant } from '@/daemon/chromeBasicAccess';
 
 /** Host-owned identity and displayed scope, never a model-supplied claim of authority. */
 export interface ProtectedToolScope {
@@ -20,6 +20,7 @@ interface ProtectedToolPolicy {
     revision: string;
     /** Binds only the remembered Chrome grant; session grants use `revision`. */
     chromeRevision?: string;
+    mayUseComputer?: boolean;
     mayRememberChrome?: boolean;
     previousChromeRevision?: string;
 }
@@ -49,6 +50,9 @@ export function createProtectedToolAccess(deps: {
         if (deps.grants.view().recentlyDenied(key)) throw new Error('TOOL_ACCESS_DENIED');
         const approver = deps.approver();
         if (deps.unattended() || !approver) throw new Error('TOOL_ACCESS_APPROVER_REQUIRED');
+        if (scope.toolName === 'mcp__happy__local_tool_control' && target.tool === 'buzzni.computer-control'
+            && target.generalControl === true && policy.mayUseComputer && scope.args?.action === 'run'
+            && ['windows', 'snapshot', 'click', 'typeText', 'endSession'].includes(String(scope.args.operation))) return { key: null };
         const parsedChromeRevision = chromePolicyRevision.safeParse(policy.chromeRevision);
         const chromeBasicGrant = chrome && policy.mayRememberChrome && parsedChromeRevision.success
             ? { generation: chrome.current.generation, policyRevision: parsedChromeRevision.data } : undefined;
@@ -107,6 +111,7 @@ export function createProtectedToolAccess(deps: {
             if (disposed || signal.aborted) throw new Error('TOOL_ACCESS_CANCELLED');
             const currentPolicy = deps.checkPolicy?.(scope) ?? DEFAULT_POLICY;
             if ((grantKey !== null && !deps.grants.view().hasGrant(grantKey)) || deps.grants.revision() !== revision
+                || (scope.target.generalControl === true && currentPolicy.mayUseComputer !== policy.mayUseComputer)
                 || currentPolicy.revision !== policy.revision || (chromeBasicGrant && (currentPolicy.chromeRevision !== policy.chromeRevision
                     || !chromeGrantCurrent(chromeBasicGrant, currentPolicy)))) throw new Error('TOOL_ACCESS_CHANGED');
             };
@@ -119,7 +124,7 @@ export function createProtectedToolAccess(deps: {
 
 function chromeGrantCurrent(grant: ChromeBasicGrant, policy: ProtectedToolPolicy): boolean {
     return policy.mayRememberChrome === true && (grant.policyRevision === policy.chromeRevision
-        || grant.policyRevision === SETTINGS_CHROME_APPROVAL || grant.policyRevision === policy.previousChromeRevision);
+        || grant.policyRevision === GENERAL_CHROME_APPROVAL || grant.policyRevision === SETTINGS_CHROME_APPROVAL || grant.policyRevision === policy.previousChromeRevision);
 }
 
 function snapshotScope(scope: ProtectedToolScope): ProtectedToolScope {

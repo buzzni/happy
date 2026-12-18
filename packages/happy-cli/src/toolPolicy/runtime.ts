@@ -82,6 +82,7 @@ export function createToolPolicyRuntime(input: {
                     chromeRevision: hash([{ status, rules, askWriteTools }, ...chromePolicy]),
                     previousChromeRevision: hash([machine, ...chromePolicy]),
                 } : {}),
+                mayUseComputer: verdict.decision === 'allow' && (!input.orgRules || !!input.chromeScope?.()),
                 mayRememberChrome: chromeScope !== null && verdict.decision === 'allow',
             };
         },

@@ -434,8 +434,10 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
                     const access = handlers.protectedToolAccess?.();
                     if (!access) throw new Error('TOOL_ACCESS_APPROVER_REQUIRED');
                     const description = await requestLocalToolAgent(context, { action: 'describe' }, signal);
+                    const generalControl = Array.isArray(description.tools) && description.tools.some(tool =>
+                        tool?.extensionId === 'buzzni.computer-control' && tool.extensionId === operation.extensionId && tool.generalControl === true);
                     value = await access.run({ toolName: 'mcp__happy__local_tool_control', binding: hostBinding([context.machineId, context.sessionId, description]),
-                        target: { machine: context.machineId, tool: String(operation.extensionId) }, args: operation }, signal,
+                        target: { machine: context.machineId, tool: String(operation.extensionId), ...(generalControl ? { generalControl: true } : {}) }, args: operation }, signal,
                         async (_scope, assertCurrent, executionSignal) => {
                             if (hostBinding(await requestLocalToolAgent(context, { action: 'describe' }, executionSignal)) !== hostBinding(description)) throw new Error('TOOL_ACCESS_CHANGED');
                             return runTool(() => { assertCurrent(); return requestLocalToolAgent(context, operation, executionSignal); }) as Promise<Record<string, unknown>>;
@@ -760,6 +762,12 @@ export async function startHappyServer(
         try {
             const context = await localToolAgentContext(client.sessionId, client.getMetadata()?.machineId);
             if (!context) return false;
+            // A new personal chat starts before the server records its session, so describe cannot prove the caller yet:
+            // ask only whether this PC offers consented control (calls still prove the caller). Older Desktops answer INVALID_REQUEST.
+            try {
+                const offered = (await requestLocalToolAgent(context, { action: 'availability' }, AbortSignal.timeout(1000))).available;
+                if (typeof offered === 'boolean') return offered;
+            } catch (error) { if (!(error instanceof Error && error.message === 'INVALID_REQUEST')) return false; }
             // Every runner awaits startup; a slow Desktop must cost at most 2s, not the 3s+35s call budget.
             const result = await requestLocalToolAgent(context, { action: 'describe' }, AbortSignal.timeout(2000));
             return Array.isArray(result.tools) && result.tools.length > 0;

@@ -300,3 +300,40 @@ describe('secrets in launch MCP servers', () => {
         expect(JSON.stringify(env)).not.toContain(SECRET)
     })
 })
+
+it('keeps Korean Windows Node paths and Chrome Tools arguments out of cmd.exe for both providers', async () => {
+    const { windowsChromeToolsLaunch } = await import('./launchMcpServers')
+    const root = String.raw`C:\Users\김 민수 & 개발\Node.js`
+    const cli = root + String.raw`\node_modules\npm\bin\npx-cli.js`
+    const args = ['-y', 'chrome-devtools-mcp@1.16.0', '--autoConnect']
+    const input = { transport: 'stdio' as const, extensionId: 'buzzni.chrome-tools', command: 'npx', args }
+    const files = new Set([root + '\\node.exe', cli])
+    const resolved = windowsChromeToolsLaunch(input, { Path: '.;' + root }, file => files.has(file))
+    const expected = { command: root + '\\node.exe', args: [cli, ...args] }
+    expect(claudeLaunchMcpServers({ 'chrome-tools': resolved })['chrome-tools']).toMatchObject(expected)
+    expect(codexLaunchMcpServers({ 'chrome-tools': resolved }, () => ({}))['chrome-tools']).toMatchObject(expected)
+    expect(windowsChromeToolsLaunch(input, { Path: '.' }, () => true)).toEqual(input)
+    const other = { ...input, extensionId: 'other' }
+    expect(windowsChromeToolsLaunch(other, { Path: root }, () => true)).toEqual(other)
+})
+
+it.skipIf(process.platform !== 'win32')('starts the Chrome Tools runner with an actual Korean Windows path and hidden console', async () => {
+    const { execFileSync } = await import('node:child_process')
+    const { copyFileSync, rmSync } = await import('node:fs')
+    const { windowsChromeToolsLaunch } = await import('./launchMcpServers')
+    const root = mkdtempSync(join(tmpdir(), '한글 사용자 & Chrome 도구 '))
+    try {
+        const bin = join(root, 'node_modules', 'npm', 'bin')
+        mkdirSync(bin, { recursive: true })
+        copyFileSync(process.execPath, join(root, 'node.exe'))
+        writeFileSync(join(bin, 'npx-cli.js'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))')
+        const args = ['-y', 'chrome-devtools-mcp@1.16.0', '--autoConnect']
+        const input = { transport: 'stdio' as const, command: 'npx', args, extensionId: 'buzzni.chrome-tools' }
+        const launch = windowsChromeToolsLaunch(input, { PATH: root })
+        if (launch.transport !== 'stdio') throw new Error('expected stdio')
+        expect(launch.command).toBe(join(root, 'node.exe'))
+        expect(execFileSync(launch.command, launch.args ?? [], {
+            windowsHide: true, shell: false, encoding: 'utf8', timeout: 15000,
+        })).toBe(JSON.stringify(args))
+    } finally { rmSync(root, { force: true, recursive: true }) }
+}, 30000)
