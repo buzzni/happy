@@ -122,7 +122,15 @@ describe.skipIf(!process.env.CLAUDE_MEMORY_LESSON_HOST_ROOT)('lesson conversatio
             expect((await list()).lastSelectedAt).toBeTruthy();
             expect((await list()).lastDeliveredAt).toBeNull();
             expect(await turn.acknowledge(recalled.ticket)).toBe(true);
-            expect((await list()).lastDeliveredAt).toBeTruthy();
+            const delivered = await list();
+            expect(delivered.lastDeliveredAt).toBeTruthy();
+            if (handle.supportsLookupFormat) {
+                expect(delivered).toMatchObject({ recentActivity: [
+                    { phase: 'delivered', revision: accepted.lessonRevision, renderedSteps: proposal.steps.length },
+                    { phase: 'read', revision: accepted.lessonRevision },
+                    { phase: 'selected', revision: accepted.lessonRevision },
+                ] });
+            }
             await handle.service.setRecallEnabled({ version: 1, requestId: 'exclude', binding: manager.handle, generation: 1,
                 lessonId: accepted.lessonId, expectedRevision: accepted.lessonRevision, enabled: false });
             if (recalled.readLesson) expect(await recalled.readLesson(accepted.lessonId)).toBeNull();

@@ -69,7 +69,7 @@ export interface LessonHostService {
 }
 
 export interface CmlLessonHostModules {
-    LESSON_HOST_CAPABILITIES?: { version?: unknown; lessonDeliveryV2?: unknown; lessonUpdates?: unknown };
+    LESSON_HOST_CAPABILITIES?: { version?: unknown; lessonDeliveryV2?: unknown; lessonLookupFormat?: unknown; lessonUpdates?: unknown };
     openLessonHostService(options: {
         /** Absolute, host-resolved. CML normalizes worktrees onto one store. */
         projectPath: string;
@@ -170,6 +170,7 @@ export async function loadCmlLessonHost(
 }
 
 export interface LessonHostHandle {
+    supportsLookupFormat?: boolean;
     lessonBlockMaxBytes?: 3072;
     service: LessonHostService;
     projectHash: string;
@@ -224,6 +225,7 @@ export async function openLessonHost(input: {
                 projectHash: opened.projectHash,
                 projectPath: input.workspaceDir,
                 hashCandidatePayload: (payload) => loaded.modules.hashLessonCandidatePayload(payload),
+                supportsLookupFormat: caps?.version === 1 && caps.lessonDeliveryV2 === true && caps.lessonLookupFormat === true,
                 supportsLessonUpdates: caps?.version === 1 && caps.lessonUpdates === true,
                 close: () => opened.close(),
             },

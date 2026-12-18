@@ -369,6 +369,15 @@ describe('lesson revision in the delivered block', () => {
 });
 
 describe('negotiated lesson delivery', () => {
+    it.each([[true, true], [true, false], [false, true]])('negotiates only for supported, scoped turns (%s, %s)', async (supportsLookupFormat, enableLessonLookup) => {
+        const { deps, host } = fixture();
+        Object.assign(deps.host, { lessonBlockMaxBytes: 3072, supportsLookupFormat });
+        await host.recall({ turnId: 't', query: 'port', enableLessonLookup });
+        const input = deps.host.service.recall.mock.calls[0][0];
+        if (supportsLookupFormat && enableLessonLookup) expect(input.lookupFormat).toBe('turn');
+        else expect(input).not.toHaveProperty('lookupFormat');
+    });
+
     it.each(['generation', 'settings', 'revision'])('discards stale detail on a changed %s', async change => {
         const { deps, host } = fixture();
         Object.assign(deps.host, { lessonBlockMaxBytes: 3072 });
