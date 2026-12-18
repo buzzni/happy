@@ -478,9 +478,11 @@ export function createLessonTurnHost(deps: LessonTurnHostDeps): LessonTurnHost {
                      */
                     if (abandoned) return { outcome: 'timeout' as const };
 
+                    const scoped = enableLessonLookup === true && deps.host!.lessonBlockMaxBytes === 3072;
                     const raw = await deps.host!.service.recall({
                         version: 1, requestId: `recall:${turnId}`, binding, turnId,
                         query: query.slice(0, 8_000), limit: LESSON_MAX_DELIVERED,
+                        ...(scoped && deps.host!.supportsLookupFormat ? { lookupFormat: 'turn' } : {}),
                     }) as { outcome?: string; traceId?: string; lessonIds?: unknown; lessons?: unknown[] };
 
                     /*
@@ -522,7 +524,6 @@ export function createLessonTurnHost(deps: LessonTurnHostDeps): LessonTurnHost {
                     }
 
                     const lessons = raw.lessons ?? [];
-                    const scoped = enableLessonLookup === true && deps.host!.lessonBlockMaxBytes === 3072;
                     const rendered = renderLessonBlock(lessons, deps.host!.projectPath, deps.host!.lessonBlockMaxBytes, scoped);
                     if (rendered === null) {
                         return lessons.length === 0

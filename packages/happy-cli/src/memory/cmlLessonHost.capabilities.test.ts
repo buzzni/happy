@@ -18,10 +18,11 @@ describe('openLessonHost lesson update capability', () => {
     });
 
     it('raises the byte limit only for v1 with explicit delivery support', async () => {
-        for (const caps of [undefined, { version: 2, lessonDeliveryV2: true }, { version: 1, lessonDeliveryV2: false },
+        for (const caps of [undefined, { version: 1, lessonLookupFormat: true }, { version: 1, lessonDeliveryV2: true, lessonLookupFormat: true }, { version: 2, lessonDeliveryV2: true }, { version: 1, lessonDeliveryV2: false },
             { version: 1, lessonDeliveryV2: 'true' }, { version: 1, lessonDeliveryV2: true }]) {
             const opened = await open(caps);
             if (!opened.ok) throw Error(opened.reason);
+            expect(opened.handle.supportsLookupFormat).toBe(caps?.version === 1 && caps.lessonDeliveryV2 === true && caps.lessonLookupFormat === true);
             expect(opened.handle.lessonBlockMaxBytes).toBe(caps?.version === 1 && caps.lessonDeliveryV2 === true ? 3072 : undefined);
         }
     });
