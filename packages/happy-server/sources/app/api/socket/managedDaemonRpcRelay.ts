@@ -92,6 +92,9 @@ const workMachineRpcTiers = new Map<string, 'read' | 'turn-stop' | 'turn-answer'
     ['daemon-session-state', 'read'], ['mcp-status', 'read'], ['getDirectoryTree', 'read'], ['ripgrep', 'read'],
     ['get-port', 'read'], ['claude-list-rewind-points', 'read'], ['codex-list-rewind-points', 'read'],
     ['checkpoint:list', 'read'], ['checkpoint:status', 'read'], ['checkpoint:diff', 'read'],
+    // Desktop takes a conversation's Say Browser requests from the daemon and runs them in its own browser
+    // (Desktop specs/say-browser-remote-relay): the work machine runs nothing new for it.
+    ['say-browser-relay', 'read'],
     // The idle reaper and the user's stop end a conversation's process.
     ['abort', 'turn-stop'], ['stop-session', 'turn-stop'], ['killSession', 'turn-stop'],
     ['resume-happy-session', 'start'],
