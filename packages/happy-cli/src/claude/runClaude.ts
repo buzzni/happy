@@ -154,6 +154,7 @@ import { createSessionOrgRequirementsGate } from '@/orgRequirements/sessionGate'
 import { createClaudeMcpCallCheck } from '@/integrationPolicy/claudeFilter';
 import { hostMcpEntryAllowed } from '@/integrationPolicy/identity';
 import { currentIntegrationRule, isSaycodeMcpServer, noteLaunchMcpServers } from '@/integrationPolicy/rule';
+import { inputControlRefusal } from '@/inputControl/rule';
 import { orgRequirementsDirectory } from '@/orgRequirements/store';
 import { createClaudeOrgRequirements, orgTitleModel, stripModelSelectionEnv, type OrgModelRequest } from './claudeOrgRequirements';
 import { messageModelOrigin } from '@/orgRequirements/resolve';
@@ -1859,7 +1860,13 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Only the model's copy changes; the app renders its own user bubble.
         // recordAppPrompt() de-dupes the modified turn so the remote-mode JSONL
         // scanner doesn't forward it back to the app as a second message.
-        const coveredTitle = titleCoveredForTurn({
+        //
+        // The organization's input control (aplus-dev-studio-desktop specs/org-input-control R9) judges the
+        // person's own text. A refused one is queued as it is, for the launcher to refuse: the off-turn title job,
+        // the title instruction and a pending continuation all wait for a message that may reach the model.
+        const inputText = pushText;
+        const inputRefused = inputControlRefusal(inputText) !== null;
+        const coveredTitle = inputRefused || titleCoveredForTurn({
             hasTitle: session.hasTitle(),
             job: offTurnTitle,
             eligible: offTurnTitleEligible,
@@ -1881,7 +1888,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
 
         // The visible user row stays unchanged; only the provider receives the
         // prior transcript on this first accepted turn.
-        const deferredTurn = deferredContinuation.prepare(pushText);
+        const deferredTurn = inputRefused ? null : deferredContinuation.prepare(pushText);
         const queuedText = deferredTurn?.text ?? pushText;
         try {
             if (deferredTurn) recordAppPrompt(queuedText);
@@ -1900,6 +1907,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 latencyTrace,
                 inputAttendanceFromMeta(message.meta, session.getMetadata()?.source),
                 session.queueInput(message),
+                inputText,
             );
             queuedAppPrompts.push(queuedText);
             deferredTurn?.commit();

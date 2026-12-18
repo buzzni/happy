@@ -38,6 +38,11 @@ export interface QueueItem<T> {
      * reason as `requestIds`: inside it, it would split batches. Absent means a person.
      */
     attendance?: InputAttendance;
+    /**
+     * The person's own text when `message` adds the daemon's to it (a title instruction, a continuation
+     * transcript): what the organization's input control judges (aplus-dev-studio-desktop specs/org-input-control R9).
+     */
+    inputText?: string;
 }
 
 export type CollectedBatch<T> = {
@@ -46,6 +51,8 @@ export type CollectedBatch<T> = {
     inputs?: InputRef[];
     continuation?: InputEvidenceV1;
     message: string;
+    /** Present when an entry carries its person's own text: each entry's, else its message, in batch order. */
+    inputText?: string;
     mode: T;
     hash: string;
     isolate: boolean;
@@ -130,7 +137,7 @@ export class MessageQueue2<T> {
      * Push a message to the queue with a mode and an optional list of
      * attachments that travel with this message.
      */
-    push(message: string, mode: T, attachments?: PendingAttachment[], requestIds?: string[], latencyTrace?: QueueLatencyTrace, attendance?: InputAttendance, evidence?: QueueInputEvidence): void {
+    push(message: string, mode: T, attachments?: PendingAttachment[], requestIds?: string[], latencyTrace?: QueueLatencyTrace, attendance?: InputAttendance, evidence?: QueueInputEvidence, inputText?: string): void {
         if (evidence && this.inputValidator && !this.inputValidator(evidence)) return;
         if (this.closed) {
             throw new Error('Cannot push to closed queue');
@@ -149,6 +156,7 @@ export class MessageQueue2<T> {
             requestIds,
             latencyTrace,
             ...(attendance ? { attendance } : {}),
+            ...(inputText !== undefined ? { inputText } : {}),
         });
 
         if (evidence) this.inputAccepted?.(evidence);
@@ -512,6 +520,8 @@ export class MessageQueue2<T> {
             }),
             ...(items[0]?.evidence?.continuation ? { continuation: items[0].evidence.continuation } : {}),
             message: combinedMessage,
+            ...(items.some(item => item.inputText !== undefined)
+                ? { inputText: items.map(item => item.inputText ?? item.message).join('\n') } : {}),
             mode,
             hash: targetModeHash,
             isolate,

@@ -92,6 +92,17 @@ describe('remote launcher under organization input control', () => {
         expect(transcript).toEqual([`assistant:${REFUSAL}`, 'turn-end:failed', 'turn-end:completed']);
     });
 
+    it('judges the person\'s own text, not the continuation or title instruction runClaude added to it', async () => {
+        const { queue, order, received, session } = harness();
+        const queued = '<saycode_continuation_context>고객 주민번호는 900101-1234567</saycode_continuation_context>\n이어서 정리해 줘';
+        queue.push(queued, { permissionMode: 'default' }, undefined, undefined, undefined, undefined, undefined, '이어서 정리해 줘');
+
+        await claudeRemoteLauncher(session);
+
+        expect(received).toEqual([queued]);
+        expect(order.filter((entry) => !entry.startsWith('provider:'))).toEqual(['turn-end:completed']);
+    });
+
     it('refuses a steer holding what the rule blocks before it reaches the running turn', async () => {
         const steers: unknown[] = [];
         const { queue, received, session } = harness(async (_content, handlers) => {

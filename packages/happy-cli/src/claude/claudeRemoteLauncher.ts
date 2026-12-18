@@ -1518,10 +1518,11 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             // The organization gate sees the batch as it would run, and may refuse it
                             // (a failed turn with the reason) or clip its mode; then the wait goes on.
                             // Its input control (aplus-dev-studio-desktop specs/org-input-control R9) reads the
-                            // person's text and refuses the same way: nothing it blocks reaches the provider.
+                            // person's text — not the title instruction or continuation runClaude added to it —
+                            // and refuses the same way: nothing it blocks reaches the provider.
                             const org = msg && session.orgRequirements ? session.orgRequirements.checkTurn(msg.mode) : null;
                             if (msg) {
-                                const refusal = org?.kind === 'refuse' ? org.message : inputControlRefusal(msg.message);
+                                const refusal = org?.kind === 'refuse' ? org.message : inputControlRefusal(msg.inputText ?? msg.message);
                                 if (refusal !== null) {
                                     // Still the person's own input: it replaces a waiting retry and an account wait, as below.
                                     if (!msg.continuation) session.client.inputEvidence?.cancelContinuation('replaced');
