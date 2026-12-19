@@ -785,6 +785,74 @@ describe('claudeRemote', () => {
         expect(beforeTurn).toHaveBeenCalled();
     });
 
+    // aplus-dev-studio specs/platform-speed-optimization V1-4(b) — reconnects after a result run between turns.
+    it('reports the turn ready before reconnecting failed MCP servers', async () => {
+        const order: string[] = [];
+        vi.mocked(query).mockReturnValue({
+            setPermissionMode: vi.fn(),
+            mcpServerStatus: vi.fn(async () => [{ name: 'argos', status: 'failed' }]),
+            reconnectMcpServer: vi.fn(() => {
+                order.push('mcp-reconnect');
+                return new Promise(() => undefined);
+            }),
+            async *[Symbol.asyncIterator]() {
+                yield { type: 'result', subtype: 'success' };
+            },
+        } as any);
+        let messageCount = 0;
+
+        void claudeRemote({
+            sessionId: null,
+            path: process.cwd(),
+            allowedTools: [],
+            hookSettingsPath: '/tmp/happy-test-settings.json',
+            nextMessage: async () => {
+                messageCount += 1;
+                return messageCount === 1 ? { message: 'hello', mode } : null;
+            },
+            onReady: () => { order.push('ready'); },
+            canCallTool: async () => ({ behavior: 'allow' }) as any,
+            isAborted: () => false,
+            onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(),
+            onMessage: vi.fn(),
+        } as any);
+
+        await vi.waitFor(() => expect(order).toEqual(['ready', 'mcp-reconnect']));
+    });
+
+    it('checks MCP servers with the pre-turn rule before the next turn', async () => {
+        const recoverBeforeTurn = vi.spyOn(McpRuntimeRecovery.prototype, 'recoverBeforeTurn');
+        vi.mocked(query).mockReturnValue({
+            setPermissionMode: vi.fn(),
+            mcpServerStatus: vi.fn(async () => []),
+            async *[Symbol.asyncIterator]() {
+                yield { type: 'result', subtype: 'success' };
+            },
+        } as any);
+        let messageCount = 0;
+
+        await claudeRemote({
+            sessionId: null,
+            path: process.cwd(),
+            allowedTools: [],
+            hookSettingsPath: '/tmp/happy-test-settings.json',
+            nextMessage: async () => {
+                messageCount += 1;
+                return messageCount <= 2 ? { message: `hello-${messageCount}`, mode } : null;
+            },
+            onReady: vi.fn(),
+            canCallTool: async () => ({ behavior: 'allow' }) as any,
+            isAborted: () => false,
+            onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(),
+            onMessage: vi.fn(),
+        } as any);
+
+        await vi.waitFor(() => expect(recoverBeforeTurn).toHaveBeenCalledOnce());
+        recoverBeforeTurn.mockRestore();
+    });
+
     it('does not dispatch a protected turn when the checkpoint gate fails', async () => {
         const calls: string[] = [];
         vi.mocked(query).mockImplementation(() => {
@@ -2010,7 +2078,7 @@ describe('lessons at the provider boundary', () => {
         const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
         const diagnostic = vi.fn();
         const sync = vi.spyOn(McpConfigSynchronizer.prototype, 'sync').mockImplementation(async () => { clock += 20; });
-        const recovery = vi.spyOn(McpRuntimeRecovery.prototype, 'recoverFailedServers').mockImplementation(async () => { clock += 30; });
+        const recovery = vi.spyOn(McpRuntimeRecovery.prototype, 'recoverBeforeTurn').mockImplementation(async () => { clock += 30; });
         let sent = 0;
         const turns = providerCapturing(async push => {
             clock += 40;

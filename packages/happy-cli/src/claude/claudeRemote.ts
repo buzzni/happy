@@ -1359,9 +1359,6 @@ function readTurnText(content: unknown): string {
                 };
                 opts.onMcpControllerReady?.(mcpRecovery);
 
-                // An ended input answers no control request, and no turn of ours will need the servers again.
-                if (!messages.done) await mcpRecovery.recoverFailedServers();
-
                 // Send completion messages
                 if (isCompactCommand) {
                     logger.debug('[claudeRemote] Compaction completed');
@@ -1492,6 +1489,11 @@ function readTurnText(content: unknown): string {
                 // be taken and dropped here. Turns the provider opens itself still flow through this
                 // loop until it exits.
                 if (messages.done) continue;
+                // aplus-dev-studio specs/platform-speed-optimization V1-4(b) — reconnects run while the provider waits for
+                // input, so they no longer hold the turn's completion; the next turn's check waits for any still running.
+                void mcpRecovery.recoverFailedServers().catch((error) => {
+                    logger.debug('[claudeRemote] MCP recovery between turns failed', error);
+                });
                 opts.nextMessage().then(async (next) => {
                     if (queryClosed) return;
                     if (!next) {
@@ -1532,7 +1534,10 @@ function readTurnText(content: unknown): string {
                         // 이 await 는 acceptsPromptSuggestion 플립 뒤에 와야 한다.
                         // 앞에 두면 직전 턴의 늦은 prompt_suggestion 이 새 턴으로
                         // 새어든다.
-                        await measurePreparation(preparation, 'mcp-recovery', () => mcpRecovery.recoverFailedServers());
+                        //
+                        // 계속 실패하는 서버는 턴 사이에서만 다시 시도하므로 여기서는
+                        // 기다리지 않는다. 턴 사이 재연결이 아직 돌고 있으면 끝까지 기다린다.
+                        await measurePreparation(preparation, 'mcp-recovery', () => mcpRecovery.recoverBeforeTurn());
                         // The launcher keeps a provider with live background work rather
                         // than restart it for new settings; model and effort switch here.
                         // A failed switch still answers, on the old engine, and is
