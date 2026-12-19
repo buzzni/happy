@@ -8,7 +8,7 @@ import { eventRouter } from './eventRouter';
 /*
  * aplus-dev-studio specs/platform-speed-optimization V0-4(b) — the relay counted only what it received.
  * Each emit is now counted by event, kind and recipient filter, with the payload size of the emit
- * (once per emit, not per recipient).
+ * (once per emit, not per recipient; the size only with HAPPY_RELAY_OUTBOUND_BYTES=1).
  */
 
 let io: Server;
@@ -30,7 +30,8 @@ async function value(name: string, labels: Record<string, string>) {
 
 const frame = { type: 'stream' as const, id: 's1', time: 1, data: 'ciphertext' };
 
-it('counts each emit by event, kind and recipient filter with its payload bytes', async () => {
+it('counts each emit by event, kind and recipient filter with its payload bytes when enabled', async () => {
+    process.env.HAPPY_RELAY_OUTBOUND_BYTES = '1';
     eventRouter.emitEphemeral({ userId: 'u1', payload: frame, sessionProtection: false, recipientFilter: { type: 'session-stream', sessionId: 's1' } });
     eventRouter.emitEphemeral({ userId: 'u1', payload: frame, sessionProtection: false, recipientFilter: { type: 'session-stream', sessionId: 's1' } });
 
@@ -47,10 +48,17 @@ it('labels an update by its body type', async () => {
     expect(await value('relay_outbound_emits_total', { event: 'update', kind: 'update-machine', filter: 'all-user-authenticated-connections' })).toBe(1);
 });
 
-it('still counts emits but skips the payload size when HAPPY_RELAY_OUTBOUND_BYTES=0', async () => {
-    process.env.HAPPY_RELAY_OUTBOUND_BYTES = '0';
+// Serializing every emit again costs event-loop time on the hot path, so the size is opt-in.
+it('counts emits but not the payload size by default', async () => {
     eventRouter.emitEphemeral({ userId: 'u1', payload: frame, sessionProtection: false, recipientFilter: { type: 'session-stream', sessionId: 's1' } });
 
     expect(await value('relay_outbound_emits_total', { event: 'ephemeral', kind: 'stream', filter: 'session-stream' })).toBe(1);
     expect(await value('relay_outbound_payload_bytes_total', { event: 'ephemeral', kind: 'stream' })).toBe(0);
+});
+
+it('labels a payload without a kind as unknown', async () => {
+    const { recordRelayOutboundEmit } = await import('@/app/monitoring/metrics2');
+    recordRelayOutboundEmit('ephemeral', undefined, 'session-stream', {});
+
+    expect(await value('relay_outbound_emits_total', { event: 'ephemeral', kind: 'unknown', filter: 'session-stream' })).toBe(1);
 });

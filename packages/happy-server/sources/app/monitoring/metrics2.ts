@@ -142,24 +142,26 @@ export const relayOutboundEmitsCounter = new Counter({
 
 export const relayOutboundPayloadBytesCounter = new Counter({
     name: 'relay_outbound_payload_bytes_total',
-    help: 'JSON size of event router emit payloads, once per emit; off with HAPPY_RELAY_OUTBOUND_BYTES=0',
+    help: 'JSON size of event router emit payloads, once per emit; only with HAPPY_RELAY_OUTBOUND_BYTES=1 (serializes again)',
     labelNames: ['event', 'kind'] as const,
     registers: [register]
 });
 
 export const workMachinePacketGuardDuration = new Histogram({
     name: 'work_machine_packet_guard_duration_seconds',
-    help: 'Time each socket packet waits for the work machine authorization decision',
+    help: 'Work machine authorization lookup time per socket packet; excludes time queued behind earlier packets',
     labelNames: ['result'] as const,
     buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5],
     registers: [register]
 });
 
-export function recordRelayOutboundEmit(event: 'update' | 'ephemeral', kind: string, filter: string, payload: unknown): void {
+export function recordRelayOutboundEmit(event: 'update' | 'ephemeral', kind: string | undefined, filter: string, payload: unknown): void {
     try {
-        relayOutboundEmitsCounter.inc({ event, kind, filter });
-        if (process.env.HAPPY_RELAY_OUTBOUND_BYTES === '0') return;
-        relayOutboundPayloadBytesCounter.inc({ event, kind }, Buffer.byteLength(JSON.stringify(payload) ?? ''));
+        const kindLabel = kind ?? 'unknown';
+        relayOutboundEmitsCounter.inc({ event, kind: kindLabel, filter });
+        // Socket.IO already serializes the emit; doing it again costs event-loop time, so the size is opt-in.
+        if (process.env.HAPPY_RELAY_OUTBOUND_BYTES !== '1') return;
+        relayOutboundPayloadBytesCounter.inc({ event, kind: kindLabel }, Buffer.byteLength(JSON.stringify(payload) ?? ''));
     } catch { /* Measurement never blocks delivery. */ }
 }
 

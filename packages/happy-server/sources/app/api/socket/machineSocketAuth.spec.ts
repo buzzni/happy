@@ -173,3 +173,20 @@ describe('workMachinePacketGuard decision timing', () => {
         expect(await decide(db)).toEqual([['failed', expect.any(Number)]]);
     });
 });
+
+describe('workMachinePacketGuard measurement failure', () => {
+    it('keeps the decision when the decision callback throws', async () => {
+        const db = {
+            workMachineExecution: { findFirst: vi.fn(async () => ({ machineId: 'machine-1', frozenAt: null })) },
+            session: { findFirst: vi.fn(async () => null) },
+        } as never;
+        const acks: unknown[] = [];
+        const guard = workMachinePacketGuard(db, { accountId: 'account-1', socketMachineId: undefined, claims: null }, () => {},
+            () => { throw new Error('metrics down'); });
+        const error = await new Promise<Error | undefined>(resolve =>
+            guard(['rpc-call', { method: 'machine-1:bash', params: 'sealed' }, (response: unknown) => acks.push(response)], resolve));
+
+        expect(error?.message).toBe('Work machine execution is not authorized');
+        expect(acks).toEqual([{ ok: false, error: 'work-machine-credential-required' }]);
+    });
+});
