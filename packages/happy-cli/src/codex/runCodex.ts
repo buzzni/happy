@@ -440,6 +440,8 @@ export async function runCodex(opts: {
         ...(createdByAccountId ? { createdBy: { accountId: createdByAccountId, displayName: createdByDisplayName } } : {}),
         source,
         approvalLifecycle: true,
+        // The native screen can open an empty thread that cannot yet take new instructions.
+        sessionPrompt: process.env[TERMINAL_ATTACH_ENV] !== '1' || !!opts.resumeThreadId,
         linkedPullRequestTools,
     });
 
@@ -728,6 +730,7 @@ export async function runCodex(opts: {
         turnId: string;
         userMessages: string[];
         controller: AbortController;
+        sessionPrompt?: boolean;
         acceptingSteer: boolean;
         pendingSteer: boolean;
     } | null = null;
@@ -741,6 +744,8 @@ export async function runCodex(opts: {
         const delegatedDifficultyRoutingMessage = isDelegatedDifficultyRoutingMessage(message);
 
         const attachmentsForThisMessage = await attachmentsPromise;
+        const profile = message.meta?.sessionPrompt ? await session.resolveSessionPrompt(message) : undefined;
+        if (profile === null) return;
 
         // Resolve permission mode (validated + downgrade-guarded in permissionMode.ts)
         const messagePermissionMode = resolveRemoteCodexPermissionMode(
@@ -821,7 +826,7 @@ export async function runCodex(opts: {
         messageAppendSystemPrompt = resolveSaycodeAppendSystemPromptForMessage({
             current: currentAppendSystemPrompt,
             incoming: message.meta?.appendSystemPrompt,
-            hasIncoming: hasAppendSystemPrompt,
+            hasIncoming: profile !== undefined || hasAppendSystemPrompt,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
         });
         currentAppendSystemPrompt = messageAppendSystemPrompt;
@@ -910,7 +915,9 @@ export async function runCodex(opts: {
             ...(parsedSkillRef.success ? { skill: { ref: parsedSkillRef.data, messageId: randomUUID(), localPermit: validLocalPermit } } : {}),
             permissionMode: messagePermissionMode || 'default',
             model: messageModel,
-            appendSystemPrompt: messageAppendSystemPrompt,
+            // Bind to this queued mode only. A different client may omit instructions entirely.
+            appendSystemPrompt: [profile, messageAppendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
+            ...(profile !== undefined ? { sessionPrompt: true } : {}),
             carryOverPromptTokens: message.meta?.carryOverPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
             saycodePromptBlocks: messagePromptBlocks.turn,
@@ -1714,7 +1721,7 @@ export async function runCodex(opts: {
                     ? await lessonProposalTurn.prepare(frame.turnId, async () => {
                         const prepared = await lessonReview.prepareReviewTurn!();
                         return current() ? prepared : null;
-                    }) : '';
+                    }, frame.sessionPrompt) : '';
                 if (!current()) throw new Error('The owning turn ended before steering was accepted');
                 try {
                     await client.steerTurn(instruction ? `${instruction}\n\n${text}` : text);
@@ -2288,7 +2295,7 @@ export async function runCodex(opts: {
         // CodexAppServerClient wraps `codex app-server` (and so the bridge) with sandbox-runtime.
         wrappedSandbox: checkpointComposition.sandboxConfig?.enabled === true && process.platform !== 'win32',
         ...(runtimeGate ? { admitTool: <T,>(work: () => Promise<T>) => runtimeGate.admit(work, 'writer') } : {}),
-        ...(accountToken !== null ? { proposeLesson: lessonProposalTurn.submit } : {}),
+        ...(accountToken !== null ? { proposeLesson: lessonProposalTurn.submit, lessonInstructions: lessonProposalTurn.instructions } : {}),
         turnCards,
         checkpointReader: checkpointComposition.agentReader,
         protectedBashCwd: checkpointComposition.protectedBashCwd,
@@ -3089,7 +3096,7 @@ export async function runCodex(opts: {
                     const lessonFrame = {
                         // Steering invalidates proposal evidence, not the provider's selected lesson.
                         detail: new AbortController(),
-                        turnId: codexTurnId, userMessages: [message.message],
+                        turnId: codexTurnId, userMessages: [message.message], sessionPrompt: message.mode.sessionPrompt,
                         controller: lessonReviewAbort, acceptingSteer: false, pendingSteer: false,
                     };
                     activeLessonTurn = lessonFrame;
@@ -3104,7 +3111,7 @@ export async function runCodex(opts: {
                         : null;
                     if (lessonRecall?.outcome === 'selected') activeLessonTurn.readLesson = lessonRecall.readLesson;
                     let reviewInstruction = lessonSessionKind === 'foreground' && !owningReviewSignal.aborted && lessonReview?.prepareReviewTurn
-                        ? await measure('lesson-proposal', () => lessonProposalTurn.prepare(codexTurnId!, () => lessonReview.prepareReviewTurn!())) : '';
+                        ? await measure('lesson-proposal', () => lessonProposalTurn.prepare(codexTurnId!, () => lessonReview.prepareReviewTurn!(), message.mode.sessionPrompt)) : '';
                     if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                     if (owningReviewSignal.aborted) { lessonProposalTurn.cancel(); reviewInstruction = ''; }
                     // Resolve the channel permit before running stateful event-memory hooks.
@@ -3248,7 +3255,10 @@ export async function runCodex(opts: {
                             // The thread opened ahead becomes resumable with its first turn: now it is named on the session.
                             if (activeThreadId === unturnedThreadId) {
                                 unturnedThreadId = null;
-                                session.updateMetadata((currentMetadata) => ({ ...currentMetadata, codexThreadId: activeThreadId }));
+                                session.updateMetadata(meta => ({
+                                    ...meta, codexThreadId: activeThreadId,
+                                    runtimeCapabilities: { ...meta.runtimeCapabilities, sessionPrompt: 'v1' },
+                                }));
                             }
                         },
                         ...(memoryRecall?.reason === 'context_returned' ? { onSubmitted: () => recallHost?.markSubmitted(activeThreadId, memoryRecall.startupIncluded === true) } : {}),

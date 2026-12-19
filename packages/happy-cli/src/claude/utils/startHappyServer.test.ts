@@ -679,6 +679,28 @@ describe('startHappyServer tool registration', () => {
 
 
 describe('foreground lesson proposal tool', () => {
+    it('returns instructions on demand only for an active authorized profile turn and still requires its token', async () => {
+        const { createLessonProposalTurn } = await import('@/utils/lessonProposalTurn');
+        const turn = createLessonProposalTurn();
+        const server = await startHappyServer(makeFakeClient(false), { proposeLesson: turn.submit, lessonInstructions: turn.instructions });
+        const ask = async (input: Record<string, unknown>) => JSON.parse((await callTool(server, 1, 'propose_lesson', input)).result.content[0].text);
+        try {
+            expect(await ask({})).toEqual({ accepted: false });
+            expect(await turn.prepare('turn', async () => ({ revision: 7, lessonUpdates: true }), true)).toBe('');
+            expect(await ask({ proposal: { name: 'missing token' } })).toEqual({ accepted: false });
+            const { instructions } = await ask({});
+            expect(instructions).toContain('updatesLesson');
+            const token = instructions.match(/token="([^"]+)"/)[1];
+            expect(await ask({ token, proposal: { name: 'Verified' } })).toEqual({ accepted: true });
+            expect(await ask({})).toEqual({ accepted: false });
+            expect(turn.take('turn')).toEqual({ settingsRevision: 7, proposal: { name: 'Verified' } });
+            await turn.prepare('next', async () => ({ revision: 8 }), true);
+            expect(await ask({ token, proposal: {} })).toEqual({ accepted: false });
+            turn.cancel();
+            expect(await ask({})).toEqual({ accepted: false });
+        } finally { server.stop(); }
+    });
+
     it('only exposes the tool when the provider supplies a turn-bound handler', async () => {
         const without = await startHappyServer(makeFakeClient(false));
         try { expect(without.toolNames).not.toContain('propose_lesson'); } finally { without.stop(); }

@@ -445,6 +445,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         createdBy: createdByAccountId ? { accountId: createdByAccountId, displayName: createdByDisplayName } : undefined,
         source,
         approvalLifecycle: true,
+        sessionPrompt: true,
         permissionGrants: BASH_PREFIX_MATCHER_CAPABILITY,
         linkedPullRequestTools,
     });
@@ -948,7 +949,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         sameUidSandbox: Boolean(scopeLaunch),
         // claudeLocal wraps Claude (and so the bridge) with sandbox-runtime; the session may switch to local mode.
         wrappedSandbox: checkpointComposition.sandboxConfig?.enabled === true && process.platform !== 'win32',
-        ...(principal.kind === 'account' ? { proposeLesson: lessonProposalTurn.submit } : {}),
+        ...(principal.kind === 'account' ? { proposeLesson: lessonProposalTurn.submit, lessonInstructions: lessonProposalTurn.instructions } : {}),
         turnCards,
         checkpointReader: checkpointComposition.agentReader,
         protectedBashCwd: checkpointComposition.protectedBashCwd,
@@ -1080,6 +1081,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         fallbackModel: mode.fallbackModel,
         customSystemPrompt: mode.customSystemPrompt,
         appendSystemPrompt: mode.appendSystemPrompt,
+        sessionPromptHash: mode.sessionPromptHash,
         saycodeSystemPromptEnabled: mode.saycodeSystemPromptEnabled,
         saycodePromptBlocks: mode.saycodePromptBlocks,
         allowedTools: mode.allowedTools,
@@ -1487,6 +1489,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Claim every file attachment that arrived strictly before this text.
         // New file events from this point on belong to the next user message.
         const attachmentsForThisMessage = await attachmentsPromise;
+        const profile = message.meta?.sessionPrompt ? await session.resolveSessionPrompt(message) : undefined;
+        if (profile === null) return;
 
         // Resolve permission mode from meta - pass through as-is, mapping happens at SDK boundary
         let messagePermissionMode: PermissionMode | undefined = currentPermissionMode;
@@ -1578,7 +1582,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         messageAppendSystemPrompt = resolveSaycodeAppendSystemPromptForMessage({
             current: currentAppendSystemPrompt,
             incoming: message.meta?.appendSystemPrompt,
-            hasIncoming: hasAppendSystemPrompt,
+            hasIncoming: profile !== undefined || hasAppendSystemPrompt,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
         });
         // Cleanup for an already-injected AX base. applyAxOrchestration's own merge strips
@@ -1837,7 +1841,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             model: messageModel,
             fallbackModel: messageFallbackModel,
             customSystemPrompt: messageCustomSystemPrompt,
-            appendSystemPrompt: messageAppendSystemPrompt,
+            // Bind to this queued mode only. A different client may omit instructions entirely.
+            appendSystemPrompt: [profile, messageAppendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
+            sessionPromptHash: message.meta?.sessionPrompt?.sha256,
             turnOnlyPromptTokens: message.meta?.turnOnlyPromptTokens,
             carryOverPromptTokens: message.meta?.carryOverPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
@@ -1871,7 +1877,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             void runtimeGate.admit(() => offTurnTitle.settled(), 'writer').catch(() => logger.warn('[workspace-context] Title writer unconfirmed'));
         }
         // An app session (aplus agent-app-api T5) has no chat to title: the nudge would reach the end user's answer.
-        if (!coveredTitle && !appProfile) {
+        if (!coveredTitle && !appProfile && profile === undefined) {
             const withTitle = appendTitleInstruction(pushText);
             if (withTitle !== pushText) {
                 pushText = withTitle;

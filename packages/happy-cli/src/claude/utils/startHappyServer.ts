@@ -80,6 +80,7 @@ export interface HappyServerHandlers {
     client: ApiSessionClient;
     readProjectLesson?: (lessonId: string) => Promise<unknown>;
     proposeLesson?: (input: { token: string; proposal: unknown }) => { accepted: boolean };
+    lessonInstructions?: () => string | undefined;
     /** Per-turn switch for the next-steps card; absent (ACP) refuses it. */
     turnCards?: TurnCards;
     protectedBashCwd?: () => string | null;
@@ -183,9 +184,14 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
     if (handlers.proposeLesson && !handlers.mandatorySandbox) {
         mcp.registerTool('propose_lesson', {
             title: 'Propose Project Lesson',
-            description: 'Stage one verified lesson proposal for the current foreground turn. Requires its current token. This does not save or approve a lesson; normal turn completion and human approval are required.',
-            inputSchema: { token: z.string().uuid(), proposal: z.record(z.string(), z.unknown()) },
-        }, async (input) => runTool(async () => ({ content: [{ type: 'text' as const, text: JSON.stringify(handlers.proposeLesson!(input)) }] })));
+            description: 'Only after correcting a mistake or verifying recovery, optionally stage one reusable project lesson. If tools or memory are disallowed, skip it. Without a current token call with {} for instructions, then submit token and proposal together. Requires normal turn completion and human approval.',
+            inputSchema: { token: z.string().uuid().optional(), proposal: z.record(z.string(), z.unknown()).optional() },
+        }, async ({ token, proposal }) => runTool(async () => {
+            const instructions = token === undefined && proposal === undefined ? handlers.lessonInstructions?.() : undefined;
+            const result = token && proposal ? handlers.proposeLesson!({ token, proposal })
+                : instructions ? { instructions } : { accepted: false };
+            return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
+        }));
     }
 
     // Not in a mandatory sandbox: that boundary keeps its fixed minimal tool set (like propose_lesson).
@@ -718,6 +724,7 @@ export async function startHappyServer(
         delegatedAttendance?: () => DelegatedAttendance | null;
         readProjectLesson?: (lessonId: string) => Promise<unknown>;
         proposeLesson?: (input: { token: string; proposal: unknown }) => { accepted: boolean };
+        lessonInstructions?: () => string | undefined;
         /** specs/desktop-next-steps-card — whether the running turn's client draws the card. */
         turnCards?: TurnCards;
         protectedBashCwd?: () => string | null;
@@ -845,6 +852,7 @@ export async function startHappyServer(
             webSearch: options.webSearch,
             readProjectLesson: options.readProjectLesson,
             proposeLesson: options.proposeLesson,
+            lessonInstructions: options.lessonInstructions,
             turnCards: options.turnCards,
             protectedBashCwd: options.protectedBashCwd,
             trackProtectedBashProcess: options.trackProtectedBashProcess,

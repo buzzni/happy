@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import ts from 'typescript';
 import { readFileSync } from 'node:fs';
 import { createSessionScanner } from '@/claude/utils/sessionScanner';
@@ -257,6 +258,29 @@ describe('ApiSessionClient v3 messages API migration', () => {
         };
 
         mockIo.mockReturnValue(mockSocket);
+    });
+
+    it('restores a profile from one encrypted seed without routing the seed and ends unavailable turns', async () => {
+        const client = new ApiSessionClient('fake-token', session);
+        const text = '프로젝트 설정';
+        const sha256 = createHash('sha256').update(text).digest('hex');
+        const message = { role: 'user' as const, content: { type: 'text' as const, text: '안녕' }, serverSeq: 9,
+            meta: { sessionPrompt: { v: 1 as const, seq: 5, sha256 } } };
+        const seed = { ...message, meta: { sessionPrompt: { v: 1, sha256, text } } };
+        const metadata = vi.spyOn(client, 'updateMetadata').mockImplementation(() => {});
+        const send = vi.spyOn(client, 'sendSessionProtocolMessage').mockImplementation(() => {});
+        try {
+            mockAxiosGet.mockResolvedValueOnce({ data: { messages: [{ seq: 5, content: { t: 'encrypted', c: encryptContent(session, seed) } }] } });
+            expect(await client.resolveSessionPrompt(message)).toBe(text);
+            expect(mockAxiosGet).toHaveBeenCalledWith(expect.stringContaining('/v3/sessions/test-session-id/messages'),
+                expect.objectContaining({ params: { after_seq: 4, limit: 1 } }));
+            expect(metadata.mock.calls.at(-1)![0](session.metadata).runtimeCapabilities?.sessionPrompt).toBe('v1:5:' + sha256);
+            expect(send).not.toHaveBeenCalled();
+            mockAxiosGet.mockResolvedValueOnce({ data: { messages: [] } });
+            expect(await client.resolveSessionPrompt({ ...message, meta: { sessionPrompt: { ...message.meta.sessionPrompt, seq: 7 } } })).toBeNull();
+            expect(metadata.mock.calls.at(-1)![0](session.metadata).runtimeCapabilities?.sessionPrompt).toBe('v1');
+            expect(send.mock.calls.at(-1)?.[0].ev).toMatchObject({ t: 'turn-end', status: 'failed' });
+        } finally { await client.close(); }
     });
 
     it('passes only the host process admission dependency into its RPC handlers', async () => {

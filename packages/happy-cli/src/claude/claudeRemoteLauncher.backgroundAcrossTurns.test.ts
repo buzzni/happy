@@ -116,9 +116,10 @@ describe('background work across the turns of one Claude process', () => {
         expect.soft(launches[1]).toMatchObject({ model: 'claude-fable-5-2' });
     }, 15_000);
 
-    it('starts every provider process from an unknown list, even when the last one ended with work listed', async () => {
-        const before: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5' };
-        const planned: EnhancedMode = { ...before, permissionMode: 'plan' };
+    it.each(['plan', 'profile', 'remove'])('starts a fresh process for a %s change with background work listed', async change => {
+        const before: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5', sessionPromptHash: 'first', appendSystemPrompt: '첫 설정' };
+        const planned: EnhancedMode = change === 'plan' ? { ...before, permissionMode: 'plan' }
+            : { ...before, sessionPromptHash: change === 'remove' ? undefined : 'second', appendSystemPrompt: change === 'remove' ? undefined : '새 설정' };
         const queue = new MessageQueue2<EnhancedMode>(hashObject);
         const handlers = new Map<string, () => Promise<unknown>>();
         const { client, published, current } = recordingClient('restart-resets-list', handlers);
@@ -137,7 +138,7 @@ describe('background work across the turns of one Claude process', () => {
                     yield result(received.length);
                     listedAfter[text] = current();
                     if (text === 'turn-1') { void handlers.get('switch')!(); return; }
-                    // Plan mode reaches the SDK only at launch, so this message restarts the provider.
+                    // Plan mode and the standing profile reach the SDK only at launch.
                     queue.push('turn-1', planned);
                 }
                 // The process goes away with the sub-agent still listed (no closing list arrives).

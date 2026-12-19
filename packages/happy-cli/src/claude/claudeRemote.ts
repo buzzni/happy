@@ -845,7 +845,7 @@ function readTurnText(content: unknown): string {
         pendingLessonTicket = recalled.ticket;
         opts.lessonProposalTurn?.cancel();
         const instruction = lessonSessionKind === 'foreground' && !opts.signal?.aborted && lessonReview?.prepareReviewTurn && opts.lessonProposalTurn
-            ? await measurePreparation(spans, 'lesson-proposal', () => opts.lessonProposalTurn!.prepare(owningTurnId, () => lessonReview.prepareReviewTurn!())) : '';
+            ? await measurePreparation(spans, 'lesson-proposal', () => opts.lessonProposalTurn!.prepare(owningTurnId, () => lessonReview.prepareReviewTurn!(), !!mode.sessionPromptHash)) : '';
         if (!current()) return content;
         if (!instruction) return recalled.content;
         return typeof recalled.content === 'string' ? `${instruction}\n\n${recalled.content}`
@@ -994,7 +994,7 @@ function readTurnText(content: unknown): string {
             ? await opts.lessonProposalTurn.prepare(owningTurnId, async () => {
                 const prepared = await lessonReview.prepareReviewTurn!();
                 return current() ? prepared : null;
-            }) : '';
+            }, !!mode.sessionPromptHash) : '';
         if (!current()) return false;
         /*
          * The SDK exposes no event that proves this in-band steer was acted

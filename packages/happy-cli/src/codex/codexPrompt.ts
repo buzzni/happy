@@ -18,6 +18,8 @@ export interface CodexEnhancedMode {
     model?: string;
     /** Happy app instructions appended to the first Codex prompt for option chips. */
     appendSystemPrompt?: string;
+    /** Profile turns carry the title instruction on the thread instead of in the user's text. */
+    sessionPrompt?: boolean;
     /** Tokens of the client-turn blocks a completed turn need not resend while unchanged (carryOverPromptBlocks.ts); not part of the mode hash. */
     carryOverPromptTokens?: string[];
     /** Explicit policy for Saycode-owned instructions. Missing preserves legacy enabled behavior. */
@@ -53,6 +55,7 @@ export function resolveCodexSaycodePromptBlocks(
 export function hashCodexEnhancedMode(mode: CodexEnhancedMode): string {
     return hashObject({
         skill: mode.skill,
+        sessionPrompt: mode.sessionPrompt,
         permissionMode: mode.permissionMode,
         model: mode.model,
         appendSystemPrompt: mode.appendSystemPrompt,
@@ -80,9 +83,10 @@ export function buildCodexDeveloperInstructions({
     agentOrchestrationPrompt?: string;
     /** Turn-card guidance (common:next-steps); only on a turn whose client draws the card. */
     nextStepsPrompt?: string;
-    mode: Pick<CodexEnhancedMode, 'appendSystemPrompt' | 'saycodeSystemPromptEnabled' | 'saycodePromptBlocks'>;
+    mode: Pick<CodexEnhancedMode, 'sessionPrompt' | 'appendSystemPrompt' | 'saycodeSystemPromptEnabled' | 'saycodePromptBlocks'>;
 }): string | undefined {
     const blocks = [connectorGuidance, envKeyGuidance];
+    if (mode.sessionPrompt) blocks.push('Only if this chat has no title: ' + CHANGE_TITLE_INSTRUCTION);
     if (mode.saycodeSystemPromptEnabled !== false) {
         blocks.push(mcpServerInstructions);
     }
@@ -111,7 +115,7 @@ export function buildCodexDeveloperInstructions({
 
 export function buildCodexTurnPrompt(opts: {
     message: string;
-    mode: Pick<CodexEnhancedMode, 'appendSystemPrompt' | 'saycodeSystemPromptEnabled'>;
+    mode: Pick<CodexEnhancedMode, 'sessionPrompt' | 'appendSystemPrompt' | 'saycodeSystemPromptEnabled'>;
     includeAppendSystemPrompt: boolean;
     hasTitle: boolean;
     /**
@@ -141,7 +145,7 @@ export function buildCodexTurnPrompt(opts: {
     }
     parts.push(opts.message);
 
-    if (!opts.hasTitle) {
+    if (!opts.hasTitle && !opts.mode.sessionPrompt) {
         parts.push(CHANGE_TITLE_INSTRUCTION);
     }
 

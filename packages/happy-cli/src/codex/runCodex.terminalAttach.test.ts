@@ -218,11 +218,13 @@ describe('a Codex conversation started for the native screen (specs/terminal-nat
             expect(threadCalls()).toEqual(['startThread']);
             // Codex keeps no rollout before a turn, so nothing may resume this thread yet: it is not named on the session.
             expect(sessionMetadata.codexThreadId).toBeUndefined();
+            expect(sessionMetadata.runtimeCapabilities ?? {}).not.toMatchObject({ sessionPrompt: 'v1' });
             await screen.input!.submitTurn('화면에서 쓴 첫 메시지');
         });
         expect(threadCalls()).toEqual(['startThread', 'sendTurnAndWait']);
         expect(turnsSent[0]).toContain('화면에서 쓴 첫 메시지');
         expect(sessionMetadata.codexThreadId).toBe('thread-opened');
+        expect(sessionMetadata.runtimeCapabilities).toMatchObject({ sessionPrompt: 'v1' });
         // The first turn on it is still the conversation's start for memory recall.
         expect(recalls).toEqual([{ threadId: 'thread-opened', resumed: false }]);
     }, 60_000);

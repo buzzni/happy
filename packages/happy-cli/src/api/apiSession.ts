@@ -9,6 +9,8 @@ import {
     clearWorkMachineSessionStop, createWorkMachineInputLedger, writeWorkMachineSessionStop, type WorkMachineInputLedger,
 } from '@/daemon/workMachineSessionStop';
 import { io, Socket } from 'socket.io-client'
+import { refusedTurnEnvelopes } from '@/orgRequirements/gate';
+import { SessionPrompt } from '@/prompt/sessionPrompt';
 import { AgentState, ClientToServerEvents, FileEventMessage, FileEventMessageSchema, Metadata, ServerToClientEvents, Session, Update, UserMessage, UserMessageSchema, Usage } from './types'
 import { decodeBase64, decryptBlob, decrypt, encodeBase64, encrypt, encryptBlob } from './encryption';
 import type { StreamDeltaFrame } from '@/claude/streamDeltaRelay';
@@ -1202,6 +1204,33 @@ export class ApiSessionClient extends EventEmitter {
         if (downloads.length === 0) return [];
         const results = await Promise.all(downloads);
         return results.filter((x): x is { data: Uint8Array; mimeType: string; name: string } => x !== null);
+    }
+
+    private readonly sessionPrompt = new SessionPrompt();
+
+    /** Restore a queued reference after restart without replaying the row or advancing the input cursor. */
+    async resolveSessionPrompt(message: UserMessage): Promise<string | undefined | null> {
+        const advertise = (sessionPrompt: string) => this.updateMetadata(meta =>
+            meta.runtimeCapabilities?.sessionPrompt === sessionPrompt ? meta
+                : { ...meta, runtimeCapabilities: { ...meta.runtimeCapabilities, sessionPrompt } },
+        { skipUnchanged: true });
+        try {
+            return await this.sessionPrompt.resolve(message, async seq => {
+                const { data } = await axios.get<V3GetSessionMessagesResponse>(
+                    `${configuration.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
+                    { params: { after_seq: seq - 1, limit: 1 }, headers: this.authHeaders(), timeout: 10000 },
+                );
+                const row = data.messages[0];
+                if (row?.seq !== seq || row.content?.t !== 'encrypted') return;
+                const body = decrypt(this.encryptionKey, this.encryptionVariant, decodeBase64(row.content.c));
+                return { ...UserMessageSchema.parse(body), serverSeq: row.seq };
+            }, advertise);
+        } catch {
+            advertise('v1');
+            const notice = 'Could not restore conversation instructions. Please resend your message.';
+            for (const envelope of refusedTurnEnvelopes(notice, undefined)) this.sendSessionProtocolMessage(envelope);
+            return null;
+        }
     }
 
     private authHeaders() {

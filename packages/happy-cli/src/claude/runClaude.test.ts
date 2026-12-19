@@ -2478,6 +2478,23 @@ describe('runClaude remote JSONL scanner', () => {
         await harness.finish();
     });
 
+    it('keeps a profile out of the first Claude user message and out of other clients', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            harness.sessionClient.hasTitle.mockReturnValue(false);
+            Object.assign(harness.sessionClient, { resolveSessionPrompt: async () => '시스템 지침' });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await receive({ content: { text: '원문 그대로' }, meta: { sessionPrompt: { v: 1 }, saycodeSystemPromptEnabled: true } });
+            harness.sessionClient.hasTitle.mockReturnValue(true);
+            await receive({ content: { text: '다른 클라이언트' }, meta: {} });
+            const [first, other] = harness.loopOptions.messageQueue.queue;
+            expect(first.message).toBe('원문 그대로');
+            expect(first.mode.appendSystemPrompt).toContain('시스템 지침');
+            expect(other.mode.appendSystemPrompt ?? '').not.toContain('시스템 지침');
+        } finally { await harness.finish(); }
+    });
+
     it('keeps the latest append prompt when abort resets turn-scoped options', async () => {
         const harness = await startRemoteRunClaudeHarness();
         harness.sessionClient.hasTitle.mockReturnValue(true);

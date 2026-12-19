@@ -51,6 +51,8 @@ export interface CreateSessionMetadataOptions {
     source?: SessionSource;
     /** The runner wires the unattended approval wait (codexcli-approval-session-binding R15). */
     approvalLifecycle?: boolean;
+    /** Enabled only by runners that can install standing instructions before dispatch. */
+    sessionPrompt?: boolean;
     /** Permission-grant matching implemented by this runner, not by its parent daemon. */
     permissionGrants?: NonNullable<Metadata['runtimeCapabilities']>['permissionGrants'];
     /** This runner gives its agent the Happy MCP server's linked pull request tools (not under a mandatory sandbox). */
@@ -100,6 +102,7 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
         version: packageJson.version,
         runtimeCapabilities: {
             saycodeSystemPromptPreference: true,
+            ...(opts.sessionPrompt ? { sessionPrompt: 'v1' } : {}),
             ...(opts.approvalLifecycle ? { approvalLifecycle: 1 as const } : {}),
             ...(opts.permissionGrants ? { permissionGrants: opts.permissionGrants } : {}),
             ...(opts.linkedPullRequestTools ? { linkedPullRequests: 1 as const } : {}),

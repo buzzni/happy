@@ -39,6 +39,7 @@ export interface EnhancedMode {
     fallbackModel?: string;
     customSystemPrompt?: string;
     appendSystemPrompt?: string;
+    sessionPromptHash?: string;
     /** Tokens of the client-turn blocks in `appendSystemPrompt` that belong to this turn only; not part of the mode hash. */
     turnOnlyPromptTokens?: string[];
     /** Tokens of the client-turn blocks a completed turn need not resend while unchanged (carryOverPromptBlocks.ts); not part of the mode hash. */

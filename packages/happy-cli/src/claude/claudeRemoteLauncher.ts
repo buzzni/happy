@@ -1713,6 +1713,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                  * allow what the message disallows.
                                  */
                                 const keepForBackgroundWork = !msg.isolate && !session.managedRun
+                                    // A running provider cannot adopt or remove another client's standing profile.
+                                    && launched?.sessionPromptHash === msg.mode.sessionPromptHash
                                     && (backgroundTasks?.tasks?.length ?? 0) > 0
                                     && isDeepStrictEqual(mode?.allowedTools, msg.mode.allowedTools)
                                     && isDeepStrictEqual(mode?.disallowedTools, msg.mode.disallowedTools)
