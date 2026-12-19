@@ -10,7 +10,7 @@ import { createRedisClient, isRedisConfigured } from "@/storage/createRedisClien
 import { log } from "@/utils/log";
 import { auth } from "@/app/auth/auth";
 import { BROWSER_SYNC_EXPIRES_AT, armBrowserSyncDeadline, authenticateBrowserSyncSocket } from "./socket/browserSyncSocketAuth";
-import { getMetricsLabelsFromSocket, redisStreamInfoFailuresCounter, redisStreamLagMsGauge, redisStreamReaderFencesCounter, redisStreamWriteFailuresCounter, redisStreamWriteDuration, socketioClusterPeersGauge, websocketConnectionsGauge, websocketEventsCounter } from "../monitoring/metrics2";
+import { getMetricsLabelsFromSocket, redisStreamInfoFailuresCounter, redisStreamLagMsGauge, redisStreamReaderFencesCounter, redisStreamWriteFailuresCounter, redisStreamWriteDuration, socketioClusterPeersGauge, websocketConnectionsGauge, websocketEventsCounter, workMachinePacketGuardDuration } from "../monitoring/metrics2";
 import { createLogThrottle, instrumentStreamWrites, readClusterPeerCount } from "../monitoring/redisHealth";
 import { busReaderFenceEnabled, createBusReaderFence } from "../monitoring/busReaderFence";
 import { BUS_READER_HEALTH_KEY, countHealthyPeerReaders, staleReaderFields } from "../monitoring/busReaderHealth";
@@ -519,7 +519,8 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             socketSessionId: clientType === 'session-scoped' ? sessionId : undefined,
             workMachineBrowser: socket.data.workMachineBrowser === true,
             claims: workMachineExecution,
-        }, () => log({ module: 'websocket', level: 'warn' }, 'Work machine execution lookup failed')));
+        }, () => log({ module: 'websocket', level: 'warn' }, 'Work machine execution lookup failed'),
+        (result, durationMs) => workMachinePacketGuardDuration.observe({ result }, durationMs / 1000)));
 
         log({ module: 'websocket' }, `Token verified: ${userId}, clientType: ${clientType || 'user-scoped'}, client: ${labels.client}, sessionId: ${sessionId || 'none'}, machineId: ${machineId || 'none'}, socketId: ${socket.id}`);
 
