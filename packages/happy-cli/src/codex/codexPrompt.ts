@@ -63,6 +63,7 @@ export function hashCodexEnhancedMode(mode: CodexEnhancedMode): string {
 }
 
 export function buildCodexDeveloperInstructions({
+    clientBlocks,
     connectorGuidance,
     envKeyGuidance,
     mcpServerInstructions,
@@ -80,6 +81,11 @@ export function buildCodexDeveloperInstructions({
     agentOrchestrationPrompt?: string;
     /** Turn-card guidance (common:next-steps); only on a turn whose client draws the card. */
     nextStepsPrompt?: string;
+    /**
+     * The client-turn blocks that stay in force, as the thread started with them (runCodex keeps them for the
+     * thread; turnPromptDelivery sends what changes later with a turn). Saycode specs/prompt-delivery-restructure.
+     */
+    clientBlocks?: string;
     mode: Pick<CodexEnhancedMode, 'appendSystemPrompt' | 'saycodeSystemPromptEnabled' | 'saycodePromptBlocks'>;
 }): string | undefined {
     const blocks = [connectorGuidance, envKeyGuidance];
@@ -95,10 +101,10 @@ export function buildCodexDeveloperInstructions({
         blocks.push(agentOrchestrationPrompt);
     }
     if (mode.saycodeSystemPromptEnabled !== undefined) {
-        // Client-turn blocks go with the turn input (buildCodexTurnPrompt): an open Codex
-        // thread keeps its first developer instructions, so a turn-only block put here
-        // would answer every later turn with turn 1's content.
+        // An open Codex thread keeps its first developer instructions, so only what stays in force goes here, as the
+        // thread started with it; a block for one turn, and any later change, goes with the turn input.
         blocks.push(splitClientTurnPromptBlocks(mode.appendSystemPrompt).standing);
+        blocks.push(clientBlocks);
     }
     if (mode.saycodeSystemPromptEnabled !== false) {
         blocks.push(SAYCODE_API_GATEWAY_PROMPT);

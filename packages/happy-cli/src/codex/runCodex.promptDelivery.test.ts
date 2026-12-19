@@ -54,6 +54,7 @@ vi.mock('@/utils/MessageQueue2', async (importOriginal) => {
 type Turn = { message: string; mode: Record<string, unknown>; aborted?: boolean; contextChangesBefore?: boolean };
 let turns: Turn[] = [];
 let sent: string[] = [];
+let developerInstructions: Array<string | null> = [];
 let contextEpoch = 0;
 
 vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
@@ -70,8 +71,8 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     hasActiveThread = () => true;
     readThread = vi.fn(async () => ({ thread: { id: 'thread-1', turns: [] } }));
     async connect() { pushTurn(0); }
-    async resumeThread() { return { id: 'thread-1' }; }
-    async startThread() { return { id: 'thread-1' }; }
+    async resumeThread(opts?: { developerInstructions?: string | null }) { developerInstructions.push(opts?.developerInstructions ?? null); return { id: 'thread-1' }; }
+    async startThread(opts?: { developerInstructions?: string | null }) { developerInstructions.push(opts?.developerInstructions ?? null); return { id: 'thread-1' }; }
     clearThreadState = vi.fn();
     async sendTurnAndWait(prompt: string) {
         const index = sent.length;
@@ -149,7 +150,7 @@ describe('Codex carry-over client-turn blocks', () => {
     const withMemory = { permissionMode: 'default', saycodeSystemPromptEnabled: true, appendSystemPrompt: `USER CONTEXT\n\n${guide}\n\n${memory}`, turnOnlyPromptTokens: [token(guide)] };
 
     beforeEach(() => {
-        queues.length = 0; rpc.clear(); agentStates.length = 0; sent = []; turns = []; contextEpoch = 0;
+        queues.length = 0; rpc.clear(); agentStates.length = 0; sent = []; developerInstructions = []; turns = []; contextEpoch = 0;
         sessionMetadata = { path: '/workspace/project', codexThreadId: 'thread-1' };
         for (const key of Object.keys(process.env)) {
             if (key !== 'HAPPY_HOME_DIR' && /^(HAPPY|SAYCODE|APLUS|CODEX)_/.test(key)) vi.stubEnv(key, undefined);
@@ -182,27 +183,30 @@ describe('Codex carry-over client-turn blocks', () => {
         return sent;
     }
 
-    it('sends each client-turn block once while it stays the same (specs/prompt-delivery-restructure R2)', async () => {
+    it('keeps lasting blocks in the thread’s developer instructions and sends a one-turn block with its turn (R2)', async () => {
         expect(await run([
             { message: 'one', mode: withMemory },
             { message: 'two', mode: withMemory },
             { message: 'three', mode: withMemory },
-        ])).toEqual([`${guide}\n\n${memory}\n\none`, 'two', 'three']);
+        ])).toEqual([`${guide}\n\none`, 'two', 'three']);
+        expect(developerInstructions.at(-1)).toContain(memory);
+        expect(developerInstructions.at(-1)).not.toContain(guide);
     }, 20_000);
 
-    it('withdraws a lasting block a later turn drops, and never a block that belonged to one turn', async () => {
+    it('withdraws a lasting block a later turn drops without changing the developer instructions', async () => {
         expect(await run([
             { message: 'one', mode: withMemory },
             { message: 'two', mode: { ...withMemory, appendSystemPrompt: 'USER CONTEXT' } },
-        ])).toEqual([`${guide}\n\n${memory}\n\none`, `${withdrawnInstructionsNote([memory])}\n\ntwo`]);
+        ])).toEqual([`${guide}\n\none`, `${withdrawnInstructionsNote([memory])}\n\ntwo`]);
+        expect(developerInstructions).toHaveLength(1);
     }, 20_000);
 
-    it('sends it again once the thread context changed (new thread, reconnect, compaction)', async () => {
+    it('sends the one-turn block again once the thread context changed (new thread, reconnect, compaction)', async () => {
         expect(await run([
             { message: 'one', mode: withMemory },
             { message: 'two', mode: withMemory, contextChangesBefore: true },
             { message: 'three', mode: withMemory },
-        ])).toEqual([`${guide}\n\n${memory}\n\none`, `${guide}\n\n${memory}\n\ntwo`, 'three']);
+        ])).toEqual([`${guide}\n\none`, `${guide}\n\ntwo`, 'three']);
     }, 20_000);
 
     it('does not count an interrupted turn as delivered', async () => {
@@ -210,6 +214,6 @@ describe('Codex carry-over client-turn blocks', () => {
             { message: 'one', mode: withMemory, aborted: true },
             { message: 'two', mode: withMemory },
             { message: 'three', mode: withMemory },
-        ])).toEqual([`${guide}\n\n${memory}\n\none`, `${guide}\n\n${memory}\n\ntwo`, 'three']);
+        ])).toEqual([`${guide}\n\none`, `${guide}\n\ntwo`, 'three']);
     }, 20_000);
 });

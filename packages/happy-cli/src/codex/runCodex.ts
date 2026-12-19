@@ -2513,6 +2513,18 @@ export async function runCodex(opts: {
     // What a thread's context holds of the client's client-turn blocks: each sent once (specs/prompt-delivery-restructure R2).
     const promptDelivery = createPromptDelivery();
     let promptDeliveryContext: string | null = null;
+    /*
+     * The client-turn blocks that stay in force, put in a thread's developer instructions when this process first
+     * prepares it and kept for that thread: instructions that hold for the whole conversation read as instructions,
+     * not as something the first message said (a document rule only in the first message was not followed). What
+     * changes later goes with a turn (promptDelivery, whose base this is). Saycode specs/prompt-delivery-restructure.
+     */
+    let threadClientBlocks: { threadId: string | null; blocks: string[] } | null = null;
+    const clientBlocksFor = (mode: EnhancedMode): string[] => threadClientBlocks && client.threadId && threadClientBlocks.threadId === client.threadId
+        ? threadClientBlocks.blocks
+        : codexPromptItems(mode.appendSystemPrompt, mode.turnOnlyPromptTokens).lasting;
+    /** What a thread's developer instructions hold of the client-turn blocks: the base its context starts from. */
+    const threadClientBase = (threadId: string | null): string[] => threadClientBlocks && threadClientBlocks.threadId === threadId ? threadClientBlocks.blocks : [];
     // Assigned inside the `try` once the loop's stop gate exists; called from
     // its `finally`. Until then there is no stop to report.
     let reportManagedStop: () => Promise<void> = async () => undefined;
@@ -2675,6 +2687,7 @@ export async function runCodex(opts: {
                             checkpointGuidance,
                             agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
                             nextStepsPrompt: NEXT_STEPS_PROMPT,
+                            clientBlocks: clientBlocksFor(mode).join('\n\n') || undefined,
                             mode,
                         });
                         const resumed = await client.resumeThread({
@@ -2689,6 +2702,7 @@ export async function runCodex(opts: {
                     : undefined,
             }));
 
+            const clientBlocks = clientBlocksFor(mode);
             const nextDeveloperInstructions = buildCodexDeveloperInstructions({
                 connectorGuidance: buildConnectorGuidance(mcpSync.mcpServers),
                 envKeyGuidance,
@@ -2696,6 +2710,7 @@ export async function runCodex(opts: {
                 checkpointGuidance,
                 agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
                 nextStepsPrompt: NEXT_STEPS_PROMPT,
+                clientBlocks: clientBlocks.join('\n\n') || undefined,
                 mode,
             });
             if (client.threadId && nextDeveloperInstructions !== currentDeveloperInstructions) {
@@ -2717,6 +2732,7 @@ export async function runCodex(opts: {
 
             // Start thread on first turn (thread persists across mode changes)
             let activeThreadId = client.threadId;
+            if (activeThreadId && threadClientBlocks?.threadId !== activeThreadId) threadClientBlocks = { threadId: activeThreadId, blocks: clientBlocks };
             const recallResumedThread = Boolean(activeThreadId) && activeThreadId !== unturnedThreadId;
             if (!client.hasActiveThread() || !activeThreadId) {
                 const startedThread = await measure('thread-start', () => client.startThread({
@@ -2730,6 +2746,7 @@ export async function runCodex(opts: {
                 }));
                 activeThreadId = startedThread.threadId;
                 currentDeveloperInstructions = nextDeveloperInstructions;
+                threadClientBlocks = { threadId: startedThread.threadId, blocks: clientBlocks };
                 if (opts.aheadOfTurn) {
                     unturnedThreadId = startedThread.threadId;
                 } else {
@@ -3158,7 +3175,8 @@ export async function runCodex(opts: {
                     }
                     if (canApplyContinuation && literalTurnText) preparedContinuation = deferredContinuation.prepare(message.message, { literalText: true });
                     if (client.threadContext() !== promptDeliveryContext) {
-                        promptDelivery.reset();
+                        // A new thread, process or compaction: the context holds what the developer instructions hold.
+                        promptDelivery.reset(threadClientBase(activeThreadId));
                         promptDeliveryContext = client.threadContext();
                     }
                     // The legacy first turn takes the whole append prompt; otherwise only this turn's client-turn blocks go in.

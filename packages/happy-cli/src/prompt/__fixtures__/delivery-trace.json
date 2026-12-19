@@ -20,7 +20,7 @@
           "duplicates": 64
         },
         "current": {
-          "sentChars": 20206,
+          "sentChars": 5466,
           "duplicates": 0
         }
       }
@@ -45,7 +45,7 @@
           "duplicates": 51
         },
         "current": {
-          "sentChars": 26516,
+          "sentChars": 11778,
           "duplicates": 0
         }
       }
@@ -70,7 +70,7 @@
           "duplicates": 48
         },
         "current": {
-          "sentChars": 14935,
+          "sentChars": 195,
           "duplicates": 0
         }
       }
@@ -95,7 +95,7 @@
           "duplicates": 31
         },
         "current": {
-          "sentChars": 12751,
+          "sentChars": 165,
           "duplicates": 0
         }
       }
@@ -120,7 +120,7 @@
           "duplicates": 12
         },
         "current": {
-          "sentChars": 13965,
+          "sentChars": 188,
           "duplicates": 0
         }
       }
@@ -415,21 +415,9 @@
           {
             "label": "first request",
             "restart": false,
-            "sentChars": 16563,
+            "sentChars": 1823,
             "sent": [
-              "browserConfirmation",
-              "conversationLanguage",
-              "documentGuide",
-              "failureGuidance",
-              "githubFallback",
-              "inlinePreview",
-              "localBrowserOpen",
-              "nonDeveloperScope",
-              "responseInstructions",
-              "sayBrowserState",
-              "sendDraftCard",
-              "skillConflictGuard",
-              "verificationReport"
+              "sayBrowserState"
             ],
             "duplicates": 0,
             "missing": [],
@@ -784,21 +772,8 @@
           {
             "label": "first request",
             "restart": false,
-            "sentChars": 14738,
-            "sent": [
-              "browserConfirmation",
-              "conversationLanguage",
-              "documentGuide",
-              "failureGuidance",
-              "githubFallback",
-              "inlinePreview",
-              "localBrowserOpen",
-              "nonDeveloperScope",
-              "responseInstructions",
-              "sendDraftCard",
-              "skillConflictGuard",
-              "verificationReport"
-            ],
+            "sentChars": 0,
+            "sent": [],
             "duplicates": 0,
             "missing": [],
             "stale": []
@@ -1086,21 +1061,9 @@
           {
             "label": "planning request",
             "restart": false,
-            "sentChars": 14935,
+            "sentChars": 195,
             "sent": [
-              "browserConfirmation",
-              "conversationLanguage",
-              "documentGuide",
-              "failureGuidance",
-              "githubFallback",
-              "inlinePreview",
-              "localBrowserOpen",
-              "nonDeveloperScope",
-              "responseInstructions",
-              "saycodeGuide",
-              "sendDraftCard",
-              "skillConflictGuard",
-              "verificationReport"
+              "saycodeGuide"
             ],
             "duplicates": 0,
             "missing": [],
@@ -1324,19 +1287,9 @@
           {
             "label": "first request with memory",
             "restart": false,
-            "sentChars": 12751,
+            "sentChars": 165,
             "sent": [
-              "browserConfirmation",
-              "conversationLanguage",
-              "documentGuide",
-              "failureGuidance",
-              "githubFallback",
-              "inlinePreview",
-              "memory",
-              "responseInstructions",
-              "sendDraftCard",
-              "skillConflictGuard",
-              "verificationReport"
+              "memory"
             ],
             "duplicates": 0,
             "missing": [],
@@ -1472,21 +1425,9 @@
           {
             "label": "bot proposal",
             "restart": false,
-            "sentChars": 13965,
+            "sentChars": 188,
             "sent": [
-              "botWorkflow",
-              "browserConfirmation",
-              "conversationLanguage",
-              "documentGuide",
-              "failureGuidance",
-              "githubFallback",
-              "inlinePreview",
-              "nonDeveloperScope",
-              "orgSkillFirst",
-              "responseInstructions",
-              "sendDraftCard",
-              "skillConflictGuard",
-              "verificationReport"
+              "botWorkflow"
             ],
             "duplicates": 0,
             "missing": [],

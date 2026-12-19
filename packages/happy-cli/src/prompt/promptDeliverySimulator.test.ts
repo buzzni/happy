@@ -154,12 +154,15 @@ function codexLegacy(turns: WireTurn[]): TraceTurn[] {
     });
 }
 
+/** Current Codex: the blocks that stay in force go into the thread's developer instructions as it starts, and stay. */
 function codexCurrent(turns: WireTurn[]): TraceTurn[] {
     const context = new Context();
-    const delivery = createPromptDelivery();
-    return turns.map((turn) => {
+    let delivery = createPromptDelivery();
+    let threadBlocks: string[] = [];
+    return turns.map((turn, index) => {
         const prompt = promptOf(turn);
-        context.system = paragraphsOf(stripClientTurnPromptBlocks(prompt) ?? '');
+        if (index === 0) { threadBlocks = codexPromptItems(prompt, turn.turnOnly).lasting; delivery = createPromptDelivery(threadBlocks); }
+        context.system = [...paragraphsOf(stripClientTurnPromptBlocks(prompt) ?? ''), ...threadBlocks];
         const delivered = delivery.prepare(codexPromptItems(prompt, turn.turnOnly));
         delivered.settle();
         const duplicates = context.take(delivered.sent);
