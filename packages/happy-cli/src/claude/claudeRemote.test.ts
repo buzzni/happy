@@ -1877,6 +1877,36 @@ describe('claudeRemote', () => {
         });
     });
 
+    // aplus-dev-studio specs/platform-speed-optimization V1-4(b) — a config apply may have fixed a broken server.
+    it('forgets MCP recovery failures when a changed MCP config is applied', async () => {
+        const forgetFailures = vi.spyOn(McpRuntimeRecovery.prototype, 'forgetFailures');
+        const setMcpServers = vi.fn(async () => ({ added: ['argos'], removed: [], errors: {} }));
+        vi.mocked(query).mockReturnValue({
+            setPermissionMode: vi.fn(), setMcpServers, mcpServerStatus: vi.fn(async () => []),
+            async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; },
+        } as any);
+        const onApplied = vi.fn();
+        let messageCount = 0;
+        try {
+            await claudeRemote({
+                sessionId: null, path: process.cwd(), allowedTools: [], hookSettingsPath: '/tmp/happy-test-settings.json',
+                nextMessage: async () => { messageCount += 1; return messageCount <= 2 ? { message: `hello-${messageCount}`, mode } : null; },
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(),
+                mcpConfig: {
+                    baseServers: { happy: { type: 'http', url: 'http://happy.test/mcp' } },
+                    initialAplusServers: {},
+                    fetchAplusServers: vi.fn(async () => ({ ok: true as const, servers: { argos: { type: 'http' as const, url: 'https://argos.test/mcp' } } })),
+                    onApplied,
+                },
+            });
+            await vi.waitFor(() => expect(onApplied).toHaveBeenCalledOnce());
+            expect(forgetFailures).toHaveBeenCalledOnce();
+        } finally {
+            forgetFailures.mockRestore();
+        }
+    });
+
     describe('plan usage limits (specs/cli-usage-limits-snapshot R8)', () => {
         const limit = (utilization?: number) => ({ type: 'rate_limit_event', uuid: 'rl', session_id: 's',
             rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour', utilization, resetsAt: 1_767_225_600 } });

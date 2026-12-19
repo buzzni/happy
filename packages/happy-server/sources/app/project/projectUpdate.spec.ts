@@ -28,6 +28,14 @@ describe('projectUpdate follow-up fence', () => {
         };
     });
 
+    it('does not replace the execution target during a schedule move', async () => {
+        const project = await mocks.tx.project.findUnique();
+        mocks.tx.project.findUnique.mockResolvedValue({ ...project, automationMove: 'pending' });
+        expect(await projectUpdate({ uid: 'owner-1' } as never, 'project-1', { config: { machineId: 'other' } }))
+            .toEqual({ ok: false, error: 'access-denied' });
+        expect(mocks.tx.project.update).not.toHaveBeenCalled();
+    });
+
     it('invalidates active follow-ups in the same transaction when the execution target changes', async () => {
         await projectUpdate({ uid: 'owner-1' } as never, 'project-1', {
             config: { machineId: 'machine-2', workspaceDir: '/workspace/two' },

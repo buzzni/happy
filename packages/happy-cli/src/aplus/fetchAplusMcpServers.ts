@@ -16,6 +16,7 @@ import { OrgRequirementsStatusSchema, ORG_REQUIREMENTS_VERSION_HEADER, type McpR
 import type { OrgRequirementsFetchOutcome } from '@/orgRequirements/snapshot'
 import { workMachineMcpHeaders, type WorkMachineMcpProof } from './workMachineMcpProof'
 import { readMcpCallerGrant } from './mcpCallerGrantPipe'
+import { grantExpiresWithin, reportMcpCallerGrantExpired } from './refreshMcpCallerGrant'
 import { defaultIntegrationPolicyDir, noteSaycodeMcpServerNames, recordIntegrationPolicy } from '@/integrationPolicy/rule'
 import { noteIntegrationReportRequest } from '@/integrationPolicy/report'
 import { defaultInputControlPolicyDir, recordInputControlPolicy } from '@/inputControl/rule'
@@ -107,6 +108,8 @@ export function withoutRecoveredConfigFailure<T extends { name: string }>(
 }
 
 const TIMEOUT_MS = 3000
+/** web-ui mcp-config 가 grant 서명·만료·scope 검증에 실패했을 때의 403 error. */
+const INVALID_CALLER_GRANT_ERROR = 'Invalid MCP caller grant'
 
 export type McpFetchContext = {
     sessionId?: string
@@ -172,6 +175,15 @@ export function resolveMcpFloorServerNames(
 ): string[] {
     const connectors = new Set(sessionStartConnectors)
     return Object.keys(sessionStartServers).filter((name) => !connectors.has(name)).sort()
+}
+
+async function readErrorCode(res: Response): Promise<string | undefined> {
+    try {
+        const body = (await res.json()) as { error?: unknown }
+        return typeof body?.error === 'string' ? body.error : undefined
+    } catch {
+        return undefined
+    }
 }
 
 function correlationValue(value: string | undefined): string | undefined {
@@ -304,6 +316,13 @@ async function fetchConfigSnapshot(
                     continue
                 }
                 logger.debug(`[aplus] mcp-config 응답 ${res.status} — skip`)
+                // grant 가 만료돼 거절되면 이 대화는 새로 켠 커넥터를 받지 못한 채 마지막 설정으로
+                // 계속 돈다. 조용히 넘기지 않고 대화를 다시 시작하라고 알린다. 같은 error 는 기기 회수·
+                // 접근 상실에도 오는데, 그때는 다시 시작해도 낫지 않으므로 실제로 만료된 grant 만 알린다.
+                if (res.status === 403 && callerGrant && grantExpiresWithin(callerGrant, 0, Date.now())
+                    && await readErrorCode(res) === INVALID_CALLER_GRANT_ERROR) {
+                    reportMcpCallerGrantExpired(callerGrant)
+                }
                 return snapshot({ ok: false, reason: 'http-error', error: `mcp-config responded with ${res.status}` })
             }
             const body = (await res.json()) as {

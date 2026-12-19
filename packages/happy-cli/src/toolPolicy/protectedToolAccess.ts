@@ -48,11 +48,20 @@ export function createProtectedToolAccess(deps: {
         const key = `protected-tool:${scope.toolName}:${digest}`;
         if (deps.grants.view().hasGrant(key)) return { key };
         if (deps.grants.view().recentlyDenied(key)) throw new Error('TOOL_ACCESS_DENIED');
+        const operationKey = policy.mayUseComputer === true && scope.toolName === 'mcp__happy__local_tool_control'
+            && target.tool === 'buzzni.computer-control' && typeof target.machine === 'string' && target.machine
+            && scope.args?.action === 'run' && scope.args.extensionId === target.tool
+            && typeof scope.args.operation === 'string' && ['windows', 'snapshot', 'click', 'typeText', 'endSession'].includes(scope.args.operation)
+            ? 'protected-tool:' + scope.toolName + ':' + createHash('sha256').update(JSON.stringify([
+                'computer-operation-v1', scope.toolName, scope.binding, target,
+                Object.keys(scope.args).filter(name => name !== 'parameters').sort().map(name => [name, scope.args![name]]), policyRevision,
+            ])).digest('hex') : null;
         const approver = deps.approver();
         if (deps.unattended() || !approver) throw new Error('TOOL_ACCESS_APPROVER_REQUIRED');
         if (scope.toolName === 'mcp__happy__local_tool_control' && target.tool === 'buzzni.computer-control'
             && target.generalControl === true && policy.mayUseComputer && scope.args?.action === 'run'
             && ['windows', 'snapshot', 'click', 'typeText', 'endSession'].includes(String(scope.args.operation))) return { key: null };
+        if (operationKey && deps.grants.view().hasGrant(operationKey)) return { key: operationKey };
         const parsedChromeRevision = chromePolicyRevision.safeParse(policy.chromeRevision);
         const chromeBasicGrant = chrome && policy.mayRememberChrome && parsedChromeRevision.success
             ? { generation: chrome.current.generation, policyRevision: parsedChromeRevision.data } : undefined;
@@ -76,7 +85,7 @@ export function createProtectedToolAccess(deps: {
         try {
             const answer = await Promise.race([approver.requestPolicyApproval({
                 id: `protected-tool-${randomUUID()}`, toolName: scope.toolName,
-                args: { toolAccessVersion: 1, boundary: 'host', target, operation: scope.args ?? {}, ...(chromeBasicGrant ? { chromeBasicAccessVersion: 1 } : {}) },
+                args: { toolAccessVersion: 1, boundary: 'host', target, operation: scope.args ?? {}, ...(operationKey ? { computerOperationVersion: 1 } : {}), ...(chromeBasicGrant ? { chromeBasicAccessVersion: 1 } : {}) },
                 policy: { reasonCode: 'protected_tool_access', ruleId: 'builtin:protected_tool_access', humanOnly: true, grantOffer: 'session' },
                 signal: controller.signal,
             }), cancelled]);
@@ -89,6 +98,11 @@ export function createProtectedToolAccess(deps: {
             if (chrome && chromeBasicGrant && answer.chromeBasicAccessConsent === 1) {
                 await Promise.race([chrome.remember(chromeBasicGrant, controller.signal), cancelled]);
                 return { key: null, chromeBasicGrant };
+            }
+            if (operationKey && answer.policyGrant === 'session' && answer.computerOperationConsent === 1) {
+                if (currentPolicy.mayUseComputer !== true) throw new Error('TOOL_ACCESS_POLICY_CHANGED');
+                deps.grants.grant([operationKey], revision);
+                return { key: operationKey };
             }
             if (answer.policyGrant === 'session') { deps.grants.grant([key], revision); return { key }; }
             return { key: null };
@@ -111,7 +125,7 @@ export function createProtectedToolAccess(deps: {
             if (disposed || signal.aborted) throw new Error('TOOL_ACCESS_CANCELLED');
             const currentPolicy = deps.checkPolicy?.(scope) ?? DEFAULT_POLICY;
             if ((grantKey !== null && !deps.grants.view().hasGrant(grantKey)) || deps.grants.revision() !== revision
-                || (scope.target.generalControl === true && currentPolicy.mayUseComputer !== policy.mayUseComputer)
+                || (scope.target.tool === 'buzzni.computer-control' && currentPolicy.mayUseComputer !== policy.mayUseComputer)
                 || currentPolicy.revision !== policy.revision || (chromeBasicGrant && (currentPolicy.chromeRevision !== policy.chromeRevision
                     || !chromeGrantCurrent(chromeBasicGrant, currentPolicy)))) throw new Error('TOOL_ACCESS_CHANGED');
             };
