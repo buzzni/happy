@@ -195,6 +195,28 @@ describe('McpRuntimeRecovery', () => {
         expect(reconnectMcpServer).toHaveBeenCalledTimes(4);
     });
 
+    // A changed MCP config may have fixed the broken server: its next pre-turn check tries at once.
+    it('tries a failing server again at once after its failures are forgotten', async () => {
+        let now = 1_000;
+        const reconnectMcpServer = vi.fn(async () => { throw new Error('still offline'); });
+        const recovery = new McpRuntimeRecovery({
+            mcpServerStatus: vi.fn(async () => [{ name: 'argos', status: 'failed' as const }]),
+            reconnectMcpServer,
+        }, { maxAttempts: 1, backoffMs: 0, cooldownMs: 5_000, maxCooldownMs: 20_000, now: () => now });
+
+        await recovery.recoverFailedServers();
+        now += 5_001;
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(2);
+
+        recovery.forgetFailures();
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(3);
+        now += 5_001;
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(4);
+    });
+
     it('deduplicates concurrent manual reconnect requests and returns a wire result', async () => {
         let releaseReconnect!: () => void;
         const blocked = new Promise<void>((resolve) => { releaseReconnect = resolve; });

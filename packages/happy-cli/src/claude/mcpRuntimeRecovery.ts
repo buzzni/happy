@@ -55,6 +55,12 @@ export class McpRuntimeRecovery {
         this.connectorNames = new Set(options.connectorNames ?? readExpectedConnectors());
     }
 
+    /** A changed MCP config may have fixed a broken server: the next check tries every failed server at once again. */
+    forgetFailures(): void {
+        this.cooldownUntil.clear();
+        this.consecutiveFailures.clear();
+    }
+
     async readStatuses(): Promise<McpRuntimeServerStatus[]> {
         const statuses = await this.query.mcpServerStatus();
         return statuses.map((status) => this.emit(status));
