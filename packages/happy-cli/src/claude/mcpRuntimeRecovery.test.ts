@@ -269,6 +269,30 @@ describe('McpRuntimeRecovery', () => {
         expect(turnMayStart).toBe(true);
     });
 
+    it('retries a failing server again whenever its cooldown runs out while idle, until stopped', async () => {
+        vi.useFakeTimers();
+        try {
+            const reconnectMcpServer = vi.fn(async () => { throw new Error('still offline'); });
+            const recovery = new McpRuntimeRecovery({
+                mcpServerStatus: vi.fn(async () => [{ name: 'argos', status: 'failed' as const }]),
+                reconnectMcpServer,
+            }, { maxAttempts: 1, backoffMs: 0, cooldownMs: 5_000, maxCooldownMs: 20_000 });
+
+            const stop = recovery.retryWhileIdle(vi.fn());
+            await vi.waitFor(() => expect(reconnectMcpServer).toHaveBeenCalledOnce());
+            await vi.advanceTimersByTimeAsync(5_001);
+            expect(reconnectMcpServer).toHaveBeenCalledTimes(2);
+            await vi.advanceTimersByTimeAsync(10_001);
+            expect(reconnectMcpServer).toHaveBeenCalledTimes(3);
+
+            stop();
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(reconnectMcpServer).toHaveBeenCalledTimes(3);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('deduplicates concurrent manual reconnect requests and returns a wire result', async () => {
         let releaseReconnect!: () => void;
         const blocked = new Promise<void>((resolve) => { releaseReconnect = resolve; });

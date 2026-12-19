@@ -828,6 +828,7 @@ function readTurnText(content: unknown): string {
 
     const isCommandInput = (content: unknown) => /^\/\S/.test(readTurnText(content).trimStart());
     let queryClosed = false;
+    let stopIdleMcpRetries = () => {};
     const withLessons = async (content: string | ContentBlockParam[], spans?: PreparationSpan[]) => {
         if (opts.appProfile) return content;
         // Native slash commands must remain the first provider input token. The transient retry note
@@ -1491,10 +1492,11 @@ function readTurnText(content: unknown): string {
                 if (messages.done) continue;
                 // aplus-dev-studio specs/platform-speed-optimization V1-4(b) — reconnects run while the provider waits for
                 // input, so they no longer hold the turn's completion; the next turn's check waits for any still running.
-                void mcpRecovery.recoverFailedServers().catch((error) => {
+                stopIdleMcpRetries = mcpRecovery.retryWhileIdle((error) => {
                     logger.debug('[claudeRemote] MCP recovery between turns failed', error);
                 });
                 opts.nextMessage().then(async (next) => {
+                    stopIdleMcpRetries();
                     if (queryClosed) return;
                     if (!next) {
                         if (observeWorkspaceExit) {
@@ -1574,6 +1576,7 @@ function readTurnText(content: unknown): string {
                         opts.onActiveInputReady?.(sendActiveInput);
                     }
                 }).catch(() => {
+                    stopIdleMcpRetries();
                     messages.end();
                 });
             }
@@ -1622,6 +1625,7 @@ function readTurnText(content: unknown): string {
         opts.lessonProposalTurn?.cancel();
         opts.signal?.removeEventListener('abort', cancelProposal);
         queryClosed = true;
+        stopIdleMcpRetries();
         opts.onWorkspaceReadinessReady?.(null);
         acceptsActiveInput = false;
         opts.onActiveInputReady?.(null);

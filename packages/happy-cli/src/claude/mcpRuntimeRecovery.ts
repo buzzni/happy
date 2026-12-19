@@ -79,6 +79,27 @@ export class McpRuntimeRecovery {
         await this.recoverFailed(true);
     }
 
+    /**
+     * Between turns: retries failed servers now and again whenever a cooldown runs out, until the returned stop is called.
+     * A server that came back while the session sat idle is connected before the next turn instead of one turn later.
+     */
+    retryWhileIdle(onError: (error: unknown) => void): () => void {
+        let stopped = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const run = async (): Promise<void> => {
+            await this.recoverFailedServers();
+            const nextRetryAt = Math.min(...this.cooldownUntil.values());
+            if (stopped || !Number.isFinite(nextRetryAt)) return;
+            timer = setTimeout(() => { void run().catch(onError); }, Math.max(0, nextRetryAt - this.now()));
+            timer.unref?.();
+        };
+        void run().catch(onError);
+        return () => {
+            stopped = true;
+            clearTimeout(timer);
+        };
+    }
+
     private async recoverFailed(skipKnownFailures: boolean): Promise<void> {
         let statuses: McpServerStatus[];
         try {
