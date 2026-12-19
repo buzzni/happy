@@ -104,3 +104,14 @@ describe('codexThreadFork', () => {
         expect(client.injectItems).not.toHaveBeenCalled();
     });
 });
+
+it('removes only verified leading turn blocks when showing rewind choices', async () => {
+    const { wrapClientTurnPrompt } = await import('@slopus/happy-wire');
+    const block = wrapClientTurnPrompt('문서 안내')!;
+    const input = block + '\n\n' + block + '\n\n한글 원문';
+    const content = [{ type: 'text', text: input }];
+    const turns = [{ id: 'turn', items: [{ type: 'userMessage', id: 'item', content }] }];
+    expect(listCodexRewindPoints({ turns } as never)[0].text).toBe('한글 원문');
+    content[0].text = input.replace('문서 안내', '인용');
+    expect(listCodexRewindPoints({ turns } as never)[0].text).toBe(content[0].text);
+});

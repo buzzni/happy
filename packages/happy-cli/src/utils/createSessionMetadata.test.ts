@@ -23,12 +23,12 @@ function createSandboxConfig(overrides: Partial<SandboxConfig> = {}): SandboxCon
 describe('createSessionMetadata', () => {
     it('advertises support for per-message Saycode system prompt policy', () => {
         const { metadata } = createSessionMetadata({
-            flavor: 'claude',
+            flavor: 'claude', sessionPrompt: true,
             machineId: 'machine-1',
         });
 
         expect(metadata.runtimeCapabilities).toEqual({
-            saycodeSystemPromptPreference: true,
+            saycodeSystemPromptPreference: true, sessionPrompt: 'v1',
         });
     });
 
@@ -42,8 +42,8 @@ describe('createSessionMetadata', () => {
 
     // aplus-dev-studio-desktop specs/linked-pull-requests R1-3 — tool presence, not a version guess.
     it('advertises the linked pull request tools only for a runner that exposes them', () => {
-        expect(createSessionMetadata({ flavor: 'codex', machineId: 'm', linkedPullRequestTools: true }).metadata.runtimeCapabilities)
-            .toEqual({ saycodeSystemPromptPreference: true, linkedPullRequests: 1 });
+        expect(createSessionMetadata({ flavor: 'codex', machineId: 'm', linkedPullRequestTools: true, sessionPrompt: true }).metadata.runtimeCapabilities)
+            .toEqual({ saycodeSystemPromptPreference: true, sessionPrompt: 'v1', linkedPullRequests: 1 });
         for (const flavor of ['claude', 'openclaw'] as const) {
             expect(createSessionMetadata({ flavor, machineId: 'm' }).metadata.runtimeCapabilities).not.toHaveProperty('linkedPullRequests');
         }

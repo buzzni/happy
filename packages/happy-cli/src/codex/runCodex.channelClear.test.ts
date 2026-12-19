@@ -12,6 +12,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stageDeferredContinuationContext } from '@/utils/deferredContinuationContext';
@@ -355,6 +356,18 @@ describe('the real Codex consumer loop', () => {
         expect(protocolMessages).toContainEqual(expect.objectContaining({ ev: { t: 'turn-end', status: 'failed' } }));
     }, 60_000);
 
+    it.each(['version', 'install', 'retry-queued'] as const)('does not restart ordinary input stopped during upgrade at %s', async stop => {
+        firstTurnNeedsUpgrade = true;
+        stopDuringUpgrade = stop;
+        await run(async () => {
+            receiveUserMessage!({ role: 'user', content: { type: 'text', text: '중단할 일반 요청' }, meta: {} });
+            await vi.waitFor(() => expect(queues[0]?.size()).toBe(1));
+            queues[0]!.close();
+        });
+        expect(turnsSent).toHaveLength(1);
+        expect(codexUpdatesStarted).toBe(stop === 'version' ? 0 : 1);
+    });
+
     it.skipIf(process.platform !== 'darwin').each([
         { permitted: true, losesLogin: false, upgrade: false, stop: null },
         { permitted: false, losesLogin: false, upgrade: false, stop: null },
@@ -392,15 +405,18 @@ describe('the real Codex consumer loop', () => {
 
     it.each(['stale-then-skill', 'stale-then-plain', 'stale-then-goal', 'skill-then-plain', 'skill-then-channel'])(
         'gives staged continuation context to the first dispatch (%s)', async scenario => {
-        const home = mkdtempSync(join(tmpdir(), 'happy-codex-skill-continuation-'));
+        const home = mkdtempSync(join(tmpdir(), 'happy-codex-한글 & skill-'));
         try {
-            const cwd = realpathSync(home);
+            // Both the skill listing RPC and the consumer use native realpath. realpathSync
+            // can retain a Windows short path or drive letter casing that the native call expands.
+            const cwd = await realpath(home);
             const staged = await stageDeferredContinuationContext('earlier conversation', cwd);
             vi.stubEnv('HAPPY_DEFERRED_CONTINUATION_CONTEXT_FILE', staged.file);
             const skill = { name: 'selected', path: join(cwd, '.agents/skills/selected/SKILL.md'), scope: 'user', enabled: true };
             const catalog = { data: [{ cwd, skills: [skill] }] };
             const [{ ref }] = catalogCodexSkills(catalog, 'machine-test', cwd);
-            onListSkills = async () => catalog;
+            const listed = vi.fn(async (_requested: string) => catalog);
+            onListSkills = listed;
             await run(async () => {
                 const queue = queues[0]!;
                 const receive = receiveUserMessage!;
@@ -418,6 +434,7 @@ describe('the real Codex consumer loop', () => {
                 queue.close();
             }, cwd);
             const validFirst = scenario.startsWith('skill-then-');
+            expect(listed).toHaveBeenCalledWith(cwd);
             expect(turnsSent).toHaveLength(validFirst ? 2 : 1);
             expect(turnsSent[0].text).toContain('earlier conversation');
             expect(turnsSent[0].text).toContain(validFirst ? 'first skill' : 'continue here');

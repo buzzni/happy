@@ -2179,6 +2179,22 @@ describe('lessons at the provider boundary', () => {
         } finally { now.mockRestore(); }
     });
 
+    it('sends a plain profile turn to Claude with lesson review enabled', async () => {
+        const proposalTurn = createLessonProposalTurn();
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 4 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const turns = providerCapturing(async push => {
+            expect(proposalTurn.instructions()).toContain('token="');
+            push({ type: 'result', subtype: 'success' });
+        });
+        await claudeRemote(baseOptions({
+            exitAfterFirstTurn: true, nextMessage: async () => ({ message: '그대로 전달', mode: { ...mode, sessionPromptHash: 'current' } }),
+            lessonProposalTurn: proposalTurn,
+            lessons: { sessionId: 'happy-session', sessionKind: 'foreground', review, turn: null },
+        }));
+        expect(turns[0].sent).toBe('그대로 전달');
+        expect(proposalTurn.instructions()).toBeUndefined();
+    });
+
     it.each(['/compact', '/review changes'])('preserves native command input with lesson generation enabled (%s)', async command => {
         const proposalTurn = createLessonProposalTurn();
         const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 4 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
@@ -2874,6 +2890,13 @@ describe('client-turn prompt blocks on a running provider', () => {
         expect(options.appendSystemPrompt).toContain(preview);
         expect(options.appendSystemPrompt).not.toContain(guide);
         expect(sent).toEqual([`${guide}\n\nhow do I open settings?`, 'thanks', `${guide}\n\nand the theme?`]);
+    });
+
+    it.each(['/Users/한글 폴더/보고서.md 요약해줘', '/README.md 요약해줘'])('keeps turn references for %s and leaves real commands first', async path => {
+        const token = guide.split('\n')[0].replace('<!-- saycode:client-turn-prompt:', '').replace(':start -->', '');
+        const mode = { ...withGuide, turnOnlyPromptTokens: [token] };
+        const { sent } = await sentFor([{ message: path, mode }, { message: '/compact', mode }]);
+        expect(sent).toEqual([guide + '\n\n' + path, '/compact']);
     });
 
     it('does not send a block the provider already holds in its system prompt', async () => {

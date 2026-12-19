@@ -96,6 +96,23 @@ function clientTurnPromptBlockMatches(prompt: string | undefined): Array<{ block
     .filter(({ block }) => stripClientTurnPromptBlocks(block) === undefined);
 }
 
+// Slash commands need the first position. An absolute path is ordinary user input.
+export function isPromptCommand(text: string): boolean {
+  return /^\/[^\s./\\]+(?:\s|$)/.test(text.trimStart());
+}
+
+// Fork pickers must match the user's original request. Only remove contiguous,
+// checksum-verified leading blocks with the runner's exact separator.
+export function rewindUserText(text: string): string {
+  if (!text.startsWith('<!-- saycode:client-turn-prompt:')) return text;
+  let start = 0;
+  for (const { at, block } of clientTurnPromptBlockMatches(text)) {
+    if (at !== start || !text.startsWith('\n\n', at + block.length)) break;
+    start += block.length + 2;
+  }
+  return text.slice(start);
+}
+
 export function clientTurnPromptBlocks(prompt: string | undefined): string[] {
   return clientTurnPromptBlockMatches(prompt).map(({ block }) => block);
 }

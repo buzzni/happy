@@ -1,3 +1,4 @@
+import { SESSION_PROMPT_ERROR } from '@/prompt/sessionPrompt';
 import { consumeAgentPlanLaunch, startAgentPlanSession } from '@/launcher/agentPlanSession';
 import { AgentPlanLaunchError, agentPlanAgent } from '@/launcher/agentPlanLaunch';
 import { agentPlanThreadsDir, hasClaudeAgentPlanThread, readAgentPlanThread, recordAgentPlanThreadSync } from '@/launcher/agentPlanThreads';
@@ -123,6 +124,7 @@ import {
 import { createSessionPermissionModePublisher, publishedSessionPermissionMode } from '@/utils/sessionPermissionMode';
 import { createEnvelope, isAutomationExecutionSessionId } from '@slopus/happy-wire';
 import {
+    splitTurnOnlyPromptBlocks,
     resolveInitialSaycodeAppendSystemPrompt,
     resolveSaycodeAppendSystemPromptForMessage,
 } from '@/prompt/promptProvenance';
@@ -199,6 +201,7 @@ type PendingClaudeGoalAction = {
     timeout: ReturnType<typeof setTimeout>;
 };
 type ClaimedUserMessage = {
+    inputEpoch: number;
     message: UserMessage;
     attachmentsPromise: Promise<PendingAttachment[]>;
 };
@@ -445,6 +448,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         createdBy: createdByAccountId ? { accountId: createdByAccountId, displayName: createdByDisplayName } : undefined,
         source,
         approvalLifecycle: true,
+        sessionPrompt: true,
         permissionGrants: BASH_PREFIX_MATCHER_CAPABILITY,
         linkedPullRequestTools,
     });
@@ -948,7 +952,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         sameUidSandbox: Boolean(scopeLaunch),
         // claudeLocal wraps Claude (and so the bridge) with sandbox-runtime; the session may switch to local mode.
         wrappedSandbox: checkpointComposition.sandboxConfig?.enabled === true && process.platform !== 'win32',
-        ...(principal.kind === 'account' ? { proposeLesson: lessonProposalTurn.submit } : {}),
+        ...(principal.kind === 'account' ? { proposeLesson: lessonProposalTurn.submit, lessonInstructions: lessonProposalTurn.instructions } : {}),
         turnCards,
         checkpointReader: checkpointComposition.agentReader,
         protectedBashCwd: checkpointComposition.protectedBashCwd,
@@ -1080,6 +1084,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         fallbackModel: mode.fallbackModel,
         customSystemPrompt: mode.customSystemPrompt,
         appendSystemPrompt: mode.appendSystemPrompt,
+        sessionPromptHash: mode.sessionPromptHash,
         saycodeSystemPromptEnabled: mode.saycodeSystemPromptEnabled,
         saycodePromptBlocks: mode.saycodePromptBlocks,
         allowedTools: mode.allowedTools,
@@ -1473,7 +1478,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         session.trackAttachmentDownload(downloadPromise);
     });
 
-    const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ message, attachmentsPromise }) => {
+    let inputEpoch = 0;
+    const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ inputEpoch: admittedAt, message, attachmentsPromise }) => {
         const capacityActor = readSetupTokenCapacityActor(message.meta?.setupTokenCapacityActor, message.content.text);
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe
@@ -1487,6 +1493,13 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Claim every file attachment that arrived strictly before this text.
         // New file events from this point on belong to the next user message.
         const attachmentsForThisMessage = await attachmentsPromise;
+        const profile = message.meta?.sessionPrompt !== undefined ? await session.resolveSessionPrompt(message) : undefined;
+        if (admittedAt !== inputEpoch) return; // Stop while waiting for attachments or cold profile recovery.
+        if (profile === null) {
+            messageQueue.pushIsolated(message.content.text, { permissionMode: currentPermissionMode || 'default', promptError: SESSION_PROMPT_ERROR },
+                undefined, undefined, undefined, undefined, session.queueInput(message));
+            return;
+        }
 
         // Resolve permission mode from meta - pass through as-is, mapping happens at SDK boundary
         let messagePermissionMode: PermissionMode | undefined = currentPermissionMode;
@@ -1533,8 +1546,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             logger.debug(`[loop] User message received with no model override, using current: ${currentModel || 'default'}`);
         }
 
-        // Resolve custom system prompt - use message.meta.customSystemPrompt if provided, otherwise use current
-        let messageCustomSystemPrompt = currentCustomSystemPrompt;
+        // A legacy custom prompt replaces the entire SDK preset, including the Desktop profile.
+        let messageCustomSystemPrompt = profile === undefined ? currentCustomSystemPrompt : undefined;
         if (message.meta?.hasOwnProperty('customSystemPrompt')) {
             messageCustomSystemPrompt = message.meta.customSystemPrompt || undefined; // null becomes undefined
             currentCustomSystemPrompt = messageCustomSystemPrompt;
@@ -1565,20 +1578,20 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             logger.debug(`[loop] User message received with no append system prompt override, using current: ${currentAppendSystemPrompt ? 'set' : 'none'}`);
         }
 
-        if (message.meta?.hasOwnProperty('saycodeSystemPromptEnabled')) {
-            currentSaycodeSystemPromptEnabled = message.meta.saycodeSystemPromptEnabled ?? true;
+        if (profile !== undefined || message.meta?.hasOwnProperty('saycodeSystemPromptEnabled')) {
+            currentSaycodeSystemPromptEnabled = message.meta?.saycodeSystemPromptEnabled ?? true;
             logger.debug(`[loop] Saycode system prompt ${currentSaycodeSystemPromptEnabled ? 'enabled' : 'disabled'} by user message`);
         }
         // `nextSteps` holds for this message only (specs/desktop-next-steps-card).
-        const messagePromptBlocks = resolveMessagePromptBlocks(currentSaycodePromptBlocks, message.meta);
-        if (message.meta?.hasOwnProperty('saycodePromptBlocks')) {
+        const messagePromptBlocks = resolveMessagePromptBlocks(profile === undefined ? currentSaycodePromptBlocks : undefined, message.meta);
+        if (profile !== undefined || message.meta?.hasOwnProperty('saycodePromptBlocks')) {
             currentSaycodePromptBlocks = messagePromptBlocks.standing;
-            logger.debug(`[loop] Saycode per-block prompt overrides updated by user message: ${JSON.stringify(message.meta.saycodePromptBlocks)}`);
+            logger.debug(`[loop] Saycode per-block prompt overrides updated by user message: ${JSON.stringify(message.meta?.saycodePromptBlocks)}`);
         }
         messageAppendSystemPrompt = resolveSaycodeAppendSystemPromptForMessage({
             current: currentAppendSystemPrompt,
             incoming: message.meta?.appendSystemPrompt,
-            hasIncoming: hasAppendSystemPrompt,
+            hasIncoming: profile !== undefined || hasAppendSystemPrompt,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
         });
         // Cleanup for an already-injected AX base. applyAxOrchestration's own merge strips
@@ -1587,7 +1600,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         if (!isSaycodePromptBlockEnabled('axBase', currentSaycodePromptBlocks, currentSaycodeSystemPromptEnabled)) {
             messageAppendSystemPrompt = removeAxSaycodeBasePrompt(messageAppendSystemPrompt);
         }
-        currentAppendSystemPrompt = messageAppendSystemPrompt;
+        currentAppendSystemPrompt = profile === undefined ? messageAppendSystemPrompt : undefined;
 
         // Resolve allowed tools - use message.meta.allowedTools if provided, otherwise use current
         let messageAllowedTools = currentAllowedTools;
@@ -1649,6 +1662,16 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             source: message.meta?.modelSource,
         });
 
+        // The receipt covers the full seed, including optional per-request memory. Only
+        // changes to the part installed at launch require a different Claude process.
+        const standing = profile === undefined ? undefined : splitTurnOnlyPromptBlocks(profile, message.meta?.turnOnlyPromptTokens).provider;
+        const sessionPromptHash = profile === undefined ? undefined : hashObject(standing ?? '');
+        const commandMode = () => ({
+            ...currentEnhancedMode(),
+            ...(sessionPromptHash ? { sessionPromptHash, customSystemPrompt: messageCustomSystemPrompt, appendSystemPrompt: standing, saycodePromptBlocks: messagePromptBlocks.turn } : {}),
+            ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
+        });
+
         // Check for special commands before processing
         const specialCommand = parseSpecialCommand(message.content.text);
 
@@ -1657,7 +1680,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             // Whatever this flushed will never run, so its routing decisions are
             // dead. The floor never moved for them — they were only ever pending.
             difficultyRoutingCommitter.discardPending(
-                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, { ...currentEnhancedMode(), ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}) }, attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
+                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, commandMode(), attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
                 'superseded',
             );
             logger.debugLargeJson('[start] /compact command pushed to queue:', safeUserMessageDebugPayload(message));
@@ -1675,7 +1698,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             difficultyRoutingCommitter.requestEpoch();
             deferredContinuation.prepare(message.content.text);
             difficultyRoutingCommitter.discardPending(
-                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, { ...currentEnhancedMode(), ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}) }, attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
+                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, commandMode(), attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
                 'superseded',
             );
             logger.debugLargeJson('[start] /clear command pushed to queue:', safeUserMessageDebugPayload(message));
@@ -1719,6 +1742,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             await persistExplicitStep(workingDirectory, explicitAxStep).catch((err) => {
                 logger.debug(`[ax] explicit step persistence failed: ${(err as Error).message}`);
             });
+            if (admittedAt !== inputEpoch) return;
         }
         try {
             const ax = await applyAxOrchestration({
@@ -1729,10 +1753,11 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
                 saycodePromptBlocks: currentSaycodePromptBlocks,
             });
+            if (admittedAt !== inputEpoch) return;
             if (ax) {
                 pushText = ax.userText;
                 messageAppendSystemPrompt = ax.appendSystemPrompt;
-                currentAppendSystemPrompt = ax.appendSystemPrompt;
+                if (profile === undefined) currentAppendSystemPrompt = ax.appendSystemPrompt;
                 if (ax.step !== 'free' && messagePermissionMode === 'plan') {
                     messagePermissionMode = 'acceptEdits';
                     currentPermissionMode = messagePermissionMode;
@@ -1744,6 +1769,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             logger.debug(`[ax] orchestration failed, falling through: ${(err as Error).message}`);
         }
 
+        if (admittedAt !== inputEpoch) return;
         const outcome = delegatedDifficultyRoutingMessage && process.env.HAPPY_AI_AUTH_SOURCE !== 'personal-endpoint'
             ? await resolveDifficultyRouting({
                 agent: 'claude',
@@ -1755,6 +1781,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 state: difficultyRoutingCommitter.current(),
             })
             : null;
+
+        if (admittedAt !== inputEpoch) return; // A stop may have arrived while routing this input.
 
         /*
          * A protective decline is not "no opinion". `messageModel` was already
@@ -1837,7 +1865,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             model: messageModel,
             fallbackModel: messageFallbackModel,
             customSystemPrompt: messageCustomSystemPrompt,
-            appendSystemPrompt: messageAppendSystemPrompt,
+            // Bind to this queued mode only. A different client may omit instructions entirely.
+            appendSystemPrompt: [profile, messageAppendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
+            sessionPromptHash,
             turnOnlyPromptTokens: message.meta?.turnOnlyPromptTokens,
             carryOverPromptTokens: message.meta?.carryOverPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
@@ -1871,7 +1901,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             void runtimeGate.admit(() => offTurnTitle.settled(), 'writer').catch(() => logger.warn('[workspace-context] Title writer unconfirmed'));
         }
         // An app session (aplus agent-app-api T5) has no chat to title: the nudge would reach the end user's answer.
-        if (!coveredTitle && !appProfile) {
+        if (!coveredTitle && !appProfile && profile === undefined) {
             const withTitle = appendTitleInstruction(pushText);
             if (withTitle !== pushText) {
                 pushText = withTitle;
@@ -1966,9 +1996,10 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         turnAttendance.inputArrived(inputAttendanceFromMeta(message.meta, session.getMetadata()?.source));
         currentSession?.cancelLessonReview();
         const attachmentsPromise = session.drainAttachmentsForUserMessage();
-        if (!runtimeGate) return handleUserMessage({ message, attachmentsPromise });
+        const claimed = { message, attachmentsPromise, inputEpoch };
+        if (!runtimeGate) return handleUserMessage(claimed);
         // Accepting a message is input work a drain must wait for; after a freeze it is refused.
-        return runtimeGate.admit(() => handleUserMessage({ message, attachmentsPromise })).catch((error) => {
+        return runtimeGate.admit(() => handleUserMessage(claimed)).catch((error) => {
             logger.debug('[standalone] User message refused after shutdown freeze', error);
         });
     });
@@ -2382,6 +2413,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             sessionInstance.beginChannelExecution = (requestId) => channelAcceptance.beginExecution(requestId);
         },
         onAbort: () => {
+            inputEpoch++;
             cuaHandOff?.newProviderGeneration();
             resetTurnScopedOptions();
         },

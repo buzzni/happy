@@ -1,3 +1,4 @@
+import { SESSION_PROMPT_ERROR } from '@/prompt/sessionPrompt';
 import { installCodexUserInputBoundary } from './utils/codexUserInput';
 /** Orchestrates Codex sessions, initial prompts, MCP tools and session lifecycle. */
 import type { CodexBackgroundTask } from './codexBackgroundTasks';
@@ -242,6 +243,7 @@ const DEFAULT_CODEX_EFFORT: ReasoningEffort = 'medium';
 const DEFAULT_CODEX_PERMISSION_MODE: PermissionMode = 'yolo';
 
 type ClaimedUserMessage = {
+    inputEpoch: number;
     message: UserMessage;
     attachmentsPromise: Promise<PendingAttachment[]>;
     latencyTrace?: QueueLatencyTrace;
@@ -440,6 +442,8 @@ export async function runCodex(opts: {
         ...(createdByAccountId ? { createdBy: { accountId: createdByAccountId, displayName: createdByDisplayName } } : {}),
         source,
         approvalLifecycle: true,
+        // The native screen can open an empty thread that cannot yet take new instructions.
+        sessionPrompt: process.env[TERMINAL_ATTACH_ENV] !== '1' || !!opts.resumeThreadId,
         linkedPullRequestTools,
     });
 
@@ -620,7 +624,7 @@ export async function runCodex(opts: {
     let codexPendingRequestId: string | null = null;
     let codexCurrentRequestId: string | null = null;
     let shouldExit = false;
-    type CodexUpgradeRetry = { message: CollectedBatch<EnhancedMode>; localSkill: { scope: string; stopRevision: number } | null };
+    type CodexUpgradeRetry = { message: CollectedBatch<EnhancedMode>; localSkillScope: string | null; stopRevision: number };
     const upgradeQueue: { pending: CodexUpgradeRetry | null } = { pending: null };
     // Only a launch-bound local channel can invoke drain; never a session RPC.
     runtimeGate = session.tracksShutdownStorage && !managedStartup ? new RuntimeProducerGate({
@@ -728,6 +732,7 @@ export async function runCodex(opts: {
         turnId: string;
         userMessages: string[];
         controller: AbortController;
+        sessionPrompt?: boolean;
         acceptingSteer: boolean;
         pendingSteer: boolean;
     } | null = null;
@@ -737,10 +742,18 @@ export async function runCodex(opts: {
     };
 
     let activeLatency: ReturnType<typeof createCodexTurnLatency> = null;
-    const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ message, attachmentsPromise, latencyTrace }) => {
+    let inputEpoch = 0;
+    const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ inputEpoch: admittedAt, message, attachmentsPromise, latencyTrace }) => {
         const delegatedDifficultyRoutingMessage = isDelegatedDifficultyRoutingMessage(message);
 
         const attachmentsForThisMessage = await attachmentsPromise;
+        const profile = message.meta?.sessionPrompt !== undefined ? await session.resolveSessionPrompt(message) : undefined;
+        if (admittedAt !== inputEpoch) return; // Stop while waiting for attachments or cold profile recovery.
+        if (profile === null) {
+            messageQueue.pushIsolated(message.content.text, { permissionMode: currentPermissionMode || 'default', promptError: SESSION_PROMPT_ERROR },
+                undefined, undefined, undefined, undefined, session.queueInput(message));
+            return;
+        }
 
         // Resolve permission mode (validated + downgrade-guarded in permissionMode.ts)
         const messagePermissionMode = resolveRemoteCodexPermissionMode(
@@ -809,22 +822,22 @@ export async function runCodex(opts: {
             logger.debug(`[Codex] User message received with no append system prompt override, using current: ${currentAppendSystemPrompt ? 'set' : 'none'}`);
         }
 
-        if (message.meta?.hasOwnProperty('saycodeSystemPromptEnabled')) {
-            currentSaycodeSystemPromptEnabled = message.meta.saycodeSystemPromptEnabled ?? true;
+        if (profile !== undefined || message.meta?.hasOwnProperty('saycodeSystemPromptEnabled')) {
+            currentSaycodeSystemPromptEnabled = message.meta?.saycodeSystemPromptEnabled ?? true;
             logger.debug(`[Codex] Saycode system prompt ${currentSaycodeSystemPromptEnabled ? 'enabled' : 'disabled'} by user message`);
         }
 
         // `nextSteps` holds for this message only (specs/desktop-next-steps-card).
-        const messagePromptBlocks = resolveMessagePromptBlocks(currentSaycodePromptBlocks, message.meta);
+        const messagePromptBlocks = resolveMessagePromptBlocks(profile === undefined ? currentSaycodePromptBlocks : undefined, message.meta);
         currentSaycodePromptBlocks = messagePromptBlocks.standing;
 
         messageAppendSystemPrompt = resolveSaycodeAppendSystemPromptForMessage({
             current: currentAppendSystemPrompt,
             incoming: message.meta?.appendSystemPrompt,
-            hasIncoming: hasAppendSystemPrompt,
+            hasIncoming: profile !== undefined || hasAppendSystemPrompt,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
         });
-        currentAppendSystemPrompt = messageAppendSystemPrompt;
+        currentAppendSystemPrompt = profile === undefined ? messageAppendSystemPrompt : undefined;
 
         const outcome = !delegatedDifficultyRoutingMessage || isCodexClearText(message.content.text)
             ? null
@@ -837,6 +850,8 @@ export async function runCodex(opts: {
                 current: { model: messageModel, effort: messageEffort },
                 state: difficultyRoutingCommitter.current(),
             });
+
+        if (admittedAt !== inputEpoch) return; // A stop may have arrived while routing this input.
 
         /*
          * A protective decline is not "no opinion" — see runClaude for the full
@@ -910,7 +925,9 @@ export async function runCodex(opts: {
             ...(parsedSkillRef.success ? { skill: { ref: parsedSkillRef.data, messageId: randomUUID(), localPermit: validLocalPermit } } : {}),
             permissionMode: messagePermissionMode || 'default',
             model: messageModel,
-            appendSystemPrompt: messageAppendSystemPrompt,
+            // Bind to this queued mode only. A different client may omit instructions entirely.
+            appendSystemPrompt: [profile, messageAppendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
+            ...(profile !== undefined ? { sessionPrompt: true } : {}),
             carryOverPromptTokens: message.meta?.carryOverPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
             saycodePromptBlocks: messagePromptBlocks.turn,
@@ -1032,7 +1049,7 @@ export async function runCodex(opts: {
             cancelCapacityRetry();
             capacityRetry.reset();
             const attachmentsPromise = session.drainAttachmentsForUserMessage();
-            return handleUserMessage({ message, attachmentsPromise, latencyTrace });
+            return handleUserMessage({ message, attachmentsPromise, latencyTrace, inputEpoch });
         };
         return runtimeGate ? runtimeGate.admit(accept).catch(error => {
             logger.warn('[Codex] User input admission refused', { errorName: error instanceof Error ? error.name : typeof error });
@@ -1219,7 +1236,7 @@ export async function runCodex(opts: {
     let codexTurnId = '';
 
     let abortController = new AbortController();
-    let skillStopRevision = 0;
+    let stopRevision = 0;
 
     /**
      * Handles aborting the current task/inference without exiting the process.
@@ -1260,8 +1277,8 @@ export async function runCodex(opts: {
         session.markCurrentTurnAborted?.(); // optional: test doubles of the session omit it; the abort must not depend on it
         activeLessonTurn?.detail.abort();
         preemptLessonReview();
-        // A skill may be between native requests while Stop is still awaiting an interrupt.
-        skillStopRevision++;
+        // A queued upgrade retry can outlive the foreground signal that Stop interrupts.
+        stopRevision++;
         // Stop means stop: a capacity continuation waiting to fire must not restart the work.
         cancelCapacityRetry();
         if (abortInProgress) {
@@ -1269,6 +1286,7 @@ export async function runCodex(opts: {
             return;
         }
 
+        inputEpoch++;
         logger.debug('[Codex] Abort requested - stopping current task');
         abortInProgress = (async () => {
             try {
@@ -1714,7 +1732,7 @@ export async function runCodex(opts: {
                     ? await lessonProposalTurn.prepare(frame.turnId, async () => {
                         const prepared = await lessonReview.prepareReviewTurn!();
                         return current() ? prepared : null;
-                    }) : '';
+                    }, frame.sessionPrompt) : '';
                 if (!current()) throw new Error('The owning turn ended before steering was accepted');
                 try {
                     await client.steerTurn(instruction ? `${instruction}\n\n${text}` : text);
@@ -2288,7 +2306,7 @@ export async function runCodex(opts: {
         // CodexAppServerClient wraps `codex app-server` (and so the bridge) with sandbox-runtime.
         wrappedSandbox: checkpointComposition.sandboxConfig?.enabled === true && process.platform !== 'win32',
         ...(runtimeGate ? { admitTool: <T,>(work: () => Promise<T>) => runtimeGate.admit(work, 'writer') } : {}),
-        ...(accountToken !== null ? { proposeLesson: lessonProposalTurn.submit } : {}),
+        ...(accountToken !== null ? { proposeLesson: lessonProposalTurn.submit, lessonInstructions: lessonProposalTurn.instructions } : {}),
         turnCards,
         checkpointReader: checkpointComposition.agentReader,
         protectedBashCwd: checkpointComposition.protectedBashCwd,
@@ -2564,6 +2582,7 @@ export async function runCodex(opts: {
                 session.updateMetadata((currentMetadata) => ({
                     ...currentMetadata,
                     codexThreadId: forkCodexThreadId,
+                    sessionPromptUsed: true, // Copied history may already contain developer instructions.
                 }));
                 logger.debug(`[CODEX FORK BACKFILL] Replayed ${envelopes.length} historical envelopes from thread ${forkCodexThreadId}`);
             } catch (error) {
@@ -2646,11 +2665,29 @@ export async function runCodex(opts: {
         }
 
         /**
-         * A thread started ahead of its first turn, for the native screen (Saycode Desktop specs/terminal-native-agent).
+         * New threads can be opened by the native screen or while preparing a request.
          * Codex writes no rollout until a turn, so until then it cannot be resumed: not with new instructions, not after a
          * restart — and so it is not named on the session either.
          */
         let unturnedThreadId: string | null = null;
+        let screenOpenedAhead = false;
+        // An active Codex thread retains its original developer message across thread/resume.
+        // Track what actually reached the transcript separately from the resume configuration.
+        // A known legacy reconnect needs no injection on old Codex versions. A fork or an
+        // unknown transcript can contain another client's profile and must be refreshed.
+        const prior = reconnectSession?.metadata;
+        const knownLegacyThread = prior?.codexThreadId === opts.resumeThreadId
+            && prior?.runtimeCapabilities?.saycodeSystemPromptPreference === true
+            && !prior.parentSessionId && !prior.forkedFromMessageId && !prior.sessionPromptUsed
+            && (prior.runtimeCapabilities.sessionPrompt === undefined || prior.runtimeCapabilities.sessionPrompt === 'v1');
+        let appliedProfile: { context: string; instructions?: string } | 'unknown' | undefined =
+            forkCodexThreadId || (opts.resumeThreadId && !knownLegacyThread) ? 'unknown' : undefined;
+        const refuseInput = (batch: CollectedBatch<EnhancedMode>, reason: string) => {
+            session.setPendingInputEvidence({ inputs: batch.inputs ?? [], inputCount: batch.inputCount, continuation: batch.continuation });
+            session.inputEvidence.commitPending();
+            for (const envelope of refusedTurnEnvelopes(reason, batch.channelRequestId)) session.sendSessionProtocolMessage(envelope);
+            messageBuffer.addMessage(reason, 'status');
+        };
         /**
          * The Codex thread a turn in `mode` runs on: Saycode MCP servers and developer instructions brought up to
          * date (the thread resumed when they changed), or a thread started when there is none yet.
@@ -2659,8 +2696,14 @@ export async function runCodex(opts: {
             mode: EnhancedMode,
             executionPolicy: ReturnType<typeof resolveCodexExecutionPolicy>,
             measure: <T>(stage: CodexLatencyStage, action: () => T | Promise<T>) => T | Promise<T>,
-            opts: { aheadOfTurn?: boolean } = {},
         ) => {
+            // A cancelled or refused first input left no rollout. Only a native screen owns that empty
+            // thread; ordinary requests must start with their own instructions and connector set.
+            if (!screenOpenedAhead && unturnedThreadId && client.threadId === unturnedThreadId) {
+                client.clearThreadState();
+                unturnedThreadId = null;
+            }
+            screenOpenedAhead = false;
             const checkpointGuidance = await checkpointComposition.agentReader?.guidance();
             const mcpServerInstructions = await mcpServerInstructionsReader.read(mcpConfigSynchronizer.aplusServers);
             const mcpSync = await measure('mcp-sync', () => mcpConfigSynchronizer.sync({
@@ -2729,14 +2772,9 @@ export async function runCodex(opts: {
                 }));
                 activeThreadId = startedThread.threadId;
                 currentDeveloperInstructions = nextDeveloperInstructions;
-                if (opts.aheadOfTurn) {
-                    unturnedThreadId = startedThread.threadId;
-                } else {
-                    session.updateMetadata((currentMetadata) => ({
-                        ...currentMetadata,
-                        codexThreadId: startedThread.threadId,
-                    }));
-                }
+                appliedProfile = mode.sessionPrompt
+                    ? { context: client.threadContext(), instructions: nextDeveloperInstructions } : undefined;
+                unturnedThreadId = startedThread.threadId;
             }
             terminalAttach?.ensureStarted(activeThreadId);
             return { activeThreadId, recallResumedThread, mcpSync };
@@ -2751,7 +2789,8 @@ export async function runCodex(opts: {
             const openAhead = async () => {
                 const mode = screenTurnMode();
                 const executionPolicy = resolveCodexExecutionPolicy(mode.permissionMode, client.sandboxEnabled, orgGate?.approvalCeiling() ?? null);
-                await prepareTurnThread(mode, executionPolicy, <T>(_stage: CodexLatencyStage, action: () => T | Promise<T>) => action(), { aheadOfTurn: true });
+                await prepareTurnThread(mode, executionPolicy, <T>(_stage: CodexLatencyStage, action: () => T | Promise<T>) => action());
+                screenOpenedAhead = true;
             };
             await (runtimeGate ? runtimeGate.admit(openAhead) : openAhead()).catch((error: unknown) => {
                 // The first turn starts the thread instead, and the screen attaches then.
@@ -2832,29 +2871,28 @@ export async function runCodex(opts: {
                 || continuationInputModes.has(message.mode)
                 || message.items?.some(item => continuationInputModes.has(item.mode));
             let inputInvalidated = false;
-            const skillStopAtAdmission = skillStopRevision;
-            const skillWasStopped = () => skillStopAtAdmission !== skillStopRevision || abortInProgress !== null;
+            const stopAtAdmission = stopRevision;
+            const inputWasStopped = () => stopAtAdmission !== stopRevision || abortInProgress !== null;
             try {
-                if (upgradeRetry?.localSkill && (upgradeRetry.localSkill.stopRevision !== skillStopAtAdmission || skillWasStopped())) continue;
+                if (upgradeRetry && (upgradeRetry.stopRevision !== stopAtAdmission || inputWasStopped())) continue;
                 if (!isCurrentCapacityContinuation(message.mode)) continue;
                 /*
                  * The organization gate (codexcli-org-requirements R10.2): the batch as it would run. A
                  * refused one never reaches Codex and still ends as a turn — the reason, then failed —
                  * consuming its input; a clipped mode runs in its place.
                  */
-                if (orgGate) {
-                    const org = orgGate.checkTurn({
-                        permissionMode: message.mode.permissionMode,
-                        model: message.mode.model ?? null,
-                        effort: message.mode.effort ?? null,
-                        modelOrigin: message.mode.orgModelOrigin ?? (message.mode.model ? 'explicit' : 'none'),
-                    });
+                if (message.mode.promptError || orgGate) {
+                    const org = message.mode.promptError
+                        ? { kind: 'refuse' as const, message: message.mode.promptError }
+                        : orgGate!.checkTurn({
+                            permissionMode: message.mode.permissionMode,
+                            model: message.mode.model ?? null,
+                            effort: message.mode.effort ?? null,
+                            modelOrigin: message.mode.orgModelOrigin ?? (message.mode.model ? 'explicit' : 'none'),
+                        });
                     if (org.kind === 'refuse') {
                         latency?.finish('control');
-                        session.setPendingInputEvidence({ inputs: message.inputs ?? [], inputCount: message.inputCount, continuation: message.continuation });
-                        session.inputEvidence.commitPending();
-                        for (const envelope of refusedTurnEnvelopes(org.message, message.channelRequestId)) session.sendSessionProtocolMessage(envelope);
-                        messageBuffer.addMessage(org.message, 'status');
+                        refuseInput(message, org.message);
                         // A run-once session's one turn was this refusal: it ended like any finished turn.
                         if (exitAfterFirstTurn) {
                             runOnceTurnEnded = true;
@@ -2904,6 +2942,8 @@ export async function runCodex(opts: {
                      */
                     difficultyRoutingCommitter.startEpoch();
                     client.clearThreadState();
+                    unturnedThreadId = null;
+                    screenOpenedAhead = false;
                     currentTurnId = null;
                     currentProviderTurnId = null;
                     codexStartedSubagents = new Set<string>();
@@ -3001,10 +3041,7 @@ export async function runCodex(opts: {
                     const inputRefusal = inputControlRefusal(message.message);
                     if (inputRefusal !== null) {
                         latency?.finish('control');
-                        session.setPendingInputEvidence({ inputs: message.inputs ?? [], inputCount: message.inputCount, continuation: message.continuation });
-                        session.inputEvidence.commitPending();
-                        for (const envelope of refusedTurnEnvelopes(inputRefusal, message.channelRequestId)) session.sendSessionProtocolMessage(envelope);
-                        messageBuffer.addMessage(inputRefusal, 'status');
+                        refuseInput(message, inputRefusal);
                         continue;
                     }
 
@@ -3056,7 +3093,7 @@ export async function runCodex(opts: {
                     }
 
                     const includeAppendSystemPrompt = Boolean(
-                        message.mode.saycodeSystemPromptEnabled === undefined
+                        !message.mode.sessionPrompt && message.mode.saycodeSystemPromptEnabled === undefined
                         && message.mode.appendSystemPrompt
                         && !appendSystemPromptInjected,
                     );
@@ -3089,7 +3126,7 @@ export async function runCodex(opts: {
                     const lessonFrame = {
                         // Steering invalidates proposal evidence, not the provider's selected lesson.
                         detail: new AbortController(),
-                        turnId: codexTurnId, userMessages: [message.message],
+                        turnId: codexTurnId, userMessages: [message.message], sessionPrompt: message.mode.sessionPrompt,
                         controller: lessonReviewAbort, acceptingSteer: false, pendingSteer: false,
                     };
                     activeLessonTurn = lessonFrame;
@@ -3104,7 +3141,7 @@ export async function runCodex(opts: {
                         : null;
                     if (lessonRecall?.outcome === 'selected') activeLessonTurn.readLesson = lessonRecall.readLesson;
                     let reviewInstruction = lessonSessionKind === 'foreground' && !owningReviewSignal.aborted && lessonReview?.prepareReviewTurn
-                        ? await measure('lesson-proposal', () => lessonProposalTurn.prepare(codexTurnId!, () => lessonReview.prepareReviewTurn!())) : '';
+                        ? await measure('lesson-proposal', () => lessonProposalTurn.prepare(codexTurnId!, () => lessonReview.prepareReviewTurn!(), message.mode.sessionPrompt)) : '';
                     if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                     if (owningReviewSignal.aborted) { lessonProposalTurn.cancel(); reviewInstruction = ''; }
                     // Resolve the channel permit before running stateful event-memory hooks.
@@ -3133,32 +3170,57 @@ export async function runCodex(opts: {
                     const skillInputs = [];
                     let localSkillScope: string | null = null;
                     if (message.mode.skill) {
-                        if (skillWasStopped()) { lessonProposalTurn.cancel(); continue; }
+                        if (inputWasStopped()) { lessonProposalTurn.cancel(); continue; }
                         const selection = message.mode.skill;
                         const cwd = (selection.localPermit ? localSkillInput : await acceptsCodexSkills())
                             ? await Promise.resolve().then(() => realSkillDirectory(process.cwd())).catch(() => null) : null;
                         const allowed = cwd && (!selection.localPermit || await client.hasPersonalSkillLogin(cwd).catch(() => false));
                         if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
                         const catalog = allowed && cwd ? await client.listSkills(cwd).catch(() => null) : null;
-                        if (owningForegroundSignal.aborted || skillWasStopped()) { lessonProposalTurn.cancel(); continue; }
+                        if (owningForegroundSignal.aborted || inputWasStopped()) { lessonProposalTurn.cancel(); continue; }
                         if (owningReviewSignal.aborted) { lessonProposalTurn.cancel(); reviewInstruction = ''; }
                         const skill = cwd && resolveCodexSkill(catalog, machineId ?? '', cwd, selection.ref);
                         if (!skill || !cwd) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
                         if (selection.localPermit) {
                             const sessionId = session.sessionId;
                             localSkillScope = JSON.stringify([sessionId, cwd]);
-                            const accepted = upgradeRetry ? upgradeRetry.localSkill?.scope === localSkillScope
+                            const accepted = upgradeRetry ? upgradeRetry.localSkillScope === localSkillScope
                                 : machineId && await consumeLocalCodexSkillPermit({ machineId, sessionId, cwd, ref: selection.ref,
                                     permit: selection.localPermit.token, turnHash: selection.localPermit.turnHash });
                             if (!accepted || session.sessionId !== sessionId) throw new CodexSkillUnavailableError('선택한 Codex 스킬을 다시 골라 주세요.');
                         }
-                        if (owningForegroundSignal.aborted || skillWasStopped()) { lessonProposalTurn.cancel(); continue; }
+                        if (owningForegroundSignal.aborted || inputWasStopped()) { lessonProposalTurn.cancel(); continue; }
                         skillInputs.push(skill);
                     }
                     if (canApplyContinuation && literalTurnText) preparedContinuation = deferredContinuation.prepare(message.message, { literalText: true });
-                    if (client.threadContext() !== carryOverContext) {
+                    const context = client.threadContext();
+                    const updateProfile = appliedProfile === 'unknown' || (message.mode.sessionPrompt
+                        ? appliedProfile?.context !== context || appliedProfile?.instructions !== currentDeveloperInstructions
+                        : appliedProfile !== undefined);
+                    if (updateProfile) {
+                        const update = 'Replace the previous Saycode conversation instructions with the following. Discard omitted settings.';
+                        const text = [update, currentDeveloperInstructions].filter(Boolean).join('\n\n');
+                        try {
+                            await client.injectItems({
+                                threadId: activeThreadId,
+                                items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }],
+                            });
+                        } catch (error) {
+                            // A lost acknowledgement can mean the update was applied. Reassert on the next request.
+                            appliedProfile = 'unknown';
+                            latency?.finish('failed');
+                            if (!owningForegroundSignal.aborted && !inputWasStopped()) {
+                                const unsupported = /unknown variant|method not found|code=-32601/i.test(String(error));
+                                refuseInput(message, unsupported ? 'Update Codex CLI to refresh conversation instructions, then resend your message.' : SESSION_PROMPT_ERROR);
+                            }
+                            continue;
+                        }
+                        appliedProfile = message.mode.sessionPrompt ? { context, instructions: currentDeveloperInstructions } : undefined;
+                        if (owningForegroundSignal.aborted || inputWasStopped()) { lessonProposalTurn.cancel(); continue; }
+                    }
+                    if (context !== carryOverContext) {
                         carryOver.reset();
-                        carryOverContext = client.threadContext();
+                        carryOverContext = context;
                     }
                     // The legacy first turn takes the whole append prompt; otherwise only this turn's client-turn blocks go in.
                     const carryOverTurn: CarryOverTurn | null = includeAppendSystemPrompt ? null
@@ -3225,9 +3287,9 @@ export async function runCodex(opts: {
                     terminalAttach?.noteTurnInput(turnPrompt, message.message);
                     const result = await client.sendTurnAndWait(turnPrompt, {
                         beforeDispatch: () => {
-                            if (message.mode.skill && (owningForegroundSignal.aborted || skillWasStopped())) {
+                            if (owningForegroundSignal.aborted || inputWasStopped()) {
                                 inputInvalidated = true;
-                                throw new Error('Codex skill turn was cancelled before dispatch');
+                                throw new Error('Codex input was cancelled before dispatch');
                             }
                             const valid = messageQueue.revalidateBatch(message);
                             if (valid !== message) {
@@ -3248,7 +3310,10 @@ export async function runCodex(opts: {
                             // The thread opened ahead becomes resumable with its first turn: now it is named on the session.
                             if (activeThreadId === unturnedThreadId) {
                                 unturnedThreadId = null;
-                                session.updateMetadata((currentMetadata) => ({ ...currentMetadata, codexThreadId: activeThreadId }));
+                                session.updateMetadata(meta => ({
+                                    ...meta, codexThreadId: activeThreadId,
+                                    runtimeCapabilities: { ...meta.runtimeCapabilities, sessionPrompt: meta.runtimeCapabilities?.sessionPrompt ?? 'v1' },
+                                }));
                             }
                         },
                         ...(memoryRecall?.reason === 'context_returned' ? { onSubmitted: () => recallHost?.markSubmitted(activeThreadId, memoryRecall.startupIncluded === true) } : {}),
@@ -3277,18 +3342,18 @@ export async function runCodex(opts: {
                     lessonFrame.acceptingSteer = false;
                     if (lessonFrame.pendingSteer) preemptLessonReview();
                     if (latestCodexFailure && !upgradeRetry && codexUpgradeRequired(latestCodexFailure, await codexSelfUpdate.runningVersion)) {
-                        if (localSkillScope && (owningForegroundSignal.aborted || skillWasStopped())) continue;
+                        if (owningForegroundSignal.aborted || inputWasStopped()) continue;
                         // Saycode Desktop's staging patch reads this tag as "self-update is built in" and leaves the bundle alone.
                         logger.debug('[codex-self-update] Codex CLI is too old for this turn; updating it and retrying once');
                         messageBuffer.addMessage('Updating Codex CLI and retrying...', 'status');
                         session.sendSessionEvent({ type: 'message', message: 'Codex CLI가 오래되어 자동 업데이트 중입니다. 완료 후 요청을 다시 시도합니다.' });
                         try {
                             const updatedVersion = await codexSelfUpdate.update();
-                            if (localSkillScope && (owningForegroundSignal.aborted || skillWasStopped())) continue;
+                            if (owningForegroundSignal.aborted || inputWasStopped()) continue;
                             await client.reconnectAndResumeThread();
                             codexSelfUpdate.markRunning(updatedVersion);
-                            if (localSkillScope && (owningForegroundSignal.aborted || skillWasStopped())) continue;
-                            upgradeQueue.pending = { message, localSkill: localSkillScope ? { scope: localSkillScope, stopRevision: skillStopAtAdmission } : null };
+                            if (owningForegroundSignal.aborted || inputWasStopped()) continue;
+                            upgradeQueue.pending = { message, localSkillScope, stopRevision: stopAtAdmission };
                             messageBuffer.addMessage('Codex CLI updated; retrying request', 'status');
                             session.sendSessionEvent({ type: 'message', message: 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.' });
                             continue;

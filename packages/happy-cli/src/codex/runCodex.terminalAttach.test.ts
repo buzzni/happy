@@ -74,6 +74,8 @@ vi.mock('./terminalAttach/runnerAttach', () => ({
 const clientLog: string[] = [];
 const turnsSent: string[] = [];
 let threadId: string | null = null;
+let failOpen = false;
+const commitPending = vi.fn(() => true);
 
 vi.mock('@/codex/codexAppServerClient', () => ({
     CodexAppServerClient: class {
@@ -96,10 +98,17 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         async connect() {}
         async listSkills() { return undefined; }
         async resumeThread() { clientLog.push('resumeThread'); return { threadId, model: 'test-model' }; }
-        async startThread() { threadId = 'thread-opened'; clientLog.push('startThread'); return { threadId, model: 'test-model' }; }
-        clearThreadState = vi.fn();
+        async startThread(opts: { developerInstructions?: string }) {
+            if (opts.developerInstructions?.includes('새 지시')) clientLog.push('new-profile');
+            if (failOpen) { failOpen = false; throw new Error('pre-open failed'); }
+            threadId = 'thread-opened';
+            clientLog.push('startThread');
+            return { threadId, model: 'test-model' };
+        }
+        clearThreadState = () => { threadId = null; };
         async sendTurnAndWait(input: unknown, options?: { beforeDispatch?: () => void; onDispatched?: () => void; onCompletionObservationSettled?: () => void }) {
             try {
+                clientLog.push('beforeDispatch:' + (sessionMetadata.codexThreadId ?? 'unpublished'));
                 options?.beforeDispatch?.();
                 options?.onDispatched?.();
                 turnsSent.push(typeof input === 'object' && input !== null && 'text' in input ? String((input as { text: unknown }).text) : String(input));
@@ -127,7 +136,7 @@ function sessionStub() {
     return {
         configureInputQueue: vi.fn(), setInputSteerAvailable: vi.fn(), setPendingInputEvidence: vi.fn(),
         queueInput: vi.fn(() => ({ ref: { kind: 'unidentified', runtimeInputId: 'test-input' } })),
-        inputEvidence: { attempt: vi.fn(() => ({ settle: vi.fn() })), commitPending: vi.fn(() => true), cancelPendingDispatch: vi.fn(), cancelContinuation: vi.fn(), continuePending: vi.fn(), takeContinuation: vi.fn() },
+        inputEvidence: { attempt: vi.fn(() => ({ settle: vi.fn() })), commitPending, cancelPendingDispatch: vi.fn(), cancelContinuation: vi.fn(), continuePending: vi.fn(), takeContinuation: vi.fn() },
         sessionId: 'sess-1',
         runtimeId: 'runtime-test',
         awaitMessageAck: vi.fn(async () => ({ ok: true })),
@@ -218,13 +227,26 @@ describe('a Codex conversation started for the native screen (specs/terminal-nat
             expect(threadCalls()).toEqual(['startThread']);
             // Codex keeps no rollout before a turn, so nothing may resume this thread yet: it is not named on the session.
             expect(sessionMetadata.codexThreadId).toBeUndefined();
+            expect(sessionMetadata.runtimeCapabilities ?? {}).not.toMatchObject({ sessionPrompt: 'v1' });
             await screen.input!.submitTurn('화면에서 쓴 첫 메시지');
         });
         expect(threadCalls()).toEqual(['startThread', 'sendTurnAndWait']);
         expect(turnsSent[0]).toContain('화면에서 쓴 첫 메시지');
         expect(sessionMetadata.codexThreadId).toBe('thread-opened');
+        expect(sessionMetadata.runtimeCapabilities).toMatchObject({ sessionPrompt: 'v1' });
         // The first turn on it is still the conversation's start for memory recall.
         expect(recalls).toEqual([{ threadId: 'thread-opened', resumed: false }]);
+    }, 60_000);
+
+    it('advertises profiles after first dispatch even when opening ahead failed', async () => {
+        vi.stubEnv(TERMINAL_ATTACH_ENV, '1');
+        failOpen = true;
+        await run(async () => {
+            await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('not opened ahead'), expect.any(Error)));
+            queues[0]!.pushIsolated('다시 시작', { permissionMode: 'default' } as never);
+        });
+        expect(turnsSent[0]).toContain('다시 시작');
+        expect(sessionMetadata.runtimeCapabilities).toMatchObject({ sessionPrompt: 'v1' });
     }, 60_000);
 
     it('runsTheFirstTurnOnTheOpenedConversationWhenTheAppSendsOtherStandingInstructionsAndAppliesThemOnTheNext', async () => {
@@ -256,6 +278,32 @@ describe('a Codex conversation started for the native screen (specs/terminal-nat
             screen.input!.screenAttached(false);
         });
         expect(lastStub!.setTerminalScreenAttached.mock.calls).toEqual([[true], [false]]);
+    }, 60_000);
+
+    it('announces a new ordinary thread only after its first message is dispatched', async () => {
+        await run(async () => {
+            queues[0]!.pushIsolated('첫 요청', { permissionMode: 'default' } as never);
+        });
+        expect(clientLog).toContain('beforeDispatch:unpublished');
+        expect(sessionMetadata.codexThreadId).toBe('thread-opened');
+    }, 60_000);
+
+    it.each([false, true])('discards a cancelled unstarted thread before the next ordinary profile (native fallback %s)', async (native) => {
+        if (native) {
+            vi.stubEnv(TERMINAL_ATTACH_ENV, '1');
+            failOpen = true;
+        }
+        commitPending.mockReturnValueOnce(false);
+        await run(async () => {
+            for (const profile of ['이전 지시', '새 지시']) {
+                queues[0]!.pushIsolated(profile + ' 요청', {
+                    permissionMode: 'default', sessionPrompt: true, saycodeSystemPromptEnabled: true, appendSystemPrompt: profile,
+                } as never);
+            }
+        });
+        expect(threadCalls()).toEqual(['startThread', 'startThread', 'sendTurnAndWait']);
+        expect(clientLog).toContain('new-profile');
+        expect(turnsSent).toEqual(['새 지시 요청']);
     }, 60_000);
 
     it('opensNothingAheadForAConversationNoScreenAttachesTo', async () => {

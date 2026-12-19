@@ -36,6 +36,15 @@ describe('query adapter', () => {
         return (sdkQuery.mock.calls as unknown as [{ options: Record<string, unknown> }][]).at(-1)![0].options;
     }
 
+    it('renders current instructions on resume even if Claude recorded an earlier prompt', () => {
+        query({ prompt: 'next', options: { resume: 'conversation', appendSystemPrompt: '현재 지시' } });
+        expect(lastOptions().systemPrompt).toEqual({ type: 'preset', preset: 'claude_code', append: '현재 지시', snapshot: false });
+        query({ prompt: 'clear', options: { resume: 'conversation' } });
+        expect(lastOptions().systemPrompt).toMatchObject({ type: 'preset', snapshot: false });
+        query({ prompt: 'replace', options: { continue: true, customSystemPrompt: 'new' } });
+        expect(lastOptions().systemPrompt).toEqual({ type: 'custom', prompt: 'new', snapshot: false });
+    });
+
     it.runIf(process.platform === 'win32')('forwards the Happy session start in process and leaves terminal and policy hooks intact', async () => {
         const notify = vi.fn();
         const settingsPath = generateHookSettingsFile(12345, undefined, { onSessionHook: notify, disableBypassPermissions: true });
@@ -152,7 +161,14 @@ describe('query adapter', () => {
             ANTHROPIC_MODEL: 'corp-model', ANTHROPIC_DEFAULT_OPUS_MODEL: 'corp-big', ANTHROPIC_DEFAULT_SONNET_MODEL: 'corp-model',
             ANTHROPIC_DEFAULT_HAIKU_MODEL: 'corp-small', ANTHROPIC_DEFAULT_FABLE_MODEL: 'corp-big',
         };
-        beforeEach(() => { for (const [key, value] of Object.entries(endpointEnvironment)) vi.stubEnv(key, value); });
+        beforeEach(() => {
+            // Windows aliases case variants in process.env. Clear both spellings before setting the test values.
+            for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+                vi.stubEnv(key.toLowerCase(), undefined);
+                vi.stubEnv(key, undefined);
+            }
+            for (const [key, value] of Object.entries(endpointEnvironment)) vi.stubEnv(key, value);
+        });
 
         it('goes through the endpoint pin with the daemon environment on every query, resume and title call included', () => {
             for (const options of [{ resume: 'session', settingSources: ['user', 'project'] as ('user' | 'project')[] }, undefined]) {
@@ -193,7 +209,7 @@ describe('query adapter', () => {
 
         it('holds the machine\'s own proxy and TLS trust above the settings files, empty where it has none', () => {
             vi.stubEnv('HTTPS_PROXY', 'http://proxy.corp.example:3128');
-            for (const key of ['HTTP_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy', 'NODE_TLS_REJECT_UNAUTHORIZED', 'NODE_EXTRA_CA_CERTS']) vi.stubEnv(key, undefined);
+            for (const key of ['NODE_TLS_REJECT_UNAUTHORIZED', 'NODE_EXTRA_CA_CERTS']) vi.stubEnv(key, undefined);
             query({ prompt: 'hello' });
             const options = (pinnedEndpointQuery.mock.calls.at(-1) as unknown as [unknown, { options: { settings?: string } }])[1].options;
             expect(JSON.parse(options.settings!).env).toMatchObject({ HTTPS_PROXY: 'http://proxy.corp.example:3128', HTTP_PROXY: '', ALL_PROXY: '', https_proxy: '',
@@ -213,7 +229,6 @@ describe('query adapter', () => {
         it('keeps loopback off the proxy in the layer that outranks the SDK\'s own environment, the machine\'s exceptions included', () => {
             vi.stubEnv('HTTPS_PROXY', 'http://proxy.corp.example:3128');
             vi.stubEnv('NO_PROXY', '.corp.example');
-            vi.stubEnv('no_proxy', undefined);
             query({ prompt: 'hello' });
             const options = (pinnedEndpointQuery.mock.calls.at(-1) as unknown as [unknown, { options: { settings?: string } }])[1].options;
             const env = JSON.parse(options.settings!).env;

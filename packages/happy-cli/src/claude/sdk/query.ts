@@ -34,15 +34,17 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     const hooks: NonNullable<Options['hooks']> = {}
     const settings = resolveSettings(opts, endpointRouting, hooks)
 
-    // Build system prompt
+    // A resumed SDK session can otherwise replay its first system prompt even after a change or reset.
+    const refreshPrompt = Boolean(opts?.resume || opts?.continue)
     let systemPrompt: Options['systemPrompt'] = undefined
     if (opts?.customSystemPrompt) {
-        systemPrompt = opts.customSystemPrompt
-    } else if (opts?.appendSystemPrompt) {
+        systemPrompt = refreshPrompt ? { type: 'custom', prompt: opts.customSystemPrompt, snapshot: false } : opts.customSystemPrompt
+    } else if (opts?.appendSystemPrompt || refreshPrompt) {
         systemPrompt = {
             type: 'preset',
             preset: 'claude_code',
-            append: opts.appendSystemPrompt
+            append: opts?.appendSystemPrompt,
+            ...(refreshPrompt ? { snapshot: false } : {})
         }
     }
 

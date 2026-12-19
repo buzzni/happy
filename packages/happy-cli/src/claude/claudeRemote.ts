@@ -5,7 +5,7 @@ import type { SandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import type { ClaudeLessonReviewLifecycle } from './session';
 import type { LessonProposalTurn } from '@/utils/lessonProposalTurn';
 import type { TurnCardSwitch } from './utils/turnCardTools';
-import { clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { isPromptCommand, clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
 import { createCarryOverPromptBlocks, type CarryOverTurn } from '@/prompt/carryOverPromptBlocks';
 import { EnhancedMode } from "./loop";
 import { endManagedTurnInput } from '@/managed/managedGracefulStop';
@@ -826,7 +826,7 @@ function readTurnText(content: unknown): string {
         };
     };
 
-    const isCommandInput = (content: unknown) => /^\/\S/.test(readTurnText(content).trimStart());
+    const isCommandInput = (content: unknown) => isPromptCommand(readTurnText(content));
     let queryClosed = false;
     const withLessons = async (content: string | ContentBlockParam[], spans?: PreparationSpan[]) => {
         if (opts.appProfile) return content;
@@ -845,7 +845,7 @@ function readTurnText(content: unknown): string {
         pendingLessonTicket = recalled.ticket;
         opts.lessonProposalTurn?.cancel();
         const instruction = lessonSessionKind === 'foreground' && !opts.signal?.aborted && lessonReview?.prepareReviewTurn && opts.lessonProposalTurn
-            ? await measurePreparation(spans, 'lesson-proposal', () => opts.lessonProposalTurn!.prepare(owningTurnId, () => lessonReview.prepareReviewTurn!())) : '';
+            ? await measurePreparation(spans, 'lesson-proposal', () => opts.lessonProposalTurn!.prepare(owningTurnId, () => lessonReview.prepareReviewTurn!(), !!mode.sessionPromptHash)) : '';
         if (!current()) return content;
         if (!instruction) return recalled.content;
         return typeof recalled.content === 'string' ? `${instruction}\n\n${recalled.content}`
@@ -998,7 +998,7 @@ function readTurnText(content: unknown): string {
             ? await opts.lessonProposalTurn.prepare(owningTurnId, async () => {
                 const prepared = await lessonReview.prepareReviewTurn!();
                 return current() ? prepared : null;
-            }) : '';
+            }, !!mode.sessionPromptHash) : '';
         if (!current()) return false;
         /*
          * The SDK exposes no event that proves this in-band steer was acted

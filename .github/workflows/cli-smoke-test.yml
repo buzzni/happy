@@ -253,6 +253,16 @@ jobs:
     - name: Build package
       run: pnpm --filter @buzzni/happy-cli build
 
+    - name: Verify session instructions, dispatch and stop during upgrade
+      timeout-minutes: 5
+      run: >-
+        pnpm --filter @buzzni/happy-cli exec vitest run --project unit
+        src/prompt/sessionPrompt.test.ts
+        src/claude/sdk/query.test.ts
+        src/codex/runCodex.channelClear.test.ts
+        src/codex/runCodex.terminalAttach.test.ts
+        --maxWorkers=1 --minWorkers=1 --testTimeout=60000
+
     - name: Verify extension launch paths and hidden console defaults
       run: >-
         pnpm --filter @buzzni/happy-cli exec vitest run --project unit

@@ -23,12 +23,19 @@ function lessonProposalInstruction(token: string, lessonUpdates: boolean): strin
 /** A proposal is untrusted, volatile data until its owning foreground turn ends normally. */
 export function createLessonProposalTurn() {
     let epoch = 0;
-    let active: { turnId: string; token: string; revision: number; proposal?: unknown } | null = null;
+    let active: { turnId: string; token: string; revision: number; instructions?: string; proposal?: unknown } | null = null;
     const state = {
         /** `lessonUpdates`: the installed store can apply a proposal as a revision of an existing lesson. */
-        begin(turnId: string, revision: number, options: { lessonUpdates?: boolean } = {}): string {
+        begin(turnId: string, revision: number, options: { lessonUpdates?: boolean; onDemand?: boolean } = {}): string {
             active = { turnId, revision, token: randomUUID() };
-            return lessonProposalInstruction(active.token, options.lessonUpdates === true);
+            const instructions = lessonProposalInstruction(active.token, options.lessonUpdates === true);
+            if (!options.onDemand) return instructions;
+            active.instructions = instructions;
+            return '';
+        },
+        /** Read-only discovery for the already authorized turn. Never starts or renews a proposal. */
+        instructions(): string | undefined {
+            return active?.proposal === undefined ? active?.instructions : undefined;
         },
         submit(input: { token: string; proposal: unknown }): { accepted: boolean } {
             if (!active || input.token !== active.token || active.proposal !== undefined) return { accepted: false };
@@ -46,7 +53,7 @@ export function createLessonProposalTurn() {
                 ? { proposal: pending.proposal, settingsRevision: pending.revision } : {};
         },
         cancel(): void { active = null; epoch += 1; },
-        async prepare(turnId: string, load: () => Promise<{ revision: number; lessonUpdates?: boolean } | null>): Promise<string> {
+        async prepare(turnId: string, load: () => Promise<{ revision: number; lessonUpdates?: boolean } | null>, onDemand = false): Promise<string> {
             state.cancel();
             const plannedEpoch = epoch;
             let timer: ReturnType<typeof setTimeout> | undefined;
@@ -59,7 +66,7 @@ export function createLessonProposalTurn() {
                 return '';
             }
             logger.debug('[lesson-review-prepare] ready');
-            return state.begin(turnId, prepared.revision, { lessonUpdates: prepared.lessonUpdates });
+            return state.begin(turnId, prepared.revision, { lessonUpdates: prepared.lessonUpdates, onDemand });
         },
     };
     return state;

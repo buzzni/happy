@@ -116,9 +116,43 @@ describe('background work across the turns of one Claude process', () => {
         expect.soft(launches[1]).toMatchObject({ model: 'claude-fable-5-2' });
     }, 15_000);
 
-    it('starts every provider process from an unknown list, even when the last one ended with work listed', async () => {
-        const before: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5' };
-        const planned: EnhancedMode = { ...before, permissionMode: 'plan' };
+    it.each(['profile', 'override', 'isolated command'])('preserves a live shell across a %s change without stalling the next compatible input', async change => {
+        const before: EnhancedMode = { permissionMode: 'default', sessionPromptHash: 'first', appendSystemPrompt: '개발 서버' };
+        const queue = new MessageQueue2<EnhancedMode>(hashObject);
+        const handlers = new Map<string, () => Promise<unknown>>();
+        const { client } = recordingClient('preserve-server', handlers);
+        const received: string[] = [];
+        const stop = vi.fn(async () => {});
+        vi.mocked(query).mockImplementation(({ prompt }) => engine((async function* () {
+            for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
+                const text = String(message.message.content);
+                received.push(text);
+                yield INIT;
+                if (text === 'start') yield listed([SERVER]);
+                yield result(received.length);
+                if (text !== 'start') { void handlers.get('switch')!(); return; }
+                if (change === 'isolated command') queue.pushIsolated('/compact', before);
+                else queue.push('incompatible', change === 'profile' ? { ...before, sessionPromptHash: 'second', appendSystemPrompt: '새 설정' }
+                    : { ...before, saycodePromptBlocks: { agentOrchestration: false } });
+                queue.push('compatible', before);
+            }
+            // A real development server could wait forever here. Fail promptly on premature input closure.
+            throw new Error('closed the live shell');
+        })(), [], stop));
+        queue.push('start', before);
+        await claudeRemoteLauncher(sessionOf(queue, client));
+        expect(received).toEqual(['start', 'compatible']);
+        expect(stop).not.toHaveBeenCalled();
+        expect(client.closeClaudeSessionTurn).toHaveBeenCalledWith('failed');
+        const notice = JSON.stringify(client.sendClaudeSessionMessage.mock.calls);
+        expect(notice).toContain('background');
+        if (change === 'isolated command') expect(notice).not.toContain('instructions changed');
+    }, 10_000);
+
+    it.each(['plan', 'profile', 'remove'])('starts a fresh process for a %s change with background work listed', async change => {
+        const before: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5', sessionPromptHash: 'first', appendSystemPrompt: '첫 설정' };
+        const planned: EnhancedMode = change === 'plan' ? { ...before, permissionMode: 'plan' }
+            : { ...before, sessionPromptHash: change === 'remove' ? undefined : 'second', appendSystemPrompt: change === 'remove' ? undefined : '새 설정' };
         const queue = new MessageQueue2<EnhancedMode>(hashObject);
         const handlers = new Map<string, () => Promise<unknown>>();
         const { client, published, current } = recordingClient('restart-resets-list', handlers);
@@ -137,7 +171,7 @@ describe('background work across the turns of one Claude process', () => {
                     yield result(received.length);
                     listedAfter[text] = current();
                     if (text === 'turn-1') { void handlers.get('switch')!(); return; }
-                    // Plan mode reaches the SDK only at launch, so this message restarts the provider.
+                    // Plan mode and the standing profile reach the SDK only at launch.
                     queue.push('turn-1', planned);
                 }
                 // The process goes away with the sub-agent still listed (no closing list arrives).
@@ -276,6 +310,7 @@ describe('background work across the turns of one Claude process', () => {
         const queue = new MessageQueue2<EnhancedMode>(hashObject);
         const handlers = new Map<string, () => Promise<unknown>>();
         const { client } = recordingClient('reply-in-own-turn', handlers);
+        let refusedEarly = false;
         const received: Array<{ text: string; generation: number }> = [];
         const launches: Options[] = [];
         const engineChanges: unknown[] = [];
@@ -285,7 +320,7 @@ describe('background work across the turns of one Claude process', () => {
         const collectBatch = (queue as any).collectBatch.bind(queue);
         (queue as any).collectBatch = (claim?: () => boolean) => {
             const batch = collectBatch(claim);
-            if (batch?.message === 'reply') replyTaken();
+            if (batch?.message === 'unavailable') replyTaken();
             return batch;
         };
         vi.mocked(query).mockImplementation(({ prompt, options }) => {
@@ -301,9 +336,11 @@ describe('background work across the turns of one Claude process', () => {
                     if (text !== 'turn-0') continue;
                     // The wait's report: a turn with no prompt of ours.
                     yield INIT;
+                    queue.pushIsolated('unavailable', { ...before, promptError: 'Profile unavailable' });
                     queue.push('reply', routed);
                     await taken;
                     await new Promise(resolve => setTimeout(resolve, 20));
+                    refusedEarly = client.closeClaudeSessionTurn.mock.calls.some(([status]) => status === 'failed');
                     // That turn starts a new wait before it ends.
                     workRunning = true;
                     yield listed([SERVER]);
@@ -321,6 +358,8 @@ describe('background work across the turns of one Claude process', () => {
             await handlers.get('switch')!();
             await launcher;
         }
+        expect(refusedEarly).toBe(false);
+        expect(client.closeClaudeSessionTurn).toHaveBeenCalledWith('failed');
         // Answered by the same process, its engine switched in place.
         expect(launches).toHaveLength(1);
         expect(engineChanges).toEqual([{ model: 'claude-sonnet-5' }, { effortLevel: 'medium' }]);

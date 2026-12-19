@@ -13,6 +13,12 @@ import {
     type CodexEnhancedMode,
 } from './codexPrompt';
 
+it('keeps explicit profiles in developer instructions even without an optional policy flag', () => {
+    const mode = { sessionPrompt: true, appendSystemPrompt: '프로젝트 안내' };
+    expect(buildCodexDeveloperInstructions({ mode })).toContain('프로젝트 안내');
+    expect(buildCodexTurnPrompt({ mode, message: '질문', includeAppendSystemPrompt: true, hasTitle: false })).toBe('질문');
+});
+
 describe('isSupportedCodexReasoningEffort', () => {
     it.each(['max', 'ultra'])('accepts the GPT-5.6 effort advertised by the spawn facade: %s', (effort) => {
         expect(isSupportedCodexReasoningEffort(effort)).toBe(true);

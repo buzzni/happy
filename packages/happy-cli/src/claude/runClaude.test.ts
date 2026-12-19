@@ -2478,6 +2478,109 @@ describe('runClaude remote JSONL scanner', () => {
         await harness.finish();
     });
 
+    it('does not enqueue after Stop during AX preparation', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        let finish!: (v: null) => void;
+        const pending = new Promise<null>(resolve => { finish = resolve; });
+        const prepare = vi.spyOn(axIntegration, 'applyAxOrchestration').mockReturnValue(pending);
+        try {
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const stale = harness.sessionClient.onUserMessage.mock.calls[0][0]({ content: { text: '중지할 요청' }, meta: {} });
+            await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+            harness.loopOptions.onAbort();
+            finish(null);
+            await stale;
+            expect(harness.loopOptions.messageQueue.queue).toHaveLength(0);
+        } finally { prepare.mockRestore(); finish(null); await harness.finish(); }
+    });
+
+    it('compares the launched instructions without the request-only memory of a verified seed', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const { wrapClientTurnPrompt } = await import('@slopus/happy-wire');
+            const memory = wrapClientTurnPrompt('사용자 참고')!;
+            const token = memory.split(':')[2];
+            const resolveSessionPrompt = vi.fn().mockResolvedValueOnce('고정\n\n' + memory).mockResolvedValue('고정');
+            Object.assign(harness.sessionClient, { resolveSessionPrompt });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await receive({ content: { text: '개발 서버' }, meta: { sessionPrompt: { v: 1, sha256: 'first' }, turnOnlyPromptTokens: [token] } });
+            await receive({ content: { text: '다음 요청' }, meta: { sessionPrompt: { v: 1, sha256: 'second' } } });
+            const [first, next] = harness.loopOptions.messageQueue.queue;
+            expect(first.mode.sessionPromptHash).toBeTruthy();
+            expect(first.mode.sessionPromptHash).toEqual(next.mode.sessionPromptHash);
+            expect(next.mode.appendSystemPrompt).toBe('고정');
+            await receive({ content: { text: '/compact' }, meta: { sessionPrompt: { v: 1, sha256: 'second' } } });
+            expect(harness.loopOptions.messageQueue.queue.at(-1).mode.sessionPromptHash).toBe(next.mode.sessionPromptHash);
+        } finally { await harness.finish(); }
+    });
+
+    it('does not run a profile that finished restoring after stop', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            let restore!: (value: string) => void;
+            const pending = new Promise<string>(resolve => { restore = resolve; });
+            const resolveSessionPrompt = vi.fn(() => pending);
+            Object.assign(harness.sessionClient, { resolveSessionPrompt });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            const stale = receive({ content: { text: '실행 취소' }, meta: { sessionPrompt: { v: 1 } } });
+            await vi.waitFor(() => expect(resolveSessionPrompt).toHaveBeenCalled());
+            harness.loopOptions.onAbort();
+            restore('지침');
+            await stale;
+            expect(harness.loopOptions.messageQueue.queue).toHaveLength(0);
+        } finally { await harness.finish(); }
+    });
+
+    it('queues an unrestorable profile as its own refusal behind active work with the original evidence', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            Object.assign(harness.sessionClient, { resolveSessionPrompt: async () => null });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await receive({ content: { text: '처리 중' }, meta: {} });
+            await receive({ content: { text: '/clear' }, meta: { sessionPrompt: null } });
+            const queue = harness.loopOptions.messageQueue.queue;
+            expect(queue).toHaveLength(2);
+            expect(queue[1]).toMatchObject({ isolate: true, mode: { promptError: expect.stringContaining('resend') },
+                evidence: { ref: { runtimeInputId: 'test-input' } } });
+        } finally { await harness.finish(); }
+    });
+
+    it('does not hide a Desktop profile behind an earlier client custom system prompt', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            Object.assign(harness.sessionClient, { resolveSessionPrompt: async () => '현재 프로젝트' });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await receive({ content: { text: '다른 앱' }, meta: { customSystemPrompt: '이전 지시' } });
+            await receive({ content: { text: '일반 질문' }, meta: { sessionPrompt: { v: 1 } } });
+            const [other, current] = harness.loopOptions.messageQueue.queue;
+            expect(other.mode.customSystemPrompt).toBe('이전 지시');
+            expect(current.mode.customSystemPrompt).toBeUndefined();
+            expect(current.mode.appendSystemPrompt).toContain('현재 프로젝트');
+        } finally { await harness.finish(); }
+    });
+
+    it('keeps a profile out of the first Claude user message and out of other clients', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            harness.sessionClient.hasTitle.mockReturnValue(false);
+            Object.assign(harness.sessionClient, { resolveSessionPrompt: async () => '시스템 지침' });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await receive({ content: { text: '원문 그대로' }, meta: { sessionPrompt: { v: 1 }, appendSystemPrompt: '이 요청만', saycodeSystemPromptEnabled: true } });
+            harness.sessionClient.hasTitle.mockReturnValue(true);
+            await receive({ content: { text: '다른 클라이언트' }, meta: {} });
+            const [first, other] = harness.loopOptions.messageQueue.queue;
+            expect(first.message).toBe('원문 그대로');
+            expect(first.mode.appendSystemPrompt).toContain('시스템 지침');
+            expect(first.mode.appendSystemPrompt).toContain('이 요청만');
+            expect(other.mode.appendSystemPrompt).toBeUndefined();
+        } finally { await harness.finish(); }
+    });
+
     it('keeps the latest append prompt when abort resets turn-scoped options', async () => {
         const harness = await startRemoteRunClaudeHarness();
         harness.sessionClient.hasTitle.mockReturnValue(true);

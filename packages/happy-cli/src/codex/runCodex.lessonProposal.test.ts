@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fixture = vi.hoisted(() => ({
     readProjectLesson: undefined as undefined | ((id: string) => Promise<unknown>),
+    instructions: undefined as undefined | (() => string | undefined),
     submit: null as null | ((input: { token: string; proposal: unknown }) => { accepted: boolean }),
     aborted: false,
     token: '',
@@ -17,13 +18,15 @@ const fixture = vi.hoisted(() => ({
     authBlocked: null as null | 'limit-reached' | 'recovers',
     send: vi.fn(),
     startThread: vi.fn(),
+    injectItems: vi.fn(),
     readThread: vi.fn(async (_options?: { threadId: string; includeTurns: boolean }) => ({ thread: { id: 'thread', path: '/tmp/native-rollout.jsonl' } })),
     completedThread: null as { id: string; path: string } | null,
     completedTurnId: 'native-completed-turn',
     session: {
-        configureInputQueue: vi.fn(), setInputSteerAvailable: vi.fn(), setPendingInputEvidence: vi.fn(),
+        suppressNextArchiveSignal: vi.fn(), skipExistingMessages: vi.fn(), capRuntimeProcessedSeq: vi.fn(), configureInputQueue: vi.fn(), setInputSteerAvailable: vi.fn(), setPendingInputEvidence: vi.fn(),
         queueInput: vi.fn(() => ({ ref: { kind: 'unidentified', runtimeInputId: 'test-input' } })),
-        inputEvidence: { attempt: vi.fn(() => ({ settle: vi.fn() })), cancelContinuation: vi.fn(), cancelPendingDispatch: vi.fn(), continuePending: vi.fn(), takeContinuation: vi.fn() },
+        inputEvidence: { commitPending: vi.fn(() => true), unmappedFinalEvidence: vi.fn(), attempt: vi.fn(() => ({ settle: vi.fn() })), cancelContinuation: vi.fn(), cancelPendingDispatch: vi.fn(), continuePending: vi.fn(), takeContinuation: vi.fn() },
+        resolveSessionPrompt: async (): Promise<string | null> => '프로젝트 지시',
         sessionId: 'lesson-session', getMetadata: () => ({ path: '/tmp/lesson-test' }),
         drainAttachmentsForUserMessage: vi.fn(async () => []),
         onUserMessage: vi.fn(), onFileEvent: vi.fn(), on: vi.fn(), hasTitle: () => true,
@@ -80,6 +83,7 @@ vi.mock('@/codex/codexMcpRuntimeRecovery', () => ({ CodexMcpRuntimeRecovery: cla
 vi.mock('@/claude/utils/startHappyServer', () => ({ startHappyServer: vi.fn(async (_session, options) => {
     fixture.readProjectLesson = options.readProjectLesson;
     fixture.submit = options.proposeLesson;
+    fixture.instructions = options.lessonInstructions;
     return { url: 'http://127.0.0.1:1', toolNames: ['propose_lesson'], stop: vi.fn() };
 }) }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), debugLargeJson: vi.fn(), info: vi.fn(), infoDeveloper: vi.fn(), warn: vi.fn() } }));
@@ -99,13 +103,17 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     hasActiveThread = () => Boolean(this.threadId);
     threadContext = () => 'thread-context';
     clearThreadState = () => { this.threadId = null; };
+    injectItems = fixture.injectItems;
+    resumeThread = async () => { this.threadId = 'thread'; return { threadId: 'thread', model: 'test' }; };
     startThread = async (options: unknown) => { fixture.startThread(options); this.threadId = 'thread'; return { threadId: 'thread', model: 'test' }; };
     readThread = (options: { threadId: string; includeTurns: boolean }) => fixture.readThread(options);
     abortPreparedTurn = vi.fn();
     abortTurnWithFallback = async () => ({ forcedRestart: false });
     sendTurnAndWait = async (prompt: string, options: unknown) => {
+        (options as { beforeDispatch?: () => void }).beforeDispatch?.();
         fixture.send(prompt, options);
-        fixture.token = prompt.match(/token="([^"]+)"/)![1];
+        (options as { onDispatched?: () => void }).onDispatched?.();
+        fixture.token = (fixture.instructions?.() ?? prompt).match(/token="([^"]+)"/)![1];
         expect(fixture.submit?.({ token: fixture.token, proposal: fixture.proposal })).toEqual({ accepted: true });
         (options as { onSubmitted?: () => void })?.onSubmitted?.();
         await fixture.onSend?.();
@@ -435,6 +443,140 @@ describe('Codex foreground lesson proposal wiring', () => {
             noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
         expect(fixture.send).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ model: 'gpt-5.4', effort: effort ?? undefined }));
         expect(discard).not.toHaveBeenCalled();
+    });
+
+    it('refuses missing instructions in queue order without clearing the current thread', async () => {
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'First request');
+        vi.spyOn(fixture.session, 'resolveSessionPrompt').mockResolvedValueOnce(null);
+        fixture.onSend = async () => {
+            if (fixture.send.mock.calls.length === 1) {
+                const receive = fixture.session.onUserMessage.mock.calls[0][0];
+                await receive({ content: { text: '/clear' }, meta: { sessionPrompt: { v: 1 } } });
+                await receive({ content: { text: '다음 질문' }, meta: {} });
+            } else fixture.closeQueue?.();
+        };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        expect(fixture.send).toHaveBeenCalledTimes(2);
+        expect(fixture.send.mock.calls[1][0]).toContain('다음 질문');
+        expect(fixture.startThread).toHaveBeenCalledTimes(1);
+        expect(fixture.session.inputEvidence.commitPending).toHaveBeenCalled();
+        expect(fixture.session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({ ev: expect.objectContaining({ t: 'turn-end', status: 'failed' }) }));
+    });
+
+    it.each([
+        { prior: undefined, updates: 1 },
+        { prior: { codexThreadId: 'thread' }, updates: 0 },
+        { prior: { codexThreadId: 'thread', runtimeCapabilities: { saycodeSystemPromptPreference: true, sessionPrompt: 'v1' } }, updates: 0 },
+        { prior: { codexThreadId: 'thread', sessionPromptUsed: true }, updates: 1 },
+        { prior: { codexThreadId: 'other' }, updates: 1 },
+        { prior: { codexThreadId: 'thread', parentSessionId: 'parent' }, updates: 1 },
+        { prior: { codexThreadId: 'thread', forkedFromMessageId: 'seed' }, updates: 1 },
+    ])('resets possible prior instructions except for a known, unchanged legacy thread ($prior)', async ({ prior, updates }) => {
+        if (prior) {
+            vi.stubEnv('HAPPY_AUTOMATION_RESUME_PROMPT', '1');
+            vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', 'sess-1');
+            vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_KEY', Buffer.alloc(32).toString('base64'));
+            vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_VARIANT', 'legacy');
+            vi.stubEnv('HAPPY_RECONNECT_SNAPSHOT', Buffer.from(JSON.stringify({
+                metadata: { path: '/workspace/project', runtimeCapabilities: { saycodeSystemPromptPreference: true }, ...prior },
+                seq: 9, metadataVersion: 1, agentStateVersion: 1,
+            })).toString('base64'));
+        }
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', '메신저 요청');
+        fixture.onSend = async () => { fixture.closeQueue?.(); };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            resumeThreadId: 'thread', noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        expect(fixture.startThread).not.toHaveBeenCalled();
+        expect(fixture.send).toHaveBeenCalledTimes(1);
+        expect(fixture.injectItems).toHaveBeenCalledTimes(updates);
+        if (updates) expect(fixture.injectItems.mock.invocationCallOrder[0]).toBeLessThan(fixture.send.mock.invocationCallOrder[0]);
+    });
+
+    it.each([
+        ['not ready', 'Please resend'],
+        ['code=-32601 Method not found', 'Update Codex CLI'],
+    ])('reports a rejected developer update (%s) and reasserts it before running the next request', async (failure, guidance) => {
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'First request');
+        fixture.injectItems.mockRejectedValueOnce(new Error(failure));
+        vi.spyOn(fixture.session, 'resolveSessionPrompt').mockResolvedValueOnce('보류 지시').mockResolvedValueOnce('재시도 지시');
+        fixture.onSend = async () => {
+            if (fixture.send.mock.calls.length > 1) { fixture.closeQueue?.(); return; }
+            for (const text of ['보류', '재시도']) {
+                await fixture.session.onUserMessage.mock.calls[0][0]({ content: { text }, meta: { sessionPrompt: { v: 1 } } });
+            }
+        };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        expect(fixture.session.inputEvidence.commitPending).toHaveBeenCalled();
+        expect(fixture.session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({ ev: expect.objectContaining({ t: 'turn-end', status: 'failed' }) }));
+        expect(fixture.session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({
+            ev: expect.objectContaining({ t: 'text', text: expect.stringContaining(guidance) }),
+        }));
+        expect(fixture.injectItems).toHaveBeenCalledTimes(2);
+        expect(fixture.send.mock.calls[1][0]).toBe('재시도');
+    });
+
+    it('updates an already open thread only on profile changes and removes it for another client', async () => {
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'Initial request');
+        vi.spyOn(fixture.session, 'resolveSessionPrompt').mockResolvedValueOnce('첫 설정').mockResolvedValueOnce('첫 설정').mockResolvedValueOnce('새 설정');
+        fixture.onSend = async () => {
+            const n = fixture.send.mock.calls.length;
+            if (n === 5) { fixture.closeQueue?.(); return; }
+            await fixture.session.onUserMessage.mock.calls[0][0]({
+                content: { text: '메시지' + n }, meta: n < 4 ? { sessionPrompt: { v: 1 }, saycodeSystemPromptEnabled: true } : {},
+            });
+        };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        expect(fixture.send.mock.calls.slice(1, 4).map(([text]) => text)).toEqual(['메시지1', '메시지2', '메시지3']);
+        const updates = fixture.injectItems.mock.calls.map(([call]) => call.items[0]);
+        expect(updates).toHaveLength(3);
+        expect(updates[0].role).toBe('developer');
+        expect(updates[0].content[0].text).toContain('첫 설정');
+        expect(updates[1].content[0].text).toContain('새 설정');
+        expect(updates[2].content[0].text).not.toContain('새 설정');
+    });
+
+    it('leaves the Codex user input untouched when review is enabled on a profile turn', async () => {
+        for (const key of Object.keys(process.env)) {
+            if (/^(HAPPY_RECONNECT_|HAPPY_INITIAL_|HAPPY_FORK|HAPPY_MANAGED_|SAYCODE_PROVIDER_|HAPPY_AUTOMATION_)/.test(key)) vi.stubEnv(key, undefined);
+        }
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'First request');
+        fixture.onSend = async () => {
+            if (fixture.send.mock.calls.length === 1) {
+                await fixture.session.onUserMessage.mock.calls[0][0]({ content: { text: '한글 질문' }, meta: { sessionPrompt: { v: 1 }, saycodeSystemPromptEnabled: true } });
+            } else {
+                try {
+                    const steer = fixture.session.rpcHandlerManager.registerHandler.mock.calls.find(([name]) => name === 'steer')![1] as (input: unknown) => Promise<unknown>;
+                    await steer({ text: '정정합니다' });
+                    const fresh = fixture.instructions?.()?.match(/token="([^"]+)"/)?.[1];
+                    expect(fresh).toBeTruthy();
+                    expect(fixture.submit?.({ token: fixture.token, proposal: {} })).toEqual({ accepted: false });
+                    expect(fixture.submit?.({ token: fresh!, proposal: fixture.proposal })).toEqual({ accepted: true });
+                } finally { fixture.closeQueue?.(); }
+            }
+        };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        expect(fixture.send.mock.calls[1][0]).toBe('한글 질문');
+        expect(fixture.steerText).toBe('정정합니다');
+        expect(review.reviewFinishedTurn).toHaveBeenCalledWith(expect.objectContaining({ proposal: fixture.proposal }));
     });
 
     it('does not carry an aborted turn failure into the next turn recovery evidence', async () => {
