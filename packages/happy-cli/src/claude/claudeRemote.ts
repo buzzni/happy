@@ -5,7 +5,7 @@ import type { SandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import type { ClaudeLessonReviewLifecycle } from './session';
 import type { LessonProposalTurn } from '@/utils/lessonProposalTurn';
 import type { TurnCardSwitch } from './utils/turnCardTools';
-import { clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { isPromptCommand, clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
 import { createCarryOverPromptBlocks, type CarryOverTurn } from '@/prompt/carryOverPromptBlocks';
 import { EnhancedMode } from "./loop";
 import { endManagedTurnInput } from '@/managed/managedGracefulStop';
@@ -826,7 +826,7 @@ function readTurnText(content: unknown): string {
         };
     };
 
-    const isCommandInput = (content: unknown) => /^\/\S/.test(readTurnText(content).trimStart());
+    const isCommandInput = (content: unknown) => isPromptCommand(readTurnText(content));
     let queryClosed = false;
     const withLessons = async (content: string | ContentBlockParam[], spans?: PreparationSpan[]) => {
         if (opts.appProfile) return content;

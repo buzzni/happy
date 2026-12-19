@@ -2862,6 +2862,13 @@ describe('client-turn prompt blocks on a running provider', () => {
         expect(sent).toEqual([`${guide}\n\nhow do I open settings?`, 'thanks', `${guide}\n\nand the theme?`]);
     });
 
+    it.each(['/Users/한글 폴더/보고서.md 요약해줘', '/README.md 요약해줘'])('keeps turn references for %s and leaves real commands first', async path => {
+        const token = guide.split('\n')[0].replace('<!-- saycode:client-turn-prompt:', '').replace(':start -->', '');
+        const mode = { ...withGuide, turnOnlyPromptTokens: [token] };
+        const { sent } = await sentFor([{ message: path, mode }, { message: '/compact', mode }]);
+        expect(sent).toEqual([guide + '\n\n' + path, '/compact']);
+    });
+
     it('does not send a block the provider already holds in its system prompt', async () => {
         const token = guide.split('\n')[0].replace('<!-- saycode:client-turn-prompt:', '').replace(':start -->', '');
         const { sent, options } = await sentFor([

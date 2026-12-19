@@ -53,3 +53,16 @@ describe('session instructions', () => {
         expect(read).not.toHaveBeenCalled();
     });
 });
+
+it('separates the legacy shared header before routing and keeps user-authored examples intact', () => {
+    const author = '<saycode-chat-author>{"userId":"u1","username":"사용자","displayName":null,"picture":null}</saycode-chat-author>\n';
+    const input = author + raw;
+    const wire = { ...ref, content: { type: 'text', text: author + input }, meta: { ...ref.meta, chatAuthor: 'inline' } };
+    const parsed = UserMessageSchema.parse(wire);
+    expect(parsed.content.text).toBe(input);
+    expect(parsed.meta?.chatAuthor).toBe(author);
+    expect(UserMessageSchema.parse(parsed)).toEqual(parsed);
+    expect(UserMessageSchema.parse({ ...wire, meta: ref.meta }).content.text).toBe(author + input);
+    expect(UserMessageSchema.parse({ ...wire, meta: { chatAuthor: 'inline' } }).content.text).toBe(author + input);
+    expect(UserMessageSchema.parse({ ...wire, content: { type: 'text', text: raw } }).content.text).toBe(raw);
+});

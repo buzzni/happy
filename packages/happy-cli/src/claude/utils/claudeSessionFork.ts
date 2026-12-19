@@ -1,3 +1,4 @@
+import { rewindUserText } from '@/prompt/promptProvenance';
 import { configuration } from '@/configuration';
 import { agentPlanThreadsDir, readAgentPlanThread, recordAgentPlanThreadSync } from '@/launcher/agentPlanThreads';
 /**
@@ -229,7 +230,7 @@ export async function listClaudeRewindPoints(
             : (typeof timestampRaw === 'number' ? timestampRaw : Date.now());
         points.push({
             uuid: parsed.uuid,
-            text: content,
+            text: rewindUserText(content),
             timestamp: Number.isFinite(timestamp) ? timestamp : Date.now(),
         });
     }

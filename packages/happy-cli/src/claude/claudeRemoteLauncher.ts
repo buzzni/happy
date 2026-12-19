@@ -89,7 +89,7 @@ import {
 } from './claudeTransientRetry';
 import { SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_RESUME_REBOUND_ENV, sharedMachineSetupTokenAuthority } from '@/daemon/sessionEnv';
 import { orgEndpointLocalModeRefusal } from './utils/orgEndpointLocalMode';
-import { clientTurnPromptChange, describeClientPromptChange, launchPromptBlocks, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { isPromptCommand, clientTurnPromptChange, describeClientPromptChange, launchPromptBlocks, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
 import { AppWarmTurnError } from './appWarm';
 
 /** Sent when the member retries a turn the organization account refused to authenticate (Saycode specs/org-auth-failure-account-switch). */
@@ -518,7 +518,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     });
     /** Whether the last turn was a slash command: a note in its place would not re-run it. */
     let lastTurnCommand = false;
-    const isCommandText = (content: unknown) => typeof content === 'string' && /^\/\S/.test(content.trimStart());
+    const isCommandText = (content: unknown) => typeof content === 'string' && isPromptCommand(content);
     /** Whether the last turn was `/compact`: the SDK answers it with no message that opens a turn. */
     let lastTurnCompact = false;
     let ongoingToolCalls = new Map<string, { parentToolCallId: string | null }>();
@@ -1533,9 +1533,11 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             if (msg) {
                                 // Closing input cannot restart a provider while a long-running shell (e.g. a dev server)
                                 // keeps it alive. Never kill the shell or run this request under stale instructions.
-                                const needsRestart = profileChanged(launched, msg.mode)
-                                    && backgroundTasks?.available && backgroundTasks.tasks?.some(task => task.kind === 'shell');
+                                const shellRunning = backgroundTasks?.available && backgroundTasks.tasks?.some(task => task.kind === 'shell');
+                                const needsRestart = profileChanged(launched, msg.mode) && shellRunning;
+                                const isolatedCommand = shellRunning && msg.isolate && isCommandText(msg.message);
                                 const refusal = msg.mode.promptError ?? (org?.kind === 'refuse' ? org.message : inputControlRefusal(msg.message))
+                                    ?? (isolatedCommand ? 'This command needs a separate process. A background command is still running. Retry after it finishes.' : null)
                                     ?? (needsRestart ? 'Conversation instructions changed. A background command is still running. Retry after it finishes or stop it first.' : null);
                                 if (refusal !== null) {
                                     if (providerTurnRunning && msg.items?.length) return deferUntilResult(msg);

@@ -116,7 +116,7 @@ describe('background work across the turns of one Claude process', () => {
         expect.soft(launches[1]).toMatchObject({ model: 'claude-fable-5-2' });
     }, 15_000);
 
-    it.each(['profile', 'override'])('preserves a live shell across a %s change without stalling the next compatible input', async change => {
+    it.each(['profile', 'override', 'isolated command'])('preserves a live shell across a %s change without stalling the next compatible input', async change => {
         const before: EnhancedMode = { permissionMode: 'default', sessionPromptHash: 'first', appendSystemPrompt: '개발 서버' };
         const queue = new MessageQueue2<EnhancedMode>(hashObject);
         const handlers = new Map<string, () => Promise<unknown>>();
@@ -131,7 +131,8 @@ describe('background work across the turns of one Claude process', () => {
                 if (text === 'start') yield listed([SERVER]);
                 yield result(received.length);
                 if (text !== 'start') { void handlers.get('switch')!(); return; }
-                queue.push('incompatible', change === 'profile' ? { ...before, sessionPromptHash: 'second', appendSystemPrompt: '새 설정' }
+                if (change === 'isolated command') queue.pushIsolated('/compact', before);
+                else queue.push('incompatible', change === 'profile' ? { ...before, sessionPromptHash: 'second', appendSystemPrompt: '새 설정' }
                     : { ...before, saycodePromptBlocks: { agentOrchestration: false } });
                 queue.push('compatible', before);
             }
@@ -143,7 +144,9 @@ describe('background work across the turns of one Claude process', () => {
         expect(received).toEqual(['start', 'compatible']);
         expect(stop).not.toHaveBeenCalled();
         expect(client.closeClaudeSessionTurn).toHaveBeenCalledWith('failed');
-        expect(JSON.stringify(client.sendClaudeSessionMessage.mock.calls)).toContain('background');
+        const notice = JSON.stringify(client.sendClaudeSessionMessage.mock.calls);
+        expect(notice).toContain('background');
+        if (change === 'isolated command') expect(notice).not.toContain('instructions changed');
     }, 10_000);
 
     it.each(['plan', 'profile', 'remove'])('starts a fresh process for a %s change with background work listed', async change => {

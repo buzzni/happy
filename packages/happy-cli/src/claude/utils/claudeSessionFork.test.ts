@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { existsSync } from 'node:fs';
 import {
+    listClaudeRewindPoints,
     forkSession,
     forkAndTruncateSession,
     ForkTruncateUuidNotFoundError,
@@ -24,6 +25,14 @@ describe('claudeSessionFork', () => {
         if (existsSync(projectDir)) {
             await rm(projectDir, { recursive: true, force: true });
         }
+    });
+
+    it('shows only the actual user request in a rewind point with validated client guidance', async () => {
+        const { wrapClientTurnPrompt } = await import('@slopus/happy-wire');
+        const block = wrapClientTurnPrompt('문서 안내')!;
+        const input = '내 질문\n\n' + block;
+        await writeSource([{ type: 'user', uuid: 'a', message: { content: block + '\n\n' + input } }]);
+        expect((await listClaudeRewindPoints(projectDir, sourceId))[0].text).toBe(input);
     });
 
     async function writeSource(lines: object[]): Promise<string> {

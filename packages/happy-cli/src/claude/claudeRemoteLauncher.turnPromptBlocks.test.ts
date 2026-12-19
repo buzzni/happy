@@ -128,14 +128,25 @@ describe('client-turn prompt blocks across the turns of one Claude process', () 
         expect(appended(launches[0])).not.toContain(guide);
     }, 15_000);
 
-    // A slash command must stay the first input token, so its block cannot ride the turn: the block
-    // reaches the model the way it always did, in the system prompt of a new provider.
-    it('restarts for an added block when the turn text starts like a command', async () => {
-        const { received, launches } = await run([{ mode: started }, { mode: withGuide, text: '/Users/me/app.log why does this fail?' }]);
+    it('keeps the provider and delivers a new block when the turn starts with an absolute path', async () => {
+        const text = '/Users/me/app.log why does this fail?';
+        const { received, launches } = await run([{ mode: started }, { mode: withGuide, text }]);
 
         expect(received).toEqual([
             { text: 'turn-0', generation: 1 },
-            { text: '/Users/me/app.log why does this fail?', generation: 2 },
+            { text: guide + '\n\n' + text, generation: 1 },
+        ]);
+        expect(launches).toHaveLength(1);
+    }, 15_000);
+
+    // A slash command must stay the first input token, so its block cannot ride the turn: the block
+    // reaches the model the way it always did, in the system prompt of a new provider.
+    it('restarts for an added block when the turn starts with a slash command', async () => {
+        const { received, launches } = await run([{ mode: started }, { mode: withGuide, text: '/plugin:command app.log' }]);
+
+        expect(received).toEqual([
+            { text: 'turn-0', generation: 1 },
+            { text: '/plugin:command app.log', generation: 2 },
         ]);
         expect(appended(launches[1])).toContain(guide);
     }, 15_000);

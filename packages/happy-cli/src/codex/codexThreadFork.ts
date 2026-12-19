@@ -1,3 +1,4 @@
+import { rewindUserText } from '@/prompt/promptProvenance';
 import type { Thread, ThreadItem, ThreadTurn } from './codexAppServerTypes';
 
 export type CodexRewindPoint = {
@@ -49,7 +50,7 @@ function textFromUserItem(item: ThreadItem): string | null {
         .map((part) => part.text)
         .join('\n')
         .trim();
-    return textParts.length > 0 ? textParts : null;
+    return textParts.length > 0 ? rewindUserText(textParts) : null;
 }
 
 function timestampFromTurn(turn: ThreadTurn): number {

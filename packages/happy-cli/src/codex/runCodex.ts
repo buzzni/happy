@@ -851,6 +851,8 @@ export async function runCodex(opts: {
                 state: difficultyRoutingCommitter.current(),
             });
 
+        if (admittedAt !== inputEpoch) return; // A stop may have arrived while routing this input.
+
         /*
          * A protective decline is not "no opinion" — see runClaude for the full
          * rationale. `messageModel` already holds the client's candidate, which
@@ -2758,7 +2760,9 @@ export async function runCodex(opts: {
                 currentDeveloperInstructions = nextDeveloperInstructions;
                 appliedProfile = mode.sessionPrompt
                     ? { context: client.threadContext(), instructions: nextDeveloperInstructions } : undefined;
-                if (opts.aheadOfTurn) {
+                // Opening ahead can fail or /clear can discard the empty thread. The
+                // replacement must also wait for a real dispatch before advertising support.
+                if (opts.aheadOfTurn || (terminalAttach && !session.getMetadata()?.runtimeCapabilities?.sessionPrompt)) {
                     unturnedThreadId = startedThread.threadId;
                 } else {
                     session.updateMetadata((currentMetadata) => ({
@@ -2932,6 +2936,7 @@ export async function runCodex(opts: {
                      */
                     difficultyRoutingCommitter.startEpoch();
                     client.clearThreadState();
+                    unturnedThreadId = null;
                     currentTurnId = null;
                     currentProviderTurnId = null;
                     codexStartedSubagents = new Set<string>();

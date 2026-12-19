@@ -74,6 +74,7 @@ vi.mock('./terminalAttach/runnerAttach', () => ({
 const clientLog: string[] = [];
 const turnsSent: string[] = [];
 let threadId: string | null = null;
+let failOpen = false;
 
 vi.mock('@/codex/codexAppServerClient', () => ({
     CodexAppServerClient: class {
@@ -96,7 +97,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         async connect() {}
         async listSkills() { return undefined; }
         async resumeThread() { clientLog.push('resumeThread'); return { threadId, model: 'test-model' }; }
-        async startThread() { threadId = 'thread-opened'; clientLog.push('startThread'); return { threadId, model: 'test-model' }; }
+        async startThread() { if (failOpen) { failOpen = false; throw new Error('pre-open failed'); } threadId = 'thread-opened'; clientLog.push('startThread'); return { threadId, model: 'test-model' }; }
         clearThreadState = vi.fn();
         async sendTurnAndWait(input: unknown, options?: { beforeDispatch?: () => void; onDispatched?: () => void; onCompletionObservationSettled?: () => void }) {
             try {
@@ -227,6 +228,17 @@ describe('a Codex conversation started for the native screen (specs/terminal-nat
         expect(sessionMetadata.runtimeCapabilities).toMatchObject({ sessionPrompt: 'v1' });
         // The first turn on it is still the conversation's start for memory recall.
         expect(recalls).toEqual([{ threadId: 'thread-opened', resumed: false }]);
+    }, 60_000);
+
+    it('advertises profiles after first dispatch even when opening ahead failed', async () => {
+        vi.stubEnv(TERMINAL_ATTACH_ENV, '1');
+        failOpen = true;
+        await run(async () => {
+            await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('not opened ahead'), expect.any(Error)));
+            queues[0]!.pushIsolated('다시 시작', { permissionMode: 'default' } as never);
+        });
+        expect(turnsSent[0]).toContain('다시 시작');
+        expect(sessionMetadata.runtimeCapabilities).toMatchObject({ sessionPrompt: 'v1' });
     }, 60_000);
 
     it('runsTheFirstTurnOnTheOpenedConversationWhenTheAppSendsOtherStandingInstructionsAndAppliesThemOnTheNext', async () => {

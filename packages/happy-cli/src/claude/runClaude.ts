@@ -124,6 +124,7 @@ import {
 import { createSessionPermissionModePublisher, publishedSessionPermissionMode } from '@/utils/sessionPermissionMode';
 import { createEnvelope, isAutomationExecutionSessionId } from '@slopus/happy-wire';
 import {
+    splitTurnOnlyPromptBlocks,
     resolveInitialSaycodeAppendSystemPrompt,
     resolveSaycodeAppendSystemPromptForMessage,
 } from '@/prompt/promptProvenance';
@@ -1661,6 +1662,16 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             source: message.meta?.modelSource,
         });
 
+        // The receipt covers the full seed, including optional per-request memory. Only
+        // changes to the part installed at launch require a different Claude process.
+        const standing = profile === undefined ? undefined : splitTurnOnlyPromptBlocks(profile, message.meta?.turnOnlyPromptTokens).provider;
+        const sessionPromptHash = profile === undefined ? undefined : hashObject(standing ?? '');
+        const commandMode = () => ({
+            ...currentEnhancedMode(),
+            ...(sessionPromptHash ? { sessionPromptHash, appendSystemPrompt: standing, saycodePromptBlocks: messagePromptBlocks.turn } : {}),
+            ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
+        });
+
         // Check for special commands before processing
         const specialCommand = parseSpecialCommand(message.content.text);
 
@@ -1669,7 +1680,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             // Whatever this flushed will never run, so its routing decisions are
             // dead. The floor never moved for them — they were only ever pending.
             difficultyRoutingCommitter.discardPending(
-                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, { ...currentEnhancedMode(), ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}) }, attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
+                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, commandMode(), attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
                 'superseded',
             );
             logger.debugLargeJson('[start] /compact command pushed to queue:', safeUserMessageDebugPayload(message));
@@ -1687,7 +1698,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             difficultyRoutingCommitter.requestEpoch();
             deferredContinuation.prepare(message.content.text);
             difficultyRoutingCommitter.discardPending(
-                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, { ...currentEnhancedMode(), ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}) }, attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
+                messageQueue.pushIsolateAndClear(specialCommand.originalMessage || message.content.text, commandMode(), attachmentsForThisMessage, undefined, inputAttendanceFromMeta(message.meta, session.getMetadata()?.source), session.queueInput(message)),
                 'superseded',
             );
             logger.debugLargeJson('[start] /clear command pushed to queue:', safeUserMessageDebugPayload(message));
@@ -1731,6 +1742,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             await persistExplicitStep(workingDirectory, explicitAxStep).catch((err) => {
                 logger.debug(`[ax] explicit step persistence failed: ${(err as Error).message}`);
             });
+            if (admittedAt !== inputEpoch) return;
         }
         try {
             const ax = await applyAxOrchestration({
@@ -1741,6 +1753,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
                 saycodePromptBlocks: currentSaycodePromptBlocks,
             });
+            if (admittedAt !== inputEpoch) return;
             if (ax) {
                 pushText = ax.userText;
                 messageAppendSystemPrompt = ax.appendSystemPrompt;
@@ -1756,6 +1769,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             logger.debug(`[ax] orchestration failed, falling through: ${(err as Error).message}`);
         }
 
+        if (admittedAt !== inputEpoch) return;
         const outcome = delegatedDifficultyRoutingMessage && process.env.HAPPY_AI_AUTH_SOURCE !== 'personal-endpoint'
             ? await resolveDifficultyRouting({
                 agent: 'claude',
@@ -1767,6 +1781,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 state: difficultyRoutingCommitter.current(),
             })
             : null;
+
+        if (admittedAt !== inputEpoch) return; // A stop may have arrived while routing this input.
 
         /*
          * A protective decline is not "no opinion". `messageModel` was already
@@ -1851,7 +1867,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             customSystemPrompt: messageCustomSystemPrompt,
             // Bind to this queued mode only. A different client may omit instructions entirely.
             appendSystemPrompt: [profile, messageAppendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
-            sessionPromptHash: message.meta?.sessionPrompt?.sha256,
+            sessionPromptHash,
             turnOnlyPromptTokens: message.meta?.turnOnlyPromptTokens,
             carryOverPromptTokens: message.meta?.carryOverPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
