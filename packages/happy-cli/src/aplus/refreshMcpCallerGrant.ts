@@ -77,17 +77,27 @@ export const CALLER_GRANT_EXPIRED_NOTICE = 'Connector access for this conversati
 /** 타이머·턴 경계·도구가 같은 grant 를 동시에 교환하지 않게 프로세스 안에서 하나씩 실행한다. */
 const exchangeLock = createSerialLock()
 let expiredListener: (() => void) | null = null
+/** 교환 거절과 mcp-config 거절이 같은 grant 를 각각 알려도 대화에는 한 번만 남긴다. */
+let notifiedGrant: string | null = null
 
 /**
- * grant 가 영구히 교환되지 않게 된 순간(지문당 한 번) 부를 함수를 등록한다.
+ * grant 가 영구히 교환되지 않게 된 순간(grant 당 한 번) 부를 함수를 등록한다.
  *
  * @returns 등록을 푸는 함수.
  */
 export function onMcpCallerGrantExpired(listener: () => void): () => void {
     expiredListener = listener
+    notifiedGrant = null
     return () => {
         if (expiredListener === listener) expiredListener = null
     }
+}
+
+/** 이 grant 로는 커넥터 권한을 되찾을 수 없다고 알린다. 같은 grant 는 한 번만 알린다. */
+export function reportMcpCallerGrantExpired(grant: string): void {
+    if (notifiedGrant === grant) return
+    notifiedGrant = grant
+    expiredListener?.()
 }
 
 async function readRefusalCode(res: Response): Promise<string | undefined> {
@@ -175,7 +185,7 @@ export async function refreshMcpCallerGrantIfExpiring(
 
     if (outcome.status === 'failed' && outcome.classification === 'permanent' && !outcome.cached) {
         logger.debug(`[aplus] caller grant 교환 영구 실패 (${grantNotRenewable ? 'grant 교환 불가' : 'machine 토큰 거절'})`)
-        if (grantNotRenewable) expiredListener?.()
+        if (grantNotRenewable) reportMcpCallerGrantExpired(grant)
     }
     return outcome.status === 'refreshed'
 }
