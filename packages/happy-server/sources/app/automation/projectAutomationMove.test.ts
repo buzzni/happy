@@ -8,11 +8,11 @@ function fixture() {
     const tx = {
         project: { findUnique: async () => project, update },
         automation: { findMany: async () => [] },
-        automationRun: { findFirst: vi.fn() },
+        automationRun: { findFirst: vi.fn(), updateMany: vi.fn() },
         automationExecutionQuestion: { findFirst: async () => null },
         sessionFollowup: { findMany: async () => [], updateMany: vi.fn(async () => ({ count: 0 })) },
     };
-    return { tx: tx as unknown as Tx, project, update, run: tx.automationRun.findFirst };
+    return { tx: tx as unknown as Tx, project, update, expire: tx.automationRun.updateMany, run: tx.automationRun.findFirst };
 }
 const prepare = { action: 'prepare', source: 'old', target: 'new' } as const;
 it('resumes one move, rejects stale cancellation and keeps unrelated settings', async () => {
@@ -76,4 +76,25 @@ it('keeps old schedules available until recovery can commit atomically', async (
     expect(update).not.toHaveBeenCalled();
     await moveAutomations(tx, 'owner', 'p', { ...prepare, action: 'commit', moveId: null, directory: '/새 위치', rows: [] });
     expect(update).toHaveBeenCalledTimes(1);
+});
+
+it('clears expired claims and abandoned runs only in the moving project before checking for live runs', async () => {
+    const { tx, run, expire } = fixture();
+    let abandoned = false;
+    expire.mockImplementation(({ where, data }) => {
+        expect(where.automation).toEqual({ projectId: 'p' });
+        if (where.status === 'CLAIMED') {
+            expect(where.claimExpiresAt).toEqual({ lt: data.completedAt });
+            expect(data.status).toBe('EXPIRED');
+        } else {
+            expect(where.status).toBe('RUNNING');
+            expect(where.OR).toEqual([{ runLeaseExpiresAt: null }, { runLeaseExpiresAt: { lt: data.completedAt } }]);
+            expect(data.status).toBe('ABANDONED');
+            abandoned = true;
+        }
+        return { count: 1 };
+    });
+    run.mockImplementation(() => abandoned ? null : { id: 'old-run' });
+    expect((await moveAutomations(tx, 'owner', 'p', prepare)).moveId).toBeTruthy();
+    expect(tx.automationRun.updateMany).toHaveBeenCalledTimes(2);
 });

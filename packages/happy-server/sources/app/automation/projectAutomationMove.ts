@@ -41,6 +41,16 @@ export async function moveAutomations(tx: Tx, actor: string, projectId: string, 
     const rows = await tx.automation.findMany({ where: { projectId, deletedAt: null } });
     check(rows.every(row => row.machineAccountId === actor && row.machineId === source &&
         !row.legacyMigrationPending && (!row.runRequestedAt || row.runRequestedAt.getTime() < Date.now() - AUTOMATION_RUN_NOW_MAX_AGE_MS) && [1, 4, 6].includes(row.payloadVersion)));
+    // The previous PC may never reconnect to release its lease. Reap only stale runs in this transaction.
+    const now = new Date();
+    await tx.automationRun.updateMany({
+        where: { automation: { projectId }, status: 'CLAIMED', claimExpiresAt: { lt: now } },
+        data: { status: 'EXPIRED', completedAt: now, holdCode: null },
+    });
+    await tx.automationRun.updateMany({
+        where: { automation: { projectId }, status: 'RUNNING', OR: [{ runLeaseExpiresAt: null }, { runLeaseExpiresAt: { lt: now } }] },
+        data: { status: 'ABANDONED', completedAt: now, holdCode: null },
+    });
     check(!await tx.automationRun.findFirst({ where: { automation: { projectId }, status: { in: ['CLAIMED', 'RUNNING'] } }, select: { id: true } }));
     check(!await tx.automationExecutionQuestion.findFirst({ where: { automation: { projectId }, cancelledAt: null, runId: null }, select: { id: true } }));
     const machine = rows.length ? await tx.machine.findUnique({ where: { accountId_id: { accountId: actor, id: body.target } } }) : null;
