@@ -1285,7 +1285,10 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
           await deps.execFile('cswap', ['switch', String(expectedNumber(before.activeAccountNumber)), '--force', '--json'], { timeoutMs: CLAUDE_STATUS_TIMEOUT_MS })
         }
       }
-      for (const account of managedExisting.filter(owns)) knownCompanyIdentities.add(JSON.stringify([account.email, '', '']))
+      // An unowned slot reaching here holds this payload's exact setup-token (a differing one failed as not-owned above,
+      // and every managed slot is verified below): it is applied for this receipt. Whether this scope may later replace it is
+      // the group journal's ownership decision.
+      for (const account of managedExisting) knownCompanyIdentities.add(JSON.stringify([account.email, '', '']))
     }
     let after = await list()
     if (managed.length > 0) {

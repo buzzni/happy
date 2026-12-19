@@ -1652,6 +1652,19 @@ describe('managed Claude setup-token runtime', () => {
     expect(state.slots.map(slot => slot.managedAccountId)).toEqual([A])
     expect(state.slots[0]!.credentials).toEqual(managed(A, 1, fakeToken('a')).credentials)
   })
+
+  it('applies a PC assignment whose managed slot another PC identity on the same OS home already installed identically', async () => {
+    // A shared PC registration left its slot and journal entry on this home; a newer registration of the same home is the member's PC.
+    const former = fakeMachine([], null, { machineId: 'machine-old' })
+    await former.runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-old', provider: 'claude',
+      generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a'))) })
+    const current = fakeMachine(former.state.slots, former.state.active, { files: former.files, machineId: 'machine-1' })
+    expect(await current.runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a'))))))
+      .toMatchObject({ reconciled: true, appliedCredentials: [{ managedAccountId: A, credentialGeneration: 1 }] })
+    // The slot stays the former entry's to keep: revoking the member's assignment does not remove what it still desires.
+    await current.runtime.groupSync(sync(2, null))
+    expect(current.state.slots.map(slot => slot.managedAccountId)).toEqual([A])
+  })
 })
 
 it.each(['none', 'revoke', 'generation', 'expiry'] as const)('authorizes an exact personal child through the real prepared launch gate (%s)', async change => {
