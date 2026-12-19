@@ -140,6 +140,7 @@ import {
     resolveMessagePromptBlocks,
     resolveSaycodeAppendSystemPromptForMessage,
     splitClientTurnPromptBlocks,
+    turnReference,
     withoutTurnScopedBlocks,
 } from '@/prompt/promptProvenance';
 import { createCarryOverPromptBlocks, type CarryOverTurn } from '@/prompt/carryOverPromptBlocks';
@@ -614,7 +615,10 @@ export async function runCodex(opts: {
         session.updateMetadata((meta) => inputEvidenceMetadata(mergeReconnectSessionMetadata(meta, freshMetadata), inputEvidenceEnabled));
     }
 
-    const messageQueue = new MessageQueue2<EnhancedMode>(hashCodexEnhancedMode);
+    const messageQueue = new MessageQueue2<EnhancedMode>(hashCodexEnhancedMode, null, {
+        // A following question must never become a goal (even after a bare /goal).
+        canCoalesce: (_mode, text) => !/^\s*\/goal(?:\s|$)/i.test(text),
+    });
     session.configureInputQueue(messageQueue, 'remote', inputEvidenceEnabled);
     /**
      * Correlation for a turn answering an external messenger request
@@ -1237,6 +1241,8 @@ export async function runCodex(opts: {
 
     let abortController = new AbortController();
     let stopRevision = 0;
+    let goalActionRevision = 0;
+    let goalStopRevision = 0;
 
     /**
      * Handles aborting the current task/inference without exiting the process.
@@ -1246,6 +1252,7 @@ export async function runCodex(opts: {
     async function pauseActiveGoalForStop() {
         const threadId = client?.threadId;
         if (codexGoalPhase !== 'active' || !threadId || !client.supportsGoalActions()) return;
+        const action = goalActionRevision;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
             // Pause first to prevent automatic continuation, but a stalled control RPC must not
@@ -1260,7 +1267,7 @@ export async function runCodex(opts: {
                 }),
             ]);
             // A late pause response must not replace a goal resumed after this stop completed.
-            if (result) {
+            if (result && action === goalActionRevision && client.threadId === threadId) {
                 updateCodexGoalState({ type: 'thread_goal_updated', threadId, goal: result.goal });
                 messageBuffer.addMessage('Goal paused', 'status');
             }
@@ -1279,6 +1286,7 @@ export async function runCodex(opts: {
         preemptLessonReview();
         // A queued upgrade retry can outlive the foreground signal that Stop interrupts.
         stopRevision++;
+        if (opts.pauseGoal) goalStopRevision++;
         // Stop means stop: a capacity continuation waiting to fire must not restart the work.
         cancelCapacityRetry();
         if (abortInProgress) {
@@ -1842,10 +1850,12 @@ export async function runCodex(opts: {
             messageBuffer.addMessage('A managed run cannot be given a new objective', 'status');
             return true;
         }
+        const action = ++goalActionRevision;
+        const stop = goalStopRevision;
         try {
             if (command.type === 'clear') {
                 const result = await client.clearGoal({ threadId });
-                if (result.cleared !== false) {
+                if (action === goalActionRevision && result.cleared !== false) {
                     updateCodexGoalState({
                         type: 'thread_goal_cleared',
                         threadId,
@@ -1855,30 +1865,14 @@ export async function runCodex(opts: {
                 return true;
             }
 
-            if (command.type === 'pause' || command.type === 'resume') {
-                const result = await client.setGoal({
-                    threadId,
-                    status: command.type === 'pause' ? 'paused' : 'active',
-                });
-                updateCodexGoalState({
-                    type: 'thread_goal_updated',
-                    threadId,
-                    goal: result.goal,
-                });
-                messageBuffer.addMessage(command.type === 'pause' ? 'Goal paused' : 'Goal resumed', 'status');
-                return true;
-            }
-
-            const result = await client.setGoal({
-                threadId,
-                objective: command.objective,
-            });
-            updateCodexGoalState({
-                type: 'thread_goal_updated',
-                threadId,
-                goal: result.goal,
-            });
-            messageBuffer.addMessage('Goal updated', 'status');
+            const result = await client.setGoal(command.type === 'set'
+                ? { threadId, objective: command.objective }
+                : { threadId, status: command.type === 'pause' ? 'paused' : 'active' });
+            if (action !== goalActionRevision || client.threadId !== threadId) return true;
+            updateCodexGoalState({ type: 'thread_goal_updated', threadId, goal: result.goal });
+            // Stop can finish before the server acknowledges the first active goal.
+            if (stop !== goalStopRevision && command.type !== 'pause') await pauseActiveGoalForStop();
+            else messageBuffer.addMessage(command.type === 'set' ? 'Goal updated' : command.type === 'pause' ? 'Goal paused' : 'Goal resumed', 'status');
             return true;
         } catch (error) {
             logger.debug('[Codex] Goal command API failed; falling back to normal turn:', error);
@@ -2671,6 +2665,15 @@ export async function runCodex(opts: {
          */
         let unturnedThreadId: string | null = null;
         let screenOpenedAhead = false;
+        // A successful goal/set may start work without going through sendTurnAndWait.
+        const publishStartedThread = (threadId: string) => {
+            if (threadId !== unturnedThreadId) return;
+            unturnedThreadId = null;
+            session.updateMetadata(meta => ({
+                ...meta, codexThreadId: threadId,
+                runtimeCapabilities: { ...meta.runtimeCapabilities, sessionPrompt: meta.runtimeCapabilities?.sessionPrompt ?? 'v1' },
+            }));
+        };
         // An active Codex thread retains its original developer message across thread/resume.
         // Track what actually reached the transcript separately from the resume configuration.
         // A known legacy reconnect needs no injection on old Codex versions. A fork or an
@@ -3087,9 +3090,42 @@ export async function runCodex(opts: {
                         preparedContinuation = deferredContinuation.prepare(message.message, { literalText: true });
                     }
                     const goalCommand = literalTurnText ? null : parseCodexGoalCommand(preparedContinuation?.text ?? message.message);
-                    if (goalCommand && await handleCodexGoalCommand(goalCommand, activeThreadId)) {
-                        latency?.finish('control');
-                        continue;
+                    // A goal can start work itself. Refresh its transcript just as for turn/start.
+                    const refreshInstructions = async (context: string) => {
+                        const updateProfile = appliedProfile === 'unknown' || (message.mode.sessionPrompt
+                            ? appliedProfile?.context !== context || appliedProfile?.instructions !== currentDeveloperInstructions
+                            : appliedProfile !== undefined);
+                        if (!updateProfile) return true;
+                        const update = 'Replace the previous Saycode conversation instructions with the following. Discard omitted settings.';
+                        const text = [update, currentDeveloperInstructions].filter(Boolean).join('\n\n');
+                        try {
+                            await client.injectItems({
+                                threadId: activeThreadId,
+                                items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }],
+                            });
+                        } catch (error) {
+                            // A lost acknowledgement can mean the update was applied. Reassert on the next request.
+                            appliedProfile = 'unknown';
+                            latency?.finish('failed');
+                            if (!owningForegroundSignal.aborted && !inputWasStopped()) {
+                                const unsupported = /unknown variant|method not found|code=-32601/i.test(String(error));
+                                refuseInput(message, unsupported ? 'Update Codex CLI to refresh conversation instructions, then resend your message.' : SESSION_PROMPT_ERROR);
+                            }
+                            return false;
+                        }
+                        appliedProfile = message.mode.sessionPrompt ? { context, instructions: currentDeveloperInstructions } : undefined;
+                        return !owningForegroundSignal.aborted && !inputWasStopped();
+                    };
+                    if (goalCommand) {
+                        const cancelled = () => owningForegroundSignal.aborted || inputWasStopped() || messageQueue.revalidateBatch(message) !== message;
+                        if (cancelled()) continue;
+                        const activates = goalCommand.type === 'set' && !managedStartup;
+                        if (activates && (!await refreshInstructions(client.threadContext()) || cancelled())) continue;
+                        if (await handleCodexGoalCommand(goalCommand, activeThreadId)) {
+                            if (activates) publishStartedThread(activeThreadId);
+                            latency?.finish('control');
+                            continue;
+                        }
                     }
 
                     const includeAppendSystemPrompt = Boolean(
@@ -3194,30 +3230,7 @@ export async function runCodex(opts: {
                     }
                     if (canApplyContinuation && literalTurnText) preparedContinuation = deferredContinuation.prepare(message.message, { literalText: true });
                     const context = client.threadContext();
-                    const updateProfile = appliedProfile === 'unknown' || (message.mode.sessionPrompt
-                        ? appliedProfile?.context !== context || appliedProfile?.instructions !== currentDeveloperInstructions
-                        : appliedProfile !== undefined);
-                    if (updateProfile) {
-                        const update = 'Replace the previous Saycode conversation instructions with the following. Discard omitted settings.';
-                        const text = [update, currentDeveloperInstructions].filter(Boolean).join('\n\n');
-                        try {
-                            await client.injectItems({
-                                threadId: activeThreadId,
-                                items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }],
-                            });
-                        } catch (error) {
-                            // A lost acknowledgement can mean the update was applied. Reassert on the next request.
-                            appliedProfile = 'unknown';
-                            latency?.finish('failed');
-                            if (!owningForegroundSignal.aborted && !inputWasStopped()) {
-                                const unsupported = /unknown variant|method not found|code=-32601/i.test(String(error));
-                                refuseInput(message, unsupported ? 'Update Codex CLI to refresh conversation instructions, then resend your message.' : SESSION_PROMPT_ERROR);
-                            }
-                            continue;
-                        }
-                        appliedProfile = message.mode.sessionPrompt ? { context, instructions: currentDeveloperInstructions } : undefined;
-                        if (owningForegroundSignal.aborted || inputWasStopped()) { lessonProposalTurn.cancel(); continue; }
-                    }
+                    if (!await refreshInstructions(context)) { lessonProposalTurn.cancel(); continue; }
                     if (context !== carryOverContext) {
                         carryOver.reset();
                         carryOverContext = context;
@@ -3225,9 +3238,13 @@ export async function runCodex(opts: {
                     // The legacy first turn takes the whole append prompt; otherwise only this turn's client-turn blocks go in.
                     const carryOverTurn: CarryOverTurn | null = includeAppendSystemPrompt ? null
                         : carryOver.prepare(splitClientTurnPromptBlocks(message.mode.appendSystemPrompt).turn, message.mode.carryOverPromptTokens);
+                    const lessonBlock = lessonRecall?.outcome === 'selected' ? lessonRecall.block : undefined;
+                    const memoryBlock = memoryRecall?.reason === 'context_returned' ? buildCodexMemoryReferenceBlock(memoryRecall.context) : undefined;
+                    const reference = message.mode.sessionPrompt && [carryOverTurn?.send, lessonBlock, memoryBlock].filter(Boolean).join('\n\n');
+                    const references = reference ? [{ type: 'text' as const, text: turnReference(reference) }] : [];
                     const turnPrompt = (reviewInstruction ? `${reviewInstruction}\n\n` : '') + buildCodexTurnPrompt({
                         message: preparedContinuation?.text ?? message.message,
-                        mode: carryOverTurn ? { ...message.mode, appendSystemPrompt: carryOverTurn.send } : message.mode,
+                        mode: carryOverTurn ? { ...message.mode, appendSystemPrompt: message.mode.sessionPrompt ? undefined : carryOverTurn.send } : message.mode,
                         includeAppendSystemPrompt,
                         hasTitle: titleCoveredForTurn({
                             hasTitle: session.hasTitle(),
@@ -3239,8 +3256,7 @@ export async function runCodex(opts: {
                             message: message.message,
                             model: message.mode.model,
                         }),
-                        ...(lessonRecall?.outcome === 'selected' ? { lessonBlock: lessonRecall.block } : {}),
-                        ...(memoryRecall?.reason === 'context_returned' ? { memoryBlock: buildCodexMemoryReferenceBlock(memoryRecall.context) } : {}),
+                        ...(!message.mode.sessionPrompt ? { lessonBlock, memoryBlock } : {}),
                     });
                     if ((workspaceControl || automationExecution) && runtimeGate && !workspaceTitleObserved && offTurnTitle.covers()) {
                         workspaceTitleObserved = true;
@@ -3307,14 +3323,7 @@ export async function runCodex(opts: {
                             dispatchedWithoutStart = true;
                             preparedContinuation?.commit();
                             preparedContinuation = null;
-                            // The thread opened ahead becomes resumable with its first turn: now it is named on the session.
-                            if (activeThreadId === unturnedThreadId) {
-                                unturnedThreadId = null;
-                                session.updateMetadata(meta => ({
-                                    ...meta, codexThreadId: activeThreadId,
-                                    runtimeCapabilities: { ...meta.runtimeCapabilities, sessionPrompt: meta.runtimeCapabilities?.sessionPrompt ?? 'v1' },
-                                }));
-                            }
+                            publishStartedThread(activeThreadId);
                         },
                         ...(memoryRecall?.reason === 'context_returned' ? { onSubmitted: () => recallHost?.markSubmitted(activeThreadId, memoryRecall.startupIncluded === true) } : {}),
                         ...(memoryIngest ? { onCompleted: memoryIngest.onCompleted,
@@ -3326,7 +3335,7 @@ export async function runCodex(opts: {
                         effort: appliedRoute
                             ? (isSupportedCodexReasoningEffort(appliedRoute.effort) ? appliedRoute.effort : undefined)
                             : message.mode.effort,
-                        extraInputItems: [...imageInputs.inputItems, ...skillInputs],
+                        extraInputItems: [...references, ...imageInputs.inputItems, ...skillInputs],
                     }).catch(error => { memoryIngest?.onSettled(); carryOver.reset(); throw error; }).finally(async () => {
                         // Recorded even after a failed turn: it may already have changed files. A
                         // missing record only makes a later restore more cautious.

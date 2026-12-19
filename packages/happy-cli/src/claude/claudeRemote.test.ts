@@ -2179,6 +2179,16 @@ describe('lessons at the provider boundary', () => {
         } finally { now.mockRestore(); }
     });
 
+    it('keeps a selected lesson separate from the original profile request', async () => {
+        const turn = { recall: vi.fn(async () => ({ outcome: 'selected' as const, block: 'REFERENCE', ticket })), acknowledge: vi.fn(async () => true) };
+        const turns = providerCapturing(async push => { push({ type: 'result', subtype: 'success' }); });
+        await claudeRemote(baseOptions({
+            exitAfterFirstTurn: true, nextMessage: async () => ({ message: '질문', mode: { ...mode, sessionPromptHash: 'profile' } }),
+            lessons: { sessionId: 'happy-session', sessionKind: 'foreground', review: null, turn },
+        }));
+        expect(turns[0].sent).toEqual([{ type: 'text', text: '질문' }, { type: 'text', text: expect.stringContaining('REFERENCE') }]);
+    });
+
     it('sends a plain profile turn to Claude with lesson review enabled', async () => {
         const proposalTurn = createLessonProposalTurn();
         const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 4 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
@@ -2876,6 +2886,16 @@ describe('client-turn prompt blocks on a running provider', () => {
         expect(options.appendSystemPrompt).toContain(preview);
         expect(options.appendSystemPrompt).not.toContain(guide);
         expect(sent).toEqual(['first', `${guide}\n\nhow do I open settings?`, 'thanks']);
+    });
+
+    it('keeps the typed text in a separate block from scoped reference material', async () => {
+        const marked = { ...withGuide, sessionPromptHash: 'profile', turnOnlyPromptTokens: [guide.split(':')[2]] };
+        const { sent } = await sentFor([{ message: '문서 수정', mode: marked }, { message: '안녕', mode: started }]);
+        expect(sent).toEqual([[
+            { type: 'text', text: '문서 수정' },
+            { type: 'text', text: expect.stringContaining('DESKTOP GUIDE PROMPT') },
+        ], '안녕']);
+        expect(JSON.stringify(sent)).not.toContain('client-turn-prompt');
     });
 
     it('never puts a block marked for one turn into the system prompt, even on the turn that starts the provider', async () => {

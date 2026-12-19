@@ -105,6 +105,15 @@ describe('codexThreadFork', () => {
     });
 });
 
+it('rewinds a profile turn with a separate request reference, preserving quoted text', async () => {
+    const { turnReference } = await import('@/prompt/promptProvenance');
+    const content = [{ type: 'text', text: '원문' }, { type: 'text', text: turnReference('문서 안내') }];
+    const turns = [{ id: 'turn', items: [{ type: 'userMessage', id: 'item', content }] }];
+    expect(listCodexRewindPoints({ turns } as never)[0].text).toBe('원문');
+    content[1].text += ' 추가';
+    expect(listCodexRewindPoints({ turns } as never)[0].text).toContain('추가');
+});
+
 it('removes only verified leading turn blocks when showing rewind choices', async () => {
     const { wrapClientTurnPrompt } = await import('@slopus/happy-wire');
     const block = wrapClientTurnPrompt('문서 안내')!;

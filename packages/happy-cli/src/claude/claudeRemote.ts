@@ -5,7 +5,7 @@ import type { SandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import type { ClaudeLessonReviewLifecycle } from './session';
 import type { LessonProposalTurn } from '@/utils/lessonProposalTurn';
 import type { TurnCardSwitch } from './utils/turnCardTools';
-import { isPromptCommand, clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { isPromptCommand, turnReference, clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
 import { createCarryOverPromptBlocks, type CarryOverTurn } from '@/prompt/carryOverPromptBlocks';
 import { EnhancedMode } from "./loop";
 import { endManagedTurnInput } from '@/managed/managedGracefulStop';
@@ -795,7 +795,7 @@ function readTurnText(content: unknown): string {
         turnId: string,
         signal: AbortSignal,
         spans?: PreparationSpan[],
-    ): Promise<{ content: string | ContentBlockParam[]; ticket: LessonDeliveryTicket | null }> => {
+    ): Promise<{ content: string | ContentBlockParam[]; ticket: LessonDeliveryTicket | null; reference?: string }> => {
         if (!lessonTurn) return { content, ticket: null };
         const query = typeof content === 'string'
             ? content
@@ -816,6 +816,7 @@ function readTurnText(content: unknown): string {
         if (!outcome || outcome.outcome !== 'selected') {
             return { content, ticket: null };
         }
+        if (mode.sessionPromptHash) return { content, ticket: outcome.ticket, reference: outcome.block };
         // Prepended, and clearly labelled as reference material — the same
         // shape the Codex path uses.
         return {
@@ -829,27 +830,27 @@ function readTurnText(content: unknown): string {
     const isCommandInput = (content: unknown) => isPromptCommand(readTurnText(content));
     let queryClosed = false;
     const withLessons = async (content: string | ContentBlockParam[], spans?: PreparationSpan[]) => {
-        if (opts.appProfile) return content;
+        if (opts.appProfile) return { content };
         // Native slash commands must remain the first provider input token. The transient retry note
         // joins the failed request, which already carries its lessons (specs/claude-transient-retry D2).
         if (isCommandInput(content) || content === CLAUDE_TRANSIENT_CONTINUE_PROMPT) {
             pendingLessonTicket = null;
             opts.lessonProposalTurn?.cancel();
-            return content;
+            return { content };
         }
         const owningTurnId = currentTurnId;
         const owningSignal = reviewAbort.signal;
         const current = () => !queryClosed && currentTurnId === owningTurnId && !owningSignal.aborted && !opts.signal?.aborted;
         const recalled = await recallWithLessons(content, owningTurnId, owningSignal, spans);
-        if (!current()) return content;
+        if (!current()) return { content };
         pendingLessonTicket = recalled.ticket;
         opts.lessonProposalTurn?.cancel();
         const instruction = lessonSessionKind === 'foreground' && !opts.signal?.aborted && lessonReview?.prepareReviewTurn && opts.lessonProposalTurn
             ? await measurePreparation(spans, 'lesson-proposal', () => opts.lessonProposalTurn!.prepare(owningTurnId, () => lessonReview.prepareReviewTurn!(), !!mode.sessionPromptHash)) : '';
-        if (!current()) return content;
-        if (!instruction) return recalled.content;
-        return typeof recalled.content === 'string' ? `${instruction}\n\n${recalled.content}`
-            : [{ type: 'text' as const, text: instruction }, ...recalled.content];
+        if (!current()) return { content };
+        if (!instruction) return recalled;
+        return { content: typeof recalled.content === 'string' ? `${instruction}\n\n${recalled.content}`
+            : [{ type: 'text' as const, text: instruction }, ...recalled.content], reference: recalled.reference };
     };
 
     // Push initial message
@@ -862,7 +863,7 @@ function readTurnText(content: unknown): string {
      * restarts rather than keep a provider for a block such a turn adds), and the transient retry note
      * joins a request that already carried its blocks.
      */
-    const withTurnPrompt = (raw: string | ContentBlockParam[], content: string | ContentBlockParam[], turnMode: EnhancedMode) => {
+    const withTurnPrompt = (raw: string | ContentBlockParam[], { content, reference }: { content: string | ContentBlockParam[]; reference?: string }, turnMode: EnhancedMode) => {
         if (isCommandInput(raw) || raw === CLAUDE_TRANSIENT_CONTINUE_PROMPT) return content;
         // A scheduled turn whose result the app sends (Saycode specs/automation-result-channel-delivery R9) carries
         // its guidance the same way: a provider kept for background work never reads a new system prompt.
@@ -870,8 +871,13 @@ function readTurnText(content: unknown): string {
         const turnPrompt = [
             turnMode.saycodePromptBlocks?.automationDelivery === true ? AUTOMATION_DELIVERY_PROMPT : undefined,
             carryOverTurn.send,
+            reference,
         ].filter(Boolean).join('\n\n');
         if (!turnPrompt) return content;
+        if (turnMode.sessionPromptHash) {
+            const blocks = typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content;
+            return [...blocks, { type: 'text' as const, text: turnReference(turnPrompt) }];
+        }
         return typeof content === 'string' ? `${turnPrompt}\n\n${content}` : [{ type: 'text' as const, text: turnPrompt }, ...content];
     };
     if (!opts.appWarm) {
@@ -1009,7 +1015,9 @@ function readTurnText(content: unknown): string {
         messages.push({
             type: 'user',
             parent_tool_use_id: null,
-            message: { role: 'user', content: instruction ? `${instruction}\n\n${recalled.content}` : recalled.content },
+            message: { role: 'user', content: recalled.reference
+                ? [{ type: 'text', text }, { type: 'text', text: turnReference(recalled.reference) }]
+                : instruction ? `${instruction}\n\n${recalled.content}` : recalled.content },
         });
         // Where a steer lands in the provider's input is not observable: the next turn resends what carries over.
         carryOver.reset();

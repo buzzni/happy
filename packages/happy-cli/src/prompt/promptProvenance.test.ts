@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { wrapClientTurnPrompt } from '@slopus/happy-wire';
 import {
+  rewindUserText,
+  turnReference,
   PROMPT_BLOCK_PROVENANCE,
   SAYCODE_MASTER_PROMPT_PROVENANCE_IDS,
   SAYCODE_PROMPT_BLOCK_PROVENANCE_IDS,
@@ -194,6 +196,16 @@ describe('clientTurnPromptChange', () => {
     expect(describeClientPromptChange(undefined, many)).toBe(`standing context [${Array(20).fill('+3').join(' ')} …+5]`);
   });
 });
+
+it('validates the delivered reference once, even with quoted legacy and current context inside', () => {
+  const legacy = wrapClientTurnPrompt('이전 지시')!
+  for (const quote of [legacy, turnReference('이전 문맥')]) {
+    const reference = turnReference(wrapClientTurnPrompt('인수인계\n\n' + quote + '\n\n끝')!)
+    expect(rewindUserText(reference)).toBe('')
+    expect(rewindUserText('질문' + reference)).toBe('질문')
+    expect(rewindUserText('질문' + reference + ' 추가')).toContain('추가')
+  }
+})
 
 describe('splitTurnOnlyPromptBlocks', () => {
   const preview = wrapClientTurnPrompt('DESKTOP PREVIEW PROMPT')!;

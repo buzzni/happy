@@ -545,6 +545,16 @@ describe('runClaude remote JSONL scanner', () => {
         await harness.finish();
     });
 
+    it('does not echo flattened scoped reference material from the SDK transcript', async () => {
+        const { turnReference } = await import('@/prompt/promptProvenance');
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            harness.loopOptions.onActiveUserInputAccepted('내 요청');
+            harness.scannerOptions.onMessage({ type: 'user', message: { content: '내 요청' + turnReference('개인 정보') } });
+            expect(harness.sessionClient.sendClaudeSessionMessage).not.toHaveBeenCalled();
+        } finally { await harness.finish(); }
+    });
+
     it('does not forward an app prompt that claudeRemote prefixed with lesson text', async () => {
         const harness = await startRemoteRunClaudeHarness();
 
@@ -2492,6 +2502,22 @@ describe('runClaude remote JSONL scanner', () => {
             await stale;
             expect(harness.loopOptions.messageQueue.queue).toHaveLength(0);
         } finally { prepare.mockRestore(); finish(null); await harness.finish(); }
+    });
+
+    it('detects a changed AX stage even with an identical profile and role guidance switched off', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        const prepare = vi.spyOn(axIntegration, 'applyAxOrchestration').mockResolvedValueOnce({
+            step: 'plan', userText: '기획', appendSystemPrompt: 'PLAN',
+        }).mockResolvedValueOnce({ step: 'work', userText: '구현', appendSystemPrompt: 'WORK' });
+        try {
+            Object.assign(harness.sessionClient, { resolveSessionPrompt: async () => '고정' });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            for (const text of ['기획', '구현']) await receive({ content: { text }, meta: { sessionPrompt: { v: 1 }, saycodeSystemPromptEnabled: false } });
+            const [first, next] = harness.loopOptions.messageQueue.queue;
+            expect(next.mode.appendSystemPrompt).toContain('WORK');
+            expect(next.mode.sessionPromptHash).not.toBe(first.mode.sessionPromptHash);
+        } finally { prepare.mockRestore(); await harness.finish(); }
     });
 
     it('compares the launched instructions without the request-only memory of a verified seed', async () => {

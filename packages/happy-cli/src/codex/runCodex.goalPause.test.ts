@@ -172,6 +172,19 @@ describe('Codex goal pause and resume', () => {
     }
     const goalEvent = (status: string) => eventHandler?.({ type: 'thread_goal_updated', threadId: 'thread-1', goal: goalOf(status) });
 
+    it.each([true, false])('honours stop during a pending objective unless a newer action supersedes it (resume=%s)', async resume => {
+        duringTurn = async () => {
+            setGoal.mockImplementationOnce(async () => {
+                await rpc.get('abort')!({});
+                if (resume) await rpc.get('goal-action')!({ action: 'resume' });
+                return { goal: goalOf('active') };
+            });
+            await rpc.get('goal-action')!({ action: 'edit', objective: 'ship it' });
+        };
+        await run();
+        expect(calls).toEqual(['interrupt', resume ? 'setGoal:active' : 'setGoal:paused']);
+    }, 20_000);
+
     it('pauses an active goal before interrupting when the user stops the turn', async () => {
         duringTurn = async () => { goalEvent('active'); await rpc.get('abort')!({}); };
         await run();

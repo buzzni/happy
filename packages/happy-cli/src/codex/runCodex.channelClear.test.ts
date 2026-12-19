@@ -58,7 +58,7 @@ vi.mock('./codexSelfUpdate', async (importOriginal) => ({
         markRunning: vi.fn(),
     }),
 }));
-vi.mock('@/memory/codexRecallHost', () => ({ prepareCodexRecallHost: vi.fn(async () => null) }));
+vi.mock('@/memory/codexRecallHost', () => ({ prepareCodexRecallHost: vi.fn(async () => null), buildCodexMemoryReferenceBlock: (text: string) => text }));
 vi.mock('@/persistence', async (importOriginal) => ({
     ...await importOriginal<typeof import('@/persistence')>(),
     readSettings: vi.fn(async () => ({ machineId: 'machine-test' })),
@@ -87,6 +87,7 @@ let onConnect: (() => Promise<void>) | null = null;
 let onListSkills: ((cwd: string) => Promise<unknown>) | null = null;
 let personalSkillLogin = true;
 let firstTurnNeedsUpgrade = false;
+let goalSetup: 'stop' | 'fail' | null = null;
 let stopDuringUpgrade: 'version' | 'install' | 'retry-queued' | null = null;
 let codexUpdatesStarted = 0;
 let turnsSent: { text: string; skillInputs?: unknown }[] = [];
@@ -112,7 +113,11 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         readThread = vi.fn(async () => ({ thread: { id: threadId ?? 'thread-x', turns: [] } }));
         async connect() { await onConnect?.(); }
         async listSkills(cwd: string) { return onListSkills?.(cwd); }
-        async resumeThread() { clientLog.push('resumeThread'); return { threadId, model: 'test-model' }; }
+        async injectItems({ items }: { items: { content: { text: string }[] }[] }) {
+            clientLog.push('inject ' + items[0]?.content[0]?.text);
+            if (goalSetup === 'fail') throw new Error('offline');
+        }
+        async resumeThread() { if (goalSetup === 'stop') await rpc.get('abort')?.({}); clientLog.push('resumeThread'); return { threadId, model: 'test-model' }; }
         async startThread() { threadId = 'thread-after'; clientLog.push('startThread'); return { threadId, model: 'test-model' }; }
         clearThreadState = vi.fn(() => { clientLog.push('clearThreadState'); threadId = null; });
         async sendTurnAndWait(input: unknown, options?: { beforeDispatch?: () => void; onDispatched?: () => void; onCompletionObservationSettled?: () => void }) {
@@ -135,8 +140,8 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         prepareProtectedTurn = vi.fn(() => ({ release: vi.fn() }));
         endInputAndAwaitExit = vi.fn(async () => {});
         reconnectAndResumeThread = vi.fn(async () => ({ id: threadId }));
-        setGoal = vi.fn(() => { clientLog.push('setGoal'); return { goal: null }; });
-        clearGoal = vi.fn();
+        setGoal = vi.fn(({ objective }) => { clientLog.push('setGoal'); return { goal: { threadId, objective, status: 'active' } }; });
+        clearGoal = vi.fn(() => { clientLog.push('clearGoal'); return { cleared: true }; });
         disconnect = vi.fn(async () => { clientLog.push('disconnect'); });
         dispose = vi.fn(async () => {});
     },
@@ -209,6 +214,7 @@ describe('the real Codex consumer loop', () => {
         turnsSent = []; rpc.clear(); threadId = 'thread-before'; onConnect = null; onListSkills = null;
         personalSkillLogin = true;
         firstTurnNeedsUpgrade = false;
+        goalSetup = null;
         stopDuringUpgrade = null;
         codexUpdatesStarted = 0;
         vi.mocked(consumeLocalCodexSkillPermit).mockReset().mockResolvedValue(false);
@@ -461,6 +467,65 @@ describe('the real Codex consumer loop', () => {
         }, cwd);
         expect(clientLog).toContain('listSkills');
         expect(turnsSent).toHaveLength(0);
+    }, 60_000);
+
+    it('sends a profile request separately from reference text', async () => {
+        const { wrapClientTurnPrompt } = await import('@slopus/happy-wire');
+        const memory = await import('@/memory/codexRecallHost');
+        vi.mocked(memory.prepareCodexRecallHost).mockResolvedValueOnce({
+            recall: async () => ({ reason: 'context_returned', context: 'project history', startupIncluded: true }),
+            markSubmitted: vi.fn(),
+        });
+        await run(async () => {
+            queues[0]!.push('원문', { permissionMode: 'default', sessionPrompt: true, appendSystemPrompt: wrapClientTurnPrompt('문서 경로') } as never);
+            queues[0]!.close();
+        });
+        expect(JSON.stringify(turnsSent[0].skillInputs)).toContain('project history');
+        expect(turnsSent).toEqual([{ text: '원문', skillInputs: [{ type: 'text', text: expect.stringContaining('문서 경로') }] }]);
+        expect(JSON.stringify(turnsSent)).not.toContain('client-turn-prompt');
+    }, 60_000);
+
+    it('keeps the first successful goal on the thread used by the next input', async () => {
+        threadId = null;
+        sessionMetadata = { path: '/workspace/project' };
+        await run(async () => {
+            const queue = queues[0]!;
+            queue.pushIsolated('/goal 보고서 작성', { permissionMode: 'default' } as never);
+            queue.push('계속해 줘', { permissionMode: 'default' } as never);
+            queue.close();
+        });
+        expect(clientLog).toContain('setGoal');
+        expect(clientLog).not.toContain('clearThreadState');
+        expect(clientLog.filter(action => action === 'startThread')).toHaveLength(1);
+        expect(sessionMetadata.codexThreadId).toBe('thread-after');
+        expect(turnsSent).toHaveLength(1);
+    }, 60_000);
+
+    it.each([null, 'fail', 'stop'] as const)('refreshes instructions before activating a goal, respecting cancellation (%s)', async setup => {
+        threadId = null;
+        sessionMetadata = { path: '/workspace/project' };
+        goalSetup = setup;
+        await run(async () => {
+            const queue = queues[0]!;
+            const mode = { permissionMode: 'default', sessionPrompt: true };
+            queue.push('처음', { ...mode, appendSystemPrompt: 'policy A' } as never);
+            queue.push('/goal 보고서', { ...mode, appendSystemPrompt: 'policy B' } as never);
+            queue.close();
+        });
+        expect(turnsSent).toHaveLength(1);
+        expect(clientLog.filter(line => /^(inject|setGoal)/.test(line))).toEqual(setup === 'stop' ? [] :
+            [expect.stringMatching(/^inject .*policy B/s), ...(setup ? [] : ['setGoal'])]);
+    }, 60_000);
+
+    it('never batches goal control with either neighbour in the same mode', async () => {
+        await run(async () => {
+            const queue = queues[0]!;
+            for (const text of ['이전 질문', '/goal clear', '다음 질문']) queue.push(text, { permissionMode: 'default' } as never);
+            queue.close();
+        });
+        expect(clientLog).toContain('clearGoal');
+        expect(clientLog).not.toContain('setGoal');
+        expect(turnsSent.map(turn => turn.text)).toEqual([expect.stringContaining('이전 질문'), expect.stringContaining('다음 질문')]);
     }, 60_000);
 
     it('still lets a local /clear reset the Codex thread', async () => {
