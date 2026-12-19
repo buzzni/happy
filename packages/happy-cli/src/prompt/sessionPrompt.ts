@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { UserMessage } from '@/api/types';
 
+export const SESSION_PROMPT_ERROR = 'Could not restore conversation instructions. Please resend your message.';
+
 /** One verified seed per session. A reference always names a durable earlier row, never "the last prompt". */
 export class SessionPrompt {
     private cached?: { seq: number; sha256: string; text: string };
@@ -11,7 +13,8 @@ export class SessionPrompt {
         confirm: (receipt: string) => void,
     ): Promise<string | undefined> {
         const profile = message.meta?.sessionPrompt;
-        if (!profile) return undefined;
+        if (profile === undefined) return undefined;
+        if (profile === null) throw new Error('Malformed session prompt');
         const { sha256 } = profile;
         const seq = profile.seq ?? message.serverSeq;
         let seed = profile;

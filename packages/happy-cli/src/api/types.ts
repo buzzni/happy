@@ -554,12 +554,13 @@ export const MessageMetaSchema = z.object({
   fallbackModel: z.string().nullable().optional(), // Fallback model for this message (null = reset)
   effort: z.string().nullable().optional(), // Reasoning effort for this message (null = reset)
   customSystemPrompt: z.string().nullable().optional(), // Custom system prompt for this message (null = reset)
+  // Null preserves malformed input for explicit refusal. Only absence selects legacy behavior.
   sessionPrompt: z.object({
     v: z.literal(1),
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
     seq: z.number().int().positive().safe().optional(),
     text: z.string().optional(),
-  }).refine(p => (p.seq === undefined) !== (p.text === undefined)).optional(),
+  }).refine(p => (p.seq === undefined) !== (p.text === undefined)).nullish().catch(null),
   appendSystemPrompt: z.string().nullable().optional(), // Append to system prompt for this message (null = reset)
   saycodeSystemPromptEnabled: z.boolean().optional(), // Explicit policy for Saycode-owned instructions (missing = enabled for compatibility)
   // Envelope tokens of the client-turn blocks in appendSystemPrompt that belong to this one turn (a guide for

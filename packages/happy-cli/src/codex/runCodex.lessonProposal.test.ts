@@ -18,14 +18,15 @@ const fixture = vi.hoisted(() => ({
     authBlocked: null as null | 'limit-reached' | 'recovers',
     send: vi.fn(),
     startThread: vi.fn(),
+    injectItems: vi.fn(),
     readThread: vi.fn(async (_options?: { threadId: string; includeTurns: boolean }) => ({ thread: { id: 'thread', path: '/tmp/native-rollout.jsonl' } })),
     completedThread: null as { id: string; path: string } | null,
     completedTurnId: 'native-completed-turn',
     session: {
         configureInputQueue: vi.fn(), setInputSteerAvailable: vi.fn(), setPendingInputEvidence: vi.fn(),
         queueInput: vi.fn(() => ({ ref: { kind: 'unidentified', runtimeInputId: 'test-input' } })),
-        inputEvidence: { attempt: vi.fn(() => ({ settle: vi.fn() })), cancelContinuation: vi.fn(), cancelPendingDispatch: vi.fn(), continuePending: vi.fn(), takeContinuation: vi.fn() },
-        resolveSessionPrompt: async () => '프로젝트 지시',
+        inputEvidence: { commitPending: vi.fn(), attempt: vi.fn(() => ({ settle: vi.fn() })), cancelContinuation: vi.fn(), cancelPendingDispatch: vi.fn(), continuePending: vi.fn(), takeContinuation: vi.fn() },
+        resolveSessionPrompt: async (): Promise<string | null> => '프로젝트 지시',
         sessionId: 'lesson-session', getMetadata: () => ({ path: '/tmp/lesson-test' }),
         drainAttachmentsForUserMessage: vi.fn(async () => []),
         onUserMessage: vi.fn(), onFileEvent: vi.fn(), on: vi.fn(), hasTitle: () => true,
@@ -102,7 +103,8 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     hasActiveThread = () => Boolean(this.threadId);
     threadContext = () => 'thread-context';
     clearThreadState = () => { this.threadId = null; };
-    resumeThread = async () => ({ threadId: 'thread', model: 'test' });
+    injectItems = fixture.injectItems;
+    resumeThread = async () => { this.threadId = 'thread'; return { threadId: 'thread', model: 'test' }; };
     startThread = async (options: unknown) => { fixture.startThread(options); this.threadId = 'thread'; return { threadId: 'thread', model: 'test' }; };
     readThread = (options: { threadId: string; includeTurns: boolean }) => fixture.readThread(options);
     abortPreparedTurn = vi.fn();
@@ -439,6 +441,86 @@ describe('Codex foreground lesson proposal wiring', () => {
             noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
         expect(fixture.send).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ model: 'gpt-5.4', effort: effort ?? undefined }));
         expect(discard).not.toHaveBeenCalled();
+    });
+
+    it('refuses missing instructions in queue order without clearing the current thread', async () => {
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'First request');
+        vi.spyOn(fixture.session, 'resolveSessionPrompt').mockResolvedValueOnce(null);
+        fixture.onSend = async () => {
+            if (fixture.send.mock.calls.length === 1) {
+                const receive = fixture.session.onUserMessage.mock.calls[0][0];
+                await receive({ content: { text: '/clear' }, meta: { sessionPrompt: { v: 1 } } });
+                await receive({ content: { text: '다음 질문' }, meta: {} });
+            } else fixture.closeQueue?.();
+        };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        expect(fixture.send).toHaveBeenCalledTimes(2);
+        expect(fixture.send.mock.calls[1][0]).toContain('다음 질문');
+        expect(fixture.startThread).toHaveBeenCalledTimes(1);
+        expect(fixture.session.inputEvidence.commitPending).toHaveBeenCalled();
+        expect(fixture.session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({ ev: expect.objectContaining({ t: 'turn-end', status: 'failed' }) }));
+    });
+
+    it('resets possible prior instructions before the first non-profile request on a resumed thread', async () => {
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', '메신저 요청');
+        fixture.onSend = async () => { fixture.closeQueue?.(); };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            resumeThreadId: 'thread', noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        expect(fixture.startThread).not.toHaveBeenCalled();
+        expect(fixture.injectItems).toHaveBeenCalledTimes(1);
+        expect(fixture.injectItems.mock.invocationCallOrder[0]).toBeLessThan(fixture.send.mock.invocationCallOrder[0]);
+    });
+
+    it('associates a rejected developer update with its input and retries it before running the next request', async () => {
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'First request');
+        fixture.injectItems.mockRejectedValueOnce(new Error('not ready'));
+        vi.spyOn(fixture.session, 'resolveSessionPrompt').mockResolvedValueOnce('보류 지시').mockResolvedValueOnce('재시도 지시');
+        fixture.onSend = async () => {
+            if (fixture.send.mock.calls.length > 1) { fixture.closeQueue?.(); return; }
+            for (const text of ['보류', '재시도']) {
+                await fixture.session.onUserMessage.mock.calls[0][0]({ content: { text }, meta: { sessionPrompt: { v: 1 } } });
+            }
+        };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        expect(fixture.session.inputEvidence.commitPending).toHaveBeenCalled();
+        expect(fixture.session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({ ev: expect.objectContaining({ t: 'turn-end', status: 'failed' }) }));
+        expect(fixture.injectItems).toHaveBeenCalledTimes(2);
+        expect(fixture.send.mock.calls[1][0]).toBe('재시도');
+    });
+
+    it('updates an already open thread only on profile changes and removes it for another client', async () => {
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'Initial request');
+        vi.spyOn(fixture.session, 'resolveSessionPrompt').mockResolvedValueOnce('첫 설정').mockResolvedValueOnce('첫 설정').mockResolvedValueOnce('새 설정');
+        fixture.onSend = async () => {
+            const n = fixture.send.mock.calls.length;
+            if (n === 5) { fixture.closeQueue?.(); return; }
+            await fixture.session.onUserMessage.mock.calls[0][0]({
+                content: { text: '메시지' + n }, meta: n < 4 ? { sessionPrompt: { v: 1 }, saycodeSystemPromptEnabled: true } : {},
+            });
+        };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
+        expect(fixture.send.mock.calls.slice(1, 4).map(([text]) => text)).toEqual(['메시지1', '메시지2', '메시지3']);
+        const updates = fixture.injectItems.mock.calls.map(([call]) => call.items[0]);
+        expect(updates).toHaveLength(3);
+        expect(updates[0].role).toBe('developer');
+        expect(updates[0].content[0].text).toContain('첫 설정');
+        expect(updates[1].content[0].text).toContain('새 설정');
+        expect(updates[2].content[0].text).not.toContain('새 설정');
     });
 
     it('leaves the Codex user input untouched when review is enabled on a profile turn', async () => {

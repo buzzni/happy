@@ -35,6 +35,14 @@ describe('session instructions', () => {
         expect(read.mock.calls).toEqual([[13]]);
     });
 
+    it('keeps malformed references visible for refusal without running the input unprotected', async () => {
+        for (const invalid of [{ v: 2, sha256, text }, { v: 1, sha256, seq: 0 }, { v: 1, sha256, text, seq: 13 }]) {
+            const incoming = message(invalid, 17);
+            expect(incoming.content.text).toBe(raw);
+            await expect(new SessionPrompt().resolve(incoming, vi.fn(), vi.fn())).rejects.toThrow();
+        }
+    });
+
     it('rejects missing, wrong, indirect or forward references and never caches a corrupt seed', async () => {
         const cache = new SessionPrompt();
         for (const row of [undefined, ref, message({ v: 1, sha256, text: 'other' }, 13)]) {

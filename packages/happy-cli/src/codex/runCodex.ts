@@ -1,3 +1,4 @@
+import { SESSION_PROMPT_ERROR } from '@/prompt/sessionPrompt';
 import { installCodexUserInputBoundary } from './utils/codexUserInput';
 /** Orchestrates Codex sessions, initial prompts, MCP tools and session lifecycle. */
 import type { CodexBackgroundTask } from './codexBackgroundTasks';
@@ -242,6 +243,7 @@ const DEFAULT_CODEX_EFFORT: ReasoningEffort = 'medium';
 const DEFAULT_CODEX_PERMISSION_MODE: PermissionMode = 'yolo';
 
 type ClaimedUserMessage = {
+    inputEpoch: number;
     message: UserMessage;
     attachmentsPromise: Promise<PendingAttachment[]>;
     latencyTrace?: QueueLatencyTrace;
@@ -740,12 +742,18 @@ export async function runCodex(opts: {
     };
 
     let activeLatency: ReturnType<typeof createCodexTurnLatency> = null;
-    const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ message, attachmentsPromise, latencyTrace }) => {
+    let inputEpoch = 0;
+    const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ inputEpoch: admittedAt, message, attachmentsPromise, latencyTrace }) => {
         const delegatedDifficultyRoutingMessage = isDelegatedDifficultyRoutingMessage(message);
 
         const attachmentsForThisMessage = await attachmentsPromise;
-        const profile = message.meta?.sessionPrompt ? await session.resolveSessionPrompt(message) : undefined;
-        if (profile === null) return;
+        const profile = message.meta?.sessionPrompt !== undefined ? await session.resolveSessionPrompt(message) : undefined;
+        if (admittedAt !== inputEpoch) return; // Stop while waiting for attachments or cold profile recovery.
+        if (profile === null) {
+            messageQueue.pushIsolated(message.content.text, { permissionMode: currentPermissionMode || 'default', promptError: SESSION_PROMPT_ERROR },
+                undefined, undefined, undefined, undefined, session.queueInput(message));
+            return;
+        }
 
         // Resolve permission mode (validated + downgrade-guarded in permissionMode.ts)
         const messagePermissionMode = resolveRemoteCodexPermissionMode(
@@ -814,13 +822,13 @@ export async function runCodex(opts: {
             logger.debug(`[Codex] User message received with no append system prompt override, using current: ${currentAppendSystemPrompt ? 'set' : 'none'}`);
         }
 
-        if (message.meta?.hasOwnProperty('saycodeSystemPromptEnabled')) {
-            currentSaycodeSystemPromptEnabled = message.meta.saycodeSystemPromptEnabled ?? true;
+        if (profile !== undefined || message.meta?.hasOwnProperty('saycodeSystemPromptEnabled')) {
+            currentSaycodeSystemPromptEnabled = message.meta?.saycodeSystemPromptEnabled ?? true;
             logger.debug(`[Codex] Saycode system prompt ${currentSaycodeSystemPromptEnabled ? 'enabled' : 'disabled'} by user message`);
         }
 
         // `nextSteps` holds for this message only (specs/desktop-next-steps-card).
-        const messagePromptBlocks = resolveMessagePromptBlocks(currentSaycodePromptBlocks, message.meta);
+        const messagePromptBlocks = resolveMessagePromptBlocks(profile === undefined ? currentSaycodePromptBlocks : undefined, message.meta);
         currentSaycodePromptBlocks = messagePromptBlocks.standing;
 
         messageAppendSystemPrompt = resolveSaycodeAppendSystemPromptForMessage({
@@ -829,7 +837,7 @@ export async function runCodex(opts: {
             hasIncoming: profile !== undefined || hasAppendSystemPrompt,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
         });
-        currentAppendSystemPrompt = messageAppendSystemPrompt;
+        currentAppendSystemPrompt = profile === undefined ? messageAppendSystemPrompt : undefined;
 
         const outcome = !delegatedDifficultyRoutingMessage || isCodexClearText(message.content.text)
             ? null
@@ -1039,7 +1047,7 @@ export async function runCodex(opts: {
             cancelCapacityRetry();
             capacityRetry.reset();
             const attachmentsPromise = session.drainAttachmentsForUserMessage();
-            return handleUserMessage({ message, attachmentsPromise, latencyTrace });
+            return handleUserMessage({ message, attachmentsPromise, latencyTrace, inputEpoch });
         };
         return runtimeGate ? runtimeGate.admit(accept).catch(error => {
             logger.warn('[Codex] User input admission refused', { errorName: error instanceof Error ? error.name : typeof error });
@@ -1276,6 +1284,7 @@ export async function runCodex(opts: {
             return;
         }
 
+        inputEpoch++;
         logger.debug('[Codex] Abort requested - stopping current task');
         abortInProgress = (async () => {
             try {
@@ -2658,6 +2667,17 @@ export async function runCodex(opts: {
          * restart — and so it is not named on the session either.
          */
         let unturnedThreadId: string | null = null;
+        // An active Codex thread retains its original developer message across thread/resume.
+        // Track what actually reached the transcript separately from the resume configuration.
+        // A resumed or forked transcript can contain another client's profile from a previous process.
+        let appliedProfile: { context: string; instructions?: string } | 'unknown' | undefined =
+            opts.resumeThreadId || forkCodexThreadId ? 'unknown' : undefined;
+        const refuseInput = (batch: CollectedBatch<EnhancedMode>, reason: string) => {
+            session.setPendingInputEvidence({ inputs: batch.inputs ?? [], inputCount: batch.inputCount, continuation: batch.continuation });
+            session.inputEvidence.commitPending();
+            for (const envelope of refusedTurnEnvelopes(reason, batch.channelRequestId)) session.sendSessionProtocolMessage(envelope);
+            messageBuffer.addMessage(reason, 'status');
+        };
         /**
          * The Codex thread a turn in `mode` runs on: Saycode MCP servers and developer instructions brought up to
          * date (the thread resumed when they changed), or a thread started when there is none yet.
@@ -2736,6 +2756,8 @@ export async function runCodex(opts: {
                 }));
                 activeThreadId = startedThread.threadId;
                 currentDeveloperInstructions = nextDeveloperInstructions;
+                appliedProfile = mode.sessionPrompt
+                    ? { context: client.threadContext(), instructions: nextDeveloperInstructions } : undefined;
                 if (opts.aheadOfTurn) {
                     unturnedThreadId = startedThread.threadId;
                 } else {
@@ -2849,19 +2871,18 @@ export async function runCodex(opts: {
                  * refused one never reaches Codex and still ends as a turn — the reason, then failed —
                  * consuming its input; a clipped mode runs in its place.
                  */
-                if (orgGate) {
-                    const org = orgGate.checkTurn({
-                        permissionMode: message.mode.permissionMode,
-                        model: message.mode.model ?? null,
-                        effort: message.mode.effort ?? null,
-                        modelOrigin: message.mode.orgModelOrigin ?? (message.mode.model ? 'explicit' : 'none'),
-                    });
+                if (message.mode.promptError || orgGate) {
+                    const org = message.mode.promptError
+                        ? { kind: 'refuse' as const, message: message.mode.promptError }
+                        : orgGate!.checkTurn({
+                            permissionMode: message.mode.permissionMode,
+                            model: message.mode.model ?? null,
+                            effort: message.mode.effort ?? null,
+                            modelOrigin: message.mode.orgModelOrigin ?? (message.mode.model ? 'explicit' : 'none'),
+                        });
                     if (org.kind === 'refuse') {
                         latency?.finish('control');
-                        session.setPendingInputEvidence({ inputs: message.inputs ?? [], inputCount: message.inputCount, continuation: message.continuation });
-                        session.inputEvidence.commitPending();
-                        for (const envelope of refusedTurnEnvelopes(org.message, message.channelRequestId)) session.sendSessionProtocolMessage(envelope);
-                        messageBuffer.addMessage(org.message, 'status');
+                        refuseInput(message, org.message);
                         // A run-once session's one turn was this refusal: it ended like any finished turn.
                         if (exitAfterFirstTurn) {
                             runOnceTurnEnded = true;
@@ -3008,10 +3029,7 @@ export async function runCodex(opts: {
                     const inputRefusal = inputControlRefusal(message.message);
                     if (inputRefusal !== null) {
                         latency?.finish('control');
-                        session.setPendingInputEvidence({ inputs: message.inputs ?? [], inputCount: message.inputCount, continuation: message.continuation });
-                        session.inputEvidence.commitPending();
-                        for (const envelope of refusedTurnEnvelopes(inputRefusal, message.channelRequestId)) session.sendSessionProtocolMessage(envelope);
-                        messageBuffer.addMessage(inputRefusal, 'status');
+                        refuseInput(message, inputRefusal);
                         continue;
                     }
 
@@ -3063,7 +3081,7 @@ export async function runCodex(opts: {
                     }
 
                     const includeAppendSystemPrompt = Boolean(
-                        message.mode.saycodeSystemPromptEnabled === undefined
+                        !message.mode.sessionPrompt && message.mode.saycodeSystemPromptEnabled === undefined
                         && message.mode.appendSystemPrompt
                         && !appendSystemPromptInjected,
                     );
@@ -3163,9 +3181,31 @@ export async function runCodex(opts: {
                         skillInputs.push(skill);
                     }
                     if (canApplyContinuation && literalTurnText) preparedContinuation = deferredContinuation.prepare(message.message, { literalText: true });
-                    if (client.threadContext() !== carryOverContext) {
+                    const context = client.threadContext();
+                    const updateProfile = appliedProfile === 'unknown' || (message.mode.sessionPrompt
+                        ? appliedProfile?.context !== context || appliedProfile?.instructions !== currentDeveloperInstructions
+                        : appliedProfile !== undefined);
+                    if (updateProfile) {
+                        const update = 'Replace the previous Saycode conversation instructions with the following. Discard omitted settings.';
+                        const text = [update, currentDeveloperInstructions].filter(Boolean).join('\n\n');
+                        try {
+                            await client.injectItems({
+                                threadId: activeThreadId,
+                                items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }],
+                            });
+                        } catch {
+                            // A lost acknowledgement can mean the update was applied. Reassert on the next request.
+                            appliedProfile = 'unknown';
+                            latency?.finish('failed');
+                            if (!owningForegroundSignal.aborted) refuseInput(message, SESSION_PROMPT_ERROR);
+                            continue;
+                        }
+                        appliedProfile = message.mode.sessionPrompt ? { context, instructions: currentDeveloperInstructions } : undefined;
+                        if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
+                    }
+                    if (context !== carryOverContext) {
                         carryOver.reset();
-                        carryOverContext = client.threadContext();
+                        carryOverContext = context;
                     }
                     // The legacy first turn takes the whole append prompt; otherwise only this turn's client-turn blocks go in.
                     const carryOverTurn: CarryOverTurn | null = includeAppendSystemPrompt ? null

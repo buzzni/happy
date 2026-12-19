@@ -260,7 +260,7 @@ describe('ApiSessionClient v3 messages API migration', () => {
         mockIo.mockReturnValue(mockSocket);
     });
 
-    it('restores a profile from one encrypted seed without routing the seed and ends unavailable turns', async () => {
+    it('restores a profile from one encrypted seed without routing the seed or ending an active turn', async () => {
         const client = new ApiSessionClient('fake-token', session);
         const text = '프로젝트 설정';
         const sha256 = createHash('sha256').update(text).digest('hex');
@@ -279,7 +279,7 @@ describe('ApiSessionClient v3 messages API migration', () => {
             mockAxiosGet.mockResolvedValueOnce({ data: { messages: [] } });
             expect(await client.resolveSessionPrompt({ ...message, meta: { sessionPrompt: { ...message.meta.sessionPrompt, seq: 7 } } })).toBeNull();
             expect(metadata.mock.calls.at(-1)![0](session.metadata).runtimeCapabilities?.sessionPrompt).toBe('v1');
-            expect(send.mock.calls.at(-1)?.[0].ev).toMatchObject({ t: 'turn-end', status: 'failed' });
+            expect(send).not.toHaveBeenCalled(); // The earlier turn may still have an open tool call.
         } finally { await client.close(); }
     });
 

@@ -1,3 +1,4 @@
+import { SESSION_PROMPT_ERROR } from '@/prompt/sessionPrompt';
 import { consumeAgentPlanLaunch, startAgentPlanSession } from '@/launcher/agentPlanSession';
 import { AgentPlanLaunchError, agentPlanAgent } from '@/launcher/agentPlanLaunch';
 import { agentPlanThreadsDir, hasClaudeAgentPlanThread, readAgentPlanThread, recordAgentPlanThreadSync } from '@/launcher/agentPlanThreads';
@@ -199,6 +200,7 @@ type PendingClaudeGoalAction = {
     timeout: ReturnType<typeof setTimeout>;
 };
 type ClaimedUserMessage = {
+    inputEpoch: number;
     message: UserMessage;
     attachmentsPromise: Promise<PendingAttachment[]>;
 };
@@ -1475,7 +1477,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         session.trackAttachmentDownload(downloadPromise);
     });
 
-    const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ message, attachmentsPromise }) => {
+    let inputEpoch = 0;
+    const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ inputEpoch: admittedAt, message, attachmentsPromise }) => {
         const capacityActor = readSetupTokenCapacityActor(message.meta?.setupTokenCapacityActor, message.content.text);
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe
@@ -1489,8 +1492,13 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Claim every file attachment that arrived strictly before this text.
         // New file events from this point on belong to the next user message.
         const attachmentsForThisMessage = await attachmentsPromise;
-        const profile = message.meta?.sessionPrompt ? await session.resolveSessionPrompt(message) : undefined;
-        if (profile === null) return;
+        const profile = message.meta?.sessionPrompt !== undefined ? await session.resolveSessionPrompt(message) : undefined;
+        if (admittedAt !== inputEpoch) return; // Stop while waiting for attachments or cold profile recovery.
+        if (profile === null) {
+            messageQueue.pushIsolated(message.content.text, { permissionMode: currentPermissionMode || 'default', promptError: SESSION_PROMPT_ERROR },
+                undefined, undefined, undefined, undefined, session.queueInput(message));
+            return;
+        }
 
         // Resolve permission mode from meta - pass through as-is, mapping happens at SDK boundary
         let messagePermissionMode: PermissionMode | undefined = currentPermissionMode;
@@ -1569,15 +1577,15 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             logger.debug(`[loop] User message received with no append system prompt override, using current: ${currentAppendSystemPrompt ? 'set' : 'none'}`);
         }
 
-        if (message.meta?.hasOwnProperty('saycodeSystemPromptEnabled')) {
-            currentSaycodeSystemPromptEnabled = message.meta.saycodeSystemPromptEnabled ?? true;
+        if (profile !== undefined || message.meta?.hasOwnProperty('saycodeSystemPromptEnabled')) {
+            currentSaycodeSystemPromptEnabled = message.meta?.saycodeSystemPromptEnabled ?? true;
             logger.debug(`[loop] Saycode system prompt ${currentSaycodeSystemPromptEnabled ? 'enabled' : 'disabled'} by user message`);
         }
         // `nextSteps` holds for this message only (specs/desktop-next-steps-card).
-        const messagePromptBlocks = resolveMessagePromptBlocks(currentSaycodePromptBlocks, message.meta);
-        if (message.meta?.hasOwnProperty('saycodePromptBlocks')) {
+        const messagePromptBlocks = resolveMessagePromptBlocks(profile === undefined ? currentSaycodePromptBlocks : undefined, message.meta);
+        if (profile !== undefined || message.meta?.hasOwnProperty('saycodePromptBlocks')) {
             currentSaycodePromptBlocks = messagePromptBlocks.standing;
-            logger.debug(`[loop] Saycode per-block prompt overrides updated by user message: ${JSON.stringify(message.meta.saycodePromptBlocks)}`);
+            logger.debug(`[loop] Saycode per-block prompt overrides updated by user message: ${JSON.stringify(message.meta?.saycodePromptBlocks)}`);
         }
         messageAppendSystemPrompt = resolveSaycodeAppendSystemPromptForMessage({
             current: currentAppendSystemPrompt,
@@ -1591,7 +1599,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         if (!isSaycodePromptBlockEnabled('axBase', currentSaycodePromptBlocks, currentSaycodeSystemPromptEnabled)) {
             messageAppendSystemPrompt = removeAxSaycodeBasePrompt(messageAppendSystemPrompt);
         }
-        currentAppendSystemPrompt = messageAppendSystemPrompt;
+        currentAppendSystemPrompt = profile === undefined ? messageAppendSystemPrompt : undefined;
 
         // Resolve allowed tools - use message.meta.allowedTools if provided, otherwise use current
         let messageAllowedTools = currentAllowedTools;
@@ -1736,7 +1744,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             if (ax) {
                 pushText = ax.userText;
                 messageAppendSystemPrompt = ax.appendSystemPrompt;
-                currentAppendSystemPrompt = ax.appendSystemPrompt;
+                if (profile === undefined) currentAppendSystemPrompt = ax.appendSystemPrompt;
                 if (ax.step !== 'free' && messagePermissionMode === 'plan') {
                     messagePermissionMode = 'acceptEdits';
                     currentPermissionMode = messagePermissionMode;
@@ -1972,9 +1980,10 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         turnAttendance.inputArrived(inputAttendanceFromMeta(message.meta, session.getMetadata()?.source));
         currentSession?.cancelLessonReview();
         const attachmentsPromise = session.drainAttachmentsForUserMessage();
-        if (!runtimeGate) return handleUserMessage({ message, attachmentsPromise });
+        const claimed = { message, attachmentsPromise, inputEpoch };
+        if (!runtimeGate) return handleUserMessage(claimed);
         // Accepting a message is input work a drain must wait for; after a freeze it is refused.
-        return runtimeGate.admit(() => handleUserMessage({ message, attachmentsPromise })).catch((error) => {
+        return runtimeGate.admit(() => handleUserMessage(claimed)).catch((error) => {
             logger.debug('[standalone] User message refused after shutdown freeze', error);
         });
     });
@@ -2388,6 +2397,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             sessionInstance.beginChannelExecution = (requestId) => channelAcceptance.beginExecution(requestId);
         },
         onAbort: () => {
+            inputEpoch++;
             cuaHandOff?.newProviderGeneration();
             resetTurnScopedOptions();
         },

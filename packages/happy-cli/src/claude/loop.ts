@@ -39,6 +39,8 @@ export interface EnhancedMode {
     fallbackModel?: string;
     customSystemPrompt?: string;
     appendSystemPrompt?: string;
+    /** An isolated rejected input. Consume in order without dispatching to the provider. */
+    promptError?: string;
     sessionPromptHash?: string;
     /** Tokens of the client-turn blocks in `appendSystemPrompt` that belong to this turn only; not part of the mode hash. */
     turnOnlyPromptTokens?: string[];

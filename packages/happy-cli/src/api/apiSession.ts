@@ -9,7 +9,6 @@ import {
     clearWorkMachineSessionStop, createWorkMachineInputLedger, writeWorkMachineSessionStop, type WorkMachineInputLedger,
 } from '@/daemon/workMachineSessionStop';
 import { io, Socket } from 'socket.io-client'
-import { refusedTurnEnvelopes } from '@/orgRequirements/gate';
 import { SessionPrompt } from '@/prompt/sessionPrompt';
 import { AgentState, ClientToServerEvents, FileEventMessage, FileEventMessageSchema, Metadata, ServerToClientEvents, Session, Update, UserMessage, UserMessageSchema, Usage } from './types'
 import { decodeBase64, decryptBlob, decrypt, encodeBase64, encrypt, encryptBlob } from './encryption';
@@ -1227,8 +1226,7 @@ export class ApiSessionClient extends EventEmitter {
             }, advertise);
         } catch {
             advertise('v1');
-            const notice = 'Could not restore conversation instructions. Please resend your message.';
-            for (const envelope of refusedTurnEnvelopes(notice, undefined)) this.sendSessionProtocolMessage(envelope);
+            // Only the queue consumer may end a turn. A previous turn can still have open tools.
             return null;
         }
     }

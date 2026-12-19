@@ -446,7 +446,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
      * turn that says why and ends failed, so every client — older ones and a messenger channel included —
      * sees a finished turn instead of a wait. Nothing reaches the provider.
      */
-    const refuseOrgTurn = (batch: CollectedBatch<EnhancedMode>, text: string) => {
+    const refuseTurn = (batch: CollectedBatch<EnhancedMode>, text: string) => {
         if (!commitInput(batch)()) return;
         messageQueue.enqueue(orgRefusalTranscriptRecord(session.sessionId, text));
         if (batch.channelRequestId) messageQueue.enqueue(finalAnswerItem(text));
@@ -1131,6 +1131,16 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             let providerTurnRunning = false;
             /** Aborted with `providerEnded`: an input wait this generation left behind frees the queue's single waiter slot. */
             const generationEnded = new AbortController();
+            // A wait left over from a previous result can collect input while Claude is running
+            // a turn of its own. Only the next result may decide to refuse it or restart.
+            const deferUntilResult = async (batch: CollectedBatch<EnhancedMode>): Promise<null> => {
+                const surviving = session.queue.revalidateBatch(batch);
+                if (surviving?.items) session.queue.queue.unshift(...surviving.items);
+                drain?.releaseClaim();
+                const ended = AbortSignal.any([controller.signal, generationEnded.signal]);
+                if (!ended.aborted) await new Promise(resolve => ended.addEventListener('abort', resolve, { once: true }));
+                return null;
+            };
             const capacityHeartbeat = setInterval(() => queueCapacity(() => capacity.heartbeat()), 15000);
             capacityHeartbeat.unref();
             const admitTurn = async (message: { channelRequestId?: string; mode?: EnhancedMode } | null) => {
@@ -1521,12 +1531,18 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             // person's text and refuses the same way: nothing it blocks reaches the provider.
                             const org = msg && session.orgRequirements ? session.orgRequirements.checkTurn(msg.mode) : null;
                             if (msg) {
-                                const refusal = org?.kind === 'refuse' ? org.message : inputControlRefusal(msg.message);
+                                // Closing input cannot restart a provider while a long-running shell (e.g. a dev server)
+                                // keeps it alive. Never kill the shell or run this request under stale instructions.
+                                const needsRestart = profileChanged(launched, msg.mode)
+                                    && backgroundTasks?.available && backgroundTasks.tasks?.some(task => task.kind === 'shell');
+                                const refusal = msg.mode.promptError ?? (org?.kind === 'refuse' ? org.message : inputControlRefusal(msg.message))
+                                    ?? (needsRestart ? 'Conversation instructions changed. A background command is still running. Retry after it finishes or stop it first.' : null);
                                 if (refusal !== null) {
+                                    if (providerTurnRunning && msg.items?.length) return deferUntilResult(msg);
                                     // Still the person's own input: it replaces a waiting retry and an account wait, as below.
                                     if (!msg.continuation) session.client.inputEvidence?.cancelContinuation('replaced');
                                     transientRetry.userTurnStarted(); setupTokenSwitching?.userTurnStarted();
-                                    refuseOrgTurn(msg, refusal);
+                                    refuseTurn(msg, refusal);
                                     drain?.releaseClaim();
                                     // A run-once session's one turn was this refusal: it ended, nothing else will come.
                                     if (session.exitAfterFirstTurn) {
@@ -1714,29 +1730,12 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                  */
                                 const keepForBackgroundWork = !msg.isolate && !session.managedRun
                                     // A running provider cannot adopt or remove another client's standing profile.
-                                    && launched?.sessionPromptHash === msg.mode.sessionPromptHash
+                                    && !profileChanged(launched, msg.mode)
                                     && (backgroundTasks?.tasks?.length ?? 0) > 0
                                     && isDeepStrictEqual(mode?.allowedTools, msg.mode.allowedTools)
                                     && isDeepStrictEqual(mode?.disallowedTools, msg.mode.disallowedTools)
                                     && (mode?.permissionMode === 'plan') === (msg.mode.permissionMode === 'plan');
-                                if (!keepForBackgroundWork && providerTurnRunning && msg.items?.length) {
-                                    /*
-                                     * Collected during a turn the provider opened itself: a request made at
-                                     * an earlier result was still waiting when its background work reported.
-                                     * That turn can start new work before it ends, and an input ended now
-                                     * would then wait for the work — the message unanswered until a stop.
-                                     * Back to the queue: the request made at the turn's result collects it
-                                     * again and decides with the work that turn left running. This request
-                                     * is spent, as a replaced queue wait is.
-                                     */
-                                    logger.debug('[remote]: mode has changed during a provider turn, message left for its result');
-                                    const surviving = session.queue.revalidateBatch(msg);
-                                    if (surviving?.items) session.queue.queue.unshift(...surviving.items);
-                                    drain?.releaseClaim();
-                                    const ended = AbortSignal.any([controller.signal, generationEnded.signal]);
-                                    if (!ended.aborted) await new Promise((resolve) => ended.addEventListener('abort', resolve, { once: true }));
-                                    return null;
-                                }
+                                if (!keepForBackgroundWork && providerTurnRunning && msg.items?.length) return deferUntilResult(msg);
                                 if (!keepForBackgroundWork) {
                                     // Which part asked for the restart; block tokens are checksums, never prompt text.
                                     logger.debug(`[remote]: mode has changed, pending message (${[
@@ -2264,7 +2263,14 @@ function detectClaudeImageMime(bytes: Uint8Array): 'image/jpeg' | 'image/png' | 
     return null;
 }
 
-/** Both freshly dequeued and replayed input retain their own decrypted attachments. */
+// The hash covers the Desktop text. CLI-owned settings travel beside that text.
+function profileChanged(launched: EnhancedMode | null, next: EnhancedMode): boolean {
+    if (!launched) return false;
+    if (launched.sessionPromptHash !== next.sessionPromptHash) return true;
+    return !!next.sessionPromptHash && (launched.saycodeSystemPromptEnabled !== next.saycodeSystemPromptEnabled
+        || !isDeepStrictEqual(launchPromptBlocks(launched.saycodePromptBlocks), launchPromptBlocks(next.saycodePromptBlocks)));
+}
+
 /** What a provider's system prompt may hold of a mode's prompt: everything but the blocks marked for one turn. */
 function providerPromptOf(mode: EnhancedMode | null): string | undefined {
     return splitTurnOnlyPromptBlocks(mode?.appendSystemPrompt, mode?.turnOnlyPromptTokens).provider;
@@ -2275,6 +2281,7 @@ function withoutTurnOnlyBlocks(mode: EnhancedMode): EnhancedMode {
     return { ...mode, appendSystemPrompt: providerPromptOf(mode), turnOnlyPromptTokens: undefined };
 }
 
+/** Both freshly dequeued and replayed input retain their own decrypted attachments. */
 function claudeBatchMessage(batch: CollectedBatch<EnhancedMode>): string | ContentBlockParam[] {
     if (!batch.attachments?.length) return batch.message;
     const content: ContentBlockParam[] = [];
