@@ -187,3 +187,25 @@ it('honors computer control only with fresh Desktop consent and an allowing poli
     await access.authorize(scope, signal);
     expect(requestPolicyApproval).toHaveBeenCalledTimes(1);
 })
+
+it('remembers only a manually selected computer operation across parameter changes until revoked', async () => {
+    const { grants, requestPolicyApproval } = fixture();
+    const access = createProtectedToolAccess({ grants, approver: () => ({ requestPolicyApproval }), unattended: () => false, checkPolicy: () => ({ revision: 'v1', mayUseComputer: true }) });
+    const signal = new AbortController().signal;
+    const scope = { toolName: 'mcp__happy__local_tool_control', binding: 'session', target: { machine: '내 PC', tool: 'buzzni.computer-control' },
+        args: { action: 'run', extensionId: 'buzzni.computer-control', operation: 'click', parameters: { pid: 1, windowId: 2, elementToken: 'a' } } };
+    requestPolicyApproval.mockResolvedValueOnce({ approved: true, hostToolConsentVersion: 1, policyGrant: 'session', computerOperationConsent: 1 });
+    const key = await access.authorize(scope, signal);
+    expect(requestPolicyApproval.mock.calls[0][0].args.computerOperationVersion).toBe(1);
+    const changed = { ...scope, args: { operation: 'click', action: 'run', extensionId: scope.args.extensionId, parameters: { pid: 4, windowId: 5, elementToken: 'b' } } };
+    expect(await access.authorize(changed, signal)).toBe(key);
+    expect(requestPolicyApproval).toHaveBeenCalledTimes(1);
+    await access.authorize({ ...changed, binding: 'other-session' }, signal);
+    await access.authorize({ ...changed, target: { ...scope.target, machine: '다른 PC' } }, signal);
+    await access.authorize({ ...changed, args: { ...changed.args, operation: 'typeText' } }, signal);
+    expect(requestPolicyApproval).toHaveBeenCalledTimes(4);
+    grants.revoke(key!);
+    await access.authorize(changed, signal);
+    await access.authorize(scope, signal);
+    expect(requestPolicyApproval).toHaveBeenCalledTimes(6);
+});
