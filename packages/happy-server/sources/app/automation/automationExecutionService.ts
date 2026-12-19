@@ -230,6 +230,7 @@ export async function ackAutomationSync(
 
 function executable(automation: any, accountId: string, machineId: string, generation: number): boolean {
     return automation
+        && !automation.project?.automationMove
         && ([1, 2, 4].includes(automation.payloadVersion)
             || automation.payloadVersion === 6 && automation.targetMachine?.automationContextIsolationVersion === 1)
         && automation.machineAccountId === accountId
@@ -242,7 +243,7 @@ function executable(automation: any, accountId: string, machineId: string, gener
         && automation.viewerKeyVersion === automation.project?.automationViewerKeyVersion;
 }
 
-const AUTOMATION_RUN_NOW_MAX_AGE_MS = 15 * 60_000;
+export const AUTOMATION_RUN_NOW_MAX_AGE_MS = 15 * 60_000;
 /**
  * aplus-dev-studio specs/scheduled-missed-run-policy R11·R13 — how late an opted-in "run once when
  * back" claim may be. The policy lives in the encrypted payload, so the server cannot check it;
@@ -264,7 +265,7 @@ export async function claimAutomationRun(
     const automation = await tx.automation.findFirst({
         where: { id: input.automationId, machineAccountId: accountId, machineId, deletedAt: null },
         include: {
-            project: { select: { automationViewerKeyVersion: true } },
+            project: { select: { automationViewerKeyVersion: true, automationMove: true } },
             targetMachine: { select: { automationKeyVersion: true, automationContextIsolationVersion: true } },
         },
     });
@@ -368,7 +369,7 @@ export async function recordMissedAutomationRuns(
     const automation = await tx.automation.findFirst({
         where: { id: input.automationId, machineAccountId: accountId, machineId, deletedAt: null },
         include: {
-            project: { select: { automationViewerKeyVersion: true } },
+            project: { select: { automationViewerKeyVersion: true, automationMove: true } },
             targetMachine: { select: { automationKeyVersion: true, automationContextIsolationVersion: true } },
         },
     });
@@ -422,7 +423,7 @@ async function claimedRun(tx: Tx, accountId: string, machineId: string, runId: s
         include: {
             automation: {
                 include: {
-                    project: { select: { automationViewerKeyVersion: true } },
+                    project: { select: { automationViewerKeyVersion: true, automationMove: true } },
                     targetMachine: { select: { automationKeyVersion: true, automationContextIsolationVersion: true } },
                 },
             },

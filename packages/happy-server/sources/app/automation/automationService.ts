@@ -94,11 +94,13 @@ export async function projectAccess(tx: Tx, actorId: string, projectId: string):
             id: true,
             accountId: true,
             config: true,
+            automationMove: true,
             automationViewerPublicKey: true,
             automationViewerKeyVersion: true,
         },
     });
     if (!project) return null;
+    if (project.automationMove && project.accountId === actorId) return { project, canEdit: false, canManageKeys: false };
     if (project.accountId === actorId) return { project, canEdit: true, canManageKeys: true };
 
     const member = await tx.projectMember.findUnique({
@@ -108,8 +110,8 @@ export async function projectAccess(tx: Tx, actorId: string, projectId: string):
     if (!member || member.status !== 'accepted') return null;
     return {
         project,
-        canEdit: member.role === 'owner' || member.role === 'editor',
-        canManageKeys: member.role === 'owner',
+        canEdit: !project.automationMove && (member.role === 'owner' || member.role === 'editor'),
+        canManageKeys: !project.automationMove && member.role === 'owner',
     };
 }
 
@@ -568,6 +570,7 @@ export async function updateAutomation(
     projectId: string,
     automationId: string,
     input: AutomationUpdateInput,
+    movedAt?: Date,
 ): Promise<AutomationServiceResult<Automation>> {
     const access = await projectAccess(tx, actorId, projectId);
     if (!access) return { ok: false, error: 'not-found' };
@@ -601,6 +604,7 @@ export async function updateAutomation(
         revision: { increment: 1 },
         generation: { increment: 1 },
         runRequestedAt: null,
+        ...(movedAt ? { enabledAt: movedAt } : {}),
         ...(input.paused !== undefined ? { paused: input.paused } : {}),
         ...(target && completePayloadUpdate(input) ? {
             machineAccountId: target.machineAccountId,

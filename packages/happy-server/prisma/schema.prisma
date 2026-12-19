@@ -555,6 +555,7 @@ model Project {
     giteaRepo            String?
     automationViewerPublicKey Bytes?
     automationViewerKeyVersion Int @default(0)
+    automationMove String?
     members              ProjectMember[]
     workspaces           Workspace[]
     mergeRequests        MergeRequest[]
