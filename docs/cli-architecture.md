@@ -164,6 +164,30 @@ manifest MCP definitions, and ambiguous copies across accounts are left to
 the SDK. Revisit this boundary if Claude changes its synced plugin layout or
 server naming, or stops loading unconfigured placeholders itself.
 
+## Client prompt delivery to Claude and Codex
+
+Saycode specs/prompt-delivery-restructure. A client composes its prompt again for every message, but the model
+should get each instruction once per context:
+
+- `prompt/turnPromptDelivery.ts` keeps the instructions in force in a provider's context — first what its system
+  prompt recorded, then what turns added — and sends only the difference in front of a turn: an instruction the
+  turn needs that is not in force, and one note withdrawing those in force the turn no longer carries. Blocks the
+  client marks for one turn (`turnOnlyPromptTokens`) are sent while turns carry them and are never withdrawn. Only a
+  completed turn changes what is in force.
+- Claude Code records a conversation's system prompt on its first request and keeps it across resumes until a
+  compaction, so a provider restart never changed the prompt Claude follows. `claudeRemoteLauncher` keeps the
+  provider when only the prompt differs; `claudeRemote` compares the whole system prompt it would build for the
+  turn with the recorded one. The launcher keeps that delivery across providers that resume the same conversation;
+  a compaction records the current provider's prompt again.
+- Codex keeps client-turn blocks out of its developer instructions; they go in front of turns, once per thread
+  context (a new thread, reconnect or compaction resets it).
+- `prompt/saycodePromptPack.ts` renders policy-pack references (`meta.saycodePromptPack`) into exactly the text the
+  client would have sent, from `saycodePromptPack.generated.ts` (copied from Desktop). Claude and Codex sessions
+  announce the bundled version in `runtimeCapabilities.saycodePromptPack`; Desktop sends references only to a
+  session announcing its own version.
+- `prompt/promptDeliverySimulator.test.ts` replays Desktop's recorded wire (`__fixtures__/desktop-wire.json`) through
+  the legacy and current pipelines and checks the spec's equivalence rules on every turn.
+
 ## System overview
 
 ### Readiness of daemon-owned children
