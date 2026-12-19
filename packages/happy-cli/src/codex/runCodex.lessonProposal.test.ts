@@ -23,9 +23,9 @@ const fixture = vi.hoisted(() => ({
     completedThread: null as { id: string; path: string } | null,
     completedTurnId: 'native-completed-turn',
     session: {
-        configureInputQueue: vi.fn(), setInputSteerAvailable: vi.fn(), setPendingInputEvidence: vi.fn(),
+        suppressNextArchiveSignal: vi.fn(), skipExistingMessages: vi.fn(), capRuntimeProcessedSeq: vi.fn(), configureInputQueue: vi.fn(), setInputSteerAvailable: vi.fn(), setPendingInputEvidence: vi.fn(),
         queueInput: vi.fn(() => ({ ref: { kind: 'unidentified', runtimeInputId: 'test-input' } })),
-        inputEvidence: { commitPending: vi.fn(), attempt: vi.fn(() => ({ settle: vi.fn() })), cancelContinuation: vi.fn(), cancelPendingDispatch: vi.fn(), continuePending: vi.fn(), takeContinuation: vi.fn() },
+        inputEvidence: { commitPending: vi.fn(() => true), unmappedFinalEvidence: vi.fn(), attempt: vi.fn(() => ({ settle: vi.fn() })), cancelContinuation: vi.fn(), cancelPendingDispatch: vi.fn(), continuePending: vi.fn(), takeContinuation: vi.fn() },
         resolveSessionPrompt: async (): Promise<string | null> => '프로젝트 지시',
         sessionId: 'lesson-session', getMetadata: () => ({ path: '/tmp/lesson-test' }),
         drainAttachmentsForUserMessage: vi.fn(async () => []),
@@ -110,7 +110,9 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     abortPreparedTurn = vi.fn();
     abortTurnWithFallback = async () => ({ forcedRestart: false });
     sendTurnAndWait = async (prompt: string, options: unknown) => {
+        (options as { beforeDispatch?: () => void }).beforeDispatch?.();
         fixture.send(prompt, options);
+        (options as { onDispatched?: () => void }).onDispatched?.();
         fixture.token = (fixture.instructions?.() ?? prompt).match(/token="([^"]+)"/)![1];
         expect(fixture.submit?.({ token: fixture.token, proposal: fixture.proposal })).toEqual({ accepted: true });
         (options as { onSubmitted?: () => void })?.onSubmitted?.();
@@ -465,7 +467,25 @@ describe('Codex foreground lesson proposal wiring', () => {
         expect(fixture.session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({ ev: expect.objectContaining({ t: 'turn-end', status: 'failed' }) }));
     });
 
-    it('resets possible prior instructions before the first non-profile request on a resumed thread', async () => {
+    it.each([
+        { prior: undefined, updates: 1 },
+        { prior: { codexThreadId: 'thread' }, updates: 0 },
+        { prior: { codexThreadId: 'thread', runtimeCapabilities: { saycodeSystemPromptPreference: true, sessionPrompt: 'v1' } }, updates: 0 },
+        { prior: { codexThreadId: 'thread', sessionPromptUsed: true }, updates: 1 },
+        { prior: { codexThreadId: 'other' }, updates: 1 },
+        { prior: { codexThreadId: 'thread', parentSessionId: 'parent' }, updates: 1 },
+        { prior: { codexThreadId: 'thread', forkedFromMessageId: 'seed' }, updates: 1 },
+    ])('resets possible prior instructions except for a known, unchanged legacy thread ($prior)', async ({ prior, updates }) => {
+        if (prior) {
+            vi.stubEnv('HAPPY_AUTOMATION_RESUME_PROMPT', '1');
+            vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', 'sess-1');
+            vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_KEY', Buffer.alloc(32).toString('base64'));
+            vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_VARIANT', 'legacy');
+            vi.stubEnv('HAPPY_RECONNECT_SNAPSHOT', Buffer.from(JSON.stringify({
+                metadata: { path: '/workspace/project', runtimeCapabilities: { saycodeSystemPromptPreference: true }, ...prior },
+                seq: 9, metadataVersion: 1, agentStateVersion: 1,
+            })).toString('base64'));
+        }
         fixture.aborted = false;
         vi.stubEnv('HAPPY_INITIAL_PROMPT', '메신저 요청');
         fixture.onSend = async () => { fixture.closeQueue?.(); };
@@ -474,14 +494,18 @@ describe('Codex foreground lesson proposal wiring', () => {
         await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
             resumeThreadId: 'thread', noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
         expect(fixture.startThread).not.toHaveBeenCalled();
-        expect(fixture.injectItems).toHaveBeenCalledTimes(1);
-        expect(fixture.injectItems.mock.invocationCallOrder[0]).toBeLessThan(fixture.send.mock.invocationCallOrder[0]);
+        expect(fixture.send).toHaveBeenCalledTimes(1);
+        expect(fixture.injectItems).toHaveBeenCalledTimes(updates);
+        if (updates) expect(fixture.injectItems.mock.invocationCallOrder[0]).toBeLessThan(fixture.send.mock.invocationCallOrder[0]);
     });
 
-    it('associates a rejected developer update with its input and retries it before running the next request', async () => {
+    it.each([
+        ['not ready', 'Please resend'],
+        ['code=-32601 Method not found', 'Update Codex CLI'],
+    ])('reports a rejected developer update (%s) and reasserts it before running the next request', async (failure, guidance) => {
         fixture.aborted = false;
         vi.stubEnv('HAPPY_INITIAL_PROMPT', 'First request');
-        fixture.injectItems.mockRejectedValueOnce(new Error('not ready'));
+        fixture.injectItems.mockRejectedValueOnce(new Error(failure));
         vi.spyOn(fixture.session, 'resolveSessionPrompt').mockResolvedValueOnce('보류 지시').mockResolvedValueOnce('재시도 지시');
         fixture.onSend = async () => {
             if (fixture.send.mock.calls.length > 1) { fixture.closeQueue?.(); return; }
@@ -495,6 +519,9 @@ describe('Codex foreground lesson proposal wiring', () => {
             noSandbox: true, lessons: { turn: null, review, sessionKind: 'foreground' } });
         expect(fixture.session.inputEvidence.commitPending).toHaveBeenCalled();
         expect(fixture.session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({ ev: expect.objectContaining({ t: 'turn-end', status: 'failed' }) }));
+        expect(fixture.session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({
+            ev: expect.objectContaining({ t: 'text', text: expect.stringContaining(guidance) }),
+        }));
         expect(fixture.injectItems).toHaveBeenCalledTimes(2);
         expect(fixture.send.mock.calls[1][0]).toBe('재시도');
     });

@@ -792,6 +792,7 @@ export type Metadata = {
   machineId?: string,
   claudeSessionId?: string, // Claude Code session ID
   codexThreadId?: string, // Codex app-server thread ID
+  sessionPromptUsed?: true, // Retained even when older runners replace runtimeCapabilities.
   acpSessionId?: string, // ACP agent session ID (OpenCode), continued with session/resume on a daemon resume
   tools?: string[],
   slashCommands?: string[],

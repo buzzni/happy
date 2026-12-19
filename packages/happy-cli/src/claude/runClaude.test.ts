@@ -2548,6 +2548,21 @@ describe('runClaude remote JSONL scanner', () => {
         } finally { await harness.finish(); }
     });
 
+    it('does not hide a Desktop profile behind an earlier client custom system prompt', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            Object.assign(harness.sessionClient, { resolveSessionPrompt: async () => '현재 프로젝트' });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await receive({ content: { text: '다른 앱' }, meta: { customSystemPrompt: '이전 지시' } });
+            await receive({ content: { text: '일반 질문' }, meta: { sessionPrompt: { v: 1 } } });
+            const [other, current] = harness.loopOptions.messageQueue.queue;
+            expect(other.mode.customSystemPrompt).toBe('이전 지시');
+            expect(current.mode.customSystemPrompt).toBeUndefined();
+            expect(current.mode.appendSystemPrompt).toContain('현재 프로젝트');
+        } finally { await harness.finish(); }
+    });
+
     it('keeps a profile out of the first Claude user message and out of other clients', async () => {
         const harness = await startRemoteRunClaudeHarness();
         try {

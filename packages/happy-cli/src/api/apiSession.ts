@@ -1210,8 +1210,8 @@ export class ApiSessionClient extends EventEmitter {
     /** Restore a queued reference after restart without replaying the row or advancing the input cursor. */
     async resolveSessionPrompt(message: UserMessage): Promise<string | undefined | null> {
         const advertise = (sessionPrompt: string) => this.updateMetadata(meta =>
-            meta.runtimeCapabilities?.sessionPrompt === sessionPrompt ? meta
-                : { ...meta, runtimeCapabilities: { ...meta.runtimeCapabilities, sessionPrompt } },
+            meta.sessionPromptUsed && meta.runtimeCapabilities?.sessionPrompt === sessionPrompt ? meta
+                : { ...meta, sessionPromptUsed: true, runtimeCapabilities: { ...meta.runtimeCapabilities, sessionPrompt } },
         { skipUnchanged: true });
         try {
             return await this.sessionPrompt.resolve(message, async seq => {

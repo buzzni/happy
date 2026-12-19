@@ -355,6 +355,18 @@ describe('the real Codex consumer loop', () => {
         expect(protocolMessages).toContainEqual(expect.objectContaining({ ev: { t: 'turn-end', status: 'failed' } }));
     }, 60_000);
 
+    it.each(['version', 'install', 'retry-queued'] as const)('does not restart ordinary input stopped during upgrade at %s', async stop => {
+        firstTurnNeedsUpgrade = true;
+        stopDuringUpgrade = stop;
+        await run(async () => {
+            receiveUserMessage!({ role: 'user', content: { type: 'text', text: '중단할 일반 요청' }, meta: {} });
+            await vi.waitFor(() => expect(queues[0]?.size()).toBe(1));
+            queues[0]!.close();
+        });
+        expect(turnsSent).toHaveLength(1);
+        expect(codexUpdatesStarted).toBe(stop === 'version' ? 0 : 1);
+    });
+
     it.skipIf(process.platform !== 'darwin').each([
         { permitted: true, losesLogin: false, upgrade: false, stop: null },
         { permitted: false, losesLogin: false, upgrade: false, stop: null },

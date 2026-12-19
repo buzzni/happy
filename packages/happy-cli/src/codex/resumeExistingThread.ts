@@ -47,6 +47,8 @@ export async function resumeExistingThread(opts: {
 
         opts.session.updateMetadata((currentMetadata) => ({
             ...currentMetadata,
+            // A direct --resume can import another conversation's instructions before any user input.
+            ...(currentMetadata.codexThreadId !== resumedThread.threadId ? { sessionPromptUsed: true } : {}),
             codexThreadId: resumedThread.threadId,
         }));
         opts.messageBuffer.addMessage(`Resumed thread ${trimIdent(resumedThread.threadId)}`, 'status');

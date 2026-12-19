@@ -1546,8 +1546,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             logger.debug(`[loop] User message received with no model override, using current: ${currentModel || 'default'}`);
         }
 
-        // Resolve custom system prompt - use message.meta.customSystemPrompt if provided, otherwise use current
-        let messageCustomSystemPrompt = currentCustomSystemPrompt;
+        // A legacy custom prompt replaces the entire SDK preset, including the Desktop profile.
+        let messageCustomSystemPrompt = profile === undefined ? currentCustomSystemPrompt : undefined;
         if (message.meta?.hasOwnProperty('customSystemPrompt')) {
             messageCustomSystemPrompt = message.meta.customSystemPrompt || undefined; // null becomes undefined
             currentCustomSystemPrompt = messageCustomSystemPrompt;
@@ -1668,7 +1668,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         const sessionPromptHash = profile === undefined ? undefined : hashObject(standing ?? '');
         const commandMode = () => ({
             ...currentEnhancedMode(),
-            ...(sessionPromptHash ? { sessionPromptHash, appendSystemPrompt: standing, saycodePromptBlocks: messagePromptBlocks.turn } : {}),
+            ...(sessionPromptHash ? { sessionPromptHash, customSystemPrompt: messageCustomSystemPrompt, appendSystemPrompt: standing, saycodePromptBlocks: messagePromptBlocks.turn } : {}),
             ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
         });
 

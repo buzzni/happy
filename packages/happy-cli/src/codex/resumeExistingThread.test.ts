@@ -42,8 +42,11 @@ describe('resumeExistingThread', () => {
         expect(metadataHandlers).toHaveLength(1);
         expect(metadataHandlers[0]({ existing: true })).toEqual({
             existing: true,
+            sessionPromptUsed: true,
             codexThreadId: '019ccca2-1a77-7481-9873-de72f3464372',
         });
+        const same = { codexThreadId: '019ccca2-1a77-7481-9873-de72f3464372' };
+        expect(metadataHandlers[0](same)).toEqual(same);
         expect(messageBuffer.addMessage).toHaveBeenCalledWith(expect.stringContaining('Resumed thread'), 'status');
         expect(session.sendSessionEvent).toHaveBeenCalledWith({
             type: 'message',

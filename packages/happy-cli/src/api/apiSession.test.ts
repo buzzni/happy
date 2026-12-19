@@ -274,7 +274,9 @@ describe('ApiSessionClient v3 messages API migration', () => {
             expect(await client.resolveSessionPrompt(message)).toBe(text);
             expect(mockAxiosGet).toHaveBeenCalledWith(expect.stringContaining('/v3/sessions/test-session-id/messages'),
                 expect.objectContaining({ params: { after_seq: 4, limit: 1 } }));
-            expect(metadata.mock.calls.at(-1)![0](session.metadata).runtimeCapabilities?.sessionPrompt).toBe('v1:5:' + sha256);
+            expect(metadata.mock.calls.at(-1)![0](session.metadata)).toMatchObject({
+                sessionPromptUsed: true, runtimeCapabilities: { sessionPrompt: 'v1:5:' + sha256 },
+            });
             expect(send).not.toHaveBeenCalled();
             mockAxiosGet.mockResolvedValueOnce({ data: { messages: [] } });
             expect(await client.resolveSessionPrompt({ ...message, meta: { sessionPrompt: { ...message.meta.sessionPrompt, seq: 7 } } })).toBeNull();

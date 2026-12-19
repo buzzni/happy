@@ -36,6 +36,15 @@ describe('query adapter', () => {
         return (sdkQuery.mock.calls as unknown as [{ options: Record<string, unknown> }][]).at(-1)![0].options;
     }
 
+    it('renders current instructions on resume even if Claude recorded an earlier prompt', () => {
+        query({ prompt: 'next', options: { resume: 'conversation', appendSystemPrompt: '현재 지시' } });
+        expect(lastOptions().systemPrompt).toEqual({ type: 'preset', preset: 'claude_code', append: '현재 지시', snapshot: false });
+        query({ prompt: 'clear', options: { resume: 'conversation' } });
+        expect(lastOptions().systemPrompt).toMatchObject({ type: 'preset', snapshot: false });
+        query({ prompt: 'replace', options: { continue: true, customSystemPrompt: 'new' } });
+        expect(lastOptions().systemPrompt).toEqual({ type: 'custom', prompt: 'new', snapshot: false });
+    });
+
     it.runIf(process.platform === 'win32')('forwards the Happy session start in process and leaves terminal and policy hooks intact', async () => {
         const notify = vi.fn();
         const settingsPath = generateHookSettingsFile(12345, undefined, { onSessionHook: notify, disableBypassPermissions: true });
