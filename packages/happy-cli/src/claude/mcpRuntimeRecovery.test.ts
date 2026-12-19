@@ -140,6 +140,61 @@ describe('McpRuntimeRecovery', () => {
         expect(reconnectMcpServer).toHaveBeenCalledTimes(4);
     });
 
+    // aplus-dev-studio specs/platform-speed-optimization V1-4(b) — a server that stays broken was retried every 30 s,
+    // and each pre-turn retry held the turn for its reconnect waits (measured 4.7 s every ~37 s in prod).
+    it('doubles the cooldown for a server that keeps failing, up to the cap', async () => {
+        let now = 1_000;
+        const reconnectMcpServer = vi.fn(async () => { throw new Error('still offline'); });
+        const recovery = new McpRuntimeRecovery({
+            mcpServerStatus: vi.fn(async () => [{ name: 'argos', status: 'failed' as const }]),
+            reconnectMcpServer,
+        }, { maxAttempts: 1, backoffMs: 0, cooldownMs: 5_000, maxCooldownMs: 20_000, now: () => now });
+
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(1);
+        now += 5_001;
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(2);
+        now += 9_000;
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(2);
+        now += 1_001;
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(3);
+        now += 19_999;
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(3);
+        now += 2;
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(4);
+        now += 20_001;
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(5);
+    });
+
+    it('starts again from the base cooldown once the server has connected', async () => {
+        let now = 1_000;
+        let state: 'failed' | 'connected' = 'failed';
+        const reconnectMcpServer = vi.fn(async () => { throw new Error('still offline'); });
+        const recovery = new McpRuntimeRecovery({
+            mcpServerStatus: vi.fn(async () => [{ name: 'argos', status: state }]),
+            reconnectMcpServer,
+        }, { maxAttempts: 1, backoffMs: 0, cooldownMs: 5_000, maxCooldownMs: 20_000, now: () => now });
+
+        await recovery.recoverFailedServers();
+        now += 5_001;
+        await recovery.recoverFailedServers();
+        state = 'connected';
+        now += 1;
+        await recovery.recoverFailedServers();
+        state = 'failed';
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(3);
+        now += 5_001;
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(4);
+    });
+
     it('deduplicates concurrent manual reconnect requests and returns a wire result', async () => {
         let releaseReconnect!: () => void;
         const blocked = new Promise<void>((resolve) => { releaseReconnect = resolve; });

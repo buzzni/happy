@@ -8,6 +8,8 @@ type McpRuntimeRecoveryOptions = {
     maxAttempts?: number;
     backoffMs?: number;
     cooldownMs?: number;
+    /** Longest wait a server that keeps failing gets; each consecutive failed recovery doubles `cooldownMs` up to it. */
+    maxCooldownMs?: number;
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
     onStatus?: (status: McpRuntimeServerStatus) => void;
@@ -28,12 +30,16 @@ export class McpRuntimeRecovery {
     private readonly maxAttempts: number;
     private readonly backoffMs: number;
     private readonly cooldownMs: number;
+    private readonly maxCooldownMs: number;
     private readonly now: () => number;
     private readonly sleep: (ms: number) => Promise<void>;
     private readonly onStatus?: (status: McpRuntimeServerStatus) => void;
     private readonly connectorNames: Set<string>;
     private readonly inFlight = new Map<string, Promise<McpReconnectResult>>();
     private readonly cooldownUntil = new Map<string, number>();
+    // aplus-dev-studio specs/platform-speed-optimization V1-4(b) — a server that stays broken was retried every
+    // `cooldownMs`, and each pre-turn retry held the turn for its reconnect waits (4.7 s every ~37 s in prod).
+    private readonly consecutiveFailures = new Map<string, number>();
 
     constructor(
         private readonly query: McpQueryControl,
@@ -42,6 +48,7 @@ export class McpRuntimeRecovery {
         this.maxAttempts = options.maxAttempts ?? 2;
         this.backoffMs = options.backoffMs ?? 1_000;
         this.cooldownMs = options.cooldownMs ?? 30_000;
+        this.maxCooldownMs = Math.max(this.cooldownMs, options.maxCooldownMs ?? 10 * 60_000);
         this.now = options.now ?? Date.now;
         this.sleep = options.sleep ?? defaultSleep;
         this.onStatus = options.onStatus;
@@ -66,6 +73,7 @@ export class McpRuntimeRecovery {
             this.emit(status);
             if (status.status === 'connected') {
                 this.cooldownUntil.delete(status.name);
+                this.consecutiveFailures.delete(status.name);
             } else if (status.status === 'failed') {
                 recoveries.push(this.recoverServer(status.name));
             }
@@ -136,6 +144,7 @@ export class McpRuntimeRecovery {
                     }
                     if (current.status === 'connected' || current.status === 'needs-auth') {
                         this.cooldownUntil.delete(serverName);
+                        this.consecutiveFailures.delete(serverName);
                         return current.status === 'connected'
                             ? { serverName, status: 'success' }
                             : { serverName, status: 'failed', error: 'Authentication required' };
@@ -147,7 +156,9 @@ export class McpRuntimeRecovery {
             }
         }
 
-        this.cooldownUntil.set(serverName, this.now() + this.cooldownMs);
+        const failures = (this.consecutiveFailures.get(serverName) ?? 0) + 1;
+        this.consecutiveFailures.set(serverName, failures);
+        this.cooldownUntil.set(serverName, this.now() + Math.min(this.cooldownMs * 2 ** (failures - 1), this.maxCooldownMs));
         this.emit({ name: serverName, status: 'failed', error: lastError });
         return { serverName, status: 'failed', error: lastError };
     }
