@@ -98,3 +98,11 @@ it('clears expired claims and abandoned runs only in the moving project before c
     expect((await moveAutomations(tx, 'owner', 'p', prepare)).moveId).toBeTruthy();
     expect(tx.automationRun.updateMany).toHaveBeenCalledTimes(2);
 });
+
+it('inspects only live automation IDs before freezing', async () => {
+    const { tx } = fixture();
+    const findMany = vi.fn(async () => [{ id: 'a' }]);
+    Object.assign(tx.automation, { findMany });
+    expect(await moveAutomations(tx, 'owner', 'p', { action: 'inspect' })).toMatchObject({ count: 1, ids: ['a'] });
+    expect(findMany).toHaveBeenCalledWith({ where: { projectId: 'p', deletedAt: null }, select: { id: true } });
+});

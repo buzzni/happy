@@ -29,7 +29,11 @@ export async function moveAutomations(tx: Tx, actor: string, projectId: string, 
     check(config == null || typeof config === 'object' && !Array.isArray(config));
     const source = config?.machineId;
     const pending = project.automationMove ? JSON.parse(project.automationMove) as { source: string; target: string; moveId: string } : null;
-    if (body.action === 'inspect') return { source, directory: config?.workspaceDir, target: pending?.target, moveId: pending?.moveId ?? null };
+    if (body.action === 'inspect') {
+        const live = await tx.automation.findMany({ where: { projectId, deletedAt: null }, select: { id: true } });
+        return { source, directory: config?.workspaceDir, target: pending?.target, moveId: pending?.moveId ?? null,
+            count: live.length, ids: live.map(row => row.id) };
+    }
     check(body.source === source && body.target !== source);
     check(!pending || pending.source === source && pending.target === body.target);
     const where = { id: projectId };

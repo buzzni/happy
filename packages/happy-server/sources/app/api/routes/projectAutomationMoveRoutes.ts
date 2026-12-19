@@ -11,7 +11,11 @@ export function projectAutomationMoveRoutes(app: Fastify) {
         preHandler: app.authenticate, schema: { params: z.object({ projectId: z.string().min(1) }), body: moveSchema },
     }, async (request, reply) => {
         const token = request.headers['x-internal-token'];
-        if (!isServerBackedAutomationEnabled() || typeof token !== 'string' || !verifyInternalToken(token, process.env.INTERNAL_FEED_TOKEN)) {
+        if (typeof token !== 'string' || !verifyInternalToken(token, process.env.INTERNAL_FEED_TOKEN)) {
+            return reply.code(403).send({ error: 'forbidden' });
+        }
+        if (!isServerBackedAutomationEnabled()) {
+            if (request.body.action === 'inspect') return reply.send({ disabled: true, absent: true, moveId: null });
             return reply.code(403).send({ error: 'forbidden' });
         }
         const { projectId } = request.params;
