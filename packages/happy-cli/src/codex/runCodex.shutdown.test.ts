@@ -22,6 +22,7 @@ const fixture = vi.hoisted(() => ({
     markDispatched: null as null | (() => void),
     send: vi.fn(),
     startThread: vi.fn(),
+    injectItems: vi.fn(async () => ({})),
     recoverMcp: vi.fn(async (_input: { includeRuntimeStatuses?: boolean }): Promise<import('./codexMcpRuntimeRecovery').CodexMcpRecoveryResult> => ({ status: 'ready', affectedServers: [] })),
     readMcpStatuses: vi.fn(async (): Promise<import('@slopus/happy-wire').McpRuntimeServerStatus[]> => []),
     getOrCreateSession: vi.fn(async () => ({ id: 'lesson-session' })),
@@ -139,6 +140,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     setEventHandler = (handler: (event: unknown) => void) => { fixture.emit = handler; };
     supportsGoalActions = () => false;
     hasActiveThread = () => Boolean(this.threadId);
+    injectItems = fixture.injectItems;
     threadContext = () => 'thread-context';
     startThread = async (options: unknown) => { fixture.startThread(options); this.threadId = 'thread'; return { threadId: 'thread', model: 'test' }; };
     readThread = (options: { threadId: string; includeTurns: boolean }) => fixture.readThread(options);
@@ -312,6 +314,8 @@ describe('Codex runtime producer bookkeeping', () => {
         expect(fixture.send).toHaveBeenCalledWith('Explicit resume model', expect.objectContaining({ model: 'gpt-6.1-sol', effort: 'high' }));
         if (threadId) {
             expect(resumed).toHaveBeenCalled();
+            expect(fixture.injectItems).toHaveBeenCalledWith(expect.objectContaining({ threadId }));
+            expect(fixture.injectItems.mock.invocationCallOrder[0]).toBeLessThan(fixture.send.mock.invocationCallOrder[0]);
             expect(fixture.startThread).not.toHaveBeenCalled();
         }
         else expect(fixture.startThread).toHaveBeenCalledWith(expect.objectContaining({ model: 'gpt-6.1-sol' }));
