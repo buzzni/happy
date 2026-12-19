@@ -1665,6 +1665,34 @@ describe('managed Claude setup-token runtime', () => {
     await current.runtime.groupSync(sync(2, null))
     expect(current.state.slots.map(slot => slot.managedAccountId)).toEqual([A])
   })
+
+  it('co-owns a slot another PC identity installed identically: usage reads and token rotation work on the member PC', async () => {
+    const env = { HAPPY_APLUS_STUDIO_ORIGIN: STUDIO }
+    const key = { version: 1, type: 'claude-collector-v1', algorithm: 'Ed25519', keyId: signing.keyId, publicKeyBase64: signing.publicKeyBase64, audience: `claude-collector-v1@${STUDIO}` }
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(key)))
+    const permitId = randomUUID()
+    const claims = { v: 1, type: 'claude-collector-v1', aud: `claude-collector-v1@${STUDIO}`, keyId: signing.keyId, companyId: 'company-1', userId: 'user-1', machineId: 'machine-1',
+      managedAccountId: A, credentialGeneration: 1, policyRevision: 1, permitId, reservedAt: NOW - 1_000, transportDeadline: NOW + 9_000, expiresAt: NOW + 29_000 }
+    const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url')
+    const usageRead = { version: 1, companyId: 'company-1', userId: 'user-1', machineId: 'machine-1', managedAccountId: A, accountRef: randomUUID(), permitId,
+      credentialGeneration: 1, policyRevision: 1, grant: `${encoded}.${sign(null, Buffer.from(encoded), signing.privateKey).toString('base64url')}` }
+    try {
+      const former = fakeMachine([], null, { machineId: 'machine-old' })
+      await former.runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-old', provider: 'claude',
+        generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a'))) })
+      const current = fakeMachine(former.state.slots, former.state.active, { files: former.files, machineId: 'machine-1', env })
+      await current.runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+      // Custody passed: the read stops only at the fake runtime, which has no organization collector.
+      expect(await current.runtime.collectorProbe(usageRead, 'machine-1')).toMatchObject({ error: 'COLLECTOR_RUNTIME_UNSUPPORTED' })
+      // The former registration never syncs again here, so the member's assignment must be able to rotate the token itself.
+      expect(await current.runtime.groupSync(sync(2, payload(managed(A, 2, fakeToken('b'))))))
+        .toMatchObject({ reconciled: true, appliedCredentials: [{ managedAccountId: A, credentialGeneration: 2 }] })
+      expect(current.state.slots.find(slot => slot.managedAccountId === A)!.credentials).toEqual(managed(A, 2, fakeToken('b')).credentials)
+      // Co-owning does not take the slot away: the former entry still desires it, so revoking the member keeps it.
+      await current.runtime.groupSync(sync(3, null))
+      expect(current.state.slots.map(slot => slot.managedAccountId)).toEqual([A])
+    } finally { fetcher.mockRestore() }
+  })
 })
 
 it.each(['none', 'revoke', 'generation', 'expiry'] as const)('authorizes an exact personal child through the real prepared launch gate (%s)', async change => {
