@@ -65,6 +65,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     setUserInputHandler = vi.fn();
     supportsGoalActions = () => goalActionsSupported;
     hasActiveThread = () => true;
+    threadContext = () => 'thread-context';
     readThread = vi.fn(async () => ({ thread: { id: 'thread-1', turns: [] } }));
     async connect() { await onConnect?.(); }
     async resumeThread() { return { id: 'thread-1' }; }

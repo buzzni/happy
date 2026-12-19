@@ -313,6 +313,43 @@ describe('createChannelHostSupervisor', () => {
         expect(supervisor.canDeliver()).toBe(true);
     });
 
+    // Saycode specs/automation-result-delivery-shared-pc R6 — a host that checks the run principal on a shared PC says
+    // so, and says whom it serves once bound, so Desktop offers delivery there only to that person.
+    it('advertises a principal-checking host and the user it serves, updated as it binds and unbinds', async () => {
+        const supervisor = make();
+        supervisor.start();
+        children[0].send({ ...ready, deliver: 1, deliverPrincipal: 1 });
+        await flush();
+        expect(advertisements.at(-1)).toEqual({ ...advertisement, deliver: 1, deliverPrincipal: 1 });
+        children[0].send({ t: 'binding', boundUserId: 'U-bound' });
+        await flush();
+        expect(advertisements.at(-1)).toEqual({ ...advertisement, deliver: 1, deliverPrincipal: 1, boundUserId: 'U-bound' });
+        children[0].send({ t: 'binding', boundUserId: null });
+        await flush();
+        expect(advertisements.at(-1)).toEqual({ ...advertisement, deliver: 1, deliverPrincipal: 1 });
+        for (const boundUserId of [42, '', 'x'.repeat(201)]) children[0].send({ t: 'binding', boundUserId });
+        await flush();
+        expect(advertisements.at(-1)).toEqual({ ...advertisement, deliver: 1, deliverPrincipal: 1 });
+    });
+
+    it('ignores a binding from a host that has not said ready', async () => {
+        const supervisor = make();
+        supervisor.start();
+        children[0].send({ t: 'binding', boundUserId: 'U-bound' });
+        await flush();
+        expect(advertisements).toEqual([]);
+    });
+
+    it('carries the run principal to the host with the delivery', async () => {
+        const supervisor = make();
+        supervisor.start();
+        children[0].send({ ...ready, deliver: 1, deliverPrincipal: 1 });
+        await flush();
+        void supervisor.deliver({ ...deliverRequest, principalUserId: 'U-bound' });
+        await flush();
+        expect(children[0].written.find((line) => line.t === 'deliver')).toMatchObject({ request: { principalUserId: 'U-bound' } });
+    });
+
     it('never asks an older host to deliver, since it would drop the message without an answer', async () => {
         const supervisor = make();
         expect(supervisor.canDeliver()).toBe(false);
@@ -336,7 +373,8 @@ describe('createChannelHostSupervisor', () => {
         children[0].send({ t: 'deliver-result', id: line.id, status: 'sent' });
         await expect(sent).resolves.toBe('sent');
 
-        const refused = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-2:result' });
+        const refusals: string[] = [];
+        const refused = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-2:result' }, (code) => refusals.push(code));
         await flush();
         const second = children[0].written.filter((entry) => entry.t === 'deliver')[1]!;
         children[0].send({ t: 'deliver-result', id: second.id, status: 'refused', code: 'TARGET_GONE' });
@@ -344,11 +382,19 @@ describe('createChannelHostSupervisor', () => {
         expect(logs).toContain('deliver-refused:TARGET_GONE');
 
         // A host whose runtime has not opened yet is not there to send: the caller may try again.
-        const early = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-3:result' });
+        const early = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-3:result' }, (code) => refusals.push(code));
         await flush();
         const third = children[0].written.filter((entry) => entry.t === 'deliver')[2]!;
         children[0].send({ t: 'deliver-result', id: third.id, status: 'refused', code: 'NOT_READY' });
         await expect(early).resolves.toBe('unsupported');
+
+        // The refusal's closed code reaches the caller, and an open one only as UNKNOWN.
+        const odd = supervisor.deliver({ ...deliverRequest, dedupeKey: 'run-4:result' }, (code) => refusals.push(code));
+        await flush();
+        const fourth = children[0].written.filter((entry) => entry.t === 'deliver')[3]!;
+        children[0].send({ t: 'deliver-result', id: fourth.id, status: 'refused', code: 'not a code' });
+        await expect(odd).resolves.toBe('failed');
+        expect(refusals).toEqual(['TARGET_GONE', 'NOT_READY', 'UNKNOWN']);
     });
 
     it('treats a delivery whose answer never came as possibly sent', async () => {

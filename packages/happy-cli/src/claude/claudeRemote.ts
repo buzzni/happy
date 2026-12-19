@@ -6,6 +6,7 @@ import type { ClaudeLessonReviewLifecycle } from './session';
 import type { LessonProposalTurn } from '@/utils/lessonProposalTurn';
 import type { TurnCardSwitch } from './utils/turnCardTools';
 import { clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { createCarryOverPromptBlocks, type CarryOverTurn } from '@/prompt/carryOverPromptBlocks';
 import { EnhancedMode } from "./loop";
 import { endManagedTurnInput } from '@/managed/managedGracefulStop';
 
@@ -28,6 +29,7 @@ import { bindManagedQueryOptions } from '@/launcher/managedClaudeOptions'
 import type { ClaudeTitleBridge } from './claudeOffTurnTitle'
 import { sideQuestionRequestOf, type ClaudeSideQuestionChannel } from './claudeSideQuestion'
 import { query, type QueryOptions, type SDKMessage, type SDKSystemMessage, AbortError, SDKUserMessage } from '@/claude/sdk'
+import { notifyWindowsSessionInit } from './utils/generateHookSettings'
 import type { MessageParam } from '@anthropic-ai/sdk/resources'
 import { mapToClaudeMode } from "./utils/permissionMode";
 import { currentRootClaudeContext, resolveRootClaudeLaunch } from "./utils/rootClaudeMode";
@@ -83,7 +85,8 @@ import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import { applyAppProfile, type ClaudeAppProfile } from './appProfile';
 import { filterClaudeIntegrations, readClaudeIntegrations } from '@/integrationPolicy/claudeFilter';
-import { blockedLaunchMcpServers } from '@/integrationPolicy/identity';
+import { blockedLaunchMcpServers, cuaShadowBlocked } from '@/integrationPolicy/identity';
+import { CUA_DRIVER_SERVER } from '@/toolPolicy/cuaShadow';
 import { integrationReportRequested, reportIntegrations } from '@/integrationPolicy/report';
 import { currentIntegrationRule, defaultIntegrationPolicyDir, notedLaunchMcpServers } from '@/integrationPolicy/rule';
 import { AppWarmTurnError, type ClaudeAppWarmStart } from './appWarm';
@@ -562,6 +565,14 @@ async function runClaudeRemote(
     opts.turnCards?.setArchives(initial.mode.saycodePromptBlocks?.archiveRequest === true);
     // A block marked for one turn goes with that turn's input, never into the prompt this provider keeps.
     const launchedPrompt = splitTurnOnlyPromptBlocks(initial.mode.appendSystemPrompt, initial.mode.turnOnlyPromptTokens);
+    /*
+     * Blocks the client marked as carrying over (its personal memory in a private project) that a completed turn of this
+     * provider already put in its context: left out of later inputs until they change, a turn goes without them, or the
+     * context resets (Saycode specs/personal-memory-next-stages R16–R19). This provider's own: a new one starts empty.
+     */
+    const carryOver = createCarryOverPromptBlocks();
+    // Assigned by `withTurnPrompt`, which control-flow narrowing does not follow.
+    let carryOverTurn = null as CarryOverTurn | null;
     const promptOptions = buildClaudeSystemPromptOptions({
         customSystemPrompt: initial.mode.customSystemPrompt,
         appendSystemPrompt: launchedPrompt.provider,
@@ -614,6 +625,8 @@ async function runClaudeRemote(
     // R13: a server a Desktop extension added is judged by its extension, and left out of this launch's map.
     const launchBlocked = blockedLaunchMcpServers(integrationRule, notedLaunchMcpServers(), mergedMcpServers);
     for (const name of launchBlocked) delete mergedMcpServers[name];
+    // The person's own cua-driver is already in `blocked`; the shadow that would run it leaves with it.
+    if (cuaShadowBlocked(integrationRule, mergedMcpServers)) delete mergedMcpServers[CUA_DRIVER_SERVER];
     const blocked = [
         ...(integrationFilter?.blocked ?? []).map(item => ({ key: item.key, label: item.kind === 'plugin' ? `${item.name} 플러그인` : `${item.name} MCP` })),
         ...launchBlocked.map(name => ({ key: `launch:${name}`, label: `${name} 확장 MCP` })),
@@ -853,9 +866,10 @@ function readTurnText(content: unknown): string {
         if (isCommandInput(raw) || raw === CLAUDE_TRANSIENT_CONTINUE_PROMPT) return content;
         // A scheduled turn whose result the app sends (Saycode specs/automation-result-channel-delivery R9) carries
         // its guidance the same way: a provider kept for background work never reads a new system prompt.
+        carryOverTurn = carryOver.prepare(clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added, turnMode.carryOverPromptTokens);
         const turnPrompt = [
             turnMode.saycodePromptBlocks?.automationDelivery === true ? AUTOMATION_DELIVERY_PROMPT : undefined,
-            clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added,
+            carryOverTurn.send,
         ].filter(Boolean).join('\n\n');
         if (!turnPrompt) return content;
         return typeof content === 'string' ? `${turnPrompt}\n\n${content}` : [{ type: 'text' as const, text: turnPrompt }, ...content];
@@ -993,6 +1007,8 @@ function readTurnText(content: unknown): string {
             parent_tool_use_id: null,
             message: { role: 'user', content: instruction ? `${instruction}\n\n${recalled.content}` : recalled.content },
         });
+        // Where a steer lands in the provider's input is not observable: the next turn resends what carries over.
+        carryOver.reset();
         return true;
     };
     opts.onActiveInputReady?.(sendActiveInput);
@@ -1163,6 +1179,11 @@ function readTurnText(content: unknown): string {
                 continue;
             }
 
+            // A compaction summarizes earlier inputs, carried-over blocks with them: the next turn sends them again.
+            if (message.type === 'system' && (message as { subtype?: unknown }).subtype === 'compact_boundary') {
+                carryOver.reset();
+            }
+
             if (message.type === 'system' && message.subtype === 'session_state_changed') {
                 providerIdle = message.state === 'idle';
                 if (providerIdle && heldResult && backgroundWaitExpiry) {
@@ -1212,6 +1233,7 @@ function readTurnText(content: unknown): string {
                 }
 
                 const systemInit = message as SDKSystemMessage;
+                if (process.platform === 'win32' && systemInit.session_id) notifyWindowsSessionInit(sdkOptions, systemInit.session_id);
                 opts.onUsageTranscriptLocation?.(
                     getProjectPath(providerPath, processSandbox?.claudeConfigDir ?? transcriptConfigDirectory),
                     systemInit.session_id,
@@ -1266,6 +1288,10 @@ function readTurnText(content: unknown): string {
             // Handle result messages
             if (message.type === 'result') {
                 automationResultReceived = true;
+                // Only a turn that ended normally put its carried-over blocks in the context.
+                if (message.subtype === 'success' && !(message as { is_error?: boolean }).is_error) carryOverTurn?.settle();
+                else carryOver.reset();
+                carryOverTurn = null;
                 finishTurnLatency('no-text');
                 const awaitsProvider = providerIdle === null
                     ? awaitedBackgroundTaskIds.size > 0

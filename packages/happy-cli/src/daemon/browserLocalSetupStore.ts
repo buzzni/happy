@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { resolveExtensionDir, resolveExtensionId } from '@/commands/browser'
 import type { BrowserSetupPolicy } from './browserBridge'
-import { chromeAccessGeneration, chromeBasicGrantSchema, SETTINGS_CHROME_APPROVAL } from './chromeBasicAccess'
+import { GENERAL_CHROME_APPROVAL, chromeAccessGeneration, chromeBasicGrantSchema, SETTINGS_CHROME_APPROVAL } from './chromeBasicAccess'
 
 export async function readBrowserSetupPolicy(file: string): Promise<BrowserSetupPolicy> {
     let raw: string
@@ -24,6 +24,8 @@ export async function readBrowserSetupPolicy(file: string): Promise<BrowserSetup
         if (row.settingsApprovalGeneration !== undefined && !chromeAccessGeneration.safeParse(row.settingsApprovalGeneration).success) {
             throw new Error('INVALID_BROWSER_SETUP_POLICY')
         }
+        if (row.generalControlGeneration !== undefined && !chromeAccessGeneration.safeParse(row.generalControlGeneration).success) throw new Error('INVALID_BROWSER_SETUP_POLICY')
+        if ((row.basicAccess as { policyRevision?: string } | undefined)?.policyRevision === GENERAL_CHROME_APPROVAL) throw new Error('INVALID_BROWSER_SETUP_POLICY')
         if ((row.basicAccess as { policyRevision?: string } | undefined)?.policyRevision === SETTINGS_CHROME_APPROVAL) {
             throw new Error('INVALID_BROWSER_SETUP_POLICY')
         }

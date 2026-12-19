@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fixture = vi.hoisted(() => ({
+    readProjectLesson: undefined as undefined | ((id: string) => Promise<unknown>),
     submit: null as null | ((input: { token: string; proposal: unknown }) => { accepted: boolean }),
     aborted: false,
     token: '',
@@ -77,6 +78,7 @@ vi.mock('@/codex/codexMcpRuntimeRecovery', () => ({ CodexMcpRuntimeRecovery: cla
     };
 } }));
 vi.mock('@/claude/utils/startHappyServer', () => ({ startHappyServer: vi.fn(async (_session, options) => {
+    fixture.readProjectLesson = options.readProjectLesson;
     fixture.submit = options.proposeLesson;
     return { url: 'http://127.0.0.1:1', toolNames: ['propose_lesson'], stop: vi.fn() };
 }) }));
@@ -95,6 +97,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     setEventHandler = (handler: (event: unknown) => void) => { fixture.emit = handler; };
     supportsGoalActions = () => false;
     hasActiveThread = () => Boolean(this.threadId);
+    threadContext = () => 'thread-context';
     clearThreadState = () => { this.threadId = null; };
     startThread = async (options: unknown) => { fixture.startThread(options); this.threadId = 'thread'; return { threadId: 'thread', model: 'test' }; };
     readThread = (options: { threadId: string; includeTurns: boolean }) => fixture.readThread(options);
@@ -226,6 +229,63 @@ describe('Codex linked pull request tools', () => {
 });
 
 describe('Codex foreground lesson proposal wiring', () => {
+    it('hides the detail tool when the loaded store lacks delivery support', async () => {
+        vi.stubEnv('HAPPY_AUTOMATION_RUN_ONCE', '1');
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'Verify the listener');
+        vi.stubEnv('HAPPY_WRITE_SCOPE_SESSION', undefined);
+        vi.stubEnv('HAPPY_SANDBOX_POLICY_MODE', undefined);
+        fixture.aborted = false;
+        const turn = { supportsLessonLookup: false, recall: vi.fn(async () => ({ outcome: 'no_match' as const })), acknowledge: vi.fn() };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn, review: null, sessionKind: 'foreground' } });
+        expect(turn.recall).toHaveBeenCalledWith(expect.objectContaining({ enableLessonLookup: false }));
+        expect(fixture.readProjectLesson).toBeUndefined();
+    });
+
+    it.each([false, true])('closes lesson lookup before local history runs (provider failed: %s)', async (fails) => {
+        vi.stubEnv('HAPPY_AUTOMATION_RUN_ONCE', '1');
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', 'Verify the listener');
+        vi.stubEnv('HAPPY_WRITE_SCOPE_SESSION', undefined);
+        vi.stubEnv('HAPPY_SANDBOX_POLICY_MODE', undefined);
+        fixture.aborted = false;
+        let lookupSignal!: AbortSignal;
+        const readLesson = vi.fn(async () => lookupSignal.aborted ? null : { lessonId: 'l' });
+        const turn = {
+            supportsLessonLookup: true,
+            recall: vi.fn(async ({ detailSignal, signal }) => {
+                lookupSignal = detailSignal ?? signal;
+                return { outcome: 'selected', block: 'Procedure here', ticket: {}, readLesson };
+            }),
+            acknowledge: vi.fn(async () => true),
+        };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { createCheckpointSessionComposition } = await import('@/checkpoint/checkpointSessionComposition');
+        const reads: unknown[] = [];
+        vi.mocked(createCheckpointSessionComposition).mockResolvedValueOnce({
+            sandboxConfig: undefined,
+            localHistory: {
+                beforeTurn: async () => ({ operationId: 'turn-1', checkpointId: 'a'.repeat(40), providerPath: process.cwd() }),
+                afterTurn: async () => { reads.push(await fixture.readProjectLesson!('l')); },
+            },
+        });
+        fixture.onSend = async () => {
+            const steer = fixture.session.rpcHandlerManager.registerHandler.mock.calls.find(([name]) => name === 'steer')![1] as (input: unknown) => Promise<unknown>;
+            await steer({ text: 'Also check the second listener' });
+            reads.push(await fixture.readProjectLesson!('l'));
+            if (fails) throw new Error('provider unavailable');
+        };
+        const { runCodex } = await import('./runCodex');
+        await runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn: turn as never, review, sessionKind: 'foreground' } });
+        expect(turn.recall).toHaveBeenCalledWith(expect.objectContaining({ enableLessonLookup: true }));
+        expect(fixture.send.mock.calls[0][0]).toContain('Procedure here');
+        expect(reads).toEqual([{ lessonId: 'l' }, null]);
+        expect(lookupSignal.aborted).toBe(true);
+        expect(await fixture.readProjectLesson!('l')).toBeNull();
+        expect(readLesson).toHaveBeenCalledOnce();
+    });
+
     it.each(['prepare_rejected', 'late_channel_cancel', 'abort_during_permit', 'accepted', 'abort_during_recall'] as const)(
         'starts stateful host memory only after channel execution admission (%s)', async (scenario) => {
             for (const key of Object.keys(process.env)) {

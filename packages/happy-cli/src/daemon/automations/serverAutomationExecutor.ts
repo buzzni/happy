@@ -2,6 +2,8 @@ import { stripProviderCredentialOverrides } from '@/managed/managedStartup'
 import type { AutomationProjectEnvironmentResult } from './automationProjectEnvironment'
 import { mergePullRequestFiles, type PullRequestFiles } from './queryGithubPullRequests'
 import { randomUUID } from 'node:crypto'
+import type { SessionRuntimeState } from '../types'
+import { IN_TURN_RUNTIME_STALE_MS } from '../restartDrain'
 import type { LegacyDispatchReservation } from '@/utils/workspaceTurnAdmission'
 import { buildScheduledRunPrompt } from '@/utils/scheduledRunPrompt'
 import { automationExecutionSessionId, isAutomationExecutionSessionId, type AutomationRunHeartbeatRequest } from '@slopus/happy-wire'
@@ -91,6 +93,8 @@ export interface ServerAutomationTransport {
   start(input: { runId: string; claimToken: string }): Promise<TransportResult>
   heartbeat(input: AutomationRunHeartbeatRequest): Promise<TransportResult>
   report(input: PendingAutomationReport): Promise<TransportResult>
+  /** Saycode specs/automation-result-delivery-shared-pc R4 — the channel host's refusal on the run's history; null clears it. */
+  recordDelivery?(input: { runId: string; code: string | null }): Promise<TransportResult>
   /** specs/scheduled-missed-run-policy R4·R5 — 놓친 회차 공백 하나를 서버 이력의 한 행으로 기록한다. */
   recordMissed?(input: {
     automationId: string
@@ -278,6 +282,8 @@ export interface ServerAutomationExecutorInput {
     archive?: true
   }) => Promise<{ ok: true } | { ok: false; dirty: boolean; error: string }>
   isSessionRunning: (sessionId: string) => boolean
+  /** Only a live child's report can establish that its previous turn ended. */
+  getSessionRuntime?: (sessionId: string) => SessionRuntimeState | undefined
   /**
    * 자식 세션이 보고한 사용자 입력 대기(질문·계획·권한 승인). 예약 회차의 대기 게이트가 쓴다
    * (aplus-dev-studio-desktop #2196). 없으면 게이트는 늘 열린다.
@@ -313,7 +319,8 @@ const HEARTBEAT_MS = 60_000
 // 만료되게 한다 — 그래야 다음 틱이 다시 claim 할 수 있다.
 export const RUN_HEARTBEAT_MAX_MS = 10 * 60_000
 // 실행이 어느 await 에서 멈췄는지 heartbeat 상한 로그에 남기기 위한 진행 표시.
-type RunTrace = { step: string }
+/** `principalUserId`: the run principal Studio judged (Saycode specs/automation-result-delivery-shared-pc R2). */
+type RunTrace = { step: string; principalUserId?: string }
 /** 틱 워치독이 이 tick 을 버렸다 — 다음 단계로 넘어가지 않고 run 을 실패로 보고해 서버가 풀게 한다. */
 class TickAbandonedError extends Error {
   constructor(readonly step: string) {
@@ -489,6 +496,18 @@ function buildAgentTaskPrompt(
   ].join('\n')
 }
 
+// Remote agents that do not exit after a turn can leave a healthy idle process behind.
+// Only a recent, clean turn end is evidence that a manual request can proceed.
+function finishedRemoteTurn(input: ServerAutomationExecutorInput, sessionId: string, agent: ServerAutomationPayload['agent']): boolean {
+  if (!agent || agent === 'claude' || agent === 'codex') return false
+  const runtime = input.getSessionRuntime?.(sessionId)
+  if (!runtime?.lastTurnEndAt || runtime.thinking || runtime.hasOpenToolCall || runtime.pendingUserInput
+    || runtime.launchedBackgroundJob || runtime.mode === 'local' || runtime.terminalScreen) return false
+  return runtime.updatedAt >= input.now - IN_TURN_RUNTIME_STALE_MS
+    && runtime.lastTurnEndAt <= runtime.updatedAt
+    && (runtime.lastUserInteractionAt ?? 0) <= runtime.lastTurnEndAt
+}
+
 function serverNow(cache: ServerAutomationCacheState, localNow: number): number {
   if (cache.syncedAt === 0) return localNow
   return cache.serverTime + Math.max(0, localNow - cache.syncedAt)
@@ -578,18 +597,19 @@ async function flushPendingReports(input: ServerAutomationExecutorInput): Promis
  */
 function announceSettledRun(
   input: ServerAutomationExecutorInput,
-  settled: { automationId: string; runId: string; payload: ServerAutomationPayload | undefined }
+  settled: { automationId: string; runId: string; payload: ServerAutomationPayload | undefined; principalUserId?: string }
     & ({ failed: true; failureCode: string | null } | { failed: false; sessionId: string | null }),
 ): void {
   if (!input.delivery || !settled.payload) return
   const { automationId, runId, payload } = settled
+  const principal = settled.principalUserId ? { principalUserId: settled.principalUserId } : {}
   try {
     if (settled.failed) {
-      void input.delivery.runFailed({ automationId, runId, payload, failureCode: settled.failureCode })
+      void input.delivery.runFailed({ automationId, runId, payload, failureCode: settled.failureCode, ...principal })
         .catch((error) => input.logDebug?.(`[server-automation] run=${runId} delivery failed: ${error}`))
     } else {
       input.delivery.runStarted({
-        automationId, runId, payload, sessionId: settled.sessionId, awaitsTurn: Boolean(payload.conversation),
+        automationId, runId, payload, sessionId: settled.sessionId, awaitsTurn: Boolean(payload.conversation), ...principal,
       })
     }
   } catch (error) {
@@ -1922,6 +1942,7 @@ async function executeStartedRun(
   const mcpContext = agentTaskDispatch
     ? { ok: true as const, value: null }
     : await input.resolveMcpSpawnContext(run)
+  if (mcpContext.ok && mcpContext.value?.principalUserId) trace.principalUserId = mcpContext.value.principalUserId
   if (!mcpContext.ok) {
     input.logDebug?.(
       `[server-automation] run=${run.runId} automation=${automation.automationId}`
@@ -2328,12 +2349,16 @@ export async function runServerAutomationTick(
     const waitingSessionId = payload.githubTrigger || payload.contextPolicy || retryDue
       ? null
       : previousRunWaitingSessionId(payload.conversation?.sessionId ?? schedule.lastSessionId, input)
+    // Deferring behind a busy session moves only the local check, never the manual claim time.
+    const manualAt = automation.runRequestedAt != null
+      && (schedule.nextRunAt === automation.runRequestedAt || schedule.deferredRunRequestAt === automation.runRequestedAt)
+      ? automation.runRequestedAt : undefined
     if (!waitingSessionId && !payload.githubTrigger && !payload.conversation
-      && schedule.lastSessionId
-      && input.isSessionRunning(schedule.lastSessionId)) {
+      && schedule.lastSessionId && input.isSessionRunning(schedule.lastSessionId)
+      && (retryDue || manualAt == null || payload.contextPolicy || !finishedRemoteTurn(input, schedule.lastSessionId, payload.agent))) {
       // 보류한 재시도는 그대로 두고 다음 틱에 다시 본다 — 정규 시각을 당기면 재시도가 정규 실행에 밀려 버려진다.
       // 미루는 것이 즉시 실행 요청이면 그 시각을 남긴다 — 미룬 시각은 요청과 달라져 놓침으로 잘못 셀 수 있다.
-      if (!retryDue) scheduleNextTick(input, automation.automationId, now, 1, automation.runRequestedAt != null && schedule.nextRunAt === automation.runRequestedAt ? automation.runRequestedAt : undefined)
+      if (!retryDue) scheduleNextTick(input, automation.automationId, now, 1, manualAt)
       continue
     }
     const dispatchesGithubWork = payload.githubTrigger
@@ -2386,10 +2411,12 @@ export async function runServerAutomationTick(
         recordsMissedRuns: cache.missedRunRecord === true, catchesUp: cache.catchUpClaim === true,
       }, automation, payload, schedule, now)
       if (missed === 'retry' || missed === 'recorded') continue
+      // Recording a gap can move a regular occurrence to a new slot.
+      const scheduledFor = manualAt ?? schedule.nextRunAt
       const claim = await input.transport.claim({
         automationId: automation.automationId,
         generation: automation.generation,
-        scheduledFor: schedule.nextRunAt,
+        scheduledFor,
         ...(missed === 'catch-up' ? { catchUp: true as const } : {}),
       })
       if (!claim.ok || !claim.value) {
@@ -2401,9 +2428,9 @@ export async function runServerAutomationTick(
           input.logDebug?.(`[server-automation] ${automation.automationId} once claim denied; original occurrence retained for reconfirmation`)
           continue
         }
-        if (claim.error === 'already-claimed') markOnceOccurrenceSpent(input, automation.automationId, payload, schedule.nextRunAt)
+        if (claim.error === 'already-claimed') markOnceOccurrenceSpent(input, automation.automationId, payload, scheduledFor)
         if (claim.error === 'claim-denied' || claim.error === 'already-claimed'
-          || (claim.error === 'active-run' && schedule.runRequestRevision == null)) {
+          || (claim.error === 'active-run' && scheduledFor !== automation.runRequestedAt)) {
           advanceSchedule(input, automation.automationId, payload, now)
           deferInactiveGithubIssueProgressMarkerCleanup(input, automation, payload)
           if (payload.githubTrigger) schedulePendingGithubEvent(input, automation, now)
@@ -2415,7 +2442,7 @@ export async function runServerAutomationTick(
         continue
       }
 
-      markOnceOccurrenceSpent(input, automation.automationId, payload, schedule.nextRunAt)
+      markOnceOccurrenceSpent(input, automation.automationId, payload, scheduledFor)
       advanceSchedule(input, automation.automationId, payload, now)
       runId = claim.value.runId as string
       claimToken = claim.value.claimToken as string
@@ -2537,9 +2564,9 @@ export async function runServerAutomationTick(
       report = { ...report, failureCode: unreachableRetryFailureCode(report.failureCode, retry.attempt) }
     }
     if (result.outcome === 'ERROR') {
-      announceSettledRun(input, { automationId: automation.automationId, runId, payload, failed: true, failureCode: report.failureCode ?? null })
+      announceSettledRun(input, { automationId: automation.automationId, runId, payload, failed: true, failureCode: report.failureCode ?? null, principalUserId: trace.principalUserId })
     } else if (result.outcome === 'WOKE') {
-      announceSettledRun(input, { automationId: automation.automationId, runId, payload, failed: false, sessionId: result.sessionId })
+      announceSettledRun(input, { automationId: automation.automationId, runId, payload, failed: false, sessionId: result.sessionId, principalUserId: trace.principalUserId })
     }
     const state = input.runtimeStore.read()
     input.runtimeStore.write({ ...state, pendingReports: [...state.pendingReports, report] })

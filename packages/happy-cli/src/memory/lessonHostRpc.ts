@@ -194,6 +194,23 @@ function readCurrentTarget(value: unknown, lessonId: string): Record<string, unk
     };
 }
 
+// Project only the fields the activity panel needs. In particular, never
+// forward session identifiers or arbitrary trace payloads from the store.
+function lessonActivity(value: unknown) {
+    if (!Array.isArray(value)) return {};
+    const recentActivity = value.slice(0, 5).flatMap(item => {
+        if (!item || typeof item !== 'object') return [];
+        const { phase, at, revision, renderedSteps } = item;
+        if (phase !== 'selected' && phase !== 'delivered' && phase !== 'read') return [];
+        if (typeof at !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(at)
+            || !Number.isFinite(Date.parse(at)) || new Date(at).toISOString() !== at) return [];
+        if (revision !== null && (!Number.isSafeInteger(revision) || revision <= 0)) return [];
+        return [{ phase, at, revision, ...(phase === 'delivered' && Number.isSafeInteger(renderedSteps) && renderedSteps >= 0
+            ? { renderedSteps } : {}) }];
+    });
+    return { recentActivity };
+}
+
 function flattenLesson(row: unknown, recallEnabled: boolean): unknown | null {
     if (!row || typeof row !== 'object') return null;
     const record = row as Record<string, unknown>;
@@ -225,6 +242,7 @@ function flattenLesson(row: unknown, recallEnabled: boolean): unknown | null {
         // never "did not happen".
         lastSelectedAt: typeof record.lastSelectedAt === 'string' ? record.lastSelectedAt : null,
         lastDeliveredAt: typeof record.lastDeliveredAt === 'string' ? record.lastDeliveredAt : null,
+        ...lessonActivity(record.recentActivity),
         lastReadAt: typeof record.lastReadAt === 'string' ? record.lastReadAt : null,
         ...optionalText('scope'),
         ...optionalText('reconsiderWhen'),

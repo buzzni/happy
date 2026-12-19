@@ -5,13 +5,18 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { createWindowsAclWorker } from './windowsAclWorker';
 import { logger } from '@/ui/logger';
 
 // Same SID/ancestor policy as Desktop windowsSecretAcl; this store owns no credential contents.
 const ACL_SCRIPT = String.raw`
 $ErrorActionPreference='Stop'
 $path=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:SAYCODE_ACL_PATH))
-$path=[IO.Path]::GetFullPath($path)
+# Normalize the local path before adding the Win32 extended-length prefix. FileInfo
+# needs the prefix for ACLs on long names even when it can enumerate their directory.
+$prefix='\\?\'
+$path=$prefix+[IO.Path]::GetFullPath($path)
+$profile=$prefix+[Environment]::GetFolderPath('UserProfile').TrimEnd('\')+'\'
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 $sid=$identity.User
 $allowed=@($sid.Value,'S-1-5-18') | Select-Object -Unique
@@ -30,7 +35,6 @@ function Assert-Ancestor($info, [bool]$root, [bool]$shielded) {
   }
 }
 function Assert-Chain([string]$target) {
-  $profile=[Environment]::GetFolderPath('UserProfile').TrimEnd('\')+'\'
   $below=$null
   for ($p=$target; $p; $p=[IO.Path]::GetDirectoryName($p)) {
     $item=$null
@@ -77,10 +81,18 @@ function Assert-Security($info) {
 }
 Assert-Chain $path
 
-if ($path -eq [IO.Path]::GetPathRoot($path) -or $path.TrimEnd('\') -eq [Environment]::GetFolderPath('UserProfile').TrimEnd('\')) { throw 'Unsafe journal root' }
+if ($path -eq [IO.Path]::GetPathRoot($path) -or $path.TrimEnd('\') -eq $profile.TrimEnd('\')) { throw 'Unsafe journal root' }
 $info=[IO.DirectoryInfo]::new($path)
 if ($info.Exists) {
  Assert-Owner $info
+ # Older owned-spawns was created with mkdir but never initialized. Repair only
+ # an empty, entirely inherited leaf. Explicit ACLs and existing data fail closed.
+ if ($env:SAYCODE_ACL_INITIALIZE -eq 'owned-empty' -and $info.Name -eq 'owned-spawns') {
+   $old=$info.GetAccessControl()
+   if (-not $old.AreAccessRulesProtected -and $old.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]).Count -eq 0 -and $info.GetFileSystemInfos().Length -eq 0) {
+     $info.SetAccessControl((New-Security $true $false))
+   }
+ }
  if ($env:SAYCODE_ACL_INITIALIZE -eq '1') { $info.SetAccessControl((New-Security $true $false)) }
 } elseif ($env:SAYCODE_ACL_INITIALIZE -eq '1') { $info.Create((New-Security $true $true)) }
 else { throw 'Journal directory disappeared' }
@@ -116,6 +128,11 @@ foreach ($file in $entries) {
  }
 }
 `;
+let daemonWorker: ReturnType<typeof createWindowsAclWorker> | undefined;
+export function enableDaemonAclWorker() {
+  return daemonWorker ??= createWindowsAclWorker(ACL_SCRIPT);
+}
+type Initialization = boolean | 'owned-empty';
 const execFileAsync = promisify(execFile);
 export const WINDOWS_ACL_TIMEOUTS_MS = [15_000, 45_000] as const;
 type WindowsAclExec = (
@@ -126,19 +143,30 @@ type WindowsAclExec = (
 
 export async function runWindowsAclCommand(
   directory: string,
-  initialize = false,
+  initialize: Initialization = false,
   archiveId = '',
   exec: WindowsAclExec = execFileAsync,
 ): Promise<void> {
   if (!/^[A-Za-z]:[\\/]/.test(directory)) throw new Error('Journal requires an absolute local path');
   const command = win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const args = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ACL_SCRIPT, 'utf16le').toString('base64')];
-  const env = { ...process.env, SAYCODE_ACL_PATH: Buffer.from(directory).toString('base64'), SAYCODE_ACL_INITIALIZE: initialize ? '1' : '0', SAYCODE_ACL_ARCHIVE_ID: archiveId };
+  const env = { ...process.env, SAYCODE_ACL_PATH: Buffer.from(directory).toString('base64'), SAYCODE_ACL_INITIALIZE: initialize === 'owned-empty' ? initialize : initialize ? '1' : '0', SAYCODE_ACL_ARCHIVE_ID: archiveId };
   for (let attempt = 0; attempt < WINDOWS_ACL_TIMEOUTS_MS.length; attempt++) {
     const timeout = WINDOWS_ACL_TIMEOUTS_MS[attempt]!;
     const startedAt = Date.now();
     try {
-      await exec(command, args, { windowsHide: true, timeout, maxBuffer: 32768, env });
+      const reuse = initialize !== true && !archiveId && exec === execFileAsync
+        ? daemonWorker?.verify(command, env, timeout) : undefined;
+      const isolated = () => exec(command, args, { windowsHide: true, timeout, maxBuffer: 32768, env });
+      // Every journal instance makes a first-access check. A protected directory
+      // needs no repair. Only the original isolated script can initialize a
+      // legacy empty inherited leaf, and it verifies the full ACL again.
+      if (reuse && initialize === 'owned-empty') {
+        try { await reuse; } catch (error) {
+          if ((error as { code?: unknown })?.code !== 1) throw error;
+          await isolated();
+        }
+      } else await (reuse ?? isolated());
       return;
     } catch (error) {
       // Keep only what explains the refusal: the execFile error's own message and cmd carry the whole encoded script.
@@ -152,7 +180,7 @@ export async function runWindowsAclCommand(
   }
 }
 
-async function protectDirectory(directory: string, initialize = false, archiveId = '') {
+async function protectDirectory(directory: string, initialize: Initialization = false, archiveId = '') {
   if (process.platform === 'win32') {
     await runWindowsAclCommand(directory, initialize, archiveId);
   } else {
@@ -163,7 +191,7 @@ async function protectDirectory(directory: string, initialize = false, archiveId
   }
 }
 /** Native observations live beside, never inside, the strict journal namespace. */
-export async function protectStandaloneObservationDirectory(directory: string, initialize = false): Promise<void> {
+export async function protectStandaloneObservationDirectory(directory: string, initialize: Initialization = false): Promise<void> {
   if (!isAbsolute(directory) || resolve(directory) !== directory) throw new Error('Invalid observation directory');
   await protectDirectory(directory, initialize);
   const info = lstatSync(directory);

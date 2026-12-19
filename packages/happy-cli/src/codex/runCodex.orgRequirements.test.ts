@@ -23,6 +23,7 @@ import type { Metadata } from '@/api/types';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { configuration } from '@/configuration';
+import { resetInputControlPolicyForTest } from '@/inputControl/rule';
 
 vi.mock('@/utils/broadKillShims', () => ({ installBroadKillShims: vi.fn() }));
 
@@ -90,6 +91,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({
         supportsGoalActions = () => false;
         get threadId() { return threadId; }
         hasActiveThread = () => threadId !== null;
+        threadContext = () => 'thread-context';
         readThread = vi.fn(async () => ({ thread: { id: threadId ?? 'thread-x', turns: [] } }));
         async connect() { await onConnect?.(); }
         async resumeThread() { clientLog.push('resumeThread'); return { threadId, model: 'test-model' }; }
@@ -182,6 +184,8 @@ describe('the real Codex consumer loop under organization requirements', () => {
         vi.mocked(logger.warn).mockClear();
         // Each scenario starts with no last known good: they share the session id that maps to it.
         rmSync(join(configuration.happyHomeDir, 'org-requirements'), { recursive: true, force: true });
+        rmSync(join(configuration.happyHomeDir, 'input-control-policy'), { recursive: true, force: true });
+        resetInputControlPolicyForTest();
         for (const key of Object.keys(process.env)) {
             if (key.startsWith('HAPPY_RECONNECT_') || key.startsWith('HAPPY_FORK')
                 || key.startsWith('HAPPY_INITIAL_') || key.startsWith('HAPPY_CREATED_BY')) delete process.env[key];
@@ -337,6 +341,50 @@ describe('the real Codex consumer loop under organization requirements', () => {
         // R16: never received, so `unknown` (Desktop shows nothing for it) and nothing enforced.
         const states = stub.updateAgentState.mock.calls.map(([update]) => (update as (state: Record<string, unknown>) => Record<string, unknown>)({}));
         expect(states.filter((state) => 'orgRequirements' in state).map((state) => state.orgRequirements)).toEqual([{ state: 'unknown' }]);
+    }, 60_000);
+
+    /** aplus-dev-studio-desktop specs/org-input-control R9 — the input control rule rides on the same lookups. */
+    function stubInputControl(answer: (lookup: number) => Record<string, unknown>) {
+        vi.stubEnv('HAPPY_APLUS_MCP_CONFIG_URL', 'http://studio.test/api/me/mcp-config');
+        const realFetch = globalThis.fetch;
+        let lookups = 0;
+        vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
+            if (!String(url).startsWith('http://studio.test/')) return realFetch(url as never, init);
+            return Response.json({ mcpServers: {}, ...answer(++lookups) });
+        }));
+    }
+    const inputControl = { version: 1, categories: ['rrn'], keywords: [] };
+    const INPUT_REFUSAL = '조직 보안 정책(입력 통제)으로 이 메시지를 AI에 보내지 않았어요. '
+        + '찾은 항목: 주민·외국인등록번호 1건(900101-1••••••). 해당 내용을 지우고 다시 보내 주세요.';
+
+    it('refuses a message the organization input control blocks, by the rule its own turn lookup brought', async () => {
+        // The session started before the organization turned input control on; the turn's lookup brings the rule.
+        stubInputControl((lookup) => lookup === 1 ? {} : { inputControl });
+        await run(async () => {
+            const queue = queues[0]!;
+            queue.pushIsolated('고객 주민번호는 900101-1234567 입니다', { permissionMode: 'yolo', model: 'gpt-5.5' } as never);
+            queue.pushIsolated('다음 질문', { permissionMode: 'yolo', model: 'gpt-5.5' } as never);
+            queue.close();
+        });
+        expect(turnsSent.map((turn) => turn.text)).toEqual([expect.stringContaining('다음 질문')]);
+        expect(JSON.stringify(turnsSent)).not.toContain('1234567');
+        const refusal = events().findIndex((ev) => ev?.t === 'text' && ev.text === INPUT_REFUSAL);
+        expect(events().slice(refusal - 1, refusal + 2).map((ev) => ev?.t)).toEqual(['turn-start', 'text', 'turn-end']);
+        expect(events()[refusal + 1]).toMatchObject({ t: 'turn-end', status: 'failed' });
+    }, 60_000);
+
+    it('ends a run-once automation whose only message the organization input control blocks', async () => {
+        stubInputControl(() => ({ inputControl }));
+        vi.stubEnv('HAPPY_AUTOMATION_RUN_ONCE', '1');
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', '고객 주민번호 900101-1234567 로 조회해 줘');
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+            run(async () => {}),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('the run-once session kept waiting')), 15_000); }),
+        ]).finally(() => clearTimeout(timer));
+        expect(turnsSent).toEqual([]);
+        expect(events()).toContainEqual(expect.objectContaining({ t: 'text', text: INPUT_REFUSAL }));
+        expect(events().some((ev) => ev?.t === 'turn-end' && ev.status === 'failed')).toBe(true);
     }, 60_000);
 
     it('behaves exactly as before when the organization releases everything', async () => {

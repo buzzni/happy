@@ -377,6 +377,44 @@ describe('claudeRemote', () => {
         });
     });
 
+    // aplus-dev-studio-desktop specs/org-integration-control R12 — the shadow proxy runs the person's own cua-driver, so a
+    // launch that turns that server off leaves the shadow out too; an allowed one keeps it.
+    it('leaves out the cua-driver shadow with the person\'s cua-driver the organization does not allow', async () => {
+        const { recordIntegrationPolicy, resetIntegrationPolicyForTest } = await import('@/integrationPolicy/rule');
+        const { claudeCuaShadowEntry } = await import('@/toolPolicy/cuaShadow');
+        const root = mkdtempSync(join(tmpdir(), 'claude-cua-policy-'));
+        writeFileSync(join(root, '.claude.json'), JSON.stringify({ mcpServers: { 'cua-driver': { command: '/Users/하늘/.local/bin/cua-driver', args: ['mcp'] } } }));
+        const shadow = claudeCuaShadowEntry({ execPath: '/node', bridgeEntrypoint: '/happy-mcp.mjs', upstream: { command: '/Users/하늘/.local/bin/cua-driver', args: ['mcp'], env: {} }, policyEnv: {} });
+        const launch = async (allowed: string[]) => {
+            resetIntegrationPolicyForTest();
+            recordIntegrationPolicy('token-a', { kind: 'response', body: { integrationPolicy: { version: 1, allowed, customMcp: false } } }, join(root, 'policy'));
+            vi.mocked(query).mockReset();
+            vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+            const blocked = vi.fn();
+            let count = 0;
+            await claudeRemote({ sessionId: null, path: root, allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+                claudeEnvVars: { CLAUDE_CONFIG_DIR: root },
+                mcpServers: { happy: { type: 'stdio', command: 'happy' }, 'cua-driver': shadow },
+                nextMessage: async () => count++ === 0 ? { message: 'synthetic', mode } : null,
+                onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+                onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn(), exitAfterFirstTurn: true, onIntegrationsBlocked: blocked } as any);
+            return { options: vi.mocked(query).mock.calls[0][0].options!, blocked };
+        };
+        try {
+            const refused = await launch([]);
+            expect(Object.keys(refused.options.mcpServers ?? {})).toEqual(['happy']);
+            expect(refused.options.deniedMcpServers).toEqual(['cua-driver']);
+            expect(refused.blocked).toHaveBeenCalledWith(['cua-driver MCP']);
+
+            const allowed = await launch(['mcp:cmd:cua-driver']);
+            expect(Object.keys(allowed.options.mcpServers ?? {}).sort()).toEqual(['cua-driver', 'happy']);
+            expect(allowed.blocked).not.toHaveBeenCalled();
+        } finally {
+            resetIntegrationPolicyForTest();
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+
     // aplus-dev-studio specs/agent-app-session-prewarm P1-3 (L2) — Claude Code and its MCP connections are up before
     // the turn exists, so the turn pays only for handing its message over.
     describe('a warm app session', () => {
@@ -2817,6 +2855,133 @@ describe('client-turn prompt blocks on a running provider', () => {
 
         expect(options.appendSystemPrompt).toContain(guide);
         expect(sent).toEqual(['first', 'again']);
+    });
+
+    describe('carry-over blocks (Saycode specs/personal-memory-next-stages R16–R19)', () => {
+        const memory = wrapClientTurnPrompt('PERSONAL MEMORY')!;
+        const memoryToken = memory.split('\n')[0].replace('<!-- saycode:client-turn-prompt:', '').replace(':start -->', '');
+        const withMemory: EnhancedMode = { ...started, appendSystemPrompt: `${started.appendSystemPrompt}\n\n${memory}`, carryOverPromptTokens: [memoryToken] };
+
+        /** Like `sentFor`, with SDK events the provider emits before each input's result. */
+        async function sentWithEvents(inputs: Array<{ message: unknown; mode: EnhancedMode; before?: unknown[]; result?: Record<string, unknown> }>) {
+            const sent: unknown[] = [];
+            vi.mocked(query).mockImplementation((args: any) => ({
+                setPermissionMode: vi.fn(),
+                mcpServerStatus: vi.fn(async () => []),
+                async *[Symbol.asyncIterator]() {
+                    let turn = 0;
+                    for await (const message of args.prompt) {
+                        sent.push((message as any).message.content);
+                        const input = inputs[turn++];
+                        for (const event of input?.before ?? []) yield event as any;
+                        yield (input?.result ?? { type: 'result', subtype: 'success' }) as any;
+                    }
+                },
+            }) as any);
+            let index = 0;
+            await claudeRemote({
+                sessionId: null,
+                path: process.cwd(),
+                allowedTools: [],
+                hookSettingsPath: '/tmp/happy-test-settings.json',
+                nextMessage: async () => (inputs[index++] as any) ?? null,
+                onReady: vi.fn(),
+                canCallTool: async () => ({ behavior: 'allow' }) as any,
+                isAborted: () => false,
+                onSessionFound: vi.fn(),
+                onThinkingChange: vi.fn(),
+                onMessage: vi.fn(),
+            });
+            return sent;
+        }
+
+        it('sends a marked block once while it stays the same, though the provider started without it', async () => {
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory },
+                { message: 'two', mode: withMemory },
+                { message: 'three', mode: withMemory },
+            ])).toEqual(['first', `${memory}\n\none`, 'two', 'three']);
+        });
+
+        it('keeps sending the same block when the client did not mark it', async () => {
+            const unmarked: EnhancedMode = { ...withMemory, carryOverPromptTokens: undefined };
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: unmarked },
+                { message: 'two', mode: unmarked },
+            ])).toEqual(['first', `${memory}\n\none`, `${memory}\n\ntwo`]);
+        });
+
+        it('sends it again after the provider compacted its context', async () => {
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory, before: [{ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 1 } }] },
+                { message: 'two', mode: withMemory },
+            ])).toEqual(['first', `${memory}\n\none`, `${memory}\n\ntwo`]);
+        });
+
+        it('does not count a turn that ended in an error as delivered', async () => {
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory, result: { type: 'result', subtype: 'error_during_execution', is_error: true } },
+                { message: 'two', mode: withMemory },
+                { message: 'three', mode: withMemory },
+            ])).toEqual(['first', `${memory}\n\none`, `${memory}\n\ntwo`, 'three']);
+        });
+
+        it('sends it again after a steer joined the turn that carried it', async () => {
+            const sent: unknown[] = [];
+            let steer: ((text: string) => Promise<boolean>) | null = null;
+            vi.mocked(query).mockImplementation((args: any) => ({
+                setPermissionMode: vi.fn(),
+                mcpServerStatus: vi.fn(async () => []),
+                async *[Symbol.asyncIterator]() {
+                    const prompt = (args.prompt as AsyncIterable<any>)[Symbol.asyncIterator]();
+                    for (;;) {
+                        const next = await prompt.next();
+                        if (next.done) return;
+                        sent.push(next.value.message.content);
+                        if (sent.length === 2) {
+                            expect(await steer!('apply this now')).toBe(true);
+                            sent.push((await prompt.next()).value.message.content);
+                        }
+                        yield { type: 'result', subtype: 'success' } as any;
+                    }
+                },
+            }) as any);
+            const inputs = [
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory },
+                { message: 'two', mode: withMemory },
+            ];
+            let index = 0;
+            await claudeRemote({
+                sessionId: null,
+                path: process.cwd(),
+                allowedTools: [],
+                hookSettingsPath: '/tmp/happy-test-settings.json',
+                nextMessage: async () => (inputs[index++] as any) ?? null,
+                onReady: vi.fn(),
+                canCallTool: async () => ({ behavior: 'allow' }) as any,
+                isAborted: () => false,
+                onSessionFound: vi.fn(),
+                onThinkingChange: vi.fn(),
+                onMessage: vi.fn(),
+                onActiveInputReady: (sender) => { if (sender) steer = sender; },
+            });
+
+            expect(sent).toEqual(['first', `${memory}\n\none`, 'apply this now', `${memory}\n\ntwo`]);
+        });
+
+        it('sends it again after a turn that did not carry it', async () => {
+            expect(await sentWithEvents([
+                { message: 'first', mode: started },
+                { message: 'one', mode: withMemory },
+                { message: 'someone else', mode: started },
+                { message: 'two', mode: withMemory },
+            ])).toEqual(['first', `${memory}\n\none`, 'someone else', `${memory}\n\ntwo`]);
+        });
     });
 
     it('keeps an attachment turn structured and a slash command first', async () => {

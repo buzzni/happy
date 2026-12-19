@@ -183,6 +183,38 @@ describe('work machine execution authority', () => {
         }
     });
 
+    it('delivers Say Browser polls to the matching daemon without starting work, including during drain but not after freeze', async () => {
+        const now = Date.now();
+        const emitWithAck = vi.fn().mockResolvedValue({});
+        const daemon = {
+            data: { workMachineExecution: { ...original, purpose: 'daemon', expiresAt: now + 60_000 } },
+            timeout: () => ({ emitWithAck }),
+        };
+        const invoke = (scope = machineId) => executeDaemonRpcLocally({
+            io: { sockets: { sockets: new Map([['daemon', daemon]]) } } as never,
+            request: { requestId: crypto.randomUUID(), targetSocketId: 'daemon', method: `${scope}:say-browser-relay`, params: {}, timeoutMs: 1000 },
+            onResult: () => {}, deps: { allowed: (async () => true) as never, now: () => now },
+        });
+        const firstExecution = async () => (await db.workMachineExecution.findUniqueOrThrow({ where: { machineId } })).firstExecutionAt;
+
+        expect(await invoke('ordinary-machine')).toEqual({ accepted: true, refused: true });
+        expect(emitWithAck).not.toHaveBeenCalled();
+        expect(await invoke()).toEqual({ accepted: true, refused: false });
+        expect(emitWithAck).toHaveBeenCalledWith('rpc-request', { method: `${machineId}:say-browser-relay`, params: {} });
+        expect(await firstExecution()).toBeNull();
+        await db.workMachineExecution.update({ where: { machineId }, data: { drainingAt: new Date() } });
+        try {
+            expect(await invoke()).toEqual({ accepted: true, refused: false });
+            expect(emitWithAck).toHaveBeenCalledTimes(2);
+            expect(await firstExecution()).toBeNull();
+            await freezeWorkMachineExecution(db, original);
+            expect(await invoke()).toEqual({ accepted: true, refused: true });
+            expect(emitWithAck).toHaveBeenCalledTimes(2);
+        } finally {
+            await db.workMachineExecution.update({ where: { machineId }, data: { drainingAt: null } });
+        }
+    });
+
     // dev E2E 2nd round, defect 5: what reaches a freshly started daemon and its conversations before
     // anyone sends a message must not close the way back, yet still stops at drain and freeze.
     it('lets housekeeping RPCs reach a freshly started daemon and its conversations without recording first execution', async () => {

@@ -7,6 +7,7 @@ import { getPublicUrl } from "@/storage/files";
 import { isAutomationExecutionSessionId, type SessionMessageContent } from "@slopus/happy-wire";
 import { hasActiveUserScopedSocketIn, userScopedRoom } from "@/app/events/hasActiveUserScopedSocket";
 import { deliverManagedSession } from "@/app/api/socket/managed/managedDelivery";
+import { recordRelayOutboundEmit } from "@/app/monitoring/metrics2";
 
 // === CONNECTION TYPES ===
 
@@ -534,6 +535,7 @@ class EventRouter {
 
         const target = params.skipSenderConnection ? params.skipSenderConnection.socket.broadcast.to(rooms) : this.io.to(rooms);
         target.emit(params.eventName, params.payload);
+        recordRelayOutboundEmit(params.eventName, params.eventName === 'update' ? body?.t : params.payload?.type, params.recipientFilter.type, params.payload);
     }
 }
 

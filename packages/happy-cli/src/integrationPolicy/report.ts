@@ -13,7 +13,8 @@ import { join } from 'node:path';
 import type { BlockedIntegration } from './claudeFilter';
 
 export type ReportedIntegration = Pick<BlockedIntegration, 'kind' | 'name' | 'key'>;
-type ReportTarget = { url: string; token: string; machineId: string };
+/** `token` names the account the list belongs to; `bearer` authenticates the report (Studio's ticket when it sent one). */
+type ReportTarget = { url: string; token: string; bearer: string; machineId: string };
 type Send = (url: string, init: RequestInit) => Promise<Response>;
 
 let target: ReportTarget | null = null;
@@ -23,14 +24,23 @@ export function integrationReportRequested(): boolean {
     return target !== null;
 }
 
-/** Called with every mcp-config answer: the ask lasts until an answer without it. */
+/**
+ * Called with every mcp-config answer: the ask lasts until an answer without it. On an organization's work PC the
+ * session's token is the company account's, so Studio hands a ticket naming the member it resolved for this PC.
+ */
 export function noteIntegrationReportRequest(body: Record<string, unknown>, from: { configUrl: string; token: string; machineId: string }): void {
     if (body.integrationReport !== true) {
         target = null;
         return;
     }
     try {
-        target = { url: new URL('/api/me/integration-inventory', from.configUrl).toString(), token: from.token, machineId: from.machineId };
+        const ticket = typeof body.integrationReportTicket === 'string' && body.integrationReportTicket ? body.integrationReportTicket : null;
+        target = {
+            url: new URL('/api/me/integration-inventory', from.configUrl).toString(),
+            token: from.token,
+            bearer: ticket ?? from.token,
+            machineId: from.machineId,
+        };
     } catch {
         target = null;
     }
@@ -62,7 +72,7 @@ export async function reportIntegrations(
     try {
         const response = await (options.send ?? fetch)(report.url, {
             method: 'POST',
-            headers: { Authorization: `Bearer ${report.token}`, 'X-Aplus-Machine-Id': report.machineId, 'Content-Type': 'application/json' },
+            headers: { Authorization: `Bearer ${report.bearer}`, 'X-Aplus-Machine-Id': report.machineId, 'Content-Type': 'application/json' },
             body: JSON.stringify({ agent, items }),
             redirect: 'error',
             signal: AbortSignal.timeout(5000),

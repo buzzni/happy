@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "about": "Shared case table for organization input control (aplus-dev-studio-desktop specs/org-input-control R11, R12). Canonical copy: happy-wire src/inputControl.test.ts reads every section. Desktop tests/inputControl.test.ts and Studio web-ui keep byte copies and must produce the same results. Detect cases enable every category unless `categories` is given. `today` is the date the resident-number future check uses.",
+  "today": "2026-12-18",
+  "parse": {
+    "cases": [
+      {
+        "name": "accepts the document Studio serves",
+        "input": { "version": 1, "categories": ["rrn", "card", "secret"], "keywords": ["프로젝트 X"] },
+        "expect": { "policy": { "version": 1, "categories": ["rrn", "card", "secret"], "keywords": ["프로젝트 X"] } }
+      },
+      {
+        "name": "drops unknown categories and non-string or empty keywords, trims and dedupes keywords",
+        "input": { "version": 1, "categories": ["rrn", "future-kind", "rrn"], "keywords": [" 기밀 ", 3, "", "기밀", "BLUE ocean", "blueocean"] },
+        "expect": { "policy": { "version": 1, "categories": ["rrn"], "keywords": ["기밀", "BLUE ocean"] } }
+      },
+      {
+        "name": "rejects another version so the daemon keeps its last known good",
+        "input": { "version": 2, "categories": [], "keywords": [] },
+        "expect": { "invalid": true }
+      },
+      {
+        "name": "rejects a document without arrays",
+        "input": { "version": 1, "categories": "rrn" },
+        "expect": { "invalid": true }
+      },
+      {
+        "name": "rejects a non-object",
+        "input": "on",
+        "expect": { "invalid": true }
+      }
+    ]
+  },
+  "merge": {
+    "about": "Several organizations with input control on: categories and keywords are unioned (the strictest rule wins, spec 용어 '유효 규칙').",
+    "cases": [
+      {
+        "name": "unions categories and keywords in canonical category order",
+        "policies": [
+          { "version": 1, "categories": ["secret", "rrn"], "keywords": ["기밀"] },
+          { "version": 1, "categories": ["phone", "rrn"], "keywords": ["기 밀", "코드명 블루"] }
+        ],
+        "expect": { "version": 1, "categories": ["rrn", "phone", "secret"], "keywords": ["기밀", "코드명 블루"] }
+      }
+    ]
+  },
+  "detect": {
+    "cases": [
+      { "name": "resident number with hyphen", "text": "고객 주민번호는 900101-1234567 입니다", "expect": [{ "kind": "rrn", "value": "900101-1234567" }] },
+      { "name": "resident number with one space", "text": "주민 900101 2234567", "expect": [{ "kind": "rrn", "value": "900101 2234567" }] },
+      { "name": "foreigner registration number", "text": "외국인등록번호 900101-5123456 확인", "expect": [{ "kind": "rrn", "value": "900101-5123456" }] },
+      { "name": "resident number with an impossible date is ignored", "text": "코드 991399-1234567", "expect": [] },
+      { "name": "resident number born after today is ignored", "text": "번호 270101-3123456", "expect": [] },
+      { "name": "13 digits without a separator need a context word", "text": "주문번호 9001011234567 확인", "expect": [] },
+      { "name": "13 digits without a separator with a context word", "text": "주민등록번호 9001011234567", "expect": [{ "kind": "rrn", "value": "9001011234567" }] },
+      { "name": "a resident-number shape inside a longer digit run is ignored", "text": "ID 900101-12345678", "expect": [] },
+      { "name": "visa card with spaces", "text": "카드 4111 1111 1111 1111 로 결제", "expect": [{ "kind": "card", "value": "4111 1111 1111 1111" }] },
+      { "name": "domestic 9-prefix card with hyphens", "text": "법인카드 9410-1234-5678-9010", "expect": [{ "kind": "card", "value": "9410-1234-5678-9010" }] },
+      { "name": "diners 14 digits", "text": "card 36111111111111", "expect": [{ "kind": "card", "value": "36111111111111" }] },
+      { "name": "card number failing Luhn is ignored", "text": "카드 4111 1111 1111 1112", "expect": [] },
+      { "name": "card followed by an expiry keeps only the card", "text": "4111 1111 1111 1111 2028", "expect": [{ "kind": "card", "value": "4111 1111 1111 1111" }] },
+      { "name": "driver license", "text": "면허 11-12-345678-90 갱신", "expect": [{ "kind": "driverLicense", "value": "11-12-345678-90" }] },
+      { "name": "mobile phone", "text": "연락처 010-1234-5678 로", "expect": [{ "kind": "phone", "value": "010-1234-5678" }] },
+      { "name": "mobile phone with country code", "text": "call +82 10-1234-5678", "expect": [{ "kind": "phone", "value": "+82 10-1234-5678" }] },
+      { "name": "seoul landline", "text": "본사 02-123-4567", "expect": [{ "kind": "phone", "value": "02-123-4567" }] },
+      { "name": "representative numbers are not personal", "text": "고객센터 1588-1234 문의", "expect": [] },
+      { "name": "fullwidth phone reports the original characters", "text": "연락처 ０１０－１２３４－５６７８", "expect": [{ "kind": "phone", "value": "０１０－１２３４－５６７８" }] },
+      { "name": "email", "text": "메일 hong.gildong@example.com 로 보내", "expect": [{ "kind": "email", "value": "hong.gildong@example.com" }] },
+      { "name": "digits in an email local part stay one email", "text": "01012345678@naver.com", "expect": [{ "kind": "email", "value": "01012345678@naver.com" }] },
+      { "name": "passport with a context word", "text": "여권번호 M12345678", "expect": [{ "kind": "passport", "value": "M12345678" }] },
+      { "name": "next-generation passport with a context word", "text": "passport M123A4567", "expect": [{ "kind": "passport", "value": "M123A4567" }] },
+      { "name": "passport shape without a context word is ignored", "text": "모델 M12345678 재고", "expect": [] },
+      { "name": "bank account with a context word", "text": "입금 계좌 110-123-456789 로", "expect": [{ "kind": "account", "value": "110-123-456789" }] },
+      { "name": "english bank account wording", "text": "bank account number 110-123-456789", "expect": [{ "kind": "account", "value": "110-123-456789" }] },
+      { "name": "a cloud account id is not a bank account", "text": "AWS account ID: 123456789012", "expect": [] },
+      { "name": "bank account shape without a context word is ignored", "text": "참조 110-123-456789", "expect": [] },
+      { "name": "anthropic key", "text": "키는 sk-ant-api03-AbCdEfGhIjKlMnOpQr 입니다", "expect": [{ "kind": "secret", "value": "sk-ant-api03-AbCdEfGhIjKlMnOpQr" }] },
+      { "name": "github token", "text": "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij", "expect": [{ "kind": "secret", "value": "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij" }] },
+      { "name": "aws access key id", "text": "AKIAABCDEFGHIJKLMNOP", "expect": [{ "kind": "secret", "value": "AKIAABCDEFGHIJKLMNOP" }] },
+      { "name": "hugging face token", "text": "hf_abcdefghijklmnopqrstuvwxyzABCDEF12", "expect": [{ "kind": "secret", "value": "hf_abcdefghijklmnopqrstuvwxyzABCDEF12" }] },
+      { "name": "npm token", "text": "npm_abcdefghijklmnopqrstuvwxyz0123456789", "expect": [{ "kind": "secret", "value": "npm_abcdefghijklmnopqrstuvwxyz0123456789" }] },
+      { "name": "slack webhook", "text": "https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXX 로 알림", "expect": [{ "kind": "secret", "value": "https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXX" }] },
+      { "name": "jwt", "text": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl", "expect": [{ "kind": "secret", "value": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl" }] },
+      { "name": "bearer token", "text": "Authorization: Bearer abc123def456ghi789", "expect": [{ "kind": "secret", "value": "abc123def456ghi789" }] },
+      { "name": "private key block", "text": "-----BEGIN PRIVATE KEY-----\nQUJDREVG\n-----END PRIVATE KEY-----", "expect": [{ "kind": "secret", "value": "-----BEGIN PRIVATE KEY-----\nQUJDREVG\n-----END PRIVATE KEY-----" }] },
+      { "name": "private key block without an end marker runs to the end", "text": "-----BEGIN RSA PRIVATE KEY-----\nQUJDREVG", "expect": [{ "kind": "secret", "value": "-----BEGIN RSA PRIVATE KEY-----\nQUJDREVG" }] },
+      { "name": "connection string with a password is one secret", "text": "postgresql://admin:Pa55w0rd@db.example.com:5432/prod", "expect": [{ "kind": "secret", "value": "postgresql://admin:Pa55w0rd@db.example.com:5432" }] },
+      { "name": "quoted password field", "text": "password=\"s3cr3t-value\"", "expect": [{ "kind": "secret", "value": "s3cr3t-value" }] },
+      { "name": "api key field", "text": "OPENAI_API_KEY: abcd1234efgh", "expect": [{ "kind": "secret", "value": "abcd1234efgh" }] },
+      { "name": "korean password label", "text": "비밀번호: Qwer!2345 로 로그인", "expect": [{ "kind": "secret", "value": "Qwer!2345" }] },
+      { "name": "korean password label with equals", "text": "DB 암호=hunter2pass", "expect": [{ "kind": "secret", "value": "hunter2pass" }] },
+      { "name": "korean label followed by korean words is a sentence", "text": "비밀번호: 변경필요", "expect": [] },
+      { "name": "password field reading an environment variable is code", "text": "password = os.environ['PW']", "expect": [] },
+      { "name": "password type annotation is code", "text": "password: string;", "expect": [] },
+      { "name": "template placeholder is not a value", "text": "token: ${TOKEN}", "expect": [] },
+      {
+        "name": "keywords ignore case, width and spaces",
+        "text": "이번 프로젝트x 일정과 blueocean 계획",
+        "keywords": ["프로젝트 X", "Blue Ocean"],
+        "expect": [{ "kind": "keyword", "value": "프로젝트x", "keyword": "프로젝트 X" }, { "kind": "keyword", "value": "blueocean", "keyword": "Blue Ocean" }]
+      },
+      {
+        "name": "a keyword matches across spaces in the text",
+        "text": "개인 정보 처리 방침",
+        "keywords": ["개인정보"],
+        "expect": [{ "kind": "keyword", "value": "개인 정보", "keyword": "개인정보" }]
+      },
+      {
+        "name": "disabled categories are not reported",
+        "text": "010-1234-5678 hong@example.com",
+        "categories": ["rrn"],
+        "expect": []
+      },
+      {
+        "name": "ordinary code and log text is not blocked",
+        "text": "2026-12-18T10:20:30.123Z ts=1734567890123 order=20261218000123 uuid=550e8400-e29b-41d4-a716-446655440000 price=1,234,567원 v1.2.3 10.0.0.1",
+        "expect": []
+      }
+    ]
+  },
+  "mask": {
+    "about": "Previews never repeat the whole value (spec R12): resident numbers keep birth date and gender digit, secrets keep 4 characters, others keep 3 letters or digits; separators stay; previews longer than 32 characters are cut. Hidden characters are '•', never '*': the daemon's notice is rendered as Markdown, where '***' turns into emphasis and the preview breaks (2026-12-18 local check: '110-***-******' showed as '110--***').",
+    "cases": [
+      { "kind": "rrn", "value": "900101-1234567", "expect": "900101-1••••••" },
+      { "kind": "phone", "value": "010-1234-5678", "expect": "010-••••-••••" },
+      { "kind": "card", "value": "4111 1111 1111 1111", "expect": "411• •••• •••• ••••" },
+      { "kind": "email", "value": "hong@example.com", "expect": "hon•@•••••••.•••" },
+      { "kind": "secret", "value": "sk-ant-api03-AbCdEfGhIjKlMnOpQr", "expect": "sk-a••••" },
+      { "kind": "email", "value": "kim_minsu@example.com", "expect": "kim••••••@•••••••.•••" },
+      { "kind": "secret", "value": "**Pa55word", "expect": "••Pa••••" }
+    ]
+  },
+  "describe": {
+    "cases": [
+      {
+        "name": "groups by kind with a count and the first preview, keywords by keyword",
+        "text": "주민 900101-1234567, 900202-2234567 / 프로젝트X",
+        "keywords": ["프로젝트X"],
+        "expect": "주민·외국인등록번호 2건(900101-1••••••), 키워드 '프로젝트X' 1건"
+      }
+    ]
+  }
+}

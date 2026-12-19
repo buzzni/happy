@@ -9,6 +9,7 @@ import {
     resolveMcpFloorServerNames,
 } from './fetchAplusMcpServers';
 import { onMcpCallerGrantExpired } from './refreshMcpCallerGrant';
+import { currentInputControlRule, resetInputControlPolicyForTest } from '@/inputControl/rule';
 
 describe('fetchAplusMcpServersResult', () => {
     beforeEach(() => {
@@ -145,6 +146,22 @@ describe('fetchAplusMcpServersResult', () => {
                 argos: { type: 'http', url: 'https://argos.test/mcp' },
             },
         });
+    });
+
+    it('takes the account input control rule from the same answer, and keeps it through a failed one', async () => {
+        resetInputControlPolicyForTest();
+        const inputControl = { version: 1, categories: ['rrn'], keywords: [] };
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json({ mcpServers: {}, inputControl }))
+            .mockResolvedValueOnce(new Response('nope', { status: 403 }))
+            .mockResolvedValueOnce(Response.json({ mcpServers: {} })));
+
+        await fetchAplusMcpServersResult('input-control-token', 'machine-1');
+        expect(currentInputControlRule()).toEqual(inputControl);
+        await fetchAplusMcpServersResult('input-control-token', 'machine-1');
+        expect(currentInputControlRule()).toEqual(inputControl);
+        await fetchAplusMcpServersResult('input-control-token', 'machine-1');
+        expect(currentInputControlRule()).toBeNull();
     });
 
     it('sends the child-only caller grant on initial and subsequent config fetches', async () => {

@@ -10,7 +10,7 @@ import { createRedisClient, isRedisConfigured } from "@/storage/createRedisClien
 import { log } from "@/utils/log";
 import { auth } from "@/app/auth/auth";
 import { BROWSER_SYNC_EXPIRES_AT, armBrowserSyncDeadline, authenticateBrowserSyncSocket } from "./socket/browserSyncSocketAuth";
-import { getMetricsLabelsFromSocket, redisStreamInfoFailuresCounter, redisStreamLagMsGauge, redisStreamReaderFencesCounter, redisStreamWriteFailuresCounter, redisStreamWriteDuration, socketioClusterPeersGauge, websocketConnectionsGauge, websocketEventsCounter } from "../monitoring/metrics2";
+import { getMetricsLabelsFromSocket, redisStreamInfoFailuresCounter, redisStreamLagMsGauge, redisStreamReaderFencesCounter, redisStreamWriteFailuresCounter, redisStreamWriteDuration, socketioClusterPeersGauge, websocketConnectionsGauge, websocketEventsCounter, workMachinePacketGuardDuration } from "../monitoring/metrics2";
 import { createLogThrottle, instrumentStreamWrites, readClusterPeerCount } from "../monitoring/redisHealth";
 import { busReaderFenceEnabled, createBusReaderFence } from "../monitoring/busReaderFence";
 import { BUS_READER_HEALTH_KEY, countHealthyPeerReaders, staleReaderFields } from "../monitoring/busReaderHealth";
@@ -44,7 +44,7 @@ import type { ManagedDaemonClaims } from "@/app/auth/managedDaemonToken";
 import { socketCorsOrigin } from "./cors";
 import { buildClientConnection, transportOnlyFromHandshake } from "@/app/api/socket/buildClientConnection";
 import { rejectedHandshakeLogLabel } from "@/app/monitoring/handshakeClientLabel";
-import { isInClusterServiceCall, isIpAccessExemptSocket, ORGANIZATION_IP_NOT_ALLOWED_CODE, ORGANIZATION_IP_NOT_ALLOWED_EVENT } from "@/app/ipAccess/accountIpAccess";
+import { isInClusterServiceCall, socketIpAccessParty, ORGANIZATION_IP_NOT_ALLOWED_CODE, ORGANIZATION_IP_NOT_ALLOWED_EVENT } from "@/app/ipAccess/accountIpAccess";
 import { ipAccessDenial, requestClientIp, setIpAccessSocketServer } from "@/app/ipAccess/accountIpAccessRuntime";
 
 export function startSocket(app: Fastify, managedControl: ManagedControlRuntime | null = null) {
@@ -219,14 +219,15 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
     // arrive before handlers are attached — and get silently dropped.
     /*
      * specs/org-ip-access-control — an organization's sync account is reachable only from the
-     * addresses it allows. Account bearers and browser credentials are refused here, before
-     * `connect`; device-bound daemon credentials never reach this check (R11). The reason travels
-     * in `data` so a client can show "access restricted" instead of retrying a login.
+     * addresses it allows. Refused here, before `connect`, by who is connecting
+     * (`socketIpAccessParty`): device-bound work PC credentials pass unless the organization allows
+     * remote work (R11·R18), and then people's apps pass instead. The reason travels in `data` so a
+     * client can show "access restricted" instead of retrying a login.
      */
     const ipAccessRefusal = (socket: { handshake: { headers: Record<string, unknown>; address: string }; data: Record<string, unknown> }, accountId: string): Error | null => {
         // The web server's own sockets (machine RPC pool, session stream); a policy push keeps them too.
         if (isInClusterServiceCall(socket.handshake.headers, socket.handshake.address)) { socket.data.inClusterService = true; return null; }
-        const denial = ipAccessDenial(accountId, requestClientIp(socket.handshake.headers, socket.handshake.address));
+        const denial = ipAccessDenial(accountId, requestClientIp(socket.handshake.headers, socket.handshake.address), socketIpAccessParty(socket.data));
         if (!denial) return null;
         return Object.assign(new Error(ORGANIZATION_IP_NOT_ALLOWED_CODE), { data: denial });
     };
@@ -272,6 +273,9 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
                 socket.data.machineId = machineId;
                 socket.data.workMachineExecution = execution;
                 socket.data.connectedAt = Date.now();
+                // R18 — with remote work allowed, a work PC must sit inside the organization's list.
+                const deviceRefusal = ipAccessRefusal(socket, execution.accountId);
+                if (deviceRefusal) { next(deviceRefusal); return; }
                 next();
                 return;
             }
@@ -284,6 +288,8 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
                 socket.data.sessionId = sessionId;
                 socket.data.workMachineExecution = execution;
                 socket.data.connectedAt = Date.now();
+                const deviceRefusal = ipAccessRefusal(socket, execution.accountId);
+                if (deviceRefusal) { next(deviceRefusal); return; }
                 next();
                 return;
             }
@@ -495,7 +501,7 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
         // specs/org-ip-access-control — kept on `data` so a policy push can judge open sockets on any
         // replica. A recovered socket skipped the middleware and may come from a new address.
         socket.data.clientIp = requestClientIp(socket.handshake.headers, socket.handshake.address);
-        const recoveredDenial = socket.recovered && !isIpAccessExemptSocket(socket.data) ? ipAccessDenial(userId, socket.data.clientIp) : null;
+        const recoveredDenial = socket.recovered ? ipAccessDenial(userId, socket.data.clientIp, socketIpAccessParty(socket.data)) : null;
         if (recoveredDenial) {
             socket.emit(ORGANIZATION_IP_NOT_ALLOWED_EVENT, recoveredDenial);
             socket.disconnect(false);
@@ -513,7 +519,8 @@ export function startSocket(app: Fastify, managedControl: ManagedControlRuntime 
             socketSessionId: clientType === 'session-scoped' ? sessionId : undefined,
             workMachineBrowser: socket.data.workMachineBrowser === true,
             claims: workMachineExecution,
-        }, () => log({ module: 'websocket', level: 'warn' }, 'Work machine execution lookup failed')));
+        }, () => log({ module: 'websocket', level: 'warn' }, 'Work machine execution lookup failed'),
+        (result, durationMs) => workMachinePacketGuardDuration.observe({ result }, durationMs / 1000)));
 
         log({ module: 'websocket' }, `Token verified: ${userId}, clientType: ${clientType || 'user-scoped'}, client: ${labels.client}, sessionId: ${sessionId || 'none'}, machineId: ${machineId || 'none'}, socketId: ${socket.id}`);
 

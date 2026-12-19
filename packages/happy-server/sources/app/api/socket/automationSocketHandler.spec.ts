@@ -19,9 +19,11 @@ const services = vi.hoisted(() => ({
     reportSessionFollowupEvaluation: vi.fn(),
     syncSessionFollowups: vi.fn(),
     emitSessionFollowupMessageUpdate: vi.fn(),
+    automationRunDeliveryRecord: vi.fn(),
 }));
 vi.mock('@/app/automation/automationExecutionService', () => services);
 vi.mock('@/app/automation/sessionFollowupExecutionService', () => services);
+vi.mock('@/app/automation/automationRunDeliveryRecord', () => ({ automationRunDeliveryRecord: services.automationRunDeliveryRecord }));
 vi.mock('@/app/automation/automationUpdate', () => ({
     emitAutomationUpdate: services.emitAutomationUpdate,
     emitProjectAutomationUpdate: services.emitProjectAutomationUpdate,
@@ -100,6 +102,31 @@ describe('automationSocketHandler', () => {
         expect(services.syncAutomations).not.toHaveBeenCalled();
     });
 
+    it('records a refused result delivery on the machine\'s own run and tells the project only when it changed', async () => {
+        const handlers = new Map<string, Function>();
+        const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
+        automationSocketHandler('account-1', 'machine-1', socket as never);
+        const callback = vi.fn();
+        services.automationRunDeliveryRecord.mockResolvedValueOnce({ ok: true, value: { projectId: 'p1', automationId: 'a1', changed: true } });
+
+        await handlers.get('automation-run-delivery')!({ runId: 'r1', code: 'NOT_OWNER', machineId: 'foreign' }, callback);
+
+        expect(services.automationRunDeliveryRecord).toHaveBeenCalledWith({}, 'account-1', 'machine-1', { runId: 'r1', code: 'NOT_OWNER' });
+        expect(callback).toHaveBeenCalledWith({ ok: true, value: { projectId: 'p1', automationId: 'a1', changed: true } });
+        expect(services.emitProjectAutomationUpdate).toHaveBeenCalledWith('p1', { projectId: 'p1', automationId: 'a1', runId: 'r1', reason: 'run' }, 'account-1');
+
+        services.automationRunDeliveryRecord.mockResolvedValueOnce({ ok: true, value: { projectId: 'p1', automationId: 'a1', changed: false } });
+        await handlers.get('automation-run-delivery')!({ runId: 'r1', code: null }, callback);
+        expect(services.automationRunDeliveryRecord).toHaveBeenLastCalledWith({}, 'account-1', 'machine-1', { runId: 'r1', code: null });
+        expect(services.emitProjectAutomationUpdate).toHaveBeenCalledTimes(1);
+
+        for (const code of ['not closed', 'X'.repeat(65), 7, undefined]) {
+            await handlers.get('automation-run-delivery')!({ runId: 'r1', code }, callback);
+            expect(callback).toHaveBeenLastCalledWith({ ok: false, error: 'invalid-input' });
+        }
+        expect(services.automationRunDeliveryRecord).toHaveBeenCalledTimes(2);
+    });
+
     it('registers the machine-only surface and ignores body identity fields', async () => {
         const handlers = new Map<string, Function>();
         const socket = { on: vi.fn((event: string, handler: Function) => handlers.set(event, handler)) };
@@ -112,8 +139,8 @@ describe('automationSocketHandler', () => {
         automationSocketHandler('account-1', 'machine-1', socket as never);
 
         expect([...handlers.keys()].sort()).toEqual([
-            'automation-claim', 'automation-conversation-deliver', 'automation-key-register', 'automation-missed-record', 'automation-run-heartbeat',
-            'automation-run-report', 'automation-run-start', 'automation-sync', 'automation-sync-ack',
+            'automation-claim', 'automation-conversation-deliver', 'automation-key-register', 'automation-missed-record', 'automation-run-delivery',
+            'automation-run-heartbeat', 'automation-run-report', 'automation-run-start', 'automation-sync', 'automation-sync-ack',
             'session-followup-claim', 'session-followup-deliver', 'session-followup-evaluate',
             'session-followup-sync',
         ]);

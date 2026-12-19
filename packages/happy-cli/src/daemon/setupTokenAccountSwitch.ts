@@ -17,6 +17,7 @@ import type { AiAuthSelection, SetupTokenBinding } from './sessionEnv'
 import { parseSharedMachineSetupTokenAuthority, readSetupTokenResumeSelection, SETUP_TOKEN_BINDING_ENV, sharedMachineSetupTokenAccount } from './sessionEnv'
 import type { TrackedSession } from './types'
 import type { SessionPersistenceResult } from '@/persistence'
+import { timeAdmission } from '../claude/setupTokenAdmissionTiming'
 import { logger } from '@/ui/logger'
 import { studioMachineRouteUrl, type StudioCapacityOperation, type StudioDaemonRoute } from './studioMachineRoutes'
 
@@ -104,6 +105,8 @@ const failure = (reason: SwitchFailure, detail: string) => {
 }
 /** How long a start waits for a fresh disabled-account read once an earlier one has answered. */
 const DISABLED_FRESH_WAIT_MS = 2000
+/** How long a Studio without `capacity/turn` is not asked for it again; a deploy is picked up after this. */
+const TURN_UNSUPPORTED_MS = 10 * 60_000
 const refusal = (status: number) => status === 401 || status === 403 ? 'FORBIDDEN' as const : 'REQUEST_FAILED' as const
 /** A start request that left this PC and got no answer from Studio: no account check ran, so it is not a refusal. */
 const noAnswer = (error: unknown): SwitchFailure => (error as Error)?.name === 'TimeoutError' ? 'STUDIO_TIMEOUT' : 'STUDIO_UNREACHABLE'
@@ -386,8 +389,8 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
         return open('account not held by this PC')
       }
       stage = 'request'
-      const response = await post('shared/start', { machineId: deps.machineId, companyId: proof.companyId, sessionId,
-        managedAccountId: shared.managedAccountId, credentialGeneration: proof.credentialGeneration, requestId })
+      const response = await timeAdmission('http-shared-start', () => post('shared/start', { machineId: deps.machineId, companyId: proof.companyId, sessionId,
+        managedAccountId: shared.managedAccountId, credentialGeneration: proof.credentialGeneration, requestId }))
       stage = 'response'
       if (!response.ok) {
         const refusal = await response.json().catch(() => null) as { error?: string } | null;
@@ -407,6 +410,81 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
     }
   }
 
+  /**
+   * aplus-dev-studio specs/setup-token-turn-admission — reserve(off), start, observe and delivery(attempting) in one Studio
+   * request, built from what those four sent. Answers the CLI a normalized `admission.state`:
+   * `inapplicable` (this session keeps the old flow: machine-v2, fenced, or not in step with the daemon's record),
+   * `unsupported` (this Studio has no `turn`; remembered for TURN_UNSUPPORTED_MS), `required`, `start_wait`, `attempting`,
+   * `refused` (a staged refusal, raw code), `invalid` (a turn answer this daemon cannot read: its outcome is unknown).
+   */
+  let turnUnsupportedUntil = 0
+  async function capacityTurn(sessionId: string, binding: SetupTokenBinding | undefined, shared: ReturnType<typeof sharedSession>,
+    actor: import('../claude/setupTokenUserCapacity').SetupTokenCapacityActor, runtimeId: string, extra: Record<string, unknown> | undefined, signal?: AbortSignal) {
+    const answer = (admission: Record<string, unknown>) => ({ ok: true as const, admission })
+    if (binding && isMachineSetupTokenBinding(binding) || !binding && (!shared || shared.behind)) return answer({ state: 'inapplicable' })
+    if (Date.now() < turnUnsupportedUntil) return answer({ state: 'unsupported' })
+    let stage: 'prepare' | 'request' | 'response' = 'prepare'
+    try {
+      let start: { startSource: 'bound'; bindingNonce: string } | { startSource: 'legacy' }
+      let account: { managedAccountId: string; credentialGeneration: number }
+      if (binding) {
+        if (binding.companyId !== actor.companyId) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' }
+        start = { startSource: 'bound', bindingNonce: binding.nonce }
+        account = { managedAccountId: binding.managedAccountId, credentialGeneration: binding.credentialGeneration }
+      } else {
+        // A fenced account needs the policy flow, which also names its every failure; a turn would only answer `required`.
+        const fenced = await deps.capacityFenced?.(shared!.recorded).catch(() => true)
+        const proof = fenced ? null : await shared!.sharedMachine.startProof?.(shared!.recorded)
+        if (!proof) return answer({ state: 'inapplicable' })
+        if (proof.companyId !== actor.companyId) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' }
+        start = { startSource: 'legacy' }
+        account = { managedAccountId: shared!.recorded, credentialGeneration: proof.credentialGeneration }
+      }
+      // The one roster read of this turn: reserve and start each read it before.
+      const disabled = await timeAdmission('roster', () => disabledAccounts())
+      if (disabled.length > 50) return answer({ state: 'inapplicable' })
+      const body = JSON.stringify({ companyId: actor.companyId, machineId: deps.machineId, sessionId, requestId: actor.requestId, contentHash: actor.contentHash,
+        actorProof: actor.proof, runtimeId, attempt: extra?.attempt ?? 0, legacyRequestId: extra?.legacyRequestId, ...start, ...account, seq: extra?.seq, excludeManagedAccountIds: disabled })
+      const origin = String(deps.studioOrigin)
+      stage = 'request'
+      const response = await timeAdmission('http-turn', () => deps.fetch(studioMachineRouteUrl(origin, 'capacity/turn'), {
+        method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        headers: { Authorization: `Bearer ${deps.bearer()}`, 'Content-Type': 'application/json' }, body,
+      }))
+      stage = 'response'
+      const reply = await response.json().catch(() => null) as { version?: unknown; capacity?: unknown; outcome?: unknown; stage?: unknown; error?: unknown; replayed?: unknown
+        start?: { state?: unknown; retryAfterMs?: unknown; validForMs?: unknown; preferredAccountIds?: unknown }; delivery?: { state?: unknown; seq?: unknown } } | null
+      const unsupported = () => { turnUnsupportedUntil = Date.now() + TURN_UNSUPPORTED_MS; return answer({ state: 'unsupported' }) }
+      if (!response.ok) {
+        // Every refusal of a Studio that has `turn` names its stage; the old auth gate and a missing route do not.
+        if (typeof reply?.stage !== 'string') return [401, 404, 405].includes(response.status) ? unsupported() : { ok: false as const, reason: `CAPACITY_HTTP_${response.status}` }
+        return answer({ state: 'refused', stage: reply.stage, error: typeof reply.error === 'string' && /^[A-Z0-9_]{1,64}$/.test(reply.error) ? reply.error : 'UNKNOWN', status: response.status })
+      }
+      if (reply?.version !== 1 || reply.capacity !== 'off' && reply.capacity !== 'required') return unsupported()
+      turnUnsupportedUntil = 0
+      // As a reserve that answered `off`: no capacity reservation names where this session moves.
+      capacityTargets.delete(sessionId)
+      const preferred = reply.outcome === 'start_wait' && Array.isArray(reply.start?.preferredAccountIds) ? reply.start.preferredAccountIds.filter((id: unknown): id is string => typeof id === 'string') : []
+      if (shared) {
+        const usable = preferred.filter(id => UUID.test(id))
+        if (usable.length) sharedStartPreferred.set(shared.session, usable)
+        else sharedStartPreferred.delete(shared.session)
+      }
+      if (reply.capacity === 'required') return answer({ state: 'required' })
+      if (reply.outcome === 'start_wait' && reply.start?.state === 'wait') return answer({ state: 'start_wait', retryAfterMs: reply.start.retryAfterMs, preferredAccountIds: preferred })
+      if (reply.outcome === 'attempting' && reply.start?.state === 'allowed' && reply.delivery?.state === 'attempting') {
+        return answer({ state: 'attempting', validForMs: reply.start.validForMs, seq: reply.delivery.seq, ...(reply.replayed === true ? { replayed: true } : {}) })
+      }
+      return answer({ state: 'invalid' })
+    } catch (error) {
+      const reason = stage !== 'request' || signal?.aborted ? 'CAPACITY_UNAVAILABLE'
+        : (error as Error)?.name === 'TimeoutError' ? 'CAPACITY_STUDIO_TIMEOUT' : 'CAPACITY_STUDIO_UNREACHABLE'
+      const cause = (error as { cause?: { code?: unknown } })?.cause?.code
+      logger.debug(`[setup-token-switch] capacity turn for ${sessionId} failed at ${stage}: ${(error as Error)?.name ?? 'error'}: ${(error as Error)?.message ?? ''}${typeof cause === 'string' ? ` (${cause})` : ''} -> ${reason}`)
+      return { ok: false as const, reason }
+    }
+  }
+
   return {
     async capacity(sessionId: string, running: string, operation: StudioCapacityOperation, actor: import('../claude/setupTokenUserCapacity').SetupTokenCapacityActor, runtimeId: string, extra?: Record<string, unknown>, signal?: AbortSignal) {
       if (!deps.studioOrigin || actor.machineId !== deps.machineId || actor.sessionId !== sessionId) return { ok: false as const, reason: 'CAPACITY_ACTOR_FORBIDDEN' };
@@ -415,6 +493,7 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
       const session = deps.findSession(sessionId);
       const currentId = parsed?.binding.managedAccountId ?? (shared ? shared.recorded : undefined);
       if (!session || !currentId || parsed && session.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV] !== running) return { ok: false as const, reason: 'CAPACITY_STALE_BINDING' };
+      if (operation === 'turn') return capacityTurn(sessionId, parsed?.binding, shared, actor, runtimeId, extra, signal);
       let stage: 'prepare' | 'request' | 'response' = 'prepare';
       try {
         let generation: number | undefined;
@@ -425,18 +504,21 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
           if (operation === 'observe') extra = { ...extra, managedAccountId: currentId, credentialGeneration: generation, startSource: parsed ? 'bound' : 'legacy' };
           // Observe re-checks a start permit that expires 15 s after issue; the disabled list (cswap, behind the
           // credential queue) only matters to claim and reserve, and waiting for it there let the permit lapse.
-          const disabled = operation === 'observe' ? [] : await disabledAccounts(operation === 'claim' ? { fresh: true } : undefined);
+          const disabled = operation === 'observe' ? [] : await timeAdmission('roster', () => disabledAccounts(operation === 'claim' ? { fresh: true } : undefined));
           if (operation === 'claim' && (extra?.managedAccountId !== currentId || extra?.credentialGeneration !== generation || disabled.includes(currentId))) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' };
           if (operation === 'reserve') extra = { ...extra, excludeManagedAccountIds: disabled };
         }
         const body = JSON.stringify({ ...extra, companyId: actor.companyId, machineId: deps.machineId, sessionId, requestId: actor.requestId, contentHash: actor.contentHash, actorProof: actor.proof, runtimeId });
         const authorization = `Bearer ${deps.bearer()}`;
         stage = 'request';
-        const response = await deps.fetch(studioMachineRouteUrl(deps.studioOrigin, `capacity/${operation}`), {
+        const origin = deps.studioOrigin;
+        const request = () => deps.fetch(studioMachineRouteUrl(origin, `capacity/${operation}`), {
           method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
           headers: { Authorization: authorization, 'Content-Type': 'application/json' },
           body,
         });
+        const response = operation === 'reserve' || operation === 'claim' || operation === 'observe' || operation === 'delivery'
+          ? await timeAdmission(`http-${operation}`, request) : await request();
         stage = 'response';
         if (!response.ok) {
           // Only the capacity handler speaks CAPACITY_*; anything else (the global auth gate, a proxy) is named by its status.
@@ -484,9 +566,9 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
       let stage: 'prepare' | 'request' | 'response' = 'prepare'
       try {
         signal?.throwIfAborted()
-        const disabled = await disabledAccounts()
+        const disabled = await timeAdmission('roster', () => disabledAccounts())
         stage = 'request'
-        const response = await post('start', { machineId: deps.machineId, sessionId, companyId: binding.companyId, bindingNonce: binding.nonce, requestId, ...(disabled.length ? { excludeManagedAccountIds: disabled } : {}) })
+        const response = await timeAdmission('http-start', () => post('start', { machineId: deps.machineId, sessionId, companyId: binding.companyId, bindingNonce: binding.nonce, requestId, ...(disabled.length ? { excludeManagedAccountIds: disabled } : {}) }))
         stage = 'response'
         if (!response.ok) {
           const body = await response.json().catch(() => null) as { error?: unknown } | null

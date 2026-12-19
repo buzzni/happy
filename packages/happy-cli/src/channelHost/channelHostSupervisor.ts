@@ -125,7 +125,8 @@ export interface ChannelHostSupervisor {
     /** Whether the running host said it can deliver. */
     canDeliver(): boolean;
     /** Asks the host to send one delivery. Never throws; an answer that never came is `unknown`. */
-    deliver(request: AutomationDeliveryRequest): Promise<AutomationDeliveryOutcome>;
+    /** `onRefused` hears the host's closed refusal code (Saycode specs/automation-result-delivery-shared-pc R4). */
+    deliver(request: AutomationDeliveryRequest, onRefused?: (code: string) => void): Promise<AutomationDeliveryOutcome>;
 }
 
 const MIN_NODE: readonly [number, number] = [22, 13];
@@ -205,7 +206,13 @@ function readAdvertisement(message: Record<string, unknown>): ChannelHostAdverti
     return {
         protocolVersion: CHANNEL_HOST_PROTOCOL_VERSION, custody, isolation, providers: [...providers], hostKey, fingerprint,
         ...(message.deliver === 1 ? { deliver: 1 as const } : {}),
+        ...(message.deliverPrincipal === 1 ? { deliverPrincipal: 1 as const } : {}),
     };
+}
+
+/** The user a bound host serves (Saycode specs/automation-result-delivery-shared-pc R6); null when unbound or malformed. */
+function readBoundUserId(value: unknown): string | null {
+    return typeof value === 'string' && value.length > 0 && value.length <= 200 ? value : null;
 }
 
 const DELIVERY_STATUSES = new Set<AutomationDeliveryOutcome>(['sent', 'failed', 'unknown']);
@@ -237,10 +244,12 @@ export function createChannelHostSupervisor(deps: {
         startedAt: number;
         ready: boolean;
         canDeliver: boolean;
+        /** The `ready` advertisement, so a later `binding` can update it. */
+        advertisement: ChannelHostAdvertisement | undefined;
         unavailableReason: string | null;
         exited: Promise<void>;
         pending: Map<string, (result: ChannelHostCallResult) => void>;
-        deliveries: Map<string, (outcome: AutomationDeliveryOutcome) => void>;
+        deliveries: Map<string, (outcome: AutomationDeliveryOutcome, refusal?: string) => void>;
     };
 
     let running: Running | null = null;
@@ -257,6 +266,7 @@ export function createChannelHostSupervisor(deps: {
     };
 
     const setReady = (target: Running, advertisement: ChannelHostAdvertisement | undefined) => {
+        target.advertisement = advertisement;
         target.ready = advertisement !== undefined;
         target.canDeliver = advertisement?.deliver === 1;
         deps.onAdvertisement(advertisement);
@@ -298,6 +308,11 @@ export function createChannelHostSupervisor(deps: {
             deps.log(`unavailable:${reason}`);
             target.unavailableReason = reason;
             setReady(target, undefined);
+        } else if (message.t === 'binding') {
+            if (!target.advertisement) return;
+            const { boundUserId: _previous, ...rest } = target.advertisement;
+            const boundUserId = readBoundUserId(message.boundUserId);
+            setReady(target, boundUserId ? { ...rest, boundUserId } : rest);
         } else if (message.t === 'settings-result' && isNonEmptyString(message.id)) {
             const resolve = target.pending.get(message.id);
             if (!resolve) return;
@@ -317,7 +332,7 @@ export function createChannelHostSupervisor(deps: {
             const code = typeof message.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(message.code) ? message.code : 'UNKNOWN';
             deps.log(`deliver-refused:${code}`);
             // NOT_READY: the host is up but its runtime is not open yet — as good as no host, retried.
-            resolve(code === 'NOT_READY' ? 'unsupported' : 'failed');
+            resolve(code === 'NOT_READY' ? 'unsupported' : 'failed', code);
         } else if (message.t === 'request' && isNonEmptyString(message.id)) {
             void answerRequest(target, message.id, message.method, message.params);
         }
@@ -358,6 +373,7 @@ export function createChannelHostSupervisor(deps: {
             startedAt: Date.now(),
             ready: false,
             canDeliver: false,
+            advertisement: undefined,
             unavailableReason: null,
             exited: new Promise<void>((resolve) => { markExited = resolve; }),
             pending: new Map(),
@@ -463,7 +479,7 @@ export function createChannelHostSupervisor(deps: {
 
         canDeliver: () => Boolean(running?.ready && running.canDeliver),
 
-        async deliver(request) {
+        async deliver(request, onRefused) {
             const target = running;
             if (!target || !target.ready || !target.canDeliver) return 'unsupported';
             const id = `d${(sequence += 1)}`;
@@ -473,8 +489,9 @@ export function createChannelHostSupervisor(deps: {
                     resolve('unknown');
                 }, deliverTimeoutMs);
                 timer.unref?.();
-                target.deliveries.set(id, (outcome) => {
+                target.deliveries.set(id, (outcome, refusal) => {
                     clearTimeout(timer);
+                    if (refusal) onRefused?.(refusal);
                     resolve(outcome);
                 });
                 write(target, { t: 'deliver', id, request });

@@ -111,6 +111,8 @@ model AccountIpAccessRule {
     accountId String   @id
     /// [IpAccessEntries]
     entries   Json
+    /// false: people reach the account from anywhere; only work PCs and agents must use a listed address
+    remoteWorkBlocked Boolean @default(true)
     updatedAt DateTime @updatedAt
 }
 
@@ -723,6 +725,8 @@ model AutomationRun {
     /// Bounded public waiting state; cleared when the scheduler claim becomes terminal.
     holdCode          String?
     degradedCode      String?
+    /// Closed code of a result delivery the channel host refused (Saycode specs/automation-result-delivery-shared-pc R4).
+    deliveryCode      String?
     // Slots one missed-run row stands for (scheduled-missed-run-policy); null on ordinary runs.
     missedCount       Int?
     queueDepth         Int?

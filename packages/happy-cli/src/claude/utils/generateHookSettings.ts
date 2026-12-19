@@ -18,6 +18,42 @@ import {
 } from '@/daemon/machineLockdownPolicy';
 import { buildToolPolicyHookEntries, skillLocksFilePath, type HookCommand } from '@/toolPolicy/claudeHook';
 import { orgEndpointRoutingSettingsEnv } from './orgEndpointEnvKeys';
+import type { HookServerOptions, SessionHookData } from './startHookServer';
+import type { QueryOptions } from '../sdk/types';
+
+// The terminal still needs the file command. Only the SDK in this very process
+// can deliver the same notification without starting a shell and another Node.
+let sdkForwarder: { path: string; entry: string; notify: HookServerOptions['onSessionHook'] } | undefined;
+
+export function windowsSessionForwarder(path: string | undefined) {
+    return sdkForwarder && path === sdkForwarder.path ? sdkForwarder : undefined;
+}
+
+// A fresh CLI can start before the SDK registers its callbacks. The first
+// system/init contains the same id and repeats on later turns. Scope delivery
+// to this query so a title query or another provider cannot claim its scanner.
+const initObservers = new WeakMap<QueryOptions, (id: string) => void>();
+
+export function bindWindowsSessionObserver(options: QueryOptions, notify: HookServerOptions['onSessionHook']) {
+    let lastId: string | undefined;
+    function deliver(id: string, data: SessionHookData, source: 'hook' | 'init') {
+        if (!id || id === lastId) return;
+        const started = Date.now();
+        try {
+            notify(id, data);
+            lastId = id;
+            logger.debug(`[timing] claude session-notify sdk ${Date.now() - started}ms source=${source}`);
+        } catch {
+            logger.debug('[timing] claude session-notify sdk failed');
+        }
+    }
+    initObservers.set(options, id => deliver(id, { session_id: id }, 'init'));
+    return (id: string, data: SessionHookData) => deliver(id, data, 'hook');
+}
+
+export function notifyWindowsSessionInit(options: QueryOptions, id: string) {
+    initObservers.get(options)?.(id);
+}
 
 /**
  * Pure settings document. `permissions.deny` always guards broad kills; under
@@ -113,7 +149,7 @@ export function toolPolicyHookCommands(input: { execPath: string; scriptsDir: st
 export function generateHookSettingsFile(
     port: number,
     toolPolicy?: { secretFile: string; policyFile: string; protectedDirs?: string[] },
-    options: { disableBypassPermissions?: boolean } = {},
+    options: { disableBypassPermissions?: boolean; onSessionHook?: HookServerOptions['onSessionHook'] } = {},
 ): string {
     const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks');
     mkdirSync(hooksDir, { recursive: true });
@@ -152,6 +188,9 @@ export function generateHookSettingsFile(
     });
 
     writeFileSync(filepath, JSON.stringify(settings, null, 2), { mode: 0o600 });
+    sdkForwarder = process.platform === 'win32' && options.onSessionHook
+        ? { path: filepath, entry: JSON.stringify((settings.hooks as Record<string, unknown>).SessionStart), notify: options.onSessionHook }
+        : undefined;
     logger.debug(`[generateHookSettings] Created hook settings file: ${filepath}`);
 
     return filepath;
@@ -163,6 +202,7 @@ export function generateHookSettingsFile(
  * @param filepath - Path to the settings file to remove
  */
 export function cleanupHookSettingsFile(filepath: string): void {
+    if (sdkForwarder?.path === filepath) sdkForwarder = undefined;
     try {
         if (existsSync(filepath)) {
             unlinkSync(filepath);

@@ -128,8 +128,9 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
         expect(notices).toEqual([[{ type: 'message', message: RESUME_REBOUND_NOTICE, setupTokenRotation: { version: 1, state: 'resume-rebound' } }]]);
         expect(process.env.HAPPY_SETUP_TOKEN_RESUME_REBOUND).toBeUndefined();
     });
-    it('holds the actual SDK input until start admission is granted', async () => {
+    it.each([false, true])('holds the actual SDK input until start admission is granted (wait=%s)', async (waiting) => {
         let admit!: (value: { state: 'allowed'; validForMs: number }) => void;
+        if (waiting) vi.mocked(requestSetupTokenStart).mockResolvedValueOnce({ state: 'wait', retryAfterMs: 15, preferredAccountIds: [] });
         vi.mocked(requestSetupTokenStart).mockImplementationOnce(() => new Promise(resolve => { admit = resolve; }));
         const inputs = vi.fn();
         const queue = new MessageQueue2<EnhancedMode>(hashObject);
@@ -161,11 +162,14 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
         };
 
         const running = claudeRemoteLauncher(session as unknown as Session);
-        await vi.waitFor(() => expect(requestSetupTokenStart).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(requestSetupTokenStart).toHaveBeenCalledTimes(waiting ? 2 : 1));
+        const progress = () => client.sendSessionEvent.mock.calls.map(([event]) => event.setupTokenAdmission).filter(Boolean);
+        expect(progress()).toEqual(waiting ? ['start-budget'] : []);
         expect(inputs).not.toHaveBeenCalled();
         admit({ state: 'allowed', validForMs: 15000 });
         await running;
         expect(inputs).toHaveBeenCalledTimes(1);
+        expect(progress()).toEqual(waiting ? ['start-budget', 'clear'] : []);
     });
     // Saycode specs/shared-pc-start-budget — an unbound shared-PC session asks with its shared-account authority.
     function sharedSessionFixture(inputs: () => void) {
@@ -201,22 +205,28 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
             consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(), onAbort: vi.fn(),
         };
     }
-    it('claims a proved human input before SDK startup and bypasses the old start budget', async () => {
+    it.each([false, true])('claims a proved human input before SDK startup and bypasses the old start budget (capacity wait: %s)', async (waiting) => {
         const inputs = vi.fn(), session = sharedSessionFixture(inputs);
         const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: session.client.sessionId,
             requestId: randomUUID(), contentHash: createHash('sha256').update('hello').digest('hex'), proof: 'signed.proof' };
         session.queue.queue.length = 0;
         session.queue.push('hello', { permissionMode: 'default', setupTokenCapacityActor: actor });
+        let reserves = 0;
+        // The policy is on: the combined turn admission answers `required` and the input goes through reserve and claim.
         vi.mocked(requestSetupTokenCapacity).mockImplementation(async (_session, _binding, operation, _actor, _runtime, extra) => {
+            if (operation === 'turn') return { state: 'required' };
+            if (operation === 'reserve' && waiting && !reserves++) return { state: 'wait', reason: 'capacity', retryAfterMs: 10 };
             if (operation === 'reserve') return { state: 'reserved', managedAccountId: '00000000-0000-4000-8000-00000000000a', credentialGeneration: 1, epoch: 1, validForMs: 15000 };
             return { state: operation === 'claim' ? 'claimed' : operation === 'finish' ? 'finished' : String(extra?.deliveryState) };
         });
         try {
             await claudeRemoteLauncher(session as unknown as Session);
             expect(inputs).toHaveBeenCalledOnce();
+            const progress = session.client.sendSessionEvent.mock.calls.map(([event]) => event.setupTokenAdmission).filter(Boolean);
+            expect(progress).toEqual(waiting ? ['capacity', 'clear'] : []);
             expect(requestSetupTokenStart).not.toHaveBeenCalled();
             const calls = vi.mocked(requestSetupTokenCapacity).mock.calls;
-            expect(calls.map(call => call[2])).toEqual(['reserve', 'claim', 'delivery', 'delivery', 'finish']);
+            expect(calls.map(call => call[2])).toEqual(['turn', ...(waiting ? ['reserve'] : []), 'reserve', 'claim', 'delivery', 'delivery', 'finish']);
             const claim = calls.findIndex(call => call[2] === 'claim');
             expect(vi.mocked(requestSetupTokenCapacity).mock.invocationCallOrder[claim]).toBeLessThan(vi.mocked(query).mock.invocationCallOrder[0]);
         } finally {
@@ -261,6 +271,53 @@ describe('setup-token account switch in the remote launcher (Saycode specs/claud
             delete process.env.HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED;
             delete process.env.HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT;
         }
+    });
+    // aplus-dev-studio specs/setup-token-turn-admission: one round trip instead of reserve, start, observe and delivery.
+    it('starts the provider after one combined turn admission when the policy is off', async () => {
+        const inputs = vi.fn(), session = sharedSessionFixture(inputs);
+        const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: session.client.sessionId,
+            requestId: randomUUID(), contentHash: createHash('sha256').update('hello').digest('hex'), proof: 'signed.proof' };
+        session.queue.queue.length = 0;
+        session.queue.push('hello', { permissionMode: 'default', setupTokenCapacityActor: actor });
+        vi.mocked(requestSetupTokenCapacity).mockImplementation(async (_session, _binding, operation, _actor, _runtime, extra) =>
+            operation === 'turn' ? { state: 'attempting', validForMs: 15000, seq: extra?.seq as number }
+                : { state: operation === 'finish' ? 'finished' : String(extra?.deliveryState) });
+        try {
+            await claudeRemoteLauncher(session as unknown as Session);
+            expect(inputs).toHaveBeenCalledOnce();
+            expect(requestSetupTokenStart).not.toHaveBeenCalled();
+            const calls = vi.mocked(requestSetupTokenCapacity).mock.calls;
+            expect(calls.map(call => call[2])).toEqual(['turn', 'delivery', 'finish']);
+            expect(vi.mocked(requestSetupTokenCapacity).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(query).mock.invocationCallOrder[0]);
+        } finally {
+            delete process.env.HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED;
+            delete process.env.HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT;
+        }
+    });
+    it('moves off an exhausted account on a combined turn refusal and runs the input once on the next one', async () => {
+        const inputs = vi.fn(), session = sharedSessionFixture(inputs);
+        delete process.env.HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED;
+        delete process.env.HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT;
+        process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = '{"account":"first"}';
+        const providers: Array<string | undefined> = [];
+        const original = vi.mocked(query).getMockImplementation()!;
+        vi.mocked(query).mockImplementation(options => { providers.push(process.env.CLAUDE_CODE_OAUTH_TOKEN); return original(options); });
+        const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: session.client.sessionId,
+            requestId: randomUUID(), contentHash: createHash('sha256').update('hello').digest('hex'), proof: 'signed.proof' };
+        session.queue.queue.length = 0;
+        session.queue.push('hello', { permissionMode: 'default', setupTokenCapacityActor: actor });
+        vi.mocked(requestSetupTokenCapacity)
+            .mockResolvedValueOnce({ state: 'refused', stage: 'start', error: 'START_ACCOUNT_EXHAUSTED', status: 409 } as never)
+            .mockImplementation(async (_session, _binding, operation, _actor, _runtime, extra) =>
+                operation === 'turn' ? { state: 'attempting', validForMs: 15000, seq: extra?.seq as number }
+                    : { state: operation === 'finish' ? 'finished' : String(extra?.deliveryState) });
+        await claudeRemoteLauncher(session as unknown as Session);
+        expect(requestSetupTokenRebind).toHaveBeenCalledWith('happy-session-1', '{"account":"first"}', undefined, expect.any(AbortSignal), { startExhausted: true });
+        const calls = vi.mocked(requestSetupTokenCapacity).mock.calls;
+        expect(calls.filter(call => call[2] === 'turn').map(call => call[1])).toEqual(['{"account":"first"}', '{"account":"second"}']);
+        expect(requestSetupTokenStart).not.toHaveBeenCalled();
+        expect(providers).toEqual(['sk-ant-oat01-second']);
+        expect(inputs).toHaveBeenCalledOnce();
     });
     it('reuses the warm provider across turns that differ only in setupTokenCapacityActor', async () => {
         const inputs = vi.fn(), session = sharedSessionFixture(inputs);

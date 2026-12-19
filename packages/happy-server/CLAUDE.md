@@ -177,7 +177,7 @@ The following is only relevant for production or when running with `pnpm dev` (e
 ### External Dependencies (production only)
 - PostgreSQL database (`DATABASE_URL`)
 - Redis (`REDIS_URL`) - for event bus and cross-process pub/sub
-- S3/MinIO (`S3_HOST`, `S3_ACCESS_KEY`, etc.) - for file storage
+- S3/MinIO (`S3_HOST`, `S3_ACCESS_KEY`, etc.) - for file storage. With `S3_ACCESS_KEY`/`S3_SECRET_KEY` empty, IRSA web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`) is used instead (`sources/storage/s3Credentials.ts`)
 - FFmpeg - for media processing
 - Python3
 

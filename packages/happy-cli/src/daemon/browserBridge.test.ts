@@ -438,3 +438,25 @@ it('refuses a replacement Chrome connection after approval without sending to it
     await expect(bridge.request('click', { ref: '@e1' }, { profile: 'work', expectedConnectionId: identity })).rejects.toMatchObject({ code: 'BROWSER_CONNECTION_CHANGED' });
     expect(replacement.sent).toEqual([]);
 });
+
+it.each(['legacy', 'settings', 'general'])('dispatches linked control clicks only for general consent (%s)', async mode => {
+    const { deriveBrowserSetupPairingToken } = await import('./browserBridge')
+    const generation = 'g'.repeat(32), pairingId = 'p'.repeat(32), profile = 'Work'
+    const pairing = { pairingId, profile, basicAccess: { generation, ...(mode === 'legacy' ? { policyRevision: 'b'.repeat(64) } : {}) },
+        ...(mode === 'settings' ? { settingsApprovalGeneration: generation } : {}),
+        ...(mode === 'general' ? { generalControlGeneration: generation } : {}) }
+    const bridge = new BrowserBridge({ authToken: TOKEN, setupPolicy: { [ALICE_KEY]: pairing } })
+    const socket = new FakeSocket()
+    bridge.handleConnection(socket, { token: deriveBrowserSetupPairingToken(TOKEN, ALICE_KEY, pairingId), profile, viewerKey: ALICE_KEY, pairingId })
+    const expectedConnectionId = bridge.connections(ALICE_KEY, true)[0].connectionId!
+    const policyRevision = bridge.chromeBasicAccess(ALICE_KEY, expectedConnectionId)!.policyRevision!
+    const result = bridge.request('click', { tabId: 1, ref: '@e1' }, { profile, viewerKey: ALICE_KEY, expectedConnectionId, chromeBasicGrant: { generation, policyRevision } })
+    if (mode !== 'general') {
+        await expect(result).rejects.toMatchObject({ code: 'CHROME_BASIC_ACCESS_CHANGED' })
+        expect(socket.sent).toHaveLength(0)
+        return
+    }
+    expect(socket.lastSent().method).toBe('click')
+    socket.receive({ id: socket.lastSent().id, result: true })
+    await expect(result).resolves.toBe(true)
+})

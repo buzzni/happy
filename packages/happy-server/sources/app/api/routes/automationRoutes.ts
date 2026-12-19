@@ -94,6 +94,7 @@ function serializeRun(row: AutomationRun) {
         failureCode: row.failureCode,
         holdCode: row.holdCode ?? null,
         degradedCode: row.degradedCode,
+        deliveryCode: row.deliveryCode ?? null,
         missedCount: row.missedCount,
         queueDepth: row.queueDepth,
         queuePosition: row.queuePosition,

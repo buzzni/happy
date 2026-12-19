@@ -54,6 +54,7 @@ export interface PermissionPolicyMeta {
 
 export interface PolicyApprovalAnswer {
     hostToolConsentVersion?: 1;
+    computerOperationConsent?: 1;
     chromeBasicAccessConsent?: 1;
     browserClientConsent?: { leaseMinutes: 15 | 60 | 1440; rememberSameScope: boolean };
     approved: boolean;

@@ -138,8 +138,10 @@ import {
     resolveInitialSaycodeAppendSystemPrompt,
     resolveMessagePromptBlocks,
     resolveSaycodeAppendSystemPromptForMessage,
+    splitClientTurnPromptBlocks,
     withoutTurnScopedBlocks,
 } from '@/prompt/promptProvenance';
+import { createCarryOverPromptBlocks, type CarryOverTurn } from '@/prompt/carryOverPromptBlocks';
 import { buildCodexThreadBackfillEnvelopes } from './utils/threadImageBackfill';
 import type { LessonReviewWorker } from '@/memory/lessonReviewWorker';
 import { createLazyLessonSessionHost } from '@/memory/lessonSessionHost';
@@ -231,6 +233,7 @@ import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttend
 import { isDelegatedDifficultyRoutingMessage } from '@/difficultyRouting';
 import { blockedLaunchMcpServers, hostMcpEntryAllowed } from '@/integrationPolicy/identity';
 import { currentIntegrationRule } from '@/integrationPolicy/rule';
+import { inputControlRefusal } from '@/inputControl/rule';
 
 /** See the Claude counterpart. */
 const CODEX_INITIAL_PROMPT_ACK_TIMEOUT_MS = 30_000;
@@ -720,6 +723,8 @@ export async function runCodex(opts: {
     // candidate write without interrupting the conversation it was queued behind.
     let lessonReviewAbort = new AbortController();
     let activeLessonTurn: {
+        detail: AbortController;
+        readLesson?: (lessonId: string) => Promise<unknown>;
         turnId: string;
         userMessages: string[];
         controller: AbortController;
@@ -906,6 +911,7 @@ export async function runCodex(opts: {
             permissionMode: messagePermissionMode || 'default',
             model: messageModel,
             appendSystemPrompt: messageAppendSystemPrompt,
+            carryOverPromptTokens: message.meta?.carryOverPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
             saycodePromptBlocks: messagePromptBlocks.turn,
             effort: messageEffort,
@@ -1252,6 +1258,7 @@ export async function runCodex(opts: {
         if (runtimeGate?.isFrozen()) return;
         // aplus-dev-studio-desktop#2111 — before any await, so the mark is in place when this RPC answers.
         session.markCurrentTurnAborted?.(); // optional: test doubles of the session omit it; the abort must not depend on it
+        activeLessonTurn?.detail.abort();
         preemptLessonReview();
         // A skill may be between native requests while Stop is still awaiting an interrupt.
         skillStopRevision++;
@@ -2257,7 +2264,15 @@ export async function runCodex(opts: {
     // Flipped per turn from that turn's prompt blocks (specs/desktop-next-steps-card).
     const turnCards = createTurnCardSwitch('codex');
     // Start Happy MCP server (HTTP) and prepare STDIO bridge config for Codex
+    const enableLessonLookup = accountToken !== null && !!lessonTurn && lessonTurn.supportsLessonLookup !== false && lessonSessionKind === 'foreground'
+        && process.env.HAPPY_WRITE_SCOPE_SESSION !== '1' && process.env.HAPPY_SANDBOX_POLICY_MODE !== 'mandatory';
     const happyServer = await startHappyServer(session, {
+        ...(enableLessonLookup ? { readProjectLesson: async (id: string) => {
+            const frame = activeLessonTurn;
+            if (!frame?.readLesson || frame.detail.signal.aborted || !frame.acceptingSteer) return null;
+            const result = await frame.readLesson(id);
+            return activeLessonTurn === frame && frame.acceptingSteer && !frame.detail.signal.aborted ? result : null;
+        } } : {}),
         protectedToolAccess: () => toolPolicy?.protectedAccess,
         hostToolsAllowed: accountToken !== null,
         hostMcpServers: async () => accountToken !== null ? { ...launchMcpServers, ...await client.readHostMcpServers(process.cwd()) } : {},
@@ -2490,6 +2505,13 @@ export async function runCodex(opts: {
     });
 
     let appendSystemPromptInjected = false;
+    /*
+     * Client-turn blocks marked as carrying over (Desktop's personal memory in a private project) that a completed turn
+     * already put in the thread: left out of later inputs until they change, a turn goes without them, or the thread
+     * context changes — another thread, a new app-server process, a compaction (Saycode specs/personal-memory-next-stages R16–R19).
+     */
+    const carryOver = createCarryOverPromptBlocks();
+    let carryOverContext: string | null = null;
     // Assigned inside the `try` once the loop's stop gate exists; called from
     // its `finally`. Until then there is no stop to report.
     let reportManagedStop: () => Promise<void> = async () => undefined;
@@ -2970,6 +2992,21 @@ export async function runCodex(opts: {
                     // A capability of this turn's client, not under the Saycode instructions switch.
                     turnCards.setArchives(message.mode.saycodePromptBlocks?.archiveRequest === true);
                     const { activeThreadId, recallResumedThread, mcpSync } = await prepareTurnThread(message.mode, executionPolicy, measure);
+                    /*
+                     * The organization's input control (aplus-dev-studio-desktop specs/org-input-control R9), by the rule
+                     * this turn's own config lookup just brought: the person's text is judged before anything is built
+                     * from it. A refused one ends as a turn — the reason, then failed — like a requirements refusal, and
+                     * the `finally` below closes what this turn opened.
+                     */
+                    const inputRefusal = inputControlRefusal(message.message);
+                    if (inputRefusal !== null) {
+                        latency?.finish('control');
+                        session.setPendingInputEvidence({ inputs: message.inputs ?? [], inputCount: message.inputCount, continuation: message.continuation });
+                        session.inputEvidence.commitPending();
+                        for (const envelope of refusedTurnEnvelopes(inputRefusal, message.channelRequestId)) session.sendSessionProtocolMessage(envelope);
+                        messageBuffer.addMessage(inputRefusal, 'status');
+                        continue;
+                    }
 
                     // §6.3-4: every thread a plan turn runs on is marked, however it was started, resumed or forked.
                     // A failed write does not stop the turn (the Studio refuses an envelope-less continuation too),
@@ -3050,6 +3087,8 @@ export async function runCodex(opts: {
                     lessonProposalTurn.cancel();
                     codexTurnId = `${session.sessionId}:${randomUUID()}`;
                     const lessonFrame = {
+                        // Steering invalidates proposal evidence, not the provider's selected lesson.
+                        detail: new AbortController(),
                         turnId: codexTurnId, userMessages: [message.message],
                         controller: lessonReviewAbort, acceptingSteer: false, pendingSteer: false,
                     };
@@ -3058,9 +3097,12 @@ export async function runCodex(opts: {
                         ? await measure('lesson-recall', () => lessonTurn.recall({
                             turnId: codexTurnId,
                             query: message.message,
+                            enableLessonLookup,
+                            detailSignal: lessonFrame.detail.signal,
                             signal: owningReviewSignal,
                         }))
                         : null;
+                    if (lessonRecall?.outcome === 'selected') activeLessonTurn.readLesson = lessonRecall.readLesson;
                     let reviewInstruction = lessonSessionKind === 'foreground' && !owningReviewSignal.aborted && lessonReview?.prepareReviewTurn
                         ? await measure('lesson-proposal', () => lessonProposalTurn.prepare(codexTurnId!, () => lessonReview.prepareReviewTurn!())) : '';
                     if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
@@ -3114,9 +3156,16 @@ export async function runCodex(opts: {
                         skillInputs.push(skill);
                     }
                     if (canApplyContinuation && literalTurnText) preparedContinuation = deferredContinuation.prepare(message.message, { literalText: true });
+                    if (client.threadContext() !== carryOverContext) {
+                        carryOver.reset();
+                        carryOverContext = client.threadContext();
+                    }
+                    // The legacy first turn takes the whole append prompt; otherwise only this turn's client-turn blocks go in.
+                    const carryOverTurn: CarryOverTurn | null = includeAppendSystemPrompt ? null
+                        : carryOver.prepare(splitClientTurnPromptBlocks(message.mode.appendSystemPrompt).turn, message.mode.carryOverPromptTokens);
                     const turnPrompt = (reviewInstruction ? `${reviewInstruction}\n\n` : '') + buildCodexTurnPrompt({
                         message: preparedContinuation?.text ?? message.message,
-                        mode: message.mode,
+                        mode: carryOverTurn ? { ...message.mode, appendSystemPrompt: carryOverTurn.send } : message.mode,
                         includeAppendSystemPrompt,
                         hasTitle: titleCoveredForTurn({
                             hasTitle: session.hasTitle(),
@@ -3213,14 +3262,18 @@ export async function runCodex(opts: {
                             ? (isSupportedCodexReasoningEffort(appliedRoute.effort) ? appliedRoute.effort : undefined)
                             : message.mode.effort,
                         extraInputItems: [...imageInputs.inputItems, ...skillInputs],
-                    }).catch(error => { memoryIngest?.onSettled(); throw error; }).finally(async () => {
+                    }).catch(error => { memoryIngest?.onSettled(); carryOver.reset(); throw error; }).finally(async () => {
                         // Recorded even after a failed turn: it may already have changed files. A
                         // missing record only makes a later restore more cautious.
+                        lessonFrame.detail.abort();
                         await checkpointComposition.localHistory?.afterTurn().catch((error) => {
                             logger.debug('[Codex] local history record after turn failed', error);
                         });
                     });
                     latency?.finish(result.aborted ? 'cancelled' : 'completed');
+                    // Only a turn that completed put its carried-over blocks in the thread.
+                    if (!result.aborted && !latestCodexFailure) carryOverTurn?.settle();
+                    else carryOver.reset();
                     lessonFrame.acceptingSteer = false;
                     if (lessonFrame.pendingSteer) preemptLessonReview();
                     if (latestCodexFailure && !upgradeRetry && codexUpgradeRequired(latestCodexFailure, await codexSelfUpdate.runningVersion)) {
@@ -3409,6 +3462,7 @@ export async function runCodex(opts: {
                     }
                     session.setPendingInputEvidence(null);
                     dispatchedWithoutStart = false;
+                    activeLessonTurn?.detail.abort();
                     activeLessonTurn = null;
                     lessonProposalTurn.cancel();
                     // specs/linux-checkpoint-enforcement-backend R4 — the checkpoint turn is opened before

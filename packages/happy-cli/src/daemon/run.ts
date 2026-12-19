@@ -8,6 +8,7 @@ import { createBrowserSessionReconnect } from './browserSessionReconnect';
 import { readBrowserTaskPidStartTime } from './browserTaskSessionOwner';
 import { createBrowserNativeDeviceProof, type BrowserNativeDeviceSigner } from './browserNativeDeviceProof';
 import { createManualPersonalSpawn, MANUAL_PERSONAL_ENV } from './manualPersonalClaude';
+import { enableDaemonAclWorker } from './standaloneLaunchJournal';
 import { createOwnedContactIdentity, createOwnedSpawnRuntime, createOwnedStartGuard, ownedSessionAuthorship } from './ownedSpawnRuntime';
 import { ownershipHappyOrigin, ownershipTrustEnv } from './sessionOwnershipTrust';
 import { createAgentCallerLaunches, ownerContactSwitchOn, readOwnerContactTrust, type OwnedLaunchLineage } from './agentCallerLaunches';
@@ -772,6 +773,7 @@ export async function scriptAutomationAccountId(input: {
 }
 
 export async function startDaemon(): Promise<void> {
+  if (process.platform === 'win32') enableDaemonAclWorker();
   // Host bootstrap belongs to this incarnation, never to spawned agent children.
   const writeScopeHostEnvironment = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => key.startsWith('HAPPY_WRITE_SCOPE_HOST_')));
@@ -4588,7 +4590,9 @@ export async function startDaemon(): Promise<void> {
     });
     // Saycode specs/_archive/automation-result-delivery — results and failure alerts for a paired messenger
     // conversation. The channel host started further down sends them; until then nothing can.
-    let automationDeliverySend: ((request: AutomationDeliveryRequest) => Promise<AutomationDeliveryOutcome>) | null = null;
+    let automationDeliverySend: ((request: AutomationDeliveryRequest, onRefused: (code: string) => void) => Promise<AutomationDeliveryOutcome>) | null = null;
+    // Saycode specs/automation-result-delivery-shared-pc R4 — set once the server connection exists below.
+    let automationDeliveryRecord: ((runId: string, code: string | null) => void) | null = null;
     const automationDelivery = createAutomationDeliveryCoordinator({
       machineId,
       store: createAutomationDeliveryStore({ filePath: join(configuration.happyHomeDir, 'automation-delivery.json') }),
@@ -4606,7 +4610,8 @@ export async function startDaemon(): Promise<void> {
           return null;
         }
       },
-      send: (request) => automationDeliverySend?.(request) ?? Promise.resolve('unsupported' as const),
+      send: (request, onRefused) => automationDeliverySend?.(request, onRefused) ?? Promise.resolve('unsupported' as const),
+      recordRefusal: (runId, code) => automationDeliveryRecord?.(runId, code),
       now: () => Date.now(),
       logDebug: (message) => logger.debug(`[DAEMON RUN] ${message}`),
     });
@@ -5117,6 +5122,10 @@ export async function startDaemon(): Promise<void> {
         createFilesystemWriteAdmission({ home: configuration.happyHomeDir }), admitSubprocess, reserveLegacyDispatch)
       : api.machineSyncClient(machine, deviceKeys, deviceEnrollment ?? undefined, initialDaemonState);
     if (standaloneWindows) apiMachine.setWindowsStandaloneTrial();
+    automationDeliveryRecord = (runId, code) => {
+      void apiMachine.serverAutomationTransport().recordDelivery?.({ runId, code })
+        .then((answer) => { if (!answer.ok) logger.debug(`[DAEMON RUN] [automation-delivery] run=${runId} refusal not recorded: ${answer.error}`) })
+    };
     if (!managedRuntimeActive && machine.encryptionVariant === 'dataKey') {
       agentBrowserPhoneRelay = createAgentBrowserPhoneRelay({
         machineId: machine.id,
@@ -5580,6 +5589,7 @@ export async function startDaemon(): Promise<void> {
         try { const bound = readSetupTokenResumeSelection(session.agentEnvironment); return bound ? [bound.binding.managedAccountId] : []; } catch { return []; }
       }),
     });
+    if (process.platform === 'win32' && trustedStudioOrigin) void aiCredentialRuntime.warmWindowsCapabilities();
     const personalProbeTimer = setInterval(() => {
       void aiCredentialRuntime.personalSchedulerTick({
         online: apiMachine.getConnectionHealth().connected,
@@ -6072,6 +6082,7 @@ export async function startDaemon(): Promise<void> {
         }),
         isSessionRunning: isAutomationSessionRunning,
         isSessionWaitingForUser: isAutomationSessionWaitingForUser,
+        getSessionRuntime: sessionId => getCurrentChildren().find(child => child.happySessionId === sessionId)?.runtime,
         stopSession: (sessionId) => {
           stopSession(sessionId, {
             source: 'server-automation',
@@ -6332,7 +6343,7 @@ export async function startDaemon(): Promise<void> {
         log: (code) => logger.debug(`[channel-host] ${code}`),
       });
       const host = channelHost;
-      automationDeliverySend = (request) => host.deliver(request);
+      automationDeliverySend = (request, onRefused) => host.deliver(request, onRefused);
     } else if (channelHostEntry) {
       logger.debug(`[channel-host] not started: ${channelHostEntry.code}`);
     }

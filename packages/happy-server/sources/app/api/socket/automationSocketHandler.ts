@@ -25,6 +25,7 @@ import {
     syncSessionFollowups,
 } from '@/app/automation/sessionFollowupExecutionService';
 import { emitSessionFollowupMessageUpdate } from '@/app/automation/sessionFollowupUpdate';
+import { automationRunDeliveryRecord } from '@/app/automation/automationRunDeliveryRecord';
 import {
     automationConversationDeliverRequestSchema,
     automationRunHeartbeatRequestSchema,
@@ -325,6 +326,20 @@ export function automationSocketHandler(
             runId: requiredString(data?.runId),
             reason: 'run',
         }, accountId);
+    }));
+
+    // A result delivery the channel host refused, after the run's report (Saycode specs/automation-result-delivery-shared-pc R4).
+    on('automation-run-delivery', async (data, callback) => answer(callback, () => {
+        const code = data?.code === null
+            ? null
+            : typeof data?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(data.code)
+                ? data.code
+                : (() => { throw new Error('invalid-input'); })();
+        return workerTransaction((tx) => automationRunDeliveryRecord(tx, accountId, machineId, { runId: requiredString(data?.runId), code }));
+    }, async (value) => {
+        const { projectId, automationId, changed } = value as { projectId: string; automationId: string; changed: boolean };
+        if (!changed) return;
+        await emitProjectAutomationUpdate(projectId, { projectId, automationId, runId: requiredString(data?.runId), reason: 'run' }, accountId);
     }));
 
     on('session-followup-sync', async (data, callback) => answer(callback, () => {

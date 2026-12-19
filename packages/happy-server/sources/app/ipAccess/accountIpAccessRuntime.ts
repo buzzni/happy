@@ -11,19 +11,21 @@ import {
     ORGANIZATION_IP_NOT_ALLOWED_CODE,
     ORGANIZATION_IP_NOT_ALLOWED_MESSAGE,
     type IpAccessEntry,
+    type IpAccessParty,
 } from './accountIpAccess';
 
 export const accountIpAccess = createAccountIpAccess({
     async readAll() {
         const rows = await db.accountIpAccessRule.findMany();
-        return new Map(rows.map((row) => [row.accountId, row.entries as IpAccessEntry[]]));
+        return new Map(rows.map((row) => [row.accountId, { entries: row.entries as IpAccessEntry[], remoteWorkBlocked: row.remoteWorkBlocked }]));
     },
-    async write(accountId, entries) {
-        if (entries === null) {
+    async write(accountId, rule) {
+        if (rule === null) {
             await db.accountIpAccessRule.deleteMany({ where: { accountId } });
             return;
         }
-        await db.accountIpAccessRule.upsert({ where: { accountId }, create: { accountId, entries }, update: { entries } });
+        const { entries, remoteWorkBlocked } = rule;
+        await db.accountIpAccessRule.upsert({ where: { accountId }, create: { accountId, entries, remoteWorkBlocked }, update: { entries, remoteWorkBlocked } });
     },
 });
 
@@ -32,8 +34,8 @@ export function requestClientIp(headers: Record<string, unknown>, remoteAddress:
 }
 
 /** Null when the account may proceed; otherwise the 403 body every client shows as "access restricted". */
-export function ipAccessDenial(accountId: string, clientIp: string): null | { code: string; error: string; clientIp: string } {
-    if (accountIpAccess.allowed(accountId, clientIp)) return null;
+export function ipAccessDenial(accountId: string, clientIp: string, party: IpAccessParty = 'client'): null | { code: string; error: string; clientIp: string } {
+    if (accountIpAccess.allowed(accountId, clientIp, party)) return null;
     return { code: ORGANIZATION_IP_NOT_ALLOWED_CODE, error: ORGANIZATION_IP_NOT_ALLOWED_MESSAGE, clientIp };
 }
 

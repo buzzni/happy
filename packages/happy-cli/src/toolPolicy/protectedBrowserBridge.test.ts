@@ -233,5 +233,26 @@ it('remembers basic Chrome access for the authenticated pairing and revokes it w
         vi.stubEnv('HAPPY_BROWSER_VIEWER_KEY', 'bv1_abcdefghijklmnopqrstuvwxyz012346')
         await expect(nextSession()('snapshot', { tabId: 2 })).rejects.toMatchObject({ code: 'NO_EXTENSION_CONNECTED' })
         expect(approve).toHaveBeenCalledTimes(approvals + 2)
+        vi.stubEnv('HAPPY_BROWSER_VIEWER_KEY', viewerKey)
+        const setup = makeSetup()
+        const credentials = { studioOrigin: enable.studioOrigin, studioToken: enable.studioToken }
+        const linked = await setup.begin(viewerKey, 'Work Chrome', 'oonefemjapkafdiibkllemkjdlmmblbc', credentials)
+        connect(await setup.consume(linked.operationId))
+        await nextSession()('click', { tabId: 3, ref: '@e1' })
+        await nextSession()('fill', { tabId: 3, ref: '@e2', value: '한글' })
+        expect(approve).toHaveBeenCalledTimes(approvals + 2)
+        expect((await post('local-setup/revoke-basic', { viewerKey })).ok).toBe(true)
+        await nextSession()('click', { tabId: 3, ref: '@e1' })
+        expect(approve).toHaveBeenCalledTimes(approvals + 3)
     } finally { access.dispose(); await control.stop(); await rm(testHome, { recursive: true, force: true }) }
+})
+
+it('keeps legacy grants read-only and binds general controls to a new pairing', async () => {
+    const { isChromeBasicOperation, GENERAL_CHROME_APPROVAL } = await import('@/daemon/chromeBasicAccess')
+    for (const [method, args] of [['click', {tabId: 3, ref: '@e1'}], ['fill', {tabId: 3, ref: '@e2', value: '한글'}], ['screenshot', {tabId: 3}], ['tabs_close', {tabId: 3}]] as const) {
+        expect(isChromeBasicOperation(method, args)).toBe(false)
+        expect(isChromeBasicOperation(method, args, GENERAL_CHROME_APPROVAL)).toBe(true)
+    }
+    expect(isChromeBasicOperation('click', {ref: '@e1'}, GENERAL_CHROME_APPROVAL)).toBe(false)
+    expect(isChromeBasicOperation('evaluate', {tabId: 3}, GENERAL_CHROME_APPROVAL)).toBe(false)
 })

@@ -1,3 +1,4 @@
+import { timeAdmission, timeAdmissionPause } from './setupTokenAdmissionTiming'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, readdir, rename } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -16,14 +17,27 @@ const isDaemonNotReady = (error: unknown) => error instanceof Error && /^CAPACIT
 /** The daemon sent the request but got no answer from Studio: the network between this PC and Studio, not a refusal. */
 const isStudioUnreachable = (error: unknown): error is Error => error instanceof Error && /^CAPACITY_STUDIO_(UNREACHABLE|TIMEOUT)$/.test(error.message)
 const STUDIO_RETRIES = 3
-type Reply = { state: string; managedAccountId?: string; credentialGeneration?: number; epoch?: number; validForMs?: number; retryAfterMs?: number; requiresMove?: boolean; reason?: string }
+/** A Studio or daemon without `capacity/turn` is not asked for it again for this long; a deploy is picked up after it. */
+const TURN_UNSUPPORTED_MS = 10 * 60_000
+/** Asked again with the identical body: no answer came back, or Studio could not process it. Studio replays a committed turn. */
+const isTurnUnanswered = (error: unknown): error is Error => isStudioUnreachable(error) || error instanceof Error && /^CAPACITY_HTTP_5\d\d$/.test(error.message)
+type Reply = { state: string; managedAccountId?: string; credentialGeneration?: number; epoch?: number; validForMs?: number; retryAfterMs?: number; requiresMove?: boolean; reason?: string
+  /** `turn` only (see the daemon's capacityTurn). */
+  seq?: number; preferredAccountIds?: unknown; stage?: string; error?: string; status?: number }
+type Notice = 'daemon-updating' | 'capacity' | 'transition' | 'account' | 'start-budget'
+type Pause = (reason: 'studio-retry' | 'daemon-retry' | 'transition' | 'capacity' | 'account' | 'start-budget', milliseconds: number) => Promise<void>
 /** Durable input ownership: a lost claim answer never authorizes a second provider delivery. */
 export function createSetupTokenCapacityRuntime(deps: {
   directory: string
   request(operation: string, actor: SetupTokenCapacityActor, runtimeId: string, extra?: Record<string, unknown>, signal?: AbortSignal): Promise<Reply>
-  notify(reason?: 'daemon-updating'): void
+  notify(reason: Notice): void
   move(): Promise<boolean>
   wait?(milliseconds: number, signal: AbortSignal): Promise<void>
+  /**
+   * aplus-dev-studio specs/setup-token-turn-admission: ask `capacity/turn` before the old flow. `moveFromExhausted`: the
+   * session moved off its exhausted account, as a start refusal does.
+   */
+  turn?: { moveFromExhausted(): Promise<boolean> }
 }) {
   const active = new Map<string, Entry>()
   const writes = new WeakMap<Entry, Promise<void>>()
@@ -31,6 +45,7 @@ export function createSetupTokenCapacityRuntime(deps: {
   let current: Entry | undefined
   let providerAlive = false
   let recovered = false
+  let turnUnsupportedUntil = 0
   const path = (actor: SetupTokenCapacityActor) => join(deps.directory, createHash('sha256').update(JSON.stringify([actor.companyId, actor.requestId])).digest('hex') + '.json')
   const resultRef = (entry: Entry) => createHash('sha256').update(JSON.stringify([entry.actor.companyId, entry.actor.requestId, entry.attempt ?? 0])).digest('hex')
   const resultPath = (entry: Entry) => join(deps.directory, `result-${resultRef(entry)}.json`)
@@ -43,7 +58,13 @@ export function createSetupTokenCapacityRuntime(deps: {
     const result = value as { type?: unknown; subtype?: unknown; is_error?: unknown } | null
     return result?.type === 'result' && (result.is_error === true || typeof result.subtype === 'string' && result.subtype !== 'success')
   }
-  const send = (entry: Entry, operation: string, extra?: Record<string, unknown>, signal?: AbortSignal) => deps.request(operation, entry.actor, entry.runtimeId, { ...extra, attempt: entry.attempt ?? 0 }, signal)
+  const send = (entry: Entry, operation: string, extra?: Record<string, unknown>, signal?: AbortSignal) => {
+    const request = () => deps.request(operation, entry.actor, entry.runtimeId, { ...extra, attempt: entry.attempt ?? 0 }, signal)
+    if (operation === 'reserve' || operation === 'claim' || operation === 'observe' || operation === 'delivery' || operation === 'turn') {
+      return timeAdmission(operation, request)
+    }
+    return request()
+  }
   async function save(entry: Entry) {
     // After the previous write whatever its outcome: one failed write must not fail every later one.
     const pending = (writes.get(entry) ?? Promise.resolve()).catch(() => undefined).then(() => write(entry))
@@ -92,6 +113,101 @@ export function createSetupTokenCapacityRuntime(deps: {
     if ((await report(entry, 'delivery', { deliveryState: 'attempting' })).state !== 'attempting') throw new Error('CAPACITY_DELIVERY_UNCONFIRMED')
     signal.throwIfAborted()
   }
+  /**
+   * One request for reserve(off), start, observe and delivery(attempting). The input is claimed in the journal with its seq
+   * before every request, so a crash leaves it to recovery as a claim. Undefined: this turn runs the old flow, which asks
+   * reserve with the same runtime and attempt (the policy is required, or the daemon or Studio has no `turn` for it).
+   */
+  async function admitByTurn(entry: Entry, signal: AbortSignal, pause: Pause, notify: (reason: Notice) => void): Promise<{ state: 'admitted' | 'moved' } | undefined> {
+    const seq = entry.seq + 1
+    const body = { legacyRequestId: legacyId(entry), seq }
+    let retries = 0
+    let waits = 0
+    /** The last request that went unanswered: a refusal after it no longer proves that nothing was committed. */
+    let uncertain: Error | undefined
+    const settle = async () => { if (!uncertain) { entry.phase = 'waiting'; await save(entry) } }
+    const oldFlow = async (remember: boolean) => {
+      // Studio may hold the committed turn of the unanswered request, so the input stays claimed and is reported lost
+      // (awaited by the callers in the try below, so the catch sees it).
+      if (uncertain) throw uncertain
+      if (remember) turnUnsupportedUntil = performance.now() + TURN_UNSUPPORTED_MS
+      entry.phase = 'waiting'; await save(entry)
+      return undefined
+    }
+    const unanswered = async (error: Error) => {
+      uncertain = error
+      if (retries >= STUDIO_RETRIES) throw error
+      retries++
+      await pause('studio-retry', 3000)
+    }
+    try {
+      while (true) {
+        signal.throwIfAborted()
+        entry.seq = seq; entry.phase = 'claiming'; await save(entry)
+        const sent = performance.now()
+        let reply: Reply
+        try { reply = await send(entry, 'turn', body, signal) }
+        catch (error) {
+          signal.throwIfAborted()
+          if (isTurnUnanswered(error)) { await unanswered(error); continue }
+          // A daemon that predates `turn` rejects the operation; one that is handing off answers as it does for reserve.
+          if (error instanceof Error && error.message === 'CAPACITY_DAEMON_HTTP_400' && !uncertain) return oldFlow(true)
+          if (isDaemonNotReady(error) && !uncertain) return oldFlow(false)
+          await settle()
+          throw error
+        }
+        signal.throwIfAborted()
+        if (reply.state === 'required' || reply.state === 'inapplicable') return await oldFlow(false)
+        if (reply.state === 'attempting') {
+          if (reply.seq !== seq || !Number.isFinite(reply.validForMs) || reply.validForMs! <= 0 || reply.validForMs! > 15000) throw new Error('CAPACITY_TURN_INVALID_RESPONSE')
+          // As a start permit: measured from the request. Studio replays the committed turn with a fresh window.
+          if (reply.validForMs! <= performance.now() - sent) { await unanswered(new Error('SETUP_TOKEN_START_EXPIRED')); continue }
+          active.set(entry.actor.requestId, entry); current = entry
+          entry.started = providerAlive
+          entry.phase = 'attempting'; await save(entry)
+          signal.throwIfAborted()
+          return { state: 'admitted' }
+        }
+        if (reply.state === 'start_wait') {
+          retries = 0
+          entry.phase = 'waiting'; await save(entry)
+          const preferred = Array.isArray(reply.preferredAccountIds) ? reply.preferredAccountIds : []
+          // Moved: this provider holds the old token, so the input stays waiting for the next one.
+          if (preferred.length && await deps.move()) return { state: 'moved' }
+          if (!Number.isFinite(reply.retryAfterMs) || reply.retryAfterMs! <= 0) throw new Error('SETUP_TOKEN_START_INVALID_WAIT')
+          // As waitForSetupTokenStart: an unavailable account also answers a fixed 30 s wait.
+          const reason = reply.retryAfterMs === 30_000 || preferred.length ? 'account' : 'start-budget'
+          notify(reason)
+          if (++waits >= 60) throw new Error('SETUP_TOKEN_START_WAIT_EXHAUSTED')
+          await pause(reason, Math.min(30_000, reply.retryAfterMs!))
+          continue
+        }
+        if (reply.state === 'refused') {
+          // Studio may have failed before or after committing: the replay answers either way.
+          if (reply.error === 'CAPACITY_UNAVAILABLE') { await unanswered(new Error('CAPACITY_UNAVAILABLE')); continue }
+          // An execution for this input exists that the replay does not match: its outcome is unknown, as a lost claim.
+          if (reply.error === 'CAPACITY_OBSERVATION_CONFLICT') throw new Error('CAPACITY_OBSERVATION_CONFLICT')
+          await settle()
+          if (reply.stage === 'start') {
+            if (reply.error === 'START_ACCOUNT_EXHAUSTED') {
+              if (!uncertain && await deps.turn!.moveFromExhausted()) return { state: 'moved' }
+              throw new Error('SETUP_TOKEN_START_ACCOUNT_EXHAUSTED')
+            }
+            // The start route's codes, as `daemon/start` refusals read today.
+            throw new Error(reply.error?.startsWith('CAPACITY_') ? 'CAPACITY_ACTOR_REQUIRED' : reply.error === 'START_EXPIRED' ? 'SETUP_TOKEN_START_EXPIRED' : 'SETUP_TOKEN_START_UNAVAILABLE')
+          }
+          // The capacity handler's codes pass through; anything else is named by its status, as the daemon names reserve's.
+          throw new Error(reply.error?.startsWith('CAPACITY_') ? reply.error : `CAPACITY_HTTP_${reply.status}`)
+        }
+        if (reply.state === 'invalid') throw new Error('CAPACITY_TURN_INVALID_RESPONSE')
+        // `unsupported`, or an answer this CLI does not know.
+        return await oldFlow(true)
+      }
+    } catch (error) {
+      if (entry.phase === 'claiming') await send(entry, 'lost').catch(error => console.warn('[setup-token-capacity] turn outcome unconfirmed', error instanceof Error ? error.name : 'unknown'))
+      throw error
+    }
+  }
   async function recoverOutstanding() {
     if (recovered) return
     let files: string[]
@@ -134,13 +250,16 @@ export function createSetupTokenCapacityRuntime(deps: {
         throw new Error('CAPACITY_DELIVERY_UNKNOWN')
       }
       const started = performance.now()
-      let notified = false
-      let daemonNotified = false
+      let notified: string | undefined
       let daemonFailure: unknown
       let studioRetries = 0
-      const pause = async (milliseconds: number) => {
+      const pause: Pause = (reason, milliseconds) => timeAdmissionPause(reason, milliseconds, async () => {
         if (deps.wait) await deps.wait(milliseconds, signal)
         else await delay(milliseconds, undefined, { signal })
+      })
+      if (deps.turn && performance.now() >= turnUnsupportedUntil) {
+        const outcome = await admitByTurn(entry, signal, pause, reason => { if (notified !== reason) { notified = reason; deps.notify(reason) } })
+        if (outcome) return outcome
       }
       try {
         while (true) {
@@ -155,14 +274,14 @@ export function createSetupTokenCapacityRuntime(deps: {
             // asking again is safe here too. Only consecutive failures count; a reply in between resets the budget.
             if (isStudioUnreachable(error) && studioRetries < STUDIO_RETRIES) {
               studioRetries++
-              await pause(3000)
+              await pause('studio-retry', 3000)
               continue
             }
             if (!isDaemonNotReady(error)) throw error
             // Nothing was reserved, so asking again is safe; the old daemon hands off within its 30-minute pre-wait cap.
             daemonFailure = error
-            if (!daemonNotified) { daemonNotified = true; deps.notify('daemon-updating') }
-            await pause(Math.min(10000, Math.max(1, 1800000 - (performance.now() - started))))
+            if (notified !== 'daemon-updating') { notified = 'daemon-updating'; deps.notify('daemon-updating') }
+            await pause('daemon-retry', Math.min(10000, Math.max(1, 1800000 - (performance.now() - started))))
             continue
           }
           daemonFailure = undefined
@@ -180,8 +299,9 @@ export function createSetupTokenCapacityRuntime(deps: {
             return { state: 'admitted' }
           }
           if (decision.state !== 'wait' || !Number.isFinite(decision.retryAfterMs) || decision.retryAfterMs! <= 0) throw new Error(`CAPACITY_${decision.reason ?? 'UNAVAILABLE'}`)
-          if (!notified) { notified = true; deps.notify() }
-          await pause(Math.min(30000, decision.retryAfterMs!, Math.max(1, 1800000 - (performance.now() - started))))
+          const reason = decision.reason === 'transition' || decision.reason === 'capacity' ? decision.reason : 'account'
+          if (notified !== reason) { notified = reason; deps.notify(reason) }
+          await pause(reason, Math.min(30000, decision.retryAfterMs!, Math.max(1, 1800000 - (performance.now() - started))))
         }
       } catch (error) {
         if (entry.phase === 'waiting') await send(entry, 'cancel').catch(error => console.warn('[setup-token-capacity] cancellation unconfirmed', error instanceof Error ? error.name : 'unknown'))

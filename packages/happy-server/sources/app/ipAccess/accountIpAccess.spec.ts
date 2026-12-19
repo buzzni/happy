@@ -3,7 +3,7 @@ import {
     clientIpOf,
     createAccountIpAccess,
     isIpAllowed,
-    isIpAccessExemptSocket,
+    socketIpAccessParty,
     isInClusterServiceCall,
     applyAccountIpAccessUpdate,
     dropSocketsOutsideRules,
@@ -16,6 +16,10 @@ import {
  * every REST call and socket of that account, except device-bound daemon credentials (R11).
  */
 const office = [{ cidr: '203.0.113.0/24' }, { cidr: '2001:db8:1::/48' }];
+/** The default: outside the list nobody reaches the organization (remote work blocked). */
+const officeOnly = { entries: office, remoteWorkBlocked: true };
+/** Remote work allowed: people reach the organization from anywhere, its work runs only on PCs inside the list. */
+const remoteWork = { entries: office, remoteWorkBlocked: false };
 
 describe('isIpAllowed', () => {
     it.each([
@@ -66,30 +70,32 @@ describe('isInClusterServiceCall', () => {
     });
 });
 
-describe('isIpAccessExemptSocket', () => {
-    it('exempts device-bound daemon credentials and the cluster\'s own sockets, nothing else', () => {
-        expect(isIpAccessExemptSocket({ workMachineExecution: {} })).toBe(true);
-        expect(isIpAccessExemptSocket({ managedDaemon: {} })).toBe(true);
-        expect(isIpAccessExemptSocket({ inClusterService: true })).toBe(true);
-        expect(isIpAccessExemptSocket({ clientType: 'machine-scoped' })).toBe(false);
-        expect(isIpAccessExemptSocket({ clientType: 'user-scoped' })).toBe(false);
+describe('socketIpAccessParty', () => {
+    it('tells the cluster and managed runtimes, device-bound work PCs, work PC or agent sockets and people apart', () => {
+        expect(socketIpAccessParty({ managedDaemon: {} })).toBe('exempt');
+        expect(socketIpAccessParty({ inClusterService: true })).toBe('exempt');
+        expect(socketIpAccessParty({ workMachineExecution: {}, clientType: 'machine-scoped' })).toBe('device');
+        expect(socketIpAccessParty({ clientType: 'machine-scoped' })).toBe('work');
+        expect(socketIpAccessParty({ clientType: 'session-scoped' })).toBe('work');
+        expect(socketIpAccessParty({ clientType: 'user-scoped' })).toBe('client');
+        expect(socketIpAccessParty({})).toBe('client');
     });
 });
 
-function store(initial: Record<string, { cidr: string }[]> = {}) {
+function store(initial: Record<string, { entries: { cidr: string }[]; remoteWorkBlocked: boolean }> = {}) {
     const rows = new Map(Object.entries(initial));
     return {
         rows,
         readAll: vi.fn(async () => new Map(rows)),
-        write: vi.fn(async (accountId: string, entries: { cidr: string }[] | null) => {
-            if (entries) rows.set(accountId, entries); else rows.delete(accountId);
+        write: vi.fn(async (accountId: string, rule: { entries: { cidr: string }[]; remoteWorkBlocked: boolean } | null) => {
+            if (rule) rows.set(accountId, rule); else rows.delete(accountId);
         }),
     };
 }
 
 describe('createAccountIpAccess', () => {
     it('decides from a snapshot of every rule, so a request never waits on the database', async () => {
-        const rules = store({ 'acct-org': office });
+        const rules = store({ 'acct-org': officeOnly });
         const access = createAccountIpAccess(rules);
         await access.refresh();
         expect(access.allowed('acct-personal', '198.51.100.9')).toBe(true);
@@ -100,14 +106,14 @@ describe('createAccountIpAccess', () => {
 
     it('applies a pushed rule on this server at once', async () => {
         const access = createAccountIpAccess(store());
-        await access.save('acct-org', office);
+        await access.save('acct-org', officeOnly);
         expect(access.allowed('acct-org', '198.51.100.9')).toBe(false);
         await access.save('acct-org', null);
         expect(access.allowed('acct-org', '198.51.100.9')).toBe(true);
     });
 
     it('keeps the last snapshot when a refresh fails', async () => {
-        const rules = store({ 'acct-org': office });
+        const rules = store({ 'acct-org': officeOnly });
         const access = createAccountIpAccess(rules);
         await access.refresh();
         rules.readAll.mockRejectedValueOnce(new Error('db down'));
@@ -122,7 +128,7 @@ describe('createAccountIpAccess', () => {
             const access = createAccountIpAccess(rules);
             const stop = await access.start({ intervalMs: 1000 });
             expect(rules.readAll).toHaveBeenCalledTimes(1);
-            rules.rows.set('acct-org', office);
+            rules.rows.set('acct-org', officeOnly);
             await vi.advanceTimersByTimeAsync(1000);
             expect(access.allowed('acct-org', '198.51.100.9')).toBe(false);
             stop();
@@ -131,6 +137,29 @@ describe('createAccountIpAccess', () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+});
+
+describe('createAccountIpAccess with remote work allowed (remoteWorkBlocked: false)', () => {
+    it('lets people in from anywhere but keeps work PCs and agents to the listed addresses', async () => {
+        const access = createAccountIpAccess(store({ 'acct-org': remoteWork }));
+        await access.refresh();
+        expect(access.allowed('acct-org', '198.51.100.9')).toBe(true);
+        expect(access.allowed('acct-org', '198.51.100.9', 'client')).toBe(true);
+        expect(access.allowed('acct-org', '198.51.100.9', 'work')).toBe(false);
+        expect(access.allowed('acct-org', '198.51.100.9', 'device')).toBe(false);
+        expect(access.allowed('acct-org', '203.0.113.25', 'work')).toBe(true);
+        expect(access.allowed('acct-org', '203.0.113.25', 'device')).toBe(true);
+        expect(access.allowed('acct-org', '198.51.100.9', 'exempt')).toBe(true);
+    });
+
+    it('keeps today\'s rule when remote work is blocked: people and account-bearer work PCs inside the list, device-bound work PCs exempt', async () => {
+        const access = createAccountIpAccess(store({ 'acct-org': officeOnly }));
+        await access.refresh();
+        expect(access.allowed('acct-org', '198.51.100.9', 'client')).toBe(false);
+        expect(access.allowed('acct-org', '198.51.100.9', 'work')).toBe(false);
+        expect(access.allowed('acct-org', '198.51.100.9', 'device')).toBe(true);
+        expect(access.allowed('acct-other', '198.51.100.9', 'work')).toBe(true);
     });
 });
 
@@ -144,7 +173,7 @@ describe('createAccountIpAccess start (R9 fail-closed)', () => {
     });
 
     it('starts once a retry reads the rules', async () => {
-        const rules = store({ 'acct-org': office });
+        const rules = store({ 'acct-org': officeOnly });
         rules.readAll.mockRejectedValueOnce(new Error('db blip'));
         const access = createAccountIpAccess(rules);
         const stop = await access.start({ initialAttempts: 3, retryDelayMs: 0 });
@@ -154,11 +183,11 @@ describe('createAccountIpAccess start (R9 fail-closed)', () => {
 
     it('does not let a reload that began before a push put the older list back', async () => {
         const rules = store();
-        let finishRead: (value: Map<string, { cidr: string }[]>) => void = () => {};
+        let finishRead: (value: Map<string, typeof officeOnly>) => void = () => {};
         rules.readAll.mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
         const access = createAccountIpAccess(rules);
         const reload = access.refresh();
-        await access.save('acct-org', office);
+        await access.save('acct-org', officeOnly);
         finishRead(new Map());
         await reload;
         expect(access.allowed('acct-org', '198.51.100.9')).toBe(false);
@@ -170,9 +199,9 @@ describe('createAccountIpAccess start (R9 fail-closed)', () => {
             const rules = store();
             const onRefreshed = vi.fn();
             const stop = await createAccountIpAccess(rules).start({ intervalMs: 1000, onRefreshed });
-            rules.rows.set('acct-org', office);
+            rules.rows.set('acct-org', officeOnly);
             await vi.advanceTimersByTimeAsync(1000);
-            expect(onRefreshed).toHaveBeenLastCalledWith(new Map([['acct-org', office]]));
+            expect(onRefreshed).toHaveBeenLastCalledWith(new Map([['acct-org', officeOnly]]));
             stop();
         } finally {
             vi.useRealTimers();
@@ -187,7 +216,7 @@ describe('dropSocketsOutsideRules', () => {
         const daemon = { data: { managedDaemon: {}, clientIp: '198.51.100.9' }, disconnect: vi.fn() };
         const fetchLocalSockets = vi.fn(async () => [outside, inside, daemon]);
 
-        const dropped = await dropSocketsOutsideRules(new Map([['acct-org', office]]), fetchLocalSockets);
+        const dropped = await dropSocketsOutsideRules(new Map([['acct-org', officeOnly]]), fetchLocalSockets);
 
         expect(fetchLocalSockets).toHaveBeenCalledWith('acct-org');
         expect(outside.disconnect).toHaveBeenCalledWith(true);
@@ -214,12 +243,42 @@ describe('applyAccountIpAccessUpdate', () => {
             access, fetchAccountSockets,
         });
 
-        expect(rules.write).toHaveBeenCalledWith('acct-org', office);
+        expect(rules.write).toHaveBeenCalledWith('acct-org', officeOnly);
         expect(fetchAccountSockets).toHaveBeenCalledWith('acct-org');
         expect(outside.disconnect).toHaveBeenCalledWith(true);
         expect(inside.disconnect).not.toHaveBeenCalled();
         expect(daemon.disconnect).not.toHaveBeenCalled();
         expect(result).toEqual({ ok: true, disconnected: 1 });
+    });
+});
+
+describe('applyAccountIpAccessUpdate with remote work allowed', () => {
+    it('keeps people outside connected and drops work PCs and agents outside the list', async () => {
+        const rules = store();
+        const access = createAccountIpAccess(rules);
+        const person = { data: { clientType: 'user-scoped', clientIp: '198.51.100.9' }, disconnect: vi.fn() };
+        const homePc = { data: { clientType: 'machine-scoped', clientIp: '198.51.100.9' }, disconnect: vi.fn() };
+        const homeAgent = { data: { clientType: 'session-scoped', clientIp: '198.51.100.9' }, disconnect: vi.fn() };
+        const homeDevice = { data: { workMachineExecution: {}, clientType: 'machine-scoped', clientIp: '198.51.100.9' }, disconnect: vi.fn() };
+        const officePc = { data: { clientType: 'machine-scoped', clientIp: '203.0.113.41' }, disconnect: vi.fn() };
+
+        const result = await applyAccountIpAccessUpdate({ accountId: 'acct-org', entries: office, remoteWorkBlocked: false }, {
+            access, fetchAccountSockets: vi.fn(async () => [person, homePc, homeAgent, homeDevice, officePc]),
+        });
+
+        expect(rules.write).toHaveBeenCalledWith('acct-org', remoteWork);
+        expect(person.disconnect).not.toHaveBeenCalled();
+        expect(officePc.disconnect).not.toHaveBeenCalled();
+        expect(homePc.disconnect).toHaveBeenCalledWith(true);
+        expect(homeAgent.disconnect).toHaveBeenCalledWith(true);
+        expect(homeDevice.disconnect).toHaveBeenCalledWith(true);
+        expect(result).toEqual({ ok: true, disconnected: 3 });
+    });
+
+    it('treats a push without the field as remote work blocked, so an older web server keeps today\'s rule', async () => {
+        const rules = store();
+        await applyAccountIpAccessUpdate({ accountId: 'acct-org', entries: office }, { access: createAccountIpAccess(rules), fetchAccountSockets: vi.fn(async () => []) });
+        expect(rules.write).toHaveBeenCalledWith('acct-org', officeOnly);
     });
 });
 
@@ -229,5 +288,7 @@ describe('AccountIpAccessUpdateSchema', () => {
         expect(AccountIpAccessUpdateSchema.safeParse({ accountId: 'a', entries: null }).success).toBe(true);
         expect(AccountIpAccessUpdateSchema.safeParse({ accountId: '', entries: null }).success).toBe(false);
         expect(AccountIpAccessUpdateSchema.safeParse({ accountId: 'a', entries: [{ cidr: 1 }] }).success).toBe(false);
+        expect(AccountIpAccessUpdateSchema.safeParse({ accountId: 'a', entries: office, remoteWorkBlocked: false }).success).toBe(true);
+        expect(AccountIpAccessUpdateSchema.safeParse({ accountId: 'a', entries: office, remoteWorkBlocked: 'no' }).success).toBe(false);
     });
 });

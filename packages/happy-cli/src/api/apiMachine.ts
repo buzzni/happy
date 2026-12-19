@@ -492,6 +492,7 @@ interface DaemonToServerEvents {
     }, cb: (answer: { ok: boolean; value?: unknown; error?: string }) => void) => void;
     'automation-run-heartbeat': (data: AutomationRunHeartbeatRequest, cb: (answer: { ok: boolean; value?: unknown; error?: string }) => void) => void;
     'automation-conversation-deliver': (data: AutomationConversationDeliverRequest, cb: (answer: { ok: boolean; value?: unknown; error?: string }) => void) => void;
+    'automation-run-delivery': (data: { runId: string; code: string | null }, cb: (answer: { ok: boolean; value?: unknown; error?: string }) => void) => void;
     'automation-run-report': (data: PendingAutomationReport, cb: (answer: {
         ok: boolean;
         value?: unknown;
@@ -2988,6 +2989,7 @@ export class ApiMachineClient {
             heartbeat: (input) => this.automationAck('automation-run-heartbeat', bounded().emitWithAck('automation-run-heartbeat', input)),
             report: (input) => this.automationAck('automation-run-report', bounded().emitWithAck('automation-run-report', input)),
             recordMissed: (input) => this.automationAck('automation-missed-record', bounded().emitWithAck('automation-missed-record', input)),
+            recordDelivery: (input) => this.automationAck('automation-run-delivery', bounded().emitWithAck('automation-run-delivery', input)),
         };
     }
 
@@ -3812,6 +3814,7 @@ export class ApiMachineClient {
                 contextIsolationVersion: this.automationContextIsolationVersion,
                 scheduleKinds: [...AUTOMATION_SCHEDULE_KINDS],
                 delivery: 1,
+                deliveryPrincipal: 1,
                 ...this.automationMissedRunPolicyField(),
                 ...this.automationHostCommandsField(),
                 ...this.authenticatedEnvelopesField(),
@@ -4970,7 +4973,7 @@ export class ApiMachineClient {
                         protocolVersion: this.automationProtocolVersion,
                         contextIsolationVersion: this.automationContextIsolationVersion,
                         // 새 종류는 서버 자동화 실행기만 계산한다(레거시 RPC 저장소는 받지 않는다).
-                        ...(this.automationServerKeyVersion !== null ? { scheduleKinds: [...AUTOMATION_SCHEDULE_KINDS], delivery: 1 as const } : {}),
+                        ...(this.automationServerKeyVersion !== null ? { scheduleKinds: [...AUTOMATION_SCHEDULE_KINDS], delivery: 1 as const, deliveryPrincipal: 1 as const } : {}),
                         ...this.automationMissedRunPolicyField(),
                         ...this.automationHostCommandsField(),
                         ...this.authenticatedEnvelopesField(),

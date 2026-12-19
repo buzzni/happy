@@ -69,11 +69,13 @@ export interface LessonHostService {
 }
 
 export interface CmlLessonHostModules {
+    LESSON_HOST_CAPABILITIES?: { version?: unknown; lessonDeliveryV2?: unknown; lessonLookupFormat?: unknown; lessonUpdates?: unknown };
     openLessonHostService(options: {
         /** Absolute, host-resolved. CML normalizes worktrees onto one store. */
         projectPath: string;
         verifyBinding(binding: unknown): Promise<VerifiedLessonHostBinding> | VerifiedLessonHostBinding;
         isolatedStorageRoot?: string;
+        lessonBlockMaxBytes?: 3072;
     }): Promise<{ projectHash: string; service: LessonHostService; close(): Promise<void> }>;
     hashLessonCandidatePayload(payload: unknown): string;
 }
@@ -168,6 +170,8 @@ export async function loadCmlLessonHost(
 }
 
 export interface LessonHostHandle {
+    supportsLookupFormat?: boolean;
+    lessonBlockMaxBytes?: 3072;
     service: LessonHostService;
     projectHash: string;
     /**
@@ -204,7 +208,11 @@ export async function openLessonHost(input: {
     const loaded = await (input.load ?? loadCmlLessonHost)(input.env ?? process.env);
     if (!loaded.ok) return loaded;
     try {
+        const caps = loaded.modules.LESSON_HOST_CAPABILITIES;
+        const delivery = caps?.version === 1 && caps.lessonDeliveryV2 === true
+            ? { lessonBlockMaxBytes: 3072 as const } : {};
         const opened = await loaded.modules.openLessonHostService({
+            ...delivery,
             projectPath: input.workspaceDir,
             verifyBinding: input.verifyBinding,
             ...(input.isolatedStorageRoot ? { isolatedStorageRoot: input.isolatedStorageRoot } : {}),
@@ -212,13 +220,13 @@ export async function openLessonHost(input: {
         return {
             ok: true,
             handle: {
+                ...delivery,
                 service: opened.service,
                 projectHash: opened.projectHash,
                 projectPath: input.workspaceDir,
                 hashCandidatePayload: (payload) => loaded.modules.hashLessonCandidatePayload(payload),
-                supportsLessonUpdates: (loaded.modules as { LESSON_HOST_CAPABILITIES?: { version?: unknown; lessonUpdates?: unknown } })
-                    .LESSON_HOST_CAPABILITIES?.version === 1
-                    && (loaded.modules as { LESSON_HOST_CAPABILITIES?: { lessonUpdates?: unknown } }).LESSON_HOST_CAPABILITIES?.lessonUpdates === true,
+                supportsLookupFormat: caps?.version === 1 && caps.lessonDeliveryV2 === true && caps.lessonLookupFormat === true,
+                supportsLessonUpdates: caps?.version === 1 && caps.lessonUpdates === true,
                 close: () => opened.close(),
             },
         };

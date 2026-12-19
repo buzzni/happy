@@ -55,7 +55,10 @@ function fakeHost(
             await push('listLessons', input);
             return { outcome: 'ok', nextOffset: 100, lessons: [{ lessonId: 'l1', revision: 2, name: 'n',
                 trigger: 'tr', steps: ['s'], recallEnabled: true, sourceEventIds: ['e1'], sourceSessionIds: ['s1'],
-                scope: 'this repo', validation: ['npm test'], failureModes: ['stale out/'] }] };
+                recentActivity: [
+                    { phase: 'delivered', at: '2026-12-17T11:00:00.000Z', revision: 2, renderedSteps: 0, sessionId: 'private' },
+                    { phase: 'read', at: 'private', revision: 1 }, { phase: 'applied', revision: 1 },
+                ], scope: 'this repo', validation: ['npm test'], failureModes: ['stale out/'] }] };
         },
         reviewStatus: record('reviewStatus'),
         listCandidates: async (input: any) => {
@@ -158,6 +161,9 @@ describe('lesson-host-v1', () => {
         expect((result as any).snapshot.lessons[0]).toMatchObject({
             scope: 'this repo', validation: ['npm test'], failureModes: ['stale out/'],
         });
+        expect((result as any).snapshot.lessons[0].recentActivity).toEqual([
+            { phase: 'delivered', at: '2026-12-17T11:00:00.000Z', revision: 2, renderedSteps: 0 },
+        ]);
         expect((result as any).snapshot.lessons[0]).not.toHaveProperty('reconsiderWhen');
         expect((result as any).snapshot.pagination).toEqual({
             lessonOffset: 0, candidateOffset: 0, nextLessonOffset: 100, nextCandidateOffset: null,

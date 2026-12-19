@@ -213,3 +213,12 @@ describe('MessageMetaSchema difficulty routing', () => {
         expect(parsed.success && parsed.data.difficultyRoutingIntent).toBeUndefined();
     });
 });
+
+describe('MessageMetaSchema carryOverPromptTokens', () => {
+    it('keeps the tokens of the blocks a client marked as carrying over, and degrades a malformed list to none', () => {
+        expect(MessageMetaSchema.parse({ carryOverPromptTokens: ['ab-cd'] }).carryOverPromptTokens).toEqual(['ab-cd']);
+        const parsed = MessageMetaSchema.safeParse({ permissionMode: 'default', carryOverPromptTokens: 'ab-cd' });
+        expect(parsed.success && parsed.data.permissionMode).toBe('default');
+        expect(parsed.success && parsed.data.carryOverPromptTokens).toBeUndefined();
+    });
+});

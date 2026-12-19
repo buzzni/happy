@@ -184,6 +184,8 @@ export const MachineMetadataSchema = z.object({
      * channel host to send results and failure alerts. Whether the host can is `channelHost.deliver`.
      */
     delivery: z.literal(1).optional(),
+    /** Saycode specs/automation-result-delivery-shared-pc R6 — each request names the run principal Studio judged. */
+    deliveryPrincipal: z.literal(1).optional(),
     /**
      * aplus-dev-studio specs/scheduled-missed-run-policy R14 — this daemon reads `payload.missedRunPolicy` and its
      * server accepts late catch-up claims. Without it Desktop hides the per-schedule missed-run choice.
@@ -254,6 +256,12 @@ export const MachineMetadataSchema = z.object({
     fingerprint: z.string(),
     /** The host can send a scheduled run's result to a paired conversation (Saycode specs/_archive/automation-result-delivery). */
     deliver: z.literal(1).optional(),
+    /**
+     * Saycode specs/automation-result-delivery-shared-pc R6 — on a shared or dedicated PC the host sends a run's result
+     * only to the person the run's principal is, and says whom it serves (`boundUserId`, a Studio user id) once bound.
+     */
+    deliverPrincipal: z.literal(1).optional(),
+    boundUserId: z.string().min(1).max(200).optional(),
   }).optional(),
   autonomousQualityGateSupport: AutonomousQualityGateCapabilityAdvertisementSchema.optional(),
   additionalDirectories: z.object({
@@ -552,6 +560,11 @@ export const MessageMetaSchema = z.object({
   // this question). Claude gets those with the turn input, never in the system prompt, so they cannot force a
   // provider restart (Saycode specs/claude-turn-relaunch-latency). .catch(): a malformed list is "none marked".
   turnOnlyPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
+  // Envelope tokens of the client-turn blocks that stay valid for this client's following turns while unchanged
+  // (Saycode specs/personal-memory-next-stages R15–R19: Desktop's personal memory in a private project). Once a turn
+  // carrying such a block completed, later turns of the same provider context leave it out of their input. Not part
+  // of the mode hash, like turnOnlyPromptTokens. .catch(): a malformed list is "none marked".
+  carryOverPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
   // "the app sends this scheduled turn's result itself" (Saycode specs/automation-result-channel-delivery R9). Set by
   // the daemon only, for this one turn. Top-level rather than in saycodePromptBlocks: a session process from before
   // this key strips it and keeps the user's block overrides, where an emptied saycodePromptBlocks would reset them.

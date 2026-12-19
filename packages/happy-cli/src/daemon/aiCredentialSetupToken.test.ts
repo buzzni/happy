@@ -54,7 +54,7 @@ type Slot = { number: number; email: string; organizationUuid?: string; usageSta
 
 // A stateful stand-in for cswap. `marked` keeps managed metadata like the token runtime; an
 // unmarked build drops it, as upstream does.
-function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { readWindowsSwapRoster?: () => Promise<string>; runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
+function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { windowsSwapIdentity?: () => Promise<string | null>; readWindowsSwapRoster?: () => Promise<string>; runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
   const kind = options.runtime ?? 'marked'
   const state = { slots: [...initial], active: activeAccountNumber }
   const calls: Array<{ command: string; args: string[] }> = []
@@ -131,6 +131,7 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
     return { stdout: '', stderr: '' }
   })
   const runtime = createAiCredentialRuntime({
+    windowsSwapIdentity: options.windowsSwapIdentity,
     readWindowsSwapRoster: options.readWindowsSwapRoster,
     machineSetupTokenStart: options.machineStart ?? (async () => {}),
     machineSetupTokenAuthority: options.machineAuthority ?? (async () => {}),
@@ -683,6 +684,20 @@ describe('managed Claude setup-token runtime', () => {
       release()
       await Promise.allSettled([status, duplicate, launch])
     }
+  })
+
+  it('reuses Windows feature metadata at launch, but rejects a disabled slot after preparation', async () => {
+    const { runtime, calls, state } = fakeMachine([], null, { windowsSwapIdentity: async () => '윈도우 & 작업 PC' })
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    await runtime.capabilities()
+    calls.length = 0
+    const env = await runtime.sessionEnvironment('claude', { kind: 'claude-setup-token', managedAccountId: A,
+      groupScope: 'company-1', credentialGeneration: 1, bindingGrant: bindingGrant() })
+    state.slots[0]!.disabled = true
+    const start = vi.fn()
+    await expect(runtime.launchSession(env, start)).rejects.toThrow('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE')
+    expect(start).not.toHaveBeenCalled()
+    expect(calls.filter(row => row.command === 'cswap').map(row => row.args[0])).toEqual(['list', 'export', 'list', 'export'])
   })
 
   it('reads the slot roster and token export together for a launch, each helper start being expensive on Windows', async () => {
@@ -1636,6 +1651,47 @@ describe('managed Claude setup-token runtime', () => {
     await runtime.groupSync({ ...sync(2, null as never), scope: 'company-2', payload: null })
     expect(state.slots.map(slot => slot.managedAccountId)).toEqual([A])
     expect(state.slots[0]!.credentials).toEqual(managed(A, 1, fakeToken('a')).credentials)
+  })
+
+  it('applies a PC assignment whose managed slot another PC identity on the same OS home already installed identically', async () => {
+    // A shared PC registration left its slot and journal entry on this home; a newer registration of the same home is the member's PC.
+    const former = fakeMachine([], null, { machineId: 'machine-old' })
+    await former.runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-old', provider: 'claude',
+      generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a'))) })
+    const current = fakeMachine(former.state.slots, former.state.active, { files: former.files, machineId: 'machine-1' })
+    expect(await current.runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a'))))))
+      .toMatchObject({ reconciled: true, appliedCredentials: [{ managedAccountId: A, credentialGeneration: 1 }] })
+    // The slot stays the former entry's to keep: revoking the member's assignment does not remove what it still desires.
+    await current.runtime.groupSync(sync(2, null))
+    expect(current.state.slots.map(slot => slot.managedAccountId)).toEqual([A])
+  })
+
+  it('co-owns a slot another PC identity installed identically: usage reads and token rotation work on the member PC', async () => {
+    const env = { HAPPY_APLUS_STUDIO_ORIGIN: STUDIO }
+    const key = { version: 1, type: 'claude-collector-v1', algorithm: 'Ed25519', keyId: signing.keyId, publicKeyBase64: signing.publicKeyBase64, audience: `claude-collector-v1@${STUDIO}` }
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(key)))
+    const permitId = randomUUID()
+    const claims = { v: 1, type: 'claude-collector-v1', aud: `claude-collector-v1@${STUDIO}`, keyId: signing.keyId, companyId: 'company-1', userId: 'user-1', machineId: 'machine-1',
+      managedAccountId: A, credentialGeneration: 1, policyRevision: 1, permitId, reservedAt: NOW - 1_000, transportDeadline: NOW + 9_000, expiresAt: NOW + 29_000 }
+    const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url')
+    const usageRead = { version: 1, companyId: 'company-1', userId: 'user-1', machineId: 'machine-1', managedAccountId: A, accountRef: randomUUID(), permitId,
+      credentialGeneration: 1, policyRevision: 1, grant: `${encoded}.${sign(null, Buffer.from(encoded), signing.privateKey).toString('base64url')}` }
+    try {
+      const former = fakeMachine([], null, { machineId: 'machine-old' })
+      await former.runtime.groupSync({ version: 1, scope: 'company-1', principalType: 'machine', machineId: 'machine-old', provider: 'claude',
+        generation: 1, fingerprint: '1'.padStart(64, '0'), payload: payload(managed(A, 1, fakeToken('a'))) })
+      const current = fakeMachine(former.state.slots, former.state.active, { files: former.files, machineId: 'machine-1', env })
+      await current.runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+      // Custody passed: the read stops only at the fake runtime, which has no organization collector.
+      expect(await current.runtime.collectorProbe(usageRead, 'machine-1')).toMatchObject({ error: 'COLLECTOR_RUNTIME_UNSUPPORTED' })
+      // The former registration never syncs again here, so the member's assignment must be able to rotate the token itself.
+      expect(await current.runtime.groupSync(sync(2, payload(managed(A, 2, fakeToken('b'))))))
+        .toMatchObject({ reconciled: true, appliedCredentials: [{ managedAccountId: A, credentialGeneration: 2 }] })
+      expect(current.state.slots.find(slot => slot.managedAccountId === A)!.credentials).toEqual(managed(A, 2, fakeToken('b')).credentials)
+      // Co-owning does not take the slot away: the former entry still desires it, so revoking the member keeps it.
+      await current.runtime.groupSync(sync(3, null))
+      expect(current.state.slots.map(slot => slot.managedAccountId)).toEqual([A])
+    } finally { fetcher.mockRestore() }
   })
 })
 
