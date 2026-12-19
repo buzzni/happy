@@ -67,6 +67,10 @@ export class McpRuntimeRecovery {
     }
 
     async recoverFailedServers(): Promise<void> {
+        await this.recoverFailed();
+    }
+
+    private async recoverFailed(): Promise<void> {
         let statuses: McpServerStatus[];
         try {
             statuses = await this.query.mcpServerStatus();
