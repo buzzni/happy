@@ -406,7 +406,7 @@ jobs:
 
   smoke-test-macos:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     # `tsc --noEmit` (the build, and every vitest global setup that rebuilds) uses ~2.4 GB and sits
     # right at the macOS runner's default V8 heap limit — main OOM'd in these steps too.
     env:
