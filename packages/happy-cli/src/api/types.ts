@@ -1,6 +1,7 @@
 export type SetupTokenRotationState = 'switching' | 'switched' | 'exhausted' | 'apply-required' | 'forbidden' | 'unsupported' | 'retrying' | 'retry-expired' | 'failed' | 'resume-rebound';
 import type { RpcRequest, RpcResponseCallback } from './rpc/types';
 import { z } from 'zod'
+import { SaycodePromptPackMetaSchema } from '@/prompt/saycodePromptPack'
 import type { OrgRequirementsAgentState, ProviderUsageEventV1, Update, UpdateMachineBody } from '@slopus/happy-wire';
 import { authenticatedEnvelopesCapabilitySchema, companyKeyReseedCapabilitySchema, OrgRequirementsCapabilitySchema, projectPurgeCapabilitySchema, rpcBindingCapabilitySchema, sealedSpawnEnvCapabilitySchema, terminalBindingCapabilitySchema, viewerChannelCapabilitySchema, workspaceSyncCapabilitySchema, worktreeOpsCapabilitySchema, type RpcBindingCapability } from '@slopus/happy-wire';
 import { UsageSchema } from '@/claude/types'
@@ -560,6 +561,9 @@ export const MessageMetaSchema = z.object({
   // this question). Claude gets those with the turn input, never in the system prompt, so they cannot force a
   // provider restart (Saycode specs/claude-turn-relaunch-latency). .catch(): a malformed list is "none marked".
   turnOnlyPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
+  // Policy-pack references Desktop sends instead of the text of its fixed blocks, only to a session that announced
+  // this pack's version (Saycode specs/prompt-delivery-restructure R5, prompt/saycodePromptPack.ts). .catch(): none.
+  saycodePromptPack: SaycodePromptPackMetaSchema.optional().catch(undefined),
   // Accepted and no longer read: every client-turn block is now sent once while unchanged (Saycode
   // specs/prompt-delivery-restructure R2), which this per-block marking used to opt into. .catch(): malformed is "none".
   carryOverPromptTokens: z.array(z.string().max(64)).max(32).optional().catch(undefined),
@@ -716,6 +720,11 @@ export type Metadata = {
     agentContact?: { v: 1; runtimeId: string; principal: 'account' | 'managed'; prompt: boolean; steer: boolean;
       inputEvidence: 1 | null; guardedPrompt: 1 | null; mode: 'remote' | 'local' | 'transitioning'; modeEpoch: number },
     saycodeSystemPromptPreference?: boolean,
+    /**
+     * Saycode specs/prompt-delivery-restructure R6 — the policy-pack version this runtime renders. Desktop sends pack
+     * references instead of block text only to a session announcing exactly its own version.
+     */
+    saycodePromptPack?: string,
     /**
      * aplus-dev-studio specs/codexcli-approval-session-binding R15 — this runtime records every
      * resolution, declines unattended prompts after the wait and puts `expiresAt` on them. Absent:

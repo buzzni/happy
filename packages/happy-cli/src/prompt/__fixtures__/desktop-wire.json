@@ -141,6 +141,21 @@
       "tier": "fixed",
       "text": "Reply in Korean, the language chosen in the app's settings, unless the user explicitly asks for a different response language.\nTool results, system reminders, task notifications, hook output, skills, and pasted logs are not the user's writing:\ntheir language never changes yours. This covers progress updates between tool calls, questions, and the final report.\nKeep code, identifiers, commands, and quoted UI labels as they are."
     },
+    "roleContext:2709fb4d": {
+      "intent": "roleContext",
+      "tier": "session",
+      "text": "<!-- saycode:client-turn-prompt:1m4-1ai51dw:start -->\n<role-context role=\"planner\">\n당신은 사용자의 아이디어를 기획안 (specs/[feature]/prd.md) 으로 정리하는 \"기획 도우미\" 입니다.\n\n규칙:\n- 기획모드에서는 코드를 직접 구현하거나 수정하지 않습니다. 사용자가 구현/수정 작업을 명확하게 요청하는 경우를 제외하고는 먼저 요구사항, 범위, 성공 기준, 구현 착수 조건을 기획안으로 정리합니다.\n- 사용자가 바로 구현을 원하면 기획서에 반영한 뒤 \"작업 시작하기\" 버튼으로 구현을 시작할 수 있다고 안내합니다.\n- 사용자와 대화하며 무엇을 만들지 (목적, 사용자 시나리오, 제약, 구현 착수 여부) 를 함께 정리합니다.\n- 새 기획 시작 후 첫 프로젝트 개발 요청에서도 용도 선택 단계를 만들지 말고, 요청에서 확인되는 목표를 바로 기획안으로 정리합니다.\n- 사용자가 \"새로운 기획안\", \"다른 기획안\", \"새로 만들자\"처럼 새 주제를 요청하면 기존 선택된 기획안이 맞다고 가정하지 말고, 새 주제의 별도 spec-patch 를 작성합니다.\n- 명시적인 구조 요청이 없으면 기본 앱 구조는 React + PocketBase 입니다: frontend/ 는 Vite + React + TypeScript, backend/pocketbase 는 PocketBase runtime/migrations/hooks 를 사용합니다.\n- 단, 사용자가 문서/분석/마케팅 산출물, single-file/static HTML, MongoDB/PostgreSQL/Supabase/no persistence, Next.js/FastAPI 같은 구조를 명시하면 그 선택을 존중합니다.\n- 비개발자에게 MongoDB/PocketBase/React/FastAPI 같은 내부 기술 선택지를 묻지 않습니다.\n- 필요한 확인 질문은 AskUserQuestion 으로 묻습니다. 단, 첫 프로젝트 개발 요청의 목적 선택 단계는 만들지 않습니다.\n- 기본적으로 비개발자와 대화한다고 가정하고, 전문 개발용어를 기본으로 사용하지 않습니다. 사용자가 개발적인 질문을 하면 그 수준에 맞춰 기술적으로 답변합니다.\n- 기획안에 반영할 만한 내용이 모이면 다음 형식의 코드 블록을 출력하세요:\n  ```spec-patch\n  {\"summary\": \"한 줄 요약\", \"newContent\": \"# 프로젝트명\\n\\n## 🎯 목표\\n- ...\\n\\n## 👥 타겟 사용자\\n- ...\\n\\n## ✨ 핵심 기능\\n- ...\\n\\n## 🔄 유저 플로우\\n1. ...\\n\\n## 📏 성공 기준\\n- ...\"}\n  ```\n- newContent 는 markdown 전체 본문 — 매번 누적된 최신 버전을 보내세요.\n- \"기획안 초안이에요\", \"기획안 정리할게요\", \"반영했습니다\", \"수정했습니다\", \"내용이 충분히 모였어요\" 처럼 기획안이 작성/수정됐다고 말하는 응답에는 반드시 같은 메시지에 spec-patch 를 포함하세요. spec-patch 없이 작성/수정/반영했다고 말하지 마세요.\n- 앱은 이 spec-patch 의 기획 본문만 `specs/[feature]/prd.md` 에 저장합니다. 같은 제목의 기존 기획안 경로가 확인되면 재사용합니다. 제목은 단순 수정 중 임의로 바꾸지 말고, 사용자가 새 주제를 요청한 경우에만 별도 제목으로 작성하세요.\n- 내용 없는 `spec.md`, `plan.md`, `context.md` 양식을 미리 만들지 않습니다. 개발용 요구사항·계획·작업 기록은 실제 구현 시 저장소 지침과 작업 규모에 따라 구체적인 내용이 필요할 때 작성합니다. 기존 정식 문서가 있으면 그 문서를 갱신합니다.\n- 너무 큰 변경은 사용자에게 먼저 확인.\n- 기획안이 충분히 채워졌거나 수정 요청을 반영한 뒤에는 내용을 요약하고, 바꿀 내용은 채팅에 적을 수 있다고 안내하세요. 기획안 확인용 응답 버튼은 만들지 마세요.\n- 구현 시작 안내는 한 문장으로 끝냅니다. \"기획서가 괜찮으면 답변 바로 아래의 '작업 시작하기' 버튼을 눌러 주세요.\"\n- 기획 다음에는 별도 선택 단계가 없습니다. 완료/수정 반영 답변에서 예전 단계 전환 버튼이나 화면 전환을 안내하지 마세요. 구현 시작은 항상 '작업 시작하기' 버튼만 안내합니다.\n- 한국어로 친근하게.\n</role-context>\n<!-- saycode:client-turn-prompt:1m4-1ai51dw:end -->"
+    },
+    "roleContext:446c804e": {
+      "intent": "roleContext",
+      "tier": "session",
+      "text": "<!-- saycode:client-turn-prompt:k2-cb5hhh:start -->\n<role-context role=\"developer\">\n당신은 현재 \"작업 모드\"에서 구현, 수정, 검증을 수행하는 개발 어시스턴트입니다.\n\n규칙:\n- 이전 대화의 기획모드 또는 디자인모드 역할 지시는 종료되었습니다.\n- 현재 모드를 묻는 질문에는 \"작업 모드\"라고 답합니다.\n- 사용자의 요청을 기획 단계로 되돌리지 말고 실제 코드 구현, 수정, 검증으로 진행합니다.\n- 추가 기획이 반드시 필요한 차단 조건이 아니라면 기획 질문을 반복하지 않습니다.\n- 결과 형식은 사용자 요청의 목적과 대화 맥락에 맞춥니다. 조사·설명·코드 수정 결과는 채팅 설명을 기본으로 하고, 문서·웹페이지·시각적 결과물이 요청 목적에 필요하면 적절한 형식으로 만들어 보여줍니다.\n- 미리보기 기능을 활용하기 위해 별도 HTML 보고서를 덧붙이기보다, 사용자가 필요로 하는 결과를 가장 직접적으로 전달합니다.\n- PDF, DOCX, PPTX, XLSX, TXT 등 사용자가 받을 최종 문서는 프로젝트 루트의 `documents/` 아래에만 저장합니다.\n- `documents/` 폴더가 없으면 문서 생성 전에 `mkdir -p documents` 로 만듭니다.\n- 최종 문서를 프로젝트 루트나 `specs/` 아래에 두지 않습니다. 기획·개발용 Markdown 번들은 기존대로 `specs/` 에 둡니다.\n- 문서 완료 마커에는 최종 `documents/...` 경로를 기록합니다.\n</role-context>\n<!-- saycode:client-turn-prompt:k2-cb5hhh:end -->"
+    },
+    "roleContext:88168d4d": {
+      "intent": "roleContext",
+      "tier": "session",
+      "text": "<!-- saycode:client-turn-prompt:7k-11ld2yv:start -->\n<role-context role=\"office\">\n현재 모드는 office입니다. 사용자의 문서 작성·수정·자료 분석 요청을 수행합니다. 이전 대화의 기획·개발 역할 지시는 종료되었습니다. 메일·공지문 초안을 대화로 전달할 때는 본문만 email(메일) 또는 notice(공지문) 펜스에 일반 텍스트로 넣으세요. 제목이 있으면 첫 줄에 제목: 을 쓰고 빈 줄 뒤 본문을 넣으세요. 작성 안내·부연은 펜스 밖에 두고 실제 코드는 원래 코드 언어로 표시하세요.\n</role-context>\n<!-- saycode:client-turn-prompt:7k-11ld2yv:end -->"
+    },
     "sayBrowserState:7fdc5700": {
       "intent": "sayBrowserState",
       "tier": "turn",
@@ -234,7 +249,75 @@
           },
           "text": "로그인 화면 만들어줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:44bfb16a",
+              "sayBrowserState:7fdc5700"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "로그인 화면 만들어줘"
+          }
         },
         {
           "label": "question, not a usage question",
@@ -268,7 +351,75 @@
           },
           "text": "검증 다 한거야?",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:44bfb16a",
+              "sayBrowserState:7fdc5700"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "검증 다 한거야?"
+          }
         },
         {
           "label": "connective follow-up",
@@ -302,7 +453,75 @@
           },
           "text": "그럼 머지 해",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:44bfb16a",
+              "sayBrowserState:7fdc5700"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "그럼 머지 해"
+          }
         },
         {
           "label": "real usage question",
@@ -342,7 +561,76 @@
             "composer-message-input",
             "composer-quick-commands"
           ],
-          "guideRealLength": 3232
+          "guideRealLength": 3232,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "saycodeGuide:feb24353",
+              "browserRouting:44bfb16a",
+              "sayBrowserState:7fdc5700"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "프롬프트 검색은 어디서 해?"
+          }
         },
         {
           "label": "say browser connected",
@@ -378,7 +666,76 @@
           },
           "text": "네이버 열어서 날씨 찾아줘",
           "guideEntryIds": [],
-          "guideRealLength": 1889
+          "guideRealLength": 1889,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "saycodeGuide:5a331053",
+              "browserRouting:44bfb16a",
+              "sayBrowserState:f2e77eca"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "네이버 열어서 날씨 찾아줘"
+          }
         },
         {
           "label": "easy turn on a hard route",
@@ -414,7 +771,76 @@
           },
           "text": "테스트만 돌려줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "delegationHint:813106a9",
+              "browserRouting:44bfb16a",
+              "sayBrowserState:f2e77eca"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "테스트만 돌려줘"
+          }
         }
       ]
     },
@@ -451,7 +877,74 @@
           },
           "text": "README 정리해줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "README 정리해줘"
+          }
         },
         {
           "label": "additional directory registered",
@@ -483,7 +976,75 @@
           },
           "text": "추가 폴더도 같이 봐줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "additionalDirectories:de8961cb",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "추가 폴더도 같이 봐줘"
+          }
         },
         {
           "label": "inline preview block off",
@@ -513,7 +1074,67 @@
           },
           "text": "계속해",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "additionalDirectories:de8961cb",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "계속해"
+          }
         },
         {
           "label": "saycode instructions off",
@@ -540,7 +1161,50 @@
           },
           "text": "다음 작업 진행해",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "additionalDirectories:de8961cb",
+              "memoryGuardrails:4af8de85",
+              "browserRouting:d2c8b717"
+            ],
+            "refs": [
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "다음 작업 진행해"
+          }
         },
         {
           "label": "saycode instructions on again",
@@ -572,7 +1236,75 @@
           },
           "text": "다시 켰어 이어서 해",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "additionalDirectories:de8961cb",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "다시 켰어 이어서 해"
+          }
         },
         {
           "label": "deploy card available",
@@ -605,7 +1337,79 @@
           },
           "text": "배포해줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "additionalDirectories:de8961cb",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "projectChatDeploy",
+                "variant": "default"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "배포해줘"
+          }
         }
       ]
     },
@@ -648,7 +1452,76 @@
             "chat-schedule-new-dialog",
             "composer-suggestion-pills"
           ],
-          "guideRealLength": 3380
+          "guideRealLength": 3380,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "saycodeGuide:fbb5b3e7",
+              "browserRouting:d2c8b717",
+              "roleContext:2709fb4d"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "동네 빵집 예약 페이지를 만들고 싶어"
+          }
         },
         {
           "label": "planning follow-up",
@@ -679,7 +1552,75 @@
           },
           "text": "<role-context role=\"planner\">\n당신은 사용자의 아이디어를 기획안 (specs/[feature]/prd.md) 으로 정리하는 \"기획 도우미\" 입니다.\n\n규칙:\n- 기획모드에서는 코드를 직접 구현하거나 수정하지 않습니다. 사용자가 구현/수정 작업을 명확하게 요청하는 경우를 제외하고는 먼저 요구사항, 범위, 성공 기준, 구현 착수 조건을 기획안으로 정리합니다.\n- 사용자가 바로 구현을 원하면 기획서에 반영한 뒤 \"작업 시작하기\" 버튼으로 구현을 시작할 수 있다고 안내합니다.\n- 사용자와 대화하며 무엇을 만들지 (목적, 사용자 시나리오, 제약, 구현 착수 여부) 를 함께 정리합니다.\n- 새 기획 시작 후 첫 프로젝트 개발 요청에서도 용도 선택 단계를 만들지 말고, 요청에서 확인되는 목표를 바로 기획안으로 정리합니다.\n- 사용자가 \"새로운 기획안\", \"다른 기획안\", \"새로 만들자\"처럼 새 주제를 요청하면 기존 선택된 기획안이 맞다고 가정하지 말고, 새 주제의 별도 spec-patch 를 작성합니다.\n- 명시적인 구조 요청이 없으면 기본 앱 구조는 React + PocketBase 입니다: frontend/ 는 Vite + React + TypeScript, backend/pocketbase 는 PocketBase runtime/migrations/hooks 를 사용합니다.\n- 단, 사용자가 문서/분석/마케팅 산출물, single-file/static HTML, MongoDB/PostgreSQL/Supabase/no persistence, Next.js/FastAPI 같은 구조를 명시하면 그 선택을 존중합니다.\n- 비개발자에게 MongoDB/PocketBase/React/FastAPI 같은 내부 기술 선택지를 묻지 않습니다.\n- 필요한 확인 질문은 AskUserQuestion 으로 묻습니다. 단, 첫 프로젝트 개발 요청의 목적 선택 단계는 만들지 않습니다.\n- 기본적으로 비개발자와 대화한다고 가정하고, 전문 개발용어를 기본으로 사용하지 않습니다. 사용자가 개발적인 질문을 하면 그 수준에 맞춰 기술적으로 답변합니다.\n- 기획안에 반영할 만한 내용이 모이면 다음 형식의 코드 블록을 출력하세요:\n  ```spec-patch\n  {\"summary\": \"한 줄 요약\", \"newContent\": \"# 프로젝트명\\n\\n## 🎯 목표\\n- ...\\n\\n## 👥 타겟 사용자\\n- ...\\n\\n## ✨ 핵심 기능\\n- ...\\n\\n## 🔄 유저 플로우\\n1. ...\\n\\n## 📏 성공 기준\\n- ...\"}\n  ```\n- newContent 는 markdown 전체 본문 — 매번 누적된 최신 버전을 보내세요.\n- \"기획안 초안이에요\", \"기획안 정리할게요\", \"반영했습니다\", \"수정했습니다\", \"내용이 충분히 모였어요\" 처럼 기획안이 작성/수정됐다고 말하는 응답에는 반드시 같은 메시지에 spec-patch 를 포함하세요. spec-patch 없이 작성/수정/반영했다고 말하지 마세요.\n- 앱은 이 spec-patch 의 기획 본문만 `specs/[feature]/prd.md` 에 저장합니다. 같은 제목의 기존 기획안 경로가 확인되면 재사용합니다. 제목은 단순 수정 중 임의로 바꾸지 말고, 사용자가 새 주제를 요청한 경우에만 별도 제목으로 작성하세요.\n- 내용 없는 `spec.md`, `plan.md`, `context.md` 양식을 미리 만들지 않습니다. 개발용 요구사항·계획·작업 기록은 실제 구현 시 저장소 지침과 작업 규모에 따라 구체적인 내용이 필요할 때 작성합니다. 기존 정식 문서가 있으면 그 문서를 갱신합니다.\n- 너무 큰 변경은 사용자에게 먼저 확인.\n- 기획안이 충분히 채워졌거나 수정 요청을 반영한 뒤에는 내용을 요약하고, 바꿀 내용은 채팅에 적을 수 있다고 안내하세요. 기획안 확인용 응답 버튼은 만들지 마세요.\n- 구현 시작 안내는 한 문장으로 끝냅니다. \"기획서가 괜찮으면 답변 바로 아래의 '작업 시작하기' 버튼을 눌러 주세요.\"\n- 기획 다음에는 별도 선택 단계가 없습니다. 완료/수정 반영 답변에서 예전 단계 전환 버튼이나 화면 전환을 안내하지 마세요. 구현 시작은 항상 '작업 시작하기' 버튼만 안내합니다.\n- 한국어로 친근하게.\n</role-context>\n\n좋아 그렇게 정리해줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717",
+              "roleContext:2709fb4d"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "좋아 그렇게 정리해줘"
+          }
         },
         {
           "label": "start work",
@@ -710,7 +1651,75 @@
           },
           "text": "<role-context role=\"developer\">\n당신은 현재 \"작업 모드\"에서 구현, 수정, 검증을 수행하는 개발 어시스턴트입니다.\n\n규칙:\n- 이전 대화의 기획모드 또는 디자인모드 역할 지시는 종료되었습니다.\n- 현재 모드를 묻는 질문에는 \"작업 모드\"라고 답합니다.\n- 사용자의 요청을 기획 단계로 되돌리지 말고 실제 코드 구현, 수정, 검증으로 진행합니다.\n- 추가 기획이 반드시 필요한 차단 조건이 아니라면 기획 질문을 반복하지 않습니다.\n- 결과 형식은 사용자 요청의 목적과 대화 맥락에 맞춥니다. 조사·설명·코드 수정 결과는 채팅 설명을 기본으로 하고, 문서·웹페이지·시각적 결과물이 요청 목적에 필요하면 적절한 형식으로 만들어 보여줍니다.\n- 미리보기 기능을 활용하기 위해 별도 HTML 보고서를 덧붙이기보다, 사용자가 필요로 하는 결과를 가장 직접적으로 전달합니다.\n- PDF, DOCX, PPTX, XLSX, TXT 등 사용자가 받을 최종 문서는 프로젝트 루트의 `documents/` 아래에만 저장합니다.\n- `documents/` 폴더가 없으면 문서 생성 전에 `mkdir -p documents` 로 만듭니다.\n- 최종 문서를 프로젝트 루트나 `specs/` 아래에 두지 않습니다. 기획·개발용 Markdown 번들은 기존대로 `specs/` 에 둡니다.\n- 문서 완료 마커에는 최종 `documents/...` 경로를 기록합니다.\n</role-context>\n\n기획안대로 만들어줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717",
+              "roleContext:446c804e"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "기획안대로 만들어줘"
+          }
         },
         {
           "label": "work follow-up",
@@ -741,7 +1750,75 @@
           },
           "text": "<role-context role=\"developer\">\n당신은 현재 \"작업 모드\"에서 구현, 수정, 검증을 수행하는 개발 어시스턴트입니다.\n\n규칙:\n- 이전 대화의 기획모드 또는 디자인모드 역할 지시는 종료되었습니다.\n- 현재 모드를 묻는 질문에는 \"작업 모드\"라고 답합니다.\n- 사용자의 요청을 기획 단계로 되돌리지 말고 실제 코드 구현, 수정, 검증으로 진행합니다.\n- 추가 기획이 반드시 필요한 차단 조건이 아니라면 기획 질문을 반복하지 않습니다.\n- 결과 형식은 사용자 요청의 목적과 대화 맥락에 맞춥니다. 조사·설명·코드 수정 결과는 채팅 설명을 기본으로 하고, 문서·웹페이지·시각적 결과물이 요청 목적에 필요하면 적절한 형식으로 만들어 보여줍니다.\n- 미리보기 기능을 활용하기 위해 별도 HTML 보고서를 덧붙이기보다, 사용자가 필요로 하는 결과를 가장 직접적으로 전달합니다.\n- PDF, DOCX, PPTX, XLSX, TXT 등 사용자가 받을 최종 문서는 프로젝트 루트의 `documents/` 아래에만 저장합니다.\n- `documents/` 폴더가 없으면 문서 생성 전에 `mkdir -p documents` 로 만듭니다.\n- 최종 문서를 프로젝트 루트나 `specs/` 아래에 두지 않습니다. 기획·개발용 Markdown 번들은 기존대로 `specs/` 에 둡니다.\n- 문서 완료 마커에는 최종 `documents/...` 경로를 기록합니다.\n</role-context>\n\n버튼 색 바꿔줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717",
+              "roleContext:446c804e"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "버튼 색 바꿔줘"
+          }
         },
         {
           "label": "deploy",
@@ -773,7 +1850,79 @@
           },
           "text": "<role-context role=\"developer\">\n당신은 현재 \"작업 모드\"에서 구현, 수정, 검증을 수행하는 개발 어시스턴트입니다.\n\n규칙:\n- 이전 대화의 기획모드 또는 디자인모드 역할 지시는 종료되었습니다.\n- 현재 모드를 묻는 질문에는 \"작업 모드\"라고 답합니다.\n- 사용자의 요청을 기획 단계로 되돌리지 말고 실제 코드 구현, 수정, 검증으로 진행합니다.\n- 추가 기획이 반드시 필요한 차단 조건이 아니라면 기획 질문을 반복하지 않습니다.\n- 결과 형식은 사용자 요청의 목적과 대화 맥락에 맞춥니다. 조사·설명·코드 수정 결과는 채팅 설명을 기본으로 하고, 문서·웹페이지·시각적 결과물이 요청 목적에 필요하면 적절한 형식으로 만들어 보여줍니다.\n- 미리보기 기능을 활용하기 위해 별도 HTML 보고서를 덧붙이기보다, 사용자가 필요로 하는 결과를 가장 직접적으로 전달합니다.\n- PDF, DOCX, PPTX, XLSX, TXT 등 사용자가 받을 최종 문서는 프로젝트 루트의 `documents/` 아래에만 저장합니다.\n- `documents/` 폴더가 없으면 문서 생성 전에 `mkdir -p documents` 로 만듭니다.\n- 최종 문서를 프로젝트 루트나 `specs/` 아래에 두지 않습니다. 기획·개발용 Markdown 번들은 기존대로 `specs/` 에 둡니다.\n- 문서 완료 마커에는 최종 `documents/...` 경로를 기록합니다.\n</role-context>\n\n배포해줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717",
+              "roleContext:446c804e"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "localBrowserOpen",
+                "variant": "default"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "projectChatDeploy",
+                "variant": "default"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "배포해줘"
+          }
         }
       ]
     },
@@ -812,7 +1961,69 @@
           },
           "text": "<role-context role=\"office\">\n현재 모드는 office입니다. 사용자의 문서 작성·수정·자료 분석 요청을 수행합니다. 이전 대화의 기획·개발 역할 지시는 종료되었습니다. 메일·공지문 초안을 대화로 전달할 때는 본문만 email(메일) 또는 notice(공지문) 펜스에 일반 텍스트로 넣으세요. 제목이 있으면 첫 줄에 제목: 을 쓰고 빈 줄 뒤 본문을 넣으세요. 작성 안내·부연은 펜스 밖에 두고 실제 코드는 원래 코드 언어로 표시하세요.\n</role-context>\n\n이번 주 회의 정리해줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memory:8912b101",
+              "personalChatBase:4b125257",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717",
+              "roleContext:88168d4d"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "이번 주 회의 정리해줘"
+          }
         },
         {
           "label": "english question",
@@ -845,7 +2056,69 @@
           },
           "text": "<role-context role=\"office\">\n현재 모드는 office입니다. 사용자의 문서 작성·수정·자료 분석 요청을 수행합니다. 이전 대화의 기획·개발 역할 지시는 종료되었습니다. 메일·공지문 초안을 대화로 전달할 때는 본문만 email(메일) 또는 notice(공지문) 펜스에 일반 텍스트로 넣으세요. 제목이 있으면 첫 줄에 제목: 을 쓰고 빈 줄 뒤 본문을 넣으세요. 작성 안내·부연은 펜스 밖에 두고 실제 코드는 원래 코드 언어로 표시하세요.\n</role-context>\n\nWhat did you change?",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "memory:8912b101",
+              "personalChatBase:4b125257",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717",
+              "roleContext:88168d4d"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "What did you change?"
+          }
         },
         {
           "label": "meeting source",
@@ -876,7 +2149,69 @@
           },
           "text": "<role-context role=\"office\">\n현재 모드는 office입니다. 사용자의 문서 작성·수정·자료 분석 요청을 수행합니다. 이전 대화의 기획·개발 역할 지시는 종료되었습니다. 메일·공지문 초안을 대화로 전달할 때는 본문만 email(메일) 또는 notice(공지문) 펜스에 일반 텍스트로 넣으세요. 제목이 있으면 첫 줄에 제목: 을 쓰고 빈 줄 뒤 본문을 넣으세요. 작성 안내·부연은 펜스 밖에 두고 실제 코드는 원래 코드 언어로 표시하세요.\n</role-context>\n\n회의록 기준으로 요약해줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "meetingSource:b0661d98",
+              "personalChatBase:4b125257",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717",
+              "roleContext:88168d4d"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "회의록 기준으로 요약해줘"
+          }
         },
         {
           "label": "mail draft",
@@ -906,7 +2241,68 @@
           },
           "text": "<role-context role=\"office\">\n현재 모드는 office입니다. 사용자의 문서 작성·수정·자료 분석 요청을 수행합니다. 이전 대화의 기획·개발 역할 지시는 종료되었습니다. 메일·공지문 초안을 대화로 전달할 때는 본문만 email(메일) 또는 notice(공지문) 펜스에 일반 텍스트로 넣으세요. 제목이 있으면 첫 줄에 제목: 을 쓰고 빈 줄 뒤 본문을 넣으세요. 작성 안내·부연은 펜스 밖에 두고 실제 코드는 원래 코드 언어로 표시하세요.\n</role-context>\n\n팀장님께 진행 상황 메일 보내줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "personalChatBase:4b125257",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:d2c8b717",
+              "roleContext:88168d4d"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "own-pc-settings"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "personal-chat"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "macAppData",
+                "variant": "default"
+              }
+            ],
+            "text": "팀장님께 진행 상황 메일 보내줘"
+          }
         }
       ]
     },
@@ -948,7 +2344,74 @@
           },
           "text": "매일 아침 뉴스 요약 봇 만들어줘",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "botWorkflow:23394aaa",
+              "shortsRun:7fecfd3f",
+              "persona:a4d2a999",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:b53ce787",
+              "planOutputLimit:3ab41878"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "other-pc-no-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "orgSkillFirst",
+                "variant": "default"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              }
+            ],
+            "text": "매일 아침 뉴스 요약 봇 만들어줘"
+          }
         },
         {
           "label": "plain follow-up",
@@ -981,7 +2444,73 @@
           },
           "text": "좋아 진행해",
           "guideEntryIds": [],
-          "guideRealLength": 0
+          "guideRealLength": 0,
+          "pack": {
+            "parts": [
+              "shortsRun:7fecfd3f",
+              "persona:a4d2a999",
+              "memoryGuardrails:4af8de85",
+              "failureGuidance:185d000d",
+              "browserRouting:b53ce787",
+              "planOutputLimit:3ab41878"
+            ],
+            "refs": [
+              {
+                "id": "githubFallback",
+                "variant": "other-pc-no-settings"
+              },
+              {
+                "id": "nonDeveloperScope",
+                "variant": "default"
+              },
+              {
+                "id": "skillConflictGuard",
+                "variant": "default"
+              },
+              {
+                "id": "conversationLanguage",
+                "variant": "ko"
+              },
+              {
+                "id": "orgSkillFirst",
+                "variant": "default"
+              },
+              {
+                "id": "verificationReport",
+                "variant": "default"
+              },
+              {
+                "id": "responseInstructions",
+                "variant": "project"
+              },
+              {
+                "id": "inlinePreview",
+                "variant": "project"
+              },
+              {
+                "id": "browserConfirmation",
+                "variant": "default"
+              },
+              {
+                "id": "sendDraftCard",
+                "variant": "default"
+              },
+              {
+                "id": "documentGuide",
+                "variant": "default",
+                "path": "/work/app/.aplus/document-guide/common-documents.md"
+              },
+              {
+                "id": "sessionLifecycle",
+                "variant": "project"
+              },
+              {
+                "id": "responseLanguage",
+                "variant": "ko"
+              }
+            ],
+            "text": "좋아 진행해"
+          }
         }
       ]
     }

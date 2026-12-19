@@ -1,5 +1,6 @@
 import { installCodexUserInputBoundary } from './utils/codexUserInput';
 /** Orchestrates Codex sessions, initial prompts, MCP tools and session lifecycle. */
+import { withSaycodePromptPack } from '@/prompt/saycodePromptPack';
 import type { CodexBackgroundTask } from './codexBackgroundTasks';
 import { advertiseBackgroundTaskStop, registerBackgroundTaskStopHandler } from '@/utils/backgroundTaskStop';
 import type { CodexSubagentSnapshot } from './codexSubagentTracker';
@@ -819,7 +820,7 @@ export async function runCodex(opts: {
 
         messageAppendSystemPrompt = resolveSaycodeAppendSystemPromptForMessage({
             current: currentAppendSystemPrompt,
-            incoming: message.meta?.appendSystemPrompt,
+            incoming: withSaycodePromptPack(message.meta?.appendSystemPrompt, message.meta?.saycodePromptPack),
             hasIncoming: hasAppendSystemPrompt,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
         });
