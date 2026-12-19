@@ -192,6 +192,11 @@ export function createCredentialGroupSync(deps:CredentialGroupDeps) {
       if(!validAppliedCredentials(appliedCredentials))fail('AI_GROUP_INVALID_PAYLOAD')
       entry.appliedCredentials=appliedCredentials
       entry.managedHeld=[...new Set([...(entry.managedHeld??[]),...managed])]
+      // The apply verified every managed slot holds this payload's token. One another entry of this scope holds (another PC
+      // identity on this home) is co-owned, so this assignment can rotate it and collect its usage; that entry keeps its own
+      // claim and removal waits for both. Another scope's slot stays its own.
+      const scopeClaims=new Set(journal.entries.filter(e=>e!==entry&&e.scope===normalized.scope&&e.provider===normalized.provider).flatMap(e=>[...e.owned,...(e.managedHeld??[])]))
+      entry.owned=[...new Set([...entry.owned,...managed.filter(value=>scopeClaims.has(value))])]
     }
     const after=new Set(await deps.snapshot(normalized.provider))
     if(desired.some(identity=>!after.has(identity)))fail('AI_GROUP_INSTALL_INCOMPLETE')
