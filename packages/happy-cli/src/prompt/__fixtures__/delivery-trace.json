@@ -4,23 +4,23 @@
       "id": "project-everyday",
       "claude": {
         "legacy": {
-          "sentChars": 13916,
+          "sentChars": 13764,
           "duplicates": 4,
           "restarts": 0
         },
         "current": {
-          "sentChars": 5466,
+          "sentChars": 5314,
           "duplicates": 0,
           "restarts": 0
         }
       },
       "codex": {
         "legacy": {
-          "sentChars": 102356,
+          "sentChars": 102612,
           "duplicates": 64
         },
         "current": {
-          "sentChars": 5466,
+          "sentChars": 5314,
           "duplicates": 0
         }
       }
@@ -34,18 +34,18 @@
           "restarts": 5
         },
         "current": {
-          "sentChars": 12863,
+          "sentChars": 12931,
           "duplicates": 0,
           "restarts": 2
         }
       },
       "codex": {
         "legacy": {
-          "sentChars": 77298,
+          "sentChars": 77638,
           "duplicates": 51
         },
         "current": {
-          "sentChars": 11778,
+          "sentChars": 11846,
           "duplicates": 0
         }
       }
@@ -66,7 +66,7 @@
       },
       "codex": {
         "legacy": {
-          "sentChars": 73887,
+          "sentChars": 74227,
           "duplicates": 48
         },
         "current": {
@@ -91,7 +91,7 @@
       },
       "codex": {
         "legacy": {
-          "sentChars": 50670,
+          "sentChars": 50942,
           "duplicates": 31
         },
         "current": {
@@ -116,7 +116,7 @@
       },
       "codex": {
         "legacy": {
-          "sentChars": 27740,
+          "sentChars": 27876,
           "duplicates": 12
         },
         "current": {
@@ -179,10 +179,9 @@
           {
             "label": "say browser connected",
             "restart": false,
-            "sentChars": 3129,
+            "sentChars": 2977,
             "sent": [
-              "sayBrowserState",
-              "saycodeGuide"
+              "sayBrowserState"
             ],
             "duplicates": 0,
             "missing": [],
@@ -245,10 +244,9 @@
           {
             "label": "say browser connected",
             "restart": false,
-            "sentChars": 3129,
+            "sentChars": 2977,
             "sent": [
-              "sayBrowserState",
-              "saycodeGuide"
+              "sayBrowserState"
             ],
             "duplicates": 0,
             "missing": [],
@@ -272,7 +270,7 @@
           {
             "label": "first request",
             "restart": false,
-            "sentChars": 16563,
+            "sentChars": 16631,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -295,7 +293,7 @@
           {
             "label": "question, not a usage question",
             "restart": false,
-            "sentChars": 16563,
+            "sentChars": 16631,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -318,7 +316,7 @@
           {
             "label": "connective follow-up",
             "restart": false,
-            "sentChars": 16563,
+            "sentChars": 16631,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -341,7 +339,7 @@
           {
             "label": "real usage question",
             "restart": false,
-            "sentChars": 16779,
+            "sentChars": 16847,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -365,7 +363,7 @@
           {
             "label": "say browser connected",
             "restart": false,
-            "sentChars": 17869,
+            "sentChars": 17785,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -377,7 +375,6 @@
               "nonDeveloperScope",
               "responseInstructions",
               "sayBrowserState",
-              "saycodeGuide",
               "sendDraftCard",
               "skillConflictGuard",
               "verificationReport"
@@ -389,7 +386,7 @@
           {
             "label": "easy turn on a hard route",
             "restart": false,
-            "sentChars": 18019,
+            "sentChars": 18087,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -455,10 +452,9 @@
           {
             "label": "say browser connected",
             "restart": false,
-            "sentChars": 3129,
+            "sentChars": 2977,
             "sent": [
-              "sayBrowserState",
-              "saycodeGuide"
+              "sayBrowserState"
             ],
             "duplicates": 0,
             "missing": [],
@@ -604,7 +600,7 @@
           {
             "label": "saycode instructions on again",
             "restart": true,
-            "sentChars": 7745,
+            "sentChars": 7813,
             "sent": [
               "conversationLanguage",
               "failureGuidance",
@@ -636,7 +632,7 @@
           {
             "label": "first request",
             "restart": false,
-            "sentChars": 14738,
+            "sentChars": 14806,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -658,7 +654,7 @@
           {
             "label": "additional directory registered",
             "restart": false,
-            "sentChars": 14738,
+            "sentChars": 14806,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -680,7 +676,7 @@
           {
             "label": "inline preview block off",
             "restart": false,
-            "sentChars": 11355,
+            "sentChars": 11423,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -726,7 +722,7 @@
           {
             "label": "saycode instructions on again",
             "restart": false,
-            "sentChars": 14738,
+            "sentChars": 14806,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -748,7 +744,7 @@
           {
             "label": "deploy card available",
             "restart": false,
-            "sentChars": 14738,
+            "sentChars": 14806,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -811,7 +807,7 @@
           {
             "label": "saycode instructions on again",
             "restart": false,
-            "sentChars": 7745,
+            "sentChars": 7813,
             "sent": [
               "conversationLanguage",
               "failureGuidance",
@@ -948,7 +944,7 @@
           {
             "label": "planning request",
             "restart": false,
-            "sentChars": 14935,
+            "sentChars": 15003,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -971,7 +967,7 @@
           {
             "label": "planning follow-up",
             "restart": false,
-            "sentChars": 14738,
+            "sentChars": 14806,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -993,7 +989,7 @@
           {
             "label": "start work",
             "restart": false,
-            "sentChars": 14738,
+            "sentChars": 14806,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1015,7 +1011,7 @@
           {
             "label": "work follow-up",
             "restart": false,
-            "sentChars": 14738,
+            "sentChars": 14806,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1037,7 +1033,7 @@
           {
             "label": "deploy",
             "restart": false,
-            "sentChars": 14738,
+            "sentChars": 14806,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1203,7 +1199,7 @@
           {
             "label": "first request with memory",
             "restart": false,
-            "sentChars": 12751,
+            "sentChars": 12819,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1224,7 +1220,7 @@
           {
             "label": "english question",
             "restart": false,
-            "sentChars": 12751,
+            "sentChars": 12819,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1245,7 +1241,7 @@
           {
             "label": "meeting source",
             "restart": false,
-            "sentChars": 12584,
+            "sentChars": 12652,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1265,7 +1261,7 @@
           {
             "label": "mail draft",
             "restart": false,
-            "sentChars": 12584,
+            "sentChars": 12652,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1378,7 +1374,7 @@
           {
             "label": "bot proposal",
             "restart": false,
-            "sentChars": 13965,
+            "sentChars": 14033,
             "sent": [
               "botWorkflow",
               "browserConfirmation",
@@ -1401,7 +1397,7 @@
           {
             "label": "plain follow-up",
             "restart": false,
-            "sentChars": 13775,
+            "sentChars": 13843,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
