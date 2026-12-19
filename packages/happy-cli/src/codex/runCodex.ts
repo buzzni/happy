@@ -3026,6 +3026,8 @@ export async function runCodex(opts: {
                         measure: latency ? measure : undefined,
                     }));
                     await measure('mcp-status', () => reportMcpStatuses(runtimeRecovery.runtimeStatuses));
+                    // The turn did not wait for servers still starting; publish their state once the inventory answers.
+                    void runtimeRecovery.lateRuntimeStatuses?.then((statuses) => statuses && reportMcpStatuses(statuses)).catch(() => undefined);
                     if (runtimeRecovery.status !== 'ready') {
                         const metadataStatuses = buildCodexMcpRecoveryMetadataStatuses({
                             recovery: runtimeRecovery,

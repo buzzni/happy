@@ -34,6 +34,8 @@ export type CodexMcpRecoveryResult = {
     affectedServers: string[];
     /** Final successful inspection, for immediate pre-turn reporting only. */
     runtimeStatuses?: McpRuntimeServerStatus[];
+    /** Present when the turn stopped waiting for the inventory: its statuses once it answers (undefined if it fails). */
+    lateRuntimeStatuses?: Promise<McpRuntimeServerStatus[] | undefined>;
     serverStatuses?: Array<{
         name: string;
         status: 'recovered' | 'needs-auth' | 'failed';
@@ -78,6 +80,8 @@ type RecoveryOptions = {
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
     connectorNames?: readonly string[];
+    /** How long a turn waits for the pre-turn inventory before it is submitted anyway. */
+    inventoryWaitMs?: number;
 };
 
 export type CodexMcpRecoveryStage = 'mcp-inventory' | 'mcp-inventory-server' | 'mcp-reconnect' | 'mcp-backoff' | 'mcp-verification';
@@ -97,9 +101,17 @@ type RuntimeInspection = {
     needsAuthServers: string[];
     failedServers: string[];
     runtimeStatuses?: McpRuntimeServerStatus[];
+    lateRuntimeStatuses?: Promise<McpRuntimeServerStatus[] | undefined>;
 };
 
 const DEFAULT_MAX_ATTEMPTS = 2;
+/**
+ * Codex answers a turn without waiting for MCP servers that are still starting (measured 2026-12-19,
+ * aplus-dev-studio-desktop specs/saycode-end-to-end-speed-architecture plan.md), while the inventory query
+ * waits for the slowest one -- 1~1.6 s on a new conversation. A server not ready by then misses this turn's tools.
+ */
+const DEFAULT_INVENTORY_WAIT_MS = 500;
+const INVENTORY_STILL_PENDING = Symbol('inventory still pending');
 const DEFAULT_BACKOFF_MS = 250;
 const DEFAULT_COOLDOWN_MS = 30_000;
 
@@ -110,6 +122,7 @@ export class CodexMcpRuntimeRecovery {
     private readonly now: () => number;
     private readonly sleep: (ms: number) => Promise<void>;
     private readonly connectorNames: Set<string>;
+    private readonly inventoryWaitMs: number;
     private readonly inFlight = new Map<string, Promise<CodexMcpRecoveryResult>>();
     private readonly cooldowns = new Map<string, { failureSignature: string; until: number }>();
     private readonly unhealthyServers = new Map<string, string[]>();
@@ -124,6 +137,7 @@ export class CodexMcpRuntimeRecovery {
         this.now = options.now ?? Date.now;
         this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
         this.connectorNames = new Set(options.connectorNames ?? readExpectedConnectors());
+        this.inventoryWaitMs = options.inventoryWaitMs ?? DEFAULT_INVENTORY_WAIT_MS;
     }
 
     /** Read-only: normal readiness must be visible even when no recovery ran. */
@@ -296,9 +310,21 @@ export class CodexMcpRuntimeRecovery {
     }
 
     private withRuntimeStatuses(result: CodexMcpRecoveryResult, inspection: RuntimeInspection): CodexMcpRecoveryResult {
-        return inspection.runtimeStatuses === undefined
-            ? result
-            : { ...result, runtimeStatuses: inspection.runtimeStatuses };
+        return {
+            ...result,
+            ...(inspection.runtimeStatuses === undefined ? {} : { runtimeStatuses: inspection.runtimeStatuses }),
+            ...(inspection.lateRuntimeStatuses === undefined ? {} : { lateRuntimeStatuses: inspection.lateRuntimeStatuses }),
+        };
+    }
+
+    /** The first pre-turn read stops waiting after `inventoryWaitMs`; a reconnect's verification waits for the answer. */
+    private bounded<T>(stage: CodexMcpRecoveryStage, read: Promise<T>): Promise<T | typeof INVENTORY_STILL_PENDING> {
+        if (stage !== 'mcp-inventory') return read;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const waited = new Promise<typeof INVENTORY_STILL_PENDING>((resolve) => {
+            timer = setTimeout(() => resolve(INVENTORY_STILL_PENDING), this.inventoryWaitMs);
+        });
+        return Promise.race([read, waited]).finally(() => clearTimeout(timer));
     }
 
     private toResult(
@@ -357,14 +383,33 @@ export class CodexMcpRuntimeRecovery {
                 .map((entry) => [entry.name, entry]),
         );
         let inventoryByName: Map<string, CodexMcpServerInventory> | null = null;
+        let pendingInventory: Promise<{ data: CodexMcpServerInventory[] }> | undefined;
         try {
-            const inventory = await this.measure(input, stage, () => this.client.listMcpServerStatus({ threadId: input.threadId, serverNames: input.expectedServerNames, ...(input.measure ? { measureServer: <T>(action: () => Promise<T>) => this.measure(input, 'mcp-inventory-server', action) } : {}) }));
-            inventoryByName = new Map(inventory.data.map((entry) => [entry.name, entry]));
+            const inventory = await this.measure(input, stage, () => {
+                const read = this.client.listMcpServerStatus({ threadId: input.threadId, serverNames: input.expectedServerNames, ...(input.measure ? { measureServer: <T>(action: () => Promise<T>) => this.measure(input, 'mcp-inventory-server', action) } : {}) });
+                pendingInventory = read;
+                return this.bounded(stage, read);
+            });
+            if (inventory !== INVENTORY_STILL_PENDING) inventoryByName = new Map(inventory.data.map((entry) => [entry.name, entry]));
         } catch {
             // Startup notifications remain useful on older app-server versions.
+            pendingInventory = undefined;
         }
+        const stillPending = !inventoryByName && pendingInventory !== undefined;
 
         let runtimeStatuses: McpRuntimeServerStatus[] | undefined;
+        let lateRuntimeStatuses: Promise<McpRuntimeServerStatus[] | undefined> | undefined;
+        if (input.includeRuntimeStatuses && stillPending) {
+            try {
+                // Servers still starting read as reconnecting now; the answer corrects them after the turn starts.
+                runtimeStatuses = this.buildStatuses(input, this.client.getMcpStartupStatuses(), undefined);
+            } catch {
+                // Informational reporting must not discard the user's turn.
+            }
+            lateRuntimeStatuses = pendingInventory!.then(
+                (inventory) => this.buildStatuses(input, this.client.getMcpStartupStatuses(), new Map(inventory.data.map((entry) => [entry.name, entry]))),
+            ).catch(() => undefined);
+        }
         if (input.includeRuntimeStatuses && inventoryByName) {
             try {
                 // Capture the latest notifications after the inventory RPC;
@@ -402,6 +447,7 @@ export class CodexMcpRuntimeRecovery {
             needsAuthServers: needsAuth,
             failedServers: failed,
             runtimeStatuses,
+            ...(lateRuntimeStatuses ? { lateRuntimeStatuses } : {}),
         };
     }
 }

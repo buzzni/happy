@@ -591,6 +591,50 @@ describe('CodexMcpRuntimeRecovery', () => {
         expect(sleep).not.toHaveBeenCalled();
     });
 
+    // aplus-dev-studio-desktop specs/saycode-end-to-end-speed-architecture: Codex answers without waiting for
+    // servers that are still starting (measured 2026-12-19), so the turn waits at most `inventoryWaitMs` for them.
+    it('submits after the inventory wait and reports a still-starting server once its status arrives', async () => {
+        let finishInventory!: (value: { data: Array<{ name: string; authStatus: string; tools: Record<string, unknown> }> }) => void;
+        let startup = 'starting';
+        const client = {
+            getMcpStartupStatuses: vi.fn(() => [{ name: 'argos', status: startup }]),
+            listMcpServerStatus: vi.fn(() => new Promise<{ data: Array<{ name: string; authStatus: string; tools: Record<string, unknown> }> }>((resolve) => { finishInventory = resolve; })),
+            resumeThread: vi.fn(),
+        };
+        const recovery = new CodexMcpRuntimeRecovery(client, { now: () => 5, inventoryWaitMs: 20 });
+
+        const result = await recovery.recoverBeforeTurn({
+            threadId: 'thread-1',
+            mcpServers: { argos: { url: 'https://argos.test/mcp' } },
+            expectedServerNames: ['argos'],
+            includeRuntimeStatuses: true,
+        });
+
+        expect(result).toMatchObject({ status: 'ready', affectedServers: [], runtimeStatuses: [{ name: 'argos', status: 'reconnecting', checkedAt: 5 }] });
+        startup = 'ready';
+        finishInventory({ data: [{ name: 'argos', authStatus: 'unsupported', tools: {} }] });
+        await expect(result.lateRuntimeStatuses).resolves.toEqual([{ name: 'argos', status: 'connected', checkedAt: 5 }]);
+        expect(client.resumeThread).not.toHaveBeenCalled();
+    });
+
+    it('waits for the whole inventory when verifying a reconnect', async () => {
+        let startup = 'failed';
+        const client = {
+            getMcpStartupStatuses: vi.fn(() => [{ name: 'argos', status: startup }]),
+            listMcpServerStatus: vi.fn()
+                .mockResolvedValueOnce({ data: [] })
+                .mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve({ data: [{ name: 'argos', authStatus: 'unsupported', tools: {} }] }), 60))),
+            resumeThread: vi.fn(async () => { startup = 'ready'; return { threadId: 'thread-1', model: 'gpt-5.4' }; }),
+        };
+        const recovery = new CodexMcpRuntimeRecovery(client, { backoffMs: 0, inventoryWaitMs: 20 });
+
+        await expect(recovery.recoverBeforeTurn({
+            threadId: 'thread-1',
+            mcpServers: { argos: { url: 'https://argos.test/mcp' } },
+            expectedServerNames: ['argos'],
+        })).resolves.toEqual({ status: 'recovered', affectedServers: ['argos'] });
+    });
+
     it('falls back to a structured startup failure when the inventory API is unavailable', async () => {
         let startupStatus: 'failed' | 'ready' = 'failed';
         const client = {
