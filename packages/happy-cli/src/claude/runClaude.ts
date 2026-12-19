@@ -1839,7 +1839,6 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             customSystemPrompt: messageCustomSystemPrompt,
             appendSystemPrompt: messageAppendSystemPrompt,
             turnOnlyPromptTokens: message.meta?.turnOnlyPromptTokens,
-            carryOverPromptTokens: message.meta?.carryOverPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
             saycodePromptBlocks: messagePromptBlocks.turn,
             allowedTools: messageAllowedTools,

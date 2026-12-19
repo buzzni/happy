@@ -24,7 +24,7 @@ import { Session } from "./session";
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { RemoteModeDisplay } from "@/ui/ink/RemoteModeDisplay";
 import React from "react";
-import { claudeRemote, type ClaudeActiveInputSender, type ClaudeTurnLatencyInput } from "./claudeRemote";
+import { claudeRemote, type ClaudeActiveInputSender, type ClaudePromptRecord, type ClaudeTurnLatencyInput } from "./claudeRemote";
 import { readLiveOauthAccount, type LiveOauthAccount, type ClaudeAuthObservation, type ObservedAiAuthSource } from "./aiAuthObservation";
 import { ClaudeSideQuestionBridge, createSideQuestionRpcHandler } from "./claudeSideQuestion";
 import { PermissionHandler } from "./utils/permissionHandler";
@@ -688,6 +688,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     let lastTurnChannel = false;
     /** A refused turn to continue as the first turn of the next provider (set by a switch). */
     let continuation: EnhancedMode | null = null;
+    // The Claude conversation's recorded system prompt and what turns sent beyond it, kept across providers (claudeRemote).
+    const promptRecord: ClaudePromptRecord = { current: null };
     /** A request the organization account check held back from Claude; the continuation sends it, not a note. */
     let heldRequest: CollectedBatch<EnhancedMode> | null = null;
     /** The one automatic resend of a held request is spent until a provider starts. */
@@ -1253,6 +1255,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             try {
                 const remoteResult = await claudeRemote({
                     sessionId: session.sessionId,
+                    promptRecord,
                     lessonProposalTurn: session.lessonProposalTurn,
                     turnCards: session.turnCards,
                     lessonReviewLifecycle: session.lessonReviewLifecycle,
@@ -1666,13 +1669,13 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             const engineModeChanged = mode && (mode.model !== msg.mode.model || mode.effort !== msg.mode.effort
                                 || !isDeepStrictEqual(mode.disallowedTools, msg.mode.disallowedTools));
                             /*
-                             * A different hash used to mean a new provider. Desktop composes the
-                             * prompt again for every turn, though, and most differences are one
-                             * client-turn block — a guide for this question — which `claudeRemote`
-                             * sends with the turn instead. The provider stays when that is the whole
-                             * difference: every other hashed setting matches the one it started with,
-                             * the standing context is the same, and no block it started with is gone.
-                             * A block the client marked for one turn was never in the provider's prompt.
+                             * A different hash used to mean a new provider. A new provider resumes the same
+                             * conversation, though, and Claude Code keeps the system prompt it recorded on the
+                             * conversation's first request until a compaction (Saycode
+                             * specs/prompt-delivery-restructure): a restart never changed what Claude follows.
+                             * So a prompt difference alone keeps the provider and `claudeRemote` sends the
+                             * difference with the turn — added instructions once, dropped ones withdrawn with
+                             * a note. Every other hashed setting must match the one the provider started with.
                              */
                             const nextLaunchHash = launchModeHash(msg.mode);
                             /*
@@ -1690,7 +1693,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             const promptChange = hashChanged ? clientTurnPromptChange(providerPromptOf(launched), providerPromptOf(msg.mode)) : null;
                             // Both sides as the organization gate rewrote them: the queue hashed this batch before that.
                             // A turn that starts like a command cannot carry a block in front of its text.
-                            const turnBlocksOnly = promptChange !== null && !promptChange.restart && launched !== null
+                            const turnBlocksOnly = promptChange !== null && launched !== null
                                 && !(promptChange.added && isCommandText(msg.message))
                                 && launchModeHash({ ...msg.mode, appendSystemPrompt: launched.appendSystemPrompt, turnOnlyPromptTokens: launched.turnOnlyPromptTokens,
                                     saycodePromptBlocks: launchPromptBlocks(msg.mode.saycodePromptBlocks) })

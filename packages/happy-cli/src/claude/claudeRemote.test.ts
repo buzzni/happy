@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { createLessonTurnObservations } from '@/memory/lessonTurnObservations';
 import { createLessonProposalTurn } from '@/utils/lessonProposalTurn';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { withdrawnInstructionsNote } from '@/prompt/turnPromptDelivery';
 import { claudeRemote } from './claudeRemote';
 import * as sandbox from '@/sandbox/claudeProcessSandbox';
 import { McpConfigSynchronizer } from './mcpConfigSynchronizer';
@@ -2820,7 +2821,7 @@ describe('client-turn prompt blocks on a running provider', () => {
         vi.mocked(query).mockReset();
     });
 
-    it('sends a block the provider did not start with along with the turn that carries it', async () => {
+    it('sends a block the recorded prompt lacks with its turn, and withdraws it when a later turn drops it (specs/prompt-delivery-restructure R2·R3)', async () => {
         const { sent, options } = await sentFor([
             { message: 'first', mode: started },
             { message: 'how do I open settings?', mode: withGuide },
@@ -2829,7 +2830,7 @@ describe('client-turn prompt blocks on a running provider', () => {
 
         expect(options.appendSystemPrompt).toContain(preview);
         expect(options.appendSystemPrompt).not.toContain(guide);
-        expect(sent).toEqual(['first', `${guide}\n\nhow do I open settings?`, 'thanks']);
+        expect(sent).toEqual(['first', `${guide}\n\nhow do I open settings?`, `${withdrawnInstructionsNote([guide])}\n\nthanks`]);
     });
 
     it('never puts a block marked for one turn into the system prompt, even on the turn that starts the provider', async () => {
@@ -2859,8 +2860,7 @@ describe('client-turn prompt blocks on a running provider', () => {
 
     describe('carry-over blocks (Saycode specs/personal-memory-next-stages R16–R19)', () => {
         const memory = wrapClientTurnPrompt('PERSONAL MEMORY')!;
-        const memoryToken = memory.split('\n')[0].replace('<!-- saycode:client-turn-prompt:', '').replace(':start -->', '');
-        const withMemory: EnhancedMode = { ...started, appendSystemPrompt: `${started.appendSystemPrompt}\n\n${memory}`, carryOverPromptTokens: [memoryToken] };
+        const withMemory: EnhancedMode = { ...started, appendSystemPrompt: `${started.appendSystemPrompt}\n\n${memory}` };
 
         /** Like `sentFor`, with SDK events the provider emits before each input's result. */
         async function sentWithEvents(inputs: Array<{ message: unknown; mode: EnhancedMode; before?: unknown[]; result?: Record<string, unknown> }>) {
@@ -2904,13 +2904,12 @@ describe('client-turn prompt blocks on a running provider', () => {
             ])).toEqual(['first', `${memory}\n\none`, 'two', 'three']);
         });
 
-        it('keeps sending the same block when the client did not mark it', async () => {
-            const unmarked: EnhancedMode = { ...withMemory, carryOverPromptTokens: undefined };
+        it('sends a block nobody marked once as well (specs/prompt-delivery-restructure R2)', async () => {
             expect(await sentWithEvents([
                 { message: 'first', mode: started },
-                { message: 'one', mode: unmarked },
-                { message: 'two', mode: unmarked },
-            ])).toEqual(['first', `${memory}\n\none`, `${memory}\n\ntwo`]);
+                { message: 'one', mode: withMemory },
+                { message: 'two', mode: withMemory },
+            ])).toEqual(['first', `${memory}\n\none`, 'two']);
         });
 
         it('sends it again after the provider compacted its context', async () => {
@@ -2930,7 +2929,7 @@ describe('client-turn prompt blocks on a running provider', () => {
             ])).toEqual(['first', `${memory}\n\none`, `${memory}\n\ntwo`, 'three']);
         });
 
-        it('sends it again after a steer joined the turn that carried it', async () => {
+        it('does not send it again after a steer joined the turn that carried it', async () => {
             const sent: unknown[] = [];
             let steer: ((text: string) => Promise<boolean>) | null = null;
             vi.mocked(query).mockImplementation((args: any) => ({
@@ -2971,16 +2970,16 @@ describe('client-turn prompt blocks on a running provider', () => {
                 onActiveInputReady: (sender) => { if (sender) steer = sender; },
             });
 
-            expect(sent).toEqual(['first', `${memory}\n\none`, 'apply this now', `${memory}\n\ntwo`]);
+            expect(sent).toEqual(['first', `${memory}\n\none`, 'apply this now', 'two']);
         });
 
-        it('sends it again after a turn that did not carry it', async () => {
+        it('withdraws it on a turn without it and sends it again when it comes back', async () => {
             expect(await sentWithEvents([
                 { message: 'first', mode: started },
                 { message: 'one', mode: withMemory },
                 { message: 'someone else', mode: started },
                 { message: 'two', mode: withMemory },
-            ])).toEqual(['first', `${memory}\n\none`, 'someone else', `${memory}\n\ntwo`]);
+            ])).toEqual(['first', `${memory}\n\none`, `${withdrawnInstructionsNote([memory])}\n\nsomeone else`, `${memory}\n\ntwo`]);
         });
     });
 

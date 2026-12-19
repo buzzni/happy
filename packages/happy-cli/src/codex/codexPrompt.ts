@@ -18,8 +18,8 @@ export interface CodexEnhancedMode {
     model?: string;
     /** Happy app instructions appended to the first Codex prompt for option chips. */
     appendSystemPrompt?: string;
-    /** Tokens of the client-turn blocks a completed turn need not resend while unchanged (carryOverPromptBlocks.ts); not part of the mode hash. */
-    carryOverPromptTokens?: string[];
+    /** Tokens of the client-turn blocks that belong to one turn (turnPromptDelivery.ts); not part of the mode hash. */
+    turnOnlyPromptTokens?: string[];
     /** Explicit policy for Saycode-owned instructions. Missing preserves legacy enabled behavior. */
     saycodeSystemPromptEnabled?: boolean;
     /** Per-block overrides; default-on blocks do not inherit the master policy. */
@@ -124,13 +124,18 @@ export function buildCodexTurnPrompt(opts: {
     lessonBlock?: string;
     /** Host-scoped event memories, bounded before prompt assembly. */
     memoryBlock?: string;
+    /**
+     * What this turn carries of its client prompt (turnPromptDelivery.ts), null for nothing. Without it, every
+     * client-turn block of the mode goes in.
+     */
+    turnPrompt?: string | null;
 }): string {
     const parts: string[] = [];
 
     if (opts.includeAppendSystemPrompt && opts.mode.appendSystemPrompt) {
         parts.push(opts.mode.appendSystemPrompt);
     } else {
-        const turnBlocks = splitClientTurnPromptBlocks(opts.mode.appendSystemPrompt).turn;
+        const turnBlocks = opts.turnPrompt !== undefined ? opts.turnPrompt : splitClientTurnPromptBlocks(opts.mode.appendSystemPrompt).turn;
         if (turnBlocks) parts.push(turnBlocks);
     }
     if (opts.lessonBlock) {

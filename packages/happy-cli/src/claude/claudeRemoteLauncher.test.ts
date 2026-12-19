@@ -1,3 +1,4 @@
+import { withdrawnInstructionsNote } from '@/prompt/turnPromptDelivery';
 import { describe, expect, it, vi } from 'vitest';
 import { query, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { claudeRemoteLauncher } from './claudeRemoteLauncher';
@@ -186,10 +187,11 @@ describe('Claude model changes across provider restarts', () => {
             consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(),
         } as unknown as Session;
         await claudeRemoteLauncher(session);
-        // Answered by the live provider with its engine switched in place; the prompt waits for a restart.
+        // Answered by the live provider with its engine switched in place; the prompt difference travels with the
+        // turn, since Claude keeps the recorded system prompt anyway (Saycode specs/prompt-delivery-restructure R3).
         expect(received).toEqual([
             { text: 'turn-0', generation: 1 },
-            { text: 'turn-1', generation: 1 },
+            { text: `turn context B\n\n${withdrawnInstructionsNote(['turn context A'])}\n\nturn-1`, generation: 1 },
             { text: 'turn-2', generation: 2 },
         ]);
         expect(engineChanges).toEqual([{ model: 'claude-fable-5-2' }, { effortLevel: 'high' }]);
@@ -300,8 +302,8 @@ describe('Claude model changes across provider restarts', () => {
             consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(),
         } as unknown as Session;
         await claudeRemoteLauncher(session);
-        // The failed switch still answers, and the next turn asks for the model again.
-        expect(received).toEqual(['turn-0', 'turn-1', 'turn-2']);
+        // The failed switch still answers — with the prompt difference — and the next turn asks for the model again.
+        expect(received).toEqual(['turn-0', `turn context B\n\n${withdrawnInstructionsNote(['turn context A'])}\n\nturn-1`, 'turn-2']);
         expect(setModel.mock.calls).toEqual([['claude-fable-5-2'], ['claude-fable-5-2']]);
     });
 
