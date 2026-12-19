@@ -944,6 +944,10 @@ function readTurnText(content: unknown): string {
         ? new McpConfigSynchronizer(response, {
             ...opts.mcpConfig,
             onStatus: opts.onMcpStatus,
+            onApplied: (servers, aplusServers) => {
+                mcpRecovery.forgetFailures();
+                opts.mcpConfig?.onApplied?.(servers, aplusServers);
+            },
             ...(opts.appProfile ? { profileServers: opts.appProfile.mcpServers } : {}),
         })
         : null;
