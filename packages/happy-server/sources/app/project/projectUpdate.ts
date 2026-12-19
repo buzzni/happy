@@ -45,6 +45,7 @@ export async function projectUpdate(ctx: Context, projectId: string, params: Pro
             const before = target(project.config);
             const after = target(params.config);
             if (before.machineId !== after.machineId || before.workspaceDir !== after.workspaceDir) {
+                if (project.automationMove) return { ok: false, error: 'access-denied' };
                 await invalidateSessionFollowups(tx, { projectId }, 'TARGET_MISMATCH');
             }
         }

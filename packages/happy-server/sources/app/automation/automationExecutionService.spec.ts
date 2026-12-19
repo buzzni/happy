@@ -312,6 +312,15 @@ describe('automationExecutionService', () => {
         expect((result as any).value.changes[0].migrationPending).toBe(false);
     });
 
+    it('denies a current-generation claim while the owner is moving the project', async () => {
+        const tx = makeTx();
+        tx.automation.findFirst.mockResolvedValue(automation({ project: { automationViewerKeyVersion: 5, automationMove: 'pending' } }));
+        await expect(claimAutomationRun(tx as never, 'account-1', 'machine-1', {
+            automationId: 'automation-1', generation: 3, scheduledFor: now,
+        }, now)).resolves.toEqual({ ok: false, error: 'claim-denied' });
+        expect(tx.automationRun.createMany).not.toHaveBeenCalled();
+    });
+
     it('claims only the current generation inside the due window and stores only a token hash', async () => {
         const tx = makeTx();
         const result = await claimAutomationRun(tx as never, 'account-1', 'machine-1', {
