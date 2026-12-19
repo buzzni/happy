@@ -13,6 +13,7 @@ import { isDeepStrictEqual } from "node:util";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import type { Metadata } from '@/api/types';
+import { withSdkMetadata } from './sdkMetadataUpdate';
 import { render } from "ink";
 import { createManagedGracefulStop, registerManagedGracefulStop, type ManagedGracefulStop } from '@/managed/managedGracefulStop'
 import { createProviderExitObserver, type ProviderExitObserver } from '@/managed/managedProviderExitObserver'
@@ -1835,14 +1836,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     onSDKMetadata: (metadata) => {
                         logger.debug('[remote] SDK metadata received, updating session:', metadata);
                         session.policyToolsSeen?.(metadata.tools ?? []);
-                        session.client.updateMetadata((currentMetadata) => ({
-                            ...currentMetadata,
-                            tools: metadata.tools,
-                            slashCommands: metadata.slashCommands,
-                            mcpServers: metadata.mcpServers,
-                            skills: metadata.skills,
-                            plugins: metadata.plugins,
-                        }));
+                        // system/init repeats every turn: the same lists are not written back (V1-4(e)).
+                        session.client.updateMetadata((currentMetadata) => withSdkMetadata(currentMetadata, metadata), { skipUnchanged: true });
                     },
                     onPromptSuggestionChange: (suggestion) => {
                         publishClaudePromptSuggestion(
