@@ -953,8 +953,8 @@ importers:
         specifier: 0.96.0
         version: 0.96.0(zod@4.6.7)
       '@buzzni/saycode-cli':
-        specifier: 0.9.25
-        version: 0.9.25
+        specifier: 0.9.26
+        version: 0.9.26
       '@modelcontextprotocol/sdk':
         specifier: 1.29.0
         version: 1.29.0(zod@4.6.7)
@@ -2006,8 +2006,8 @@ packages:
   '@bufbuild/protobuf@1.10.1':
     resolution: {integrity: sha512-wJ8ReQbHxsAfXhrf9ixl0aYbZorRuOWpBNzm8pL8ftmSxQx/wnJD5Eg861NwJU/czy2VXFIebCeZnZrI9rktIQ==}
 
-  '@buzzni/saycode-cli@0.9.25':
-    resolution: {integrity: sha512-FsEWTB8SkuoMXtZkzFtGEgIRavMCCb2ZGXcaSYwHPsp3QCS8oQPmb6U8CofD8hn8oN6SkAeDGggsulqcLtzesA==}
+  '@buzzni/saycode-cli@0.9.26':
+    resolution: {integrity: sha512-iIaMF+LM9y0y4zcR0RC/SmK+38YUDVuUNl+s72HxU9R+GB0wCKRZ76aDxfSyJipUAeQHNcA+3X4fAhtl/qwB7g==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -13898,7 +13898,7 @@ snapshots:
 
   '@bufbuild/protobuf@1.10.1': {}
 
-  '@buzzni/saycode-cli@0.9.25': {}
+  '@buzzni/saycode-cli@0.9.26': {}
 
   '@chevrotain/cst-dts-gen@11.0.3':
     dependencies:
