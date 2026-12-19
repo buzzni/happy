@@ -1,4 +1,5 @@
 import { consumeAgentPlanLaunch, startAgentPlanSession } from '@/launcher/agentPlanSession';
+import { withSaycodePromptPack } from '@/prompt/saycodePromptPack';
 import { AgentPlanLaunchError, agentPlanAgent } from '@/launcher/agentPlanLaunch';
 import { agentPlanThreadsDir, hasClaudeAgentPlanThread, readAgentPlanThread, recordAgentPlanThreadSync } from '@/launcher/agentPlanThreads';
 import { configureClaudePlanEnvironment, claudePlanResumeThread } from './agentPlanClaude';
@@ -1577,7 +1578,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         }
         messageAppendSystemPrompt = resolveSaycodeAppendSystemPromptForMessage({
             current: currentAppendSystemPrompt,
-            incoming: message.meta?.appendSystemPrompt,
+            incoming: withSaycodePromptPack(message.meta?.appendSystemPrompt, message.meta?.saycodePromptPack),
             hasIncoming: hasAppendSystemPrompt,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
         });
@@ -1839,7 +1840,6 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             customSystemPrompt: messageCustomSystemPrompt,
             appendSystemPrompt: messageAppendSystemPrompt,
             turnOnlyPromptTokens: message.meta?.turnOnlyPromptTokens,
-            carryOverPromptTokens: message.meta?.carryOverPromptTokens,
             saycodeSystemPromptEnabled: currentSaycodeSystemPromptEnabled,
             saycodePromptBlocks: messagePromptBlocks.turn,
             allowedTools: messageAllowedTools,

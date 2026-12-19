@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SAYCODE_PROMPT_PACK_VERSION } from '@/prompt/saycodePromptPack';
 import type { SandboxConfig } from '@/persistence';
 import { createSessionMetadata } from './createSessionMetadata';
 import { BASH_PREFIX_MATCHER_CAPABILITY } from '@/claude/utils/bashPrefixMatcher';
@@ -29,13 +30,24 @@ describe('createSessionMetadata', () => {
 
         expect(metadata.runtimeCapabilities).toEqual({
             saycodeSystemPromptPreference: true,
+            saycodePromptPack: SAYCODE_PROMPT_PACK_VERSION,
         });
+    });
+
+    // Saycode specs/prompt-delivery-restructure R6 — only the runners that render the policy pack announce it.
+    it('announces the policy-pack version for Claude and Codex only', () => {
+        for (const flavor of ['claude', 'codex'] as const) {
+            expect(createSessionMetadata({ flavor, machineId: 'm' }).metadata.runtimeCapabilities?.saycodePromptPack).toBe(SAYCODE_PROMPT_PACK_VERSION);
+        }
+        for (const flavor of ['gemini', 'openclaw'] as const) {
+            expect(createSessionMetadata({ flavor, machineId: 'm' }).metadata.runtimeCapabilities).not.toHaveProperty('saycodePromptPack');
+        }
     });
 
     // aplus-dev-studio specs/e2ee-machine-control-boundary R18 — sealed with the session key.
     it('advertises the approval lifecycle only for a runner that wires it (codexcli-approval-session-binding T24)', () => {
         expect(createSessionMetadata({ flavor: 'claude', machineId: 'm', approvalLifecycle: true }).metadata.runtimeCapabilities)
-            .toEqual({ saycodeSystemPromptPreference: true, approvalLifecycle: 1 });
+            .toEqual({ saycodeSystemPromptPreference: true, saycodePromptPack: SAYCODE_PROMPT_PACK_VERSION, approvalLifecycle: 1 });
         expect(createSessionMetadata({ flavor: 'gemini', machineId: 'm' }).metadata.runtimeCapabilities)
             .toEqual({ saycodeSystemPromptPreference: true });
     });
@@ -43,7 +55,7 @@ describe('createSessionMetadata', () => {
     // aplus-dev-studio-desktop specs/linked-pull-requests R1-3 — tool presence, not a version guess.
     it('advertises the linked pull request tools only for a runner that exposes them', () => {
         expect(createSessionMetadata({ flavor: 'codex', machineId: 'm', linkedPullRequestTools: true }).metadata.runtimeCapabilities)
-            .toEqual({ saycodeSystemPromptPreference: true, linkedPullRequests: 1 });
+            .toEqual({ saycodeSystemPromptPreference: true, saycodePromptPack: SAYCODE_PROMPT_PACK_VERSION, linkedPullRequests: 1 });
         for (const flavor of ['claude', 'openclaw'] as const) {
             expect(createSessionMetadata({ flavor, machineId: 'm' }).metadata.runtimeCapabilities).not.toHaveProperty('linkedPullRequests');
         }

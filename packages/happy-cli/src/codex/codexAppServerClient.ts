@@ -3332,7 +3332,7 @@ export class CodexAppServerClient {
     /**
      * Names the model context later turns build on: the main thread, the app-server process holding it, and its
      * compactions and rollbacks. A different value means inputs sent before may no longer be in that context
-     * (carryOverPromptBlocks.ts).
+     * (turnPromptDelivery.ts).
      */
     threadContext(): string {
         return `${this._threadId}:${this.processEpoch}:${this.threadContextEpoch}`;

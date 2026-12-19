@@ -5,8 +5,8 @@ import type { SandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import type { ClaudeLessonReviewLifecycle } from './session';
 import type { LessonProposalTurn } from '@/utils/lessonProposalTurn';
 import type { TurnCardSwitch } from './utils/turnCardTools';
-import { clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
-import { createCarryOverPromptBlocks, type CarryOverTurn } from '@/prompt/carryOverPromptBlocks';
+import { isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { claudePromptItems, createPromptDelivery, type DeliveredTurn, type PromptDelivery } from '@/prompt/turnPromptDelivery';
 import { EnhancedMode } from "./loop";
 import { endManagedTurnInput } from '@/managed/managedGracefulStop';
 
@@ -158,6 +158,9 @@ async function* releasableMessages(
     }
 }
 
+/** What a launcher keeps for the Claude conversation its providers resume: the delivery of its system prompt. */
+export type ClaudePromptRecord = { current: { claudeSessionId: string | null; delivery: PromptDelivery } | null };
+
 export async function claudeRemote(opts: {
 
     // Fixed parameters
@@ -247,6 +250,8 @@ export async function claudeRemote(opts: {
         commitInput?: () => boolean,
     } | null>,
     checkpointGuidance?: () => Promise<string>,
+    /** The conversation's recorded-prompt delivery, kept by the launcher across providers (specs/prompt-delivery-restructure). */
+    promptRecord?: ClaudePromptRecord,
     beforeTurn?: () => Promise<CheckpointTurnPreparation | void>,
     /** specs/checkpoint-local-history — records the folder a finished turn left behind. */
     afterTurn?: () => Promise<void>,
@@ -565,17 +570,11 @@ async function runClaudeRemote(
     opts.turnCards?.setArchives(initial.mode.saycodePromptBlocks?.archiveRequest === true);
     // A block marked for one turn goes with that turn's input, never into the prompt this provider keeps.
     const launchedPrompt = splitTurnOnlyPromptBlocks(initial.mode.appendSystemPrompt, initial.mode.turnOnlyPromptTokens);
-    /*
-     * Blocks the client marked as carrying over (its personal memory in a private project) that a completed turn of this
-     * provider already put in its context: left out of later inputs until they change, a turn goes without them, or the
-     * context resets (Saycode specs/personal-memory-next-stages R16–R19). This provider's own: a new one starts empty.
-     */
-    const carryOver = createCarryOverPromptBlocks();
-    // Assigned by `withTurnPrompt`, which control-flow narrowing does not follow.
-    let carryOverTurn = null as CarryOverTurn | null;
-    const promptOptions = buildClaudeSystemPromptOptions({
-        customSystemPrompt: initial.mode.customSystemPrompt,
-        appendSystemPrompt: launchedPrompt.provider,
+    const launchCheckpointGuidance = await opts.checkpointGuidance?.();
+    // The system prompt a mode asks for, with everything read at launch (guidance, the next-steps tool) as this provider has it.
+    const systemPromptOptionsFor = (mode: EnhancedMode, appendSystemPrompt: string | undefined) => buildClaudeSystemPromptOptions({
+        customSystemPrompt: mode.customSystemPrompt,
+        appendSystemPrompt,
         chatTitlePrompt: CHAT_TITLE_SYSTEM_PROMPT,
         saycodeSystemPrompt: saycodeOwnedSystemPrompt,
         agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
@@ -583,11 +582,28 @@ async function runClaudeRemote(
         workerDelegationPrompt: workerAgents.delegationPrompt,
         connectorGuidance,
         envKeyGuidance,
-        checkpointGuidance: await opts.checkpointGuidance?.(),
+        checkpointGuidance: launchCheckpointGuidance,
         nextStepsPrompt: turnCardsDrawn ? NEXT_STEPS_PROMPT : undefined,
-        saycodeSystemPromptEnabled: initial.mode.saycodeSystemPromptEnabled,
-        saycodePromptBlocks: initial.mode.saycodePromptBlocks,
+        saycodeSystemPromptEnabled: mode.saycodeSystemPromptEnabled,
+        saycodePromptBlocks: mode.saycodePromptBlocks,
     });
+    const systemTextOf = (options: ReturnType<typeof buildClaudeSystemPromptOptions>) => options.customSystemPrompt ?? options.appendSystemPrompt;
+    const promptOptions = systemPromptOptionsFor(initial.mode, launchedPrompt.provider);
+    /*
+     * Claude Code records a conversation's system prompt on its first request and keeps that record across resumes
+     * until a compaction (Saycode specs/prompt-delivery-restructure R3·R4): this provider's prompt reaches Claude only
+     * when it starts a conversation or the conversation is compacted. What the recorded prompt lacks travels with
+     * turns, once, and what it holds that a turn no longer asks for is withdrawn with a note. The delivery tracking
+     * that outlives this provider while the next one resumes the same conversation.
+     */
+    const launchedItems = claudePromptItems(systemTextOf(promptOptions)).lasting;
+    const record = opts.promptRecord;
+    if (record && !(startFrom && record.current?.claudeSessionId === startFrom)) {
+        record.current = { claudeSessionId: startFrom ?? null, delivery: createPromptDelivery(launchedItems) };
+    }
+    const delivery = record?.current?.delivery ?? createPromptDelivery(launchedItems);
+    // Assigned by `withTurnPrompt`, which control-flow narrowing does not follow.
+    let deliveredTurn = null as DeliveredTurn | null;
 
     const hasMcpServers = Object.keys(mergedMcpServers).length > 0;
     const isolatedAutomation = isAutomationExecutionSessionId(opts.lessons?.sessionId);
@@ -855,21 +871,20 @@ function readTurnText(content: unknown): string {
     // Push initial message
     let messages = new PushableAsyncIterable<SDKUserMessage>();
     /*
-     * The client-turn blocks of a turn that this provider's system prompt does not hold, in front of
-     * that turn: the ones marked for one turn, and the ones it was not started with — the launcher no
-     * longer restarts for those. In front of the lessons, which are reference for the request rather
-     * than instructions for the turn. A slash command stays the first input token (the launcher
-     * restarts rather than keep a provider for a block such a turn adds), and the transient retry note
-     * joins a request that already carried its blocks.
+     * In front of a turn: what the conversation's recorded system prompt does not hold of the system prompt this turn
+     * asks for — blocks marked for one turn among them — and a note withdrawing what it holds that the turn no longer
+     * asks for. In front of the lessons, which are reference for the request rather than instructions for the turn.
+     * A slash command stays the first input token (the launcher restarts rather than keep a provider for a block such
+     * a turn adds), and the transient retry note joins a request that already carried its blocks.
      */
     const withTurnPrompt = (raw: string | ContentBlockParam[], content: string | ContentBlockParam[], turnMode: EnhancedMode) => {
         if (isCommandInput(raw) || raw === CLAUDE_TRANSIENT_CONTINUE_PROMPT) return content;
         // A scheduled turn whose result the app sends (Saycode specs/automation-result-channel-delivery R9) carries
         // its guidance the same way: a provider kept for background work never reads a new system prompt.
-        carryOverTurn = carryOver.prepare(clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added, turnMode.carryOverPromptTokens);
+        deliveredTurn = delivery.prepare(claudePromptItems(systemTextOf(systemPromptOptionsFor(turnMode, turnMode.appendSystemPrompt)), turnMode.turnOnlyPromptTokens));
         const turnPrompt = [
             turnMode.saycodePromptBlocks?.automationDelivery === true ? AUTOMATION_DELIVERY_PROMPT : undefined,
-            carryOverTurn.send,
+            deliveredTurn.send,
         ].filter(Boolean).join('\n\n');
         if (!turnPrompt) return content;
         return typeof content === 'string' ? `${turnPrompt}\n\n${content}` : [{ type: 'text' as const, text: turnPrompt }, ...content];
@@ -1011,8 +1026,6 @@ function readTurnText(content: unknown): string {
             parent_tool_use_id: null,
             message: { role: 'user', content: instruction ? `${instruction}\n\n${recalled.content}` : recalled.content },
         });
-        // Where a steer lands in the provider's input is not observable: the next turn resends what carries over.
-        carryOver.reset();
         return true;
     };
     opts.onActiveInputReady?.(sendActiveInput);
@@ -1183,9 +1196,10 @@ function readTurnText(content: unknown): string {
                 continue;
             }
 
-            // A compaction summarizes earlier inputs, carried-over blocks with them: the next turn sends them again.
+            // A compaction summarizes earlier inputs and records this provider's system prompt anew: the next
+            // turn sends again what that prompt lacks.
             if (message.type === 'system' && (message as { subtype?: unknown }).subtype === 'compact_boundary') {
-                carryOver.reset();
+                delivery.reset(launchedItems);
             }
 
             if (message.type === 'system' && message.subtype === 'session_state_changed') {
@@ -1264,6 +1278,9 @@ function readTurnText(content: unknown): string {
                     });
                 }
 
+                // The conversation this provider records into: a later provider resuming it keeps this delivery.
+                if (systemInit.session_id && record?.current?.delivery === delivery) record.current.claudeSessionId = systemInit.session_id;
+
                 // Session id is still in memory, wait until session file is written to disk
                 // Start a watcher for to detect the session id
                 if (systemInit.session_id && processSandbox) {
@@ -1293,9 +1310,9 @@ function readTurnText(content: unknown): string {
             if (message.type === 'result') {
                 automationResultReceived = true;
                 // Only a turn that ended normally put its carried-over blocks in the context.
-                if (message.subtype === 'success' && !(message as { is_error?: boolean }).is_error) carryOverTurn?.settle();
-                else carryOver.reset();
-                carryOverTurn = null;
+                // Only a completed turn changes what is in force; after any other end the next turn sends it again.
+                if (message.subtype === 'success' && !(message as { is_error?: boolean }).is_error) deliveredTurn?.settle();
+                deliveredTurn = null;
                 finishTurnLatency('no-text');
                 const awaitsProvider = providerIdle === null
                     ? awaitedBackgroundTaskIds.size > 0

@@ -8,6 +8,7 @@ import { PERSONAL_ENDPOINT_BINDING_ENV, personalEndpointMarker } from '@/daemon/
  * @module createSessionMetadata
  */
 
+import { SAYCODE_PROMPT_PACK_VERSION } from '@/prompt/saycodePromptPack';
 import { RPC_BINDING_CAPABILITY } from '@slopus/happy-wire';
 import os from 'node:os';
 import { resolve } from 'node:path';
@@ -100,6 +101,8 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
         version: packageJson.version,
         runtimeCapabilities: {
             saycodeSystemPromptPreference: true,
+            // Saycode specs/prompt-delivery-restructure R6: only the runners that render the pack announce it.
+            ...(opts.flavor === 'claude' || opts.flavor === 'codex' ? { saycodePromptPack: SAYCODE_PROMPT_PACK_VERSION } : {}),
             ...(opts.approvalLifecycle ? { approvalLifecycle: 1 as const } : {}),
             ...(opts.permissionGrants ? { permissionGrants: opts.permissionGrants } : {}),
             ...(opts.linkedPullRequestTools ? { linkedPullRequests: 1 as const } : {}),

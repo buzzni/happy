@@ -1,3 +1,4 @@
+import { withdrawnInstructionsNote } from '@/prompt/turnPromptDelivery';
 import { describe, expect, it, vi } from 'vitest';
 import { query, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { wrapClientTurnPrompt } from '@slopus/happy-wire';
@@ -98,19 +99,20 @@ describe('client-turn prompt blocks across the turns of one Claude process', () 
         return { received, launches };
     }
 
-    it('answers a turn that only adds a block on the running provider, and restarts once a block it started with is gone', async () => {
+    // Claude keeps the system prompt it recorded until a compaction, so a restart never changed what it follows
+    // (Saycode specs/prompt-delivery-restructure R3): a prompt difference alone is sent with the turn.
+    it('answers prompt differences on the running provider: added blocks once, dropped ones withdrawn', async () => {
         const { received, launches } = await run([{ mode: started }, { mode: withGuide }, { mode: started }, { mode: withoutPreview }]);
 
         expect(received).toEqual([
             { text: 'turn-0', generation: 1 },
             { text: `${guide}\n\nturn-1`, generation: 1 },
-            { text: 'turn-2', generation: 1 },
-            { text: 'turn-3', generation: 2 },
+            { text: `${withdrawnInstructionsNote([guide])}\n\nturn-2`, generation: 1 },
+            { text: `${withdrawnInstructionsNote([preview])}\n\nturn-3`, generation: 1 },
         ]);
-        expect(launches).toHaveLength(2);
+        expect(launches).toHaveLength(1);
         expect(appended(launches[0])).toContain(preview);
         expect(appended(launches[0])).not.toContain(guide);
-        expect(appended(launches[1])).not.toContain(preview);
     }, 15_000);
 
     // The client knows which block belongs to one turn (`turnOnlyPromptTokens`): that one never
@@ -153,32 +155,34 @@ describe('client-turn prompt blocks across the turns of one Claude process', () 
         expect(launches[0].disallowedTools).toEqual(['WebFetch']);
     }, 15_000);
 
-    // The same text sent unmarked and then marked hashes the same. The provider's prompt is the one it
-    // started with — the unmarked block is in it — whatever a later message says about that block.
-    it('compares with what the provider started with, not with a later message of the same hash', async () => {
+    // The conversation's prompt is the one it recorded — the unmarked block is in it — whatever a later message
+    // says about that block: it is not sent again, and a turn that drops it withdraws it.
+    it('compares with what the conversation recorded, not with a later message of the same hash', async () => {
         const { received, launches } = await run([{ mode: withGuide }, { mode: withMarkedGuide }, { mode: started }]);
 
         expect(appended(launches[0])).toContain(guide);
         expect(received).toEqual([
             { text: 'turn-0', generation: 1 },
             { text: 'turn-1', generation: 1 },
-            { text: 'turn-2', generation: 2 },
+            { text: `${withdrawnInstructionsNote([guide])}\n\nturn-2`, generation: 1 },
         ]);
+        expect(launches).toHaveLength(1);
     }, 15_000);
 
-    // A transient retry repeats the failed turn with that turn's mode. When it has to start the next
-    // provider, that mode — added block included — is what the provider holds from then on.
-    it('restarts after a retried turn started the next provider with a block the following turn drops', async () => {
+    // A transient retry repeats the failed turn with that turn's mode on a new provider. Here no conversation id
+    // is known (INIT has none), so that provider starts a conversation that records the retried mode — guide
+    // included. The following turn only drops the block: no restart, the block withdrawn with a note.
+    it('keeps the provider a retried turn started when the following turn only drops a block', async () => {
         const { received, launches } = await run([{ mode: started }, { mode: withGuide, fails: true }, { mode: started }]);
 
         expect(received).toEqual([
             { text: 'turn-0', generation: 1 },
             { text: `${guide}\n\nturn-1`, generation: 1 },
             { text: CLAUDE_TRANSIENT_CONTINUE_PROMPT, generation: 2 },
-            { text: 'turn-2', generation: 3 },
+            { text: `${withdrawnInstructionsNote([guide])}\n\nturn-2`, generation: 2 },
         ]);
+        expect(launches).toHaveLength(2);
         expect(appended(launches[1])).toContain(guide);
-        expect(appended(launches[2])).not.toContain(guide);
     }, 30_000);
 
     // Saycode specs/automation-result-channel-delivery R9: a scheduled turn whose result the app sends carries
