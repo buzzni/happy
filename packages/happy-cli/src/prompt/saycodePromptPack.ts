@@ -11,6 +11,8 @@
 import { wrapClientTurnPrompt } from '@slopus/happy-wire';
 import { z } from 'zod';
 
+import { logger } from '@/ui/logger';
+
 import { SAYCODE_PROMPT_PACK } from './saycodePromptPack.generated';
 
 export const SAYCODE_PROMPT_PACK_VERSION: string = SAYCODE_PROMPT_PACK.version;
@@ -55,6 +57,8 @@ export function renderSaycodePromptPack(pack: SaycodePromptPackMeta | undefined)
 /** A message's client prompt with its pack references rendered after the text it sent. */
 export function withSaycodePromptPack(appendSystemPrompt: string | null | undefined, pack: SaycodePromptPackMeta | undefined): string | null | undefined {
     const rendered = renderSaycodePromptPack(pack);
+    // Ids and counts only, never text: enough to see in a session log whether a client used the pack.
+    if (pack) logger.debug(`[prompt] policy pack ${pack.version}: ${pack.blocks.length} references, ${rendered ? 'rendered' : 'not rendered (another version)'}`);
     if (!rendered) return appendSystemPrompt;
     return appendSystemPrompt ? `${appendSystemPrompt}\n\n${rendered}` : rendered;
 }
