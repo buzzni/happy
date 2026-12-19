@@ -4,23 +4,23 @@
       "id": "project-everyday",
       "claude": {
         "legacy": {
-          "sentChars": 14314,
-          "duplicates": 5,
+          "sentChars": 13916,
+          "duplicates": 4,
           "restarts": 0
         },
         "current": {
-          "sentChars": 5663,
+          "sentChars": 5466,
           "duplicates": 0,
           "restarts": 0
         }
       },
       "codex": {
         "legacy": {
-          "sentChars": 102754,
-          "duplicates": 65
+          "sentChars": 102356,
+          "duplicates": 64
         },
         "current": {
-          "sentChars": 20403,
+          "sentChars": 20206,
           "duplicates": 0
         }
       }
@@ -79,23 +79,23 @@
       "id": "personal-chat",
       "claude": {
         "legacy": {
-          "sentChars": 553,
+          "sentChars": 330,
           "duplicates": 1,
           "restarts": 2
         },
         "current": {
-          "sentChars": 643,
+          "sentChars": 422,
           "duplicates": 0,
           "restarts": 0
         }
       },
       "codex": {
         "legacy": {
-          "sentChars": 50893,
+          "sentChars": 50670,
           "duplicates": 31
         },
         "current": {
-          "sentChars": 12972,
+          "sentChars": 12751,
           "duplicates": 0
         }
       }
@@ -145,10 +145,9 @@
           {
             "label": "question, not a usage question",
             "restart": false,
-            "sentChars": 2022,
+            "sentChars": 1823,
             "sent": [
-              "sayBrowserState",
-              "saycodeGuide"
+              "sayBrowserState"
             ],
             "duplicates": 1,
             "missing": [],
@@ -157,12 +156,11 @@
           {
             "label": "connective follow-up",
             "restart": false,
-            "sentChars": 2022,
+            "sentChars": 1823,
             "sent": [
-              "sayBrowserState",
-              "saycodeGuide"
+              "sayBrowserState"
             ],
-            "duplicates": 2,
+            "duplicates": 1,
             "missing": [],
             "stale": []
           },
@@ -218,10 +216,8 @@
           {
             "label": "question, not a usage question",
             "restart": false,
-            "sentChars": 197,
-            "sent": [
-              "saycodeGuide"
-            ],
+            "sentChars": 0,
+            "sent": [],
             "duplicates": 0,
             "missing": [],
             "stale": []
@@ -299,7 +295,7 @@
           {
             "label": "question, not a usage question",
             "restart": false,
-            "sentChars": 16762,
+            "sentChars": 16563,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -311,7 +307,6 @@
               "nonDeveloperScope",
               "responseInstructions",
               "sayBrowserState",
-              "saycodeGuide",
               "sendDraftCard",
               "skillConflictGuard",
               "verificationReport"
@@ -323,7 +318,7 @@
           {
             "label": "connective follow-up",
             "restart": false,
-            "sentChars": 16762,
+            "sentChars": 16563,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -335,12 +330,11 @@
               "nonDeveloperScope",
               "responseInstructions",
               "sayBrowserState",
-              "saycodeGuide",
               "sendDraftCard",
               "skillConflictGuard",
               "verificationReport"
             ],
-            "duplicates": 14,
+            "duplicates": 13,
             "missing": [],
             "stale": []
           },
@@ -444,10 +438,8 @@
           {
             "label": "question, not a usage question",
             "restart": false,
-            "sentChars": 197,
-            "sent": [
-              "saycodeGuide"
-            ],
+            "sentChars": 0,
+            "sent": [],
             "duplicates": 0,
             "missing": [],
             "stale": []
@@ -1171,10 +1163,9 @@
           {
             "label": "english question",
             "restart": false,
-            "sentChars": 388,
+            "sentChars": 165,
             "sent": [
-              "memory",
-              "saycodeGuide"
+              "memory"
             ],
             "duplicates": 1,
             "missing": [],
@@ -1216,10 +1207,8 @@
           {
             "label": "english question",
             "restart": false,
-            "sentChars": 221,
-            "sent": [
-              "saycodeGuide"
-            ],
+            "sentChars": 0,
+            "sent": [],
             "duplicates": 0,
             "missing": [],
             "stale": []
@@ -1272,7 +1261,7 @@
           {
             "label": "english question",
             "restart": false,
-            "sentChars": 12974,
+            "sentChars": 12751,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1282,7 +1271,6 @@
               "inlinePreview",
               "memory",
               "responseInstructions",
-              "saycodeGuide",
               "sendDraftCard",
               "skillConflictGuard",
               "verificationReport"
@@ -1357,10 +1345,8 @@
           {
             "label": "english question",
             "restart": false,
-            "sentChars": 221,
-            "sent": [
-              "saycodeGuide"
-            ],
+            "sentChars": 0,
+            "sent": [],
             "duplicates": 0,
             "missing": [],
             "stale": []
