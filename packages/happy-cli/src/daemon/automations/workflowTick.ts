@@ -24,16 +24,18 @@ function validate(rules: Rules, calendar?: Calendar) {
   }
 }
 
+function weekend(at: number, timeZone: string) {
+  const local = new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone })
+  return ['Sat', 'Sun'].includes(local.format(at))
+}
+
 export function nextWorkflowDue(rules: Rules, now: number, calendar?: Calendar, anchor = now) {
   validate(rules, calendar)
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(anchor) || anchor > now) throw Error('clock')
   if (rules.cadence === 'hourly') {
     const hour = 3600000
     let next = anchor + (1 + Math.floor((now - anchor) / hour)) * hour
-    if (rules.weekdays) {
-      const local = new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: calendar!.timeZone })
-      while (['Sat', 'Sun'].includes(local.format(next))) next += hour
-    }
+    while (rules.weekdays && weekend(next, calendar!.timeZone)) next += hour
     return next
   }
   const time = { hour: calendar!.hour!, minute: calendar!.minute!, timeZone: calendar!.timeZone }
@@ -50,14 +52,16 @@ export type WorkflowHost = {
   source: string
   active(): Promise<string | null>
   rules(sealed: string): Promise<Rules>
-  access(): Promise<boolean>
+  now(): number
+  dm: boolean
+  access(required: { mode: Rules['mode']; dm: boolean }): Promise<boolean>
   claim(): Promise<Lease | null>
   read: Parameters<typeof collectWorkflowItems>[2]
   commit(lease: Lease, refs: string[], nextDue: number): Promise<void>
   pending(): Promise<{ item: string; route: Route | null }[]>
   classify(item: string): Promise<'bug' | 'suggestion' | 'uncertain' | 'other'>
   pin(item: string, branch: Route): Promise<Route>
-  execution(item: string): Omit<Execution, 'access'>
+  execution(item: string): Omit<Execution, 'access' | 'dm'>
 }
 
 function choose(rules: Rules, kind: string): Route {
@@ -74,17 +78,31 @@ export async function tickWorkflow(host: WorkflowHost) {
   if (!definition) throw Error('inactive')
   const rules = await host.rules(definition)
   validate(rules, host.calendar)
-  const access = async () => await host.active() === definition && await host.access() === true
+  const { mode } = rules
+  const { dm } = host
+  const access = async () => await host.active() === definition && await host.access({ mode, dm }) === true
   if (!await access()) throw Error('access')
-  const lease = await host.claim()
+  const offDay = rules.weekdays && weekend(host.now(), host.calendar!.timeZone)
+  const lease = offDay ? null : await host.claim()
   if (lease) {
     if (lease.definition !== definition) throw Error('stale')
     const { after, until } = lease
-    const refs = await collectWorkflowItems({ after, until, source: host.source }, access, q => host.read(q))
+    let refs: string[]
+    try {
+      refs = await collectWorkflowItems({ after, until, source: host.source }, access, q => host.read(q))
+    } catch (error) {
+      // Keep the failed window uncommitted, but reconcile earlier items if still authorized.
+      if (await access()) await resumePending(host, rules, access, dm)
+      throw error
+    }
     if (!await access()) throw Error('access')
     await host.commit(lease, refs, nextWorkflowDue(rules, until, host.calendar, lease.due))
   }
 
+  return resumePending(host, rules, access, dm)
+}
+
+async function resumePending(host: WorkflowHost, rules: Rules, access: () => Promise<boolean>, dm: boolean) {
   const results = []
   for (const record of await host.pending()) {
     if (!await access()) throw Error('access')
@@ -98,7 +116,7 @@ export async function tickWorkflow(host: WorkflowHost) {
     if (route === 'skip') continue
     if (route === 'bug' && rules.mode !== 'pr') throw Error('inconsistent route')
     try {
-      const state = await runFeedback(item, route, { ...host.execution(item), access })
+      const state = await runFeedback(item, route, { ...host.execution(item), access, dm })
       results.push({ item, state })
     } catch (error) {
       // Only a known ownership conflict is item-local. Propagate failures of the host or account.

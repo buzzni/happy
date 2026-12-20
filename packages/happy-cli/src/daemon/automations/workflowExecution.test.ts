@@ -12,7 +12,7 @@ function setup() {
         const prior = entries.get(request)
         if (prior) return { ...prior, fresh: false }
         entries.set(request, { request })
-        return { request, fresh: true }
+        return { request, fresh: true, cancelUnsent: async () => { entries.delete(request) } }
       },
       async settle(request, result) { entries.get(request)!.result = result },
       async finish() {},
@@ -107,4 +107,14 @@ it('never falls back to the development transport when a publisher is unavailabl
     independent: true, unresolved: 0, passed: true })
   expect(await runFeedback('글', 'bug', env)).toBe('blocked')
   expect(calls).not.toContain('draft')
+})
+
+it('releases a new intent only when access stops before execution', async () => {
+  const { env, calls } = setup()
+  let count = 0
+  env.access = async () => ++count !== 2
+  expect(await runFeedback('글', 'summary', env)).toBe('blocked')
+  expect(calls).toEqual([])
+  expect(await runFeedback('글', 'summary', env)).toBe('done')
+  expect(calls).toEqual(['report'])
 })

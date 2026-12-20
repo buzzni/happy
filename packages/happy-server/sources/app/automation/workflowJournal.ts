@@ -78,7 +78,7 @@ export class WorkflowJournal {
         WHERE binding=$1 AND item=$2 AND step=$3`, keys)).rows[0]
       if (prior) {
         if (prior.subject !== subject) throw Error('target changed')
-        return { request: prior.request, fresh: false, result: prior.result ?? undefined }
+        return { request: prior.request, fresh: false as const, result: prior.result ?? undefined }
       }
       if (step === 'issue') {
         if (subject !== this.item) throw Error('wrong item')
@@ -99,7 +99,28 @@ export class WorkflowJournal {
       const request = randomUUID()
       await tx.query(`INSERT INTO wf_effect(binding,item,step,subject,request) VALUES($1,$2,$3,$4,$5)`,
         [...keys, subject, request])
-      return { request, fresh: true, result: undefined }
+      return { request, fresh: true as const, cancelUnsent: () => this.cancelUnsent(request) }
+    })
+  }
+
+  // Only the creating worker receives this capability, and only before calling a transport.
+  // Scope it to the fresh request even when a pause has already invalidated the binding.
+  private async cancelUnsent(request: string) {
+    await this.db.transaction(async tx => {
+      const b = this.binding
+      const { rows } = await tx.query<{ step: string }>(`DELETE FROM wf_effect e USING wf_binding b,wf_asset a
+        WHERE ${matchBinding} AND e.binding=b.id AND e.item=$10 AND e.request=$11 AND e.result IS NULL
+        RETURNING e.step`, [...params(b), this.item, request])
+      const step = rows[0]?.step
+      if (step === 'issue' || step === 'delegate') {
+        // Cancelling the handoff must not relinquish the already created issue's source post.
+        requireOne((await tx.query(`DELETE FROM wf_guard WHERE binding=$1 AND item=$2 AND kind=$3 RETURNING item`,
+          [b.id, this.item, step === 'issue' ? 'post' : 'issue'])).rows)
+      }
+      if (step === 'draft') {
+        requireOne((await tx.query(`DELETE FROM wf_approval WHERE binding=$1 AND item=$2
+          AND state='used' RETURNING id`, [b.id, this.item])).rows)
+      }
     })
   }
 

@@ -3,7 +3,9 @@ type Action = { step: Step; subject: string; request: string }
 type Receipt = Action & {
   result: string; reproduced?: boolean; independent?: boolean; unresolved?: number; passed?: boolean
 }
-type Intent = { request: string; fresh: boolean; result?: string }
+type Intent =
+  | { request: string; fresh: true; cancelUnsent: () => Promise<void> }
+  | { request: string; fresh: false; result?: string }
 export type Execution = {
   access: (step: Step) => Promise<boolean>
   current?: (head: string) => Promise<boolean>
@@ -22,17 +24,23 @@ export type Execution = {
 
 async function perform(env: Execution, step: Step, subject: string) {
   if (await env.access(step) !== true) return { stop: 'blocked' } as const
-  const { request, fresh, result } = await env.journal.open(step, subject)
-  if (result) return { value: result }
+  const intent = await env.journal.open(step, subject)
+  if (!intent.fresh && intent.result) return { value: intent.result }
+  const { request } = intent
   const action = { request, step, subject }
-  // A crash between intent and receipt is ambiguous. Only the first caller may write.
-  if (await env.access(step) !== true) return { stop: 'blocked' } as const
+  // Never release an intent after the transport has been called, even if it threw.
+  let permitted = false
+  try {
+    permitted = await env.access(step) === true &&
+      (!intent.fresh || step !== 'draft' || (!!env.publish && await env.current?.(subject) === true))
+  } finally {
+    if (intent.fresh && !permitted) await intent.cancelUnsent()
+  }
+  if (!permitted) return { stop: 'blocked' } as const
   let receipt: Receipt | null
-  if (!fresh) receipt = await env.lookup(action)
-  else if (step === 'draft') {
-    if (!env.publish || await env.current?.(subject) !== true) return { stop: 'blocked' } as const
-    receipt = await env.publish({ ...action, step })
-  } else receipt = await env.execute({ ...action, step })
+  if (!intent.fresh) receipt = await env.lookup(action)
+  else if (step === 'draft') receipt = await env.publish!({ ...action, step })
+  else receipt = await env.execute({ ...action, step })
   if (!receipt || receipt.request !== request || receipt.step !== step || receipt.subject !== subject ||
       typeof receipt.result !== 'string' || !receipt.result.trim()) return { stop: 'uncertain' } as const
   if ((step === 'reproduce' && receipt.reproduced !== true) ||
@@ -57,7 +65,6 @@ export async function runFeedback(item: string, route: 'bug' | 'ask' | 'summary'
     const head = ref
     if (await env.current?.(head) !== true || await env.access('draft') !== true) return 'blocked'
     const approval = await env.journal.approval?.(head)
-    if (approval?.state === 'declined') return 'declined'
     if (approval?.state !== 'approved' && approval?.state !== 'used') return 'approval'
     if (!env.publish || await env.current?.(head) !== true) return 'blocked'
     const draft = await perform(env, 'draft', head)
