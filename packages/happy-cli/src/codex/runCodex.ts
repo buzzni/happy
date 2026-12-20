@@ -2003,6 +2003,16 @@ export async function runCodex(opts: {
             throw new Error('No active Codex thread');
         }
 
+        // A pending stop can still issue turn/interrupt after the pause RPC returns.
+        // Do not start a new automatic turn in that window or apply it to a replacement thread.
+        if (abortInProgress) {
+            const before = stopRevision;
+            await abortInProgress;
+            if (before !== stopRevision || client.threadId !== threadId) {
+                throw new Error('Codex goal action cancelled');
+            }
+            authRecovery.assertReady();
+        }
         const handled = await handleCodexGoalCommand(command, threadId);
         if (!handled) {
             throw new Error('Codex goal actions are not supported by this runtime');

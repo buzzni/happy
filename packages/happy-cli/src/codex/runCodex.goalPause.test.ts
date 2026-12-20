@@ -294,6 +294,26 @@ describe('Codex goal pause and resume', () => {
         expect(lastGoal()).toMatchObject({ status: 'active', text: 'ship it' });
     }, 20_000);
 
+    it.each(['resume', 'edit', 'stop'])('orders a pending pause before a later goal action (%s)', async action => {
+        let releasePause!: (value: { goal: ReturnType<typeof goalOf> }) => void;
+        let outcome: unknown;
+        setGoal.mockImplementationOnce(() => new Promise(resolve => { releasePause = resolve; }));
+        duringTurn = async () => {
+            goalEvent('active');
+            const stopping = rpc.get('abort')!({});
+            const next = Promise.resolve(rpc.get('goal-action')!(action === 'edit'
+                ? { action, objective: 'another task' } : { action: 'resume' }));
+            const stopAgain = action === 'stop' ? rpc.get('abort')!({}) : undefined;
+            releasePause({ goal: goalOf('paused') });
+            outcome = await next.catch(error => error.message);
+            await Promise.all([stopping, stopAgain]);
+        };
+        await run();
+        expect(outcome).toEqual(action === 'stop' ? expect.stringContaining('cancelled') : { ok: true });
+        expect(calls).toEqual(action === 'stop' ? ['interrupt'] :
+            ['interrupt', action === 'edit' ? 'setGoal:undefined' : 'setGoal:active']);
+    }, 20_000);
+
     it('does not let a late pause response overwrite a subsequent resume', async () => {
         let releasePause!: (value: { goal: ReturnType<typeof goalOf> }) => void;
         setGoal.mockImplementationOnce(() => new Promise(resolve => { releasePause = resolve; }));
