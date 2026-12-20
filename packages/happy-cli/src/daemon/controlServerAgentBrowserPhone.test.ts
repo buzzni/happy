@@ -59,6 +59,7 @@ describe('controlServer POST /agent-browser/phone', () => {
             [{ ok: false, code: 'METHOD_NOT_ALLOWED' }, 400],
             [{ ok: false, code: 'PHONE_NOT_CONNECTED' }, 503],
             [{ ok: false, code: 'PHONE_RELAY_FORBIDDEN' }, 403],
+            [{ ok: false, code: 'PHONE_RELAY_CHECK_FAILED' }, 503],
             [{ ok: false, code: 'PHONE_UNREACHABLE' }, 504],
             [{ ok: false, code: 'PHONE_REFUSED', detail: 'RPC_MACHINE_NOT_ALLOWED' }, 502],
             [{ ok: false, code: 'PHONE_RESPONSE_INVALID' }, 502],
