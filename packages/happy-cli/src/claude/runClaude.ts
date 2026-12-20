@@ -1951,6 +1951,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
                 inputAttendanceFromMeta(message.meta, session.getMetadata()?.source),
                 session.queueInput(message),
                 inputText,
+                // Refused alone: batched, it would take the next accepted message (and the continuation that
+                // message carries) down with it.
+                inputRefused,
             );
             queuedAppPrompts.push(queuedText);
             deferredTurn?.commit();
