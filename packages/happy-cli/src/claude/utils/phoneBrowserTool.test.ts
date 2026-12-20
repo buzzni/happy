@@ -72,6 +72,13 @@ describe('phone_browser tool', () => {
         expect(text(result)).toMatch(/do not retry/i)
     })
 
+    it('reports a definite refusal before dispatch to the phone', async () => {
+        const { request } = recorder(new PhoneBrowserError('PHONE_RELAY_FORBIDDEN'))
+        const result = await runPhoneBrowserTool({ action: 'status' }, request)
+        expect(result.isError).toBe(true)
+        expect(text(result)).toContain('before sending the command')
+    })
+
     it('explains how to connect when the AI browser screen is not open', async () => {
         const { request } = recorder(new PhoneBrowserError('PHONE_NOT_CONNECTED'))
         const result = await runPhoneBrowserTool({ action: 'status' }, request)

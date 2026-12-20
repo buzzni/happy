@@ -70,6 +70,7 @@ export async function requestPhoneBrowser({ port, controlSecret, method, params,
 }
 
 const RELAY_GUIDANCE: Record<string, string> = {
+    PHONE_RELAY_FORBIDDEN: 'The server refused this work PC before sending the command to the phone. Check work PC authorization before trying again.',
     PHONE_NOT_CONNECTED: 'The AI browser is not open on the phone. Ask the user to open the AI browser screen in the Saycode phone app, open the site, and choose this PC as the PC to control.',
     PHONE_REFUSED: 'The phone refused the request. On RPC_MACHINE_NOT_ALLOWED ask the user to choose this PC on the AI browser screen; on RPC_REQUEST_STALE check that the clocks agree.',
     PHONE_UNREACHABLE: 'The phone did not answer in time. The command may or may not have run: observe again before repeating a click or fill.',
