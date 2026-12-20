@@ -79,6 +79,21 @@ describe('MessageQueue2', () => {
         expect(queue.size()).toBe(0);
     });
 
+    // The organization's input control judges what people wrote, not what the daemon added to it (#1508 review).
+    it('carries each entry\'s own text in batch order, and the message where an entry added nothing', async () => {
+        const queue = new MessageQueue2<string>(mode => mode);
+        queue.push('first\n<title instruction>', 'local', undefined, undefined, undefined, undefined, undefined, 'first');
+        queue.push('second', 'local');
+        queue.push('<continuation>\nthird', 'local', undefined, undefined, undefined, undefined, undefined, 'third');
+
+        const result = await queue.waitForMessagesAndGetAsString();
+        expect(result?.message).toBe('first\n<title instruction>\nsecond\n<continuation>\nthird');
+        expect(result?.inputText).toBe('first\nsecond\nthird');
+
+        queue.push('plain', 'local');
+        expect(await queue.waitForMessagesAndGetAsString()).not.toHaveProperty('inputText');
+    });
+
     it('keeps opt-in latency trace ids for every input coalesced into one batch', async () => {
         const queue = new MessageQueue2<string>(mode => mode);
 

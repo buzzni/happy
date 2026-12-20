@@ -1,6 +1,5 @@
 import { resolve, sep } from 'node:path';
-import { SandboxManager, type SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
-import { DANGEROUS_FILES, getDangerousDirectories } from '@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js';
+import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxConfig } from '@/persistence';
 import { buildSandboxRuntimeConfig } from './config';
 import { allowElectronInSeatbelt } from './electronSeatbelt';
@@ -13,7 +12,8 @@ import type { SandboxPolicyMode } from './sandboxPolicy';
  * 금지 디렉터리 아래 경로(.vscode/settings.json)도 같은 자리에 빈 디렉터리를 먼저 덮어 똑같이 죽고,
  * 디렉터리 전체가 이미 막혀 있으므로 함께 뺀다.
  */
-function withoutRuntimeMandatoryDenies(config: SandboxRuntimeConfig, cwd: string): SandboxRuntimeConfig {
+async function withoutRuntimeMandatoryDenies(config: SandboxRuntimeConfig, cwd: string): Promise<SandboxRuntimeConfig> {
+    const { DANGEROUS_FILES, getDangerousDirectories } = await import('@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js');
     const runtimeDeniedFiles = new Set(DANGEROUS_FILES.map((name) => resolve(cwd, name)));
     const runtimeDeniedDirs = getDangerousDirectories().map((name) => resolve(cwd, name));
     const isRuntimeDenied = (path: string) => runtimeDeniedFiles.has(path)
@@ -36,13 +36,27 @@ function withoutRuntimeMandatoryDenies(config: SandboxRuntimeConfig, cwd: string
  */
 let egoBrowserAllowed = false;
 
+/**
+ * The runtime (and lodash-es under it) takes about 0.09s to load, and only a sandboxed session uses
+ * it. Every Codex conversation is a fresh process, so it is loaded on first use, not at startup.
+ */
+function loadSandboxRuntime() {
+    return import('@anthropic-ai/sandbox-runtime');
+}
+
+/** Starts loading the runtime early, for a session that will wrap its provider; failures surface at use. */
+export function preloadSandboxRuntime(): void {
+    loadSandboxRuntime().catch(() => {});
+}
+
 export async function initializeSandbox(
     sandboxConfig: SandboxConfig,
     sessionPath: string,
     /** 생략하면 개인 머신(owner-choice)으로 본다 — sandboxPolicy.ts */
     policyMode: SandboxPolicyMode = 'owner-choice',
 ): Promise<() => Promise<void>> {
-    const runtimeConfig = withoutRuntimeMandatoryDenies(
+    const { SandboxManager } = await loadSandboxRuntime();
+    const runtimeConfig = await withoutRuntimeMandatoryDenies(
         buildSandboxRuntimeConfig(sandboxConfig, sessionPath, policyMode),
         process.cwd(),
     );
@@ -58,6 +72,7 @@ export async function initializeSandbox(
 export async function wrapCommand(command: string): Promise<string> {
     // macOS seatbelt 는 Electron 부팅에 필요한 mach 서비스를 닫아 둔다 — electronSeatbelt.ts 참조.
     // Linux(bwrap) 등 다른 래퍼에는 손대지 않는다.
+    const { SandboxManager } = await loadSandboxRuntime();
     return allowElectronInSeatbelt(await SandboxManager.wrapWithSandbox(command), { egoBrowser: egoBrowserAllowed });
 }
 

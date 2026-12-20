@@ -12,6 +12,14 @@ import { handleAgentCommand } from './commands/agentCommand'
 import { loadBrowserTaskEnv } from './daemon/browserTaskEnv'
 import { captureLaunchMcpServersSeed } from './aplus/launchMcpSeed'
 import { captureMcpCallerGrantFromPipe } from './aplus/mcpCallerGrantPipe'
+import nodeModule from 'node:module'
+
+// Every new conversation is a fresh CLI process. Node keeps the compiled form of the code it loads in
+// <temp>/node-compile-cache, so later starts skip compiling it again (Node 22.1+; absent before).
+// NODE_DISABLE_COMPILE_CACHE=1 turns it off. Written at exit, and once early for sessions that are killed.
+const compileCache = nodeModule as { enableCompileCache?: () => unknown, flushCompileCache?: () => void }
+try { compileCache.enableCompileCache?.() } catch { /* the CLI runs the same without it */ }
+setTimeout(() => { try { compileCache.flushCompileCache?.() } catch { /* best effort */ } }, 15_000).unref()
 
 // Extension MCP server definitions can hold secrets: out of the environment (and off disk) before
 // anything below can start a subprocess that would inherit them. The runner takes them from memory.

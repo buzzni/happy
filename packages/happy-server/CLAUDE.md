@@ -178,8 +178,6 @@ The following is only relevant for production or when running with `pnpm dev` (e
 - PostgreSQL database (`DATABASE_URL`)
 - Redis (`REDIS_URL`) - for event bus and cross-process pub/sub
 - S3/MinIO (`S3_HOST`, `S3_ACCESS_KEY`, etc.) - for file storage. With `S3_ACCESS_KEY`/`S3_SECRET_KEY` empty, IRSA web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`) is used instead (`sources/storage/s3Credentials.ts`)
-- FFmpeg - for media processing
-- Python3
 
 ### Commands (production only)
 - `pnpm dev` - Start with .env and .env.dev (requires external Postgres + Redis)
@@ -194,7 +192,7 @@ The project includes a multi-stage Dockerfile:
 1. Builder stage: Installs dependencies and builds the application
 2. Runner stage: Minimal runtime with only necessary files
 3. Exposes port 3000
-4. Requires FFmpeg and Python3 in the runtime
+4. Uses Node.js 22 and OpenSSL at runtime. Python is needed only during the build.
 
 ## Important Reminders
 

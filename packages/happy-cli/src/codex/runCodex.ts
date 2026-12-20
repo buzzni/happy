@@ -12,7 +12,6 @@ import { reportAutomationContextExit, type AutomationContextExitEvidence } from 
 import { createFilesystemWriteAdmission, createSubprocessWriteAdmission } from '@/utils/workspaceTurnAdmission';
 import { takeWorkspaceContextControl } from '@/utils/workspaceContextControl';
 import { CodexAuthRecovery, codexDispatchFailureReason, describeCodexAuthRecoveryFailure } from './codexAuthRecovery';
-import { render } from "ink";
 import {
     createManagedGracefulStop,
     registerManagedGracefulStop,
@@ -57,6 +56,7 @@ import { installBroadKillShims } from '@/utils/broadKillShims';
 import { installHappyCommandShim } from '@/utils/happyCommandShim';
 import { Credentials, readSettings } from '@/persistence';
 import { resolveSessionSandboxConfig } from '@/sandbox/resolveSessionSandboxConfig';
+import { preloadSandboxRuntime } from '@/sandbox/manager';
 import { resolveSessionSandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import { initialMachineMetadata } from '@/daemon/run';
 import { configuration } from '@/configuration';
@@ -94,7 +94,6 @@ import { createMcpServerInstructionsReader } from '@/aplus/mcpServerInstructions
 import { bridgeAplusMcpServers } from '@/aplus/mergeAplusMcpServers';
 import { codexLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside } from '@/aplus/launchMcpServers';
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
-import { CodexDisplay } from "@/ui/ink/CodexDisplay";
 import { trimIdent } from "@/utils/trimIdent";
 import { consumeLocalCodexSkillPermit, notifyDaemonSessionStarted } from "@/daemon/controlClient";
 import { initializeScopeReportSigner, takeScopeLaunchBootstrap } from '@/daemon/sessionWriteScopeReports';
@@ -401,6 +400,8 @@ export async function runCodex(opts: {
         settings,
         policyMode: sandboxPolicyMode,
     });
+    // The app-server is wrapped once the session exists; load the runtime while that is created.
+    if (sandboxConfig?.enabled && process.platform !== 'win32') preloadSandboxRuntime();
     // See runClaude: a managed child has no account home and no machine id.
     if (!machineId && !managedStartup) {
         console.error(`[START] No machine ID found in settings, which is unexpected since authAndSetupMachineIfNeeded should have created it. Please report this issue on https://github.com/slopus/happy-cli/issues`);
@@ -1509,6 +1510,8 @@ export async function runCodex(opts: {
     let inkInstance: any = null;
 
     if (hasTTY) {
+        // Only a terminal run draws this; a daemon-started session never loads the terminal UI.
+        const [{ render }, { CodexDisplay }] = await Promise.all([import('ink'), import('@/ui/ink/CodexDisplay')]);
         console.clear();
         inkInstance = render(React.createElement(CodexDisplay, {
             messageBuffer,
@@ -1844,7 +1847,7 @@ export async function runCodex(opts: {
     const handleCodexGoalCommand = async (
         command: CodexGoalCommand,
         threadId: string,
-    ): Promise<boolean> => {
+    ): Promise<boolean | null> => {
         /*
          * The same refusal the `goal-action` RPC makes, here at the one place a
          * `/goal` text is executed — whichever way it reached the queue. A
@@ -1861,7 +1864,7 @@ export async function runCodex(opts: {
         try {
             if (command.type === 'clear') {
                 const result = await client.clearGoal({ threadId });
-                if (result.cleared === false) return false;
+                if (result.cleared === false) return null;
                 if (action < goalActionRevision || client.threadId !== threadId) return true;
                 goalActionRevision = action;
                 stoppedGoalThread = null;
@@ -2014,6 +2017,7 @@ export async function runCodex(opts: {
             authRecovery.assertReady();
         }
         const handled = await handleCodexGoalCommand(command, threadId);
+        if (handled === null) throw new Error('No goal was cleared');
         if (!handled) {
             throw new Error('Codex goal actions are not supported by this runtime');
         }
@@ -3399,20 +3403,28 @@ export async function runCodex(opts: {
                     if (lessonFrame.pendingSteer) preemptLessonReview();
                     if (latestCodexFailure && !upgradeRetry && codexUpgradeRequired(latestCodexFailure, await codexSelfUpdate.runningVersion)) {
                         if (owningForegroundSignal.aborted || inputWasStopped()) continue;
+                        // A channel request runs once: its lifecycle refuses a second execution, so it is not retried.
+                        const retryAfterUpdate = message.channelRequestId === undefined;
                         // Saycode Desktop's staging patch reads this tag as "self-update is built in" and leaves the bundle alone.
                         logger.debug('[codex-self-update] Codex CLI is too old for this turn; updating it and retrying once');
-                        messageBuffer.addMessage('Updating Codex CLI and retrying...', 'status');
-                        session.sendSessionEvent({ type: 'message', message: 'Codex CLI가 오래되어 자동 업데이트 중입니다. 완료 후 요청을 다시 시도합니다.' });
+                        messageBuffer.addMessage(retryAfterUpdate ? 'Updating Codex CLI and retrying...' : 'Updating Codex CLI...', 'status');
+                        session.sendSessionEvent({ type: 'message', message: retryAfterUpdate
+                            ? 'Codex CLI가 오래되어 자동 업데이트 중입니다. 완료 후 요청을 다시 시도합니다.'
+                            : 'Codex CLI가 오래되어 자동 업데이트 중입니다.' });
                         try {
                             const updatedVersion = await codexSelfUpdate.update();
                             if (owningForegroundSignal.aborted || inputWasStopped()) continue;
                             await client.reconnectAndResumeThread();
                             codexSelfUpdate.markRunning(updatedVersion);
                             if (owningForegroundSignal.aborted || inputWasStopped()) continue;
-                            upgradeQueue.pending = { message, localSkillScope, stopRevision: stopAtAdmission };
-                            messageBuffer.addMessage('Codex CLI updated; retrying request', 'status');
-                            session.sendSessionEvent({ type: 'message', message: 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.' });
-                            continue;
+                            if (retryAfterUpdate) {
+                                upgradeQueue.pending = { message, localSkillScope, stopRevision: stopAtAdmission };
+                                messageBuffer.addMessage('Codex CLI updated; retrying request', 'status');
+                                session.sendSessionEvent({ type: 'message', message: 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.' });
+                                continue;
+                            }
+                            messageBuffer.addMessage('Codex CLI updated; send the request again', 'status');
+                            session.sendSessionEvent({ type: 'message', message: 'Codex CLI 업데이트가 완료되었습니다. 요청을 다시 보내 주세요.' });
                         } catch (updateError) {
                             const detail = updateError instanceof Error ? updateError.message : String(updateError);
                             session.sendSessionEvent({ type: 'message', message: `Codex CLI 자동 업데이트에 실패했습니다: ${detail}` });
@@ -3612,7 +3624,8 @@ export async function runCodex(opts: {
                     });
                     if (exitAfterFirstTurn) {
                         runOnceTurnEnded = true;
-                        if (capacityRetryTimer === null) {
+                        // A retry queued after a Codex self-update still has to run.
+                        if (capacityRetryTimer === null && upgradeQueue.pending === null) {
                             logger.debug('[codex]: Automation turn completed, exiting run-once session');
                             shouldExit = true;
                         } else {

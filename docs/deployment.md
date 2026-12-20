@@ -51,7 +51,7 @@ A production Dockerfile is provided at `Dockerfile.server`.
 
 Key notes:
 - The server defaults to port `3005` (set `PORT` explicitly in container environments).
-- The image includes FFmpeg and Python for media processing.
+- The runtime uses Node.js 22 on Debian Bookworm Slim with OpenSSL. Python is a build dependency. The runtime does not include Python or FFmpeg.
 
 ## Kubernetes manifests
 Example manifests live in `packages/happy-server/deploy`:

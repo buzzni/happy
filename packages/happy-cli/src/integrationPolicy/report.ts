@@ -13,8 +13,11 @@ import { join } from 'node:path';
 import type { BlockedIntegration } from './claudeFilter';
 
 export type ReportedIntegration = Pick<BlockedIntegration, 'kind' | 'name' | 'key'>;
-/** `token` names the account the list belongs to; `bearer` authenticates the report (Studio's ticket when it sent one). */
-type ReportTarget = { url: string; token: string; bearer: string; machineId: string };
+/**
+ * `token` names the account the list belongs to, unless Studio's ticket names the `member` it resolved for this PC;
+ * `bearer` authenticates the report (Studio's ticket when it sent one).
+ */
+type ReportTarget = { url: string; token: string; member: string | null; bearer: string; machineId: string };
 type Send = (url: string, init: RequestInit) => Promise<Response>;
 
 let target: ReportTarget | null = null;
@@ -38,6 +41,7 @@ export function noteIntegrationReportRequest(body: Record<string, unknown>, from
         target = {
             url: new URL('/api/me/integration-inventory', from.configUrl).toString(),
             token: from.token,
+            member: ticket ? ticketMember(ticket) : null,
             bearer: ticket ?? from.token,
             machineId: from.machineId,
         };
@@ -46,8 +50,24 @@ export function noteIntegrationReportRequest(body: Record<string, unknown>, from
     }
 }
 
+/**
+ * The member a ticket (`irt1.<base64url claims>.<signature>`) names. Read without verifying: it only keys what was
+ * already reported, since Studio keeps one report per member, PC and agent; Studio checks the ticket itself.
+ */
+function ticketMember(ticket: string): string | null {
+    const [prefix, encoded, signature, ...rest] = ticket.split('.');
+    if (prefix !== 'irt1' || !encoded || !signature || rest.length > 0) return null;
+    try {
+        const member = (JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as { u?: unknown } | null)?.u;
+        return typeof member === 'string' && member ? member : null;
+    } catch {
+        return null;
+    }
+}
+
 function stateFile(dir: string, report: ReportTarget, agent: string): string {
-    const owner = createHash('sha256').update(`${report.token}\0${report.machineId}\0${agent}`).digest('hex').slice(0, 24);
+    // A work PC's company token stays the same when its member changes; the new member still needs a report.
+    const owner = createHash('sha256').update(`${report.member ?? report.token}\0${report.machineId}\0${agent}`).digest('hex').slice(0, 24);
     return join(dir, `${owner}.reported`);
 }
 

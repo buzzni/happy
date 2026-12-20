@@ -49,6 +49,17 @@ describe('agent browser phone relay', () => {
         expect(seen).toHaveLength(0)
     })
 
+    it('reports a server lookup failure before dispatch separately from a denial', async () => {
+        const error = 'work-machine-execution-lookup-failed'
+        const relay = createAgentBrowserPhoneRelay({ machineId: MACHINE_ID, machineKey, rpcCall: async () => ({ ok: false, error }) })
+        expect(await relay.call('webview.status', {})).toEqual({ ok: false, code: 'PHONE_RELAY_CHECK_FAILED', detail: error })
+    })
+
+    it.each(['work-machine-execution-not-authorized', 'work-machine-credential-required', 'relay-machine-scope'])('distinguishes %s from a phone timeout', async error => {
+        const relay = createAgentBrowserPhoneRelay({ machineId: MACHINE_ID, machineKey, rpcCall: async () => ({ ok: false, error }) })
+        expect(await relay.call('webview.status', {})).toEqual({ ok: false, code: 'PHONE_RELAY_FORBIDDEN', detail: error })
+    })
+
     it('tells apart a phone that is not open, one that cannot be reached and one that refused', async () => {
         const notOpen = createAgentBrowserPhoneRelay({ machineId: MACHINE_ID, machineKey, rpcCall: async () => ({ ok: false, error: 'RPC method not available' }) })
         expect(await notOpen.call('webview.status', {})).toEqual({ ok: false, code: 'PHONE_NOT_CONNECTED' })

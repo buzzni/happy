@@ -4832,6 +4832,37 @@ describe('setupTokenAccounts fast lookup', () => {
     ])
     expect(execFile).toHaveBeenCalledTimes(3)
   })
+
+  it('does not cache a list read that was queued before a mutation', async () => {
+    const a = '11111111-1111-4111-8111-111111111111'
+    let disabled = true
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    const execFile = vi.fn(async (_cmd: string, args: string[]) => {
+      if (args[0] !== 'list') return { stdout: '{}', stderr: '' }
+      if (++reads === 1) await held
+      return { stdout: JSON.stringify({ schemaVersion: 1, activeAccountNumber: 1, accounts: [
+        { number: 1, email: `managed-${a}@setup-token.local`, managedAccountId: a, disabled, usageStatus: 'ok' },
+      ] }), stderr: '' }
+    })
+    // The mutation changes what cswap lists only when it actually runs.
+    const supervisor = {
+      enable: vi.fn(async () => undefined),
+      stop: vi.fn(async () => { disabled = false }),
+      status: vi.fn(() => ({ state: 'running' as const, lastErrorKind: null })),
+    }
+    const { runtime } = setup({ execFile, supervisor })
+    const first = runtime.setupTokenAccounts()
+    await vi.waitFor(() => expect(reads).toBe(1))
+    const queued = runtime.setupTokenAccounts()
+    const stop = runtime.rotation({ action: 'stop' })
+    release()
+    await Promise.all([first, queued, stop])
+
+    await expect(runtime.setupTokenAccounts()).resolves.toEqual([{ managedAccountId: a, disabled: false }])
+    expect(reads).toBe(3)
+  })
 })
 
 describe('Windows turn admission', () => {

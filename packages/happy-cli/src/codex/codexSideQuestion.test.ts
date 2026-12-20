@@ -1,4 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { recordInputControlPolicy, resetInputControlPolicyForTest } from '@/inputControl/rule';
 
 import {
     buildSideForkConfig,
@@ -382,5 +386,25 @@ describe('createCodexSideQuestionRpcHandler', () => {
         const reply = await handlerWith(okAsk, { gate: () => ({ isClosed: () => false, admit: admit as never }) }).handler({ question: 'q' });
         expect(reply).toMatchObject({ success: true, usage: null, usageQuality: null, toolProfile: 'none' });
         expect(admit).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('createCodexSideQuestionRpcHandler under organization input control', () => {
+    it('refuses a side question holding what the rule blocks before it reaches the model (org-input-control R9)', async () => {
+        const home = mkdtempSync(join(tmpdir(), 'codex-side-question-input-control-'));
+        try {
+            recordInputControlPolicy('token-a', { kind: 'response', body: { inputControl: { version: 1, categories: ['rrn'], keywords: [] } } }, join(home, 'policy'));
+            const ask = vi.fn(async () => ({ ok: true as const, answer: 'a', usage: null, model: 'gpt-test', toolProfile: 'none' as const, deniedRequests: 0 }));
+            const reply = await createCodexSideQuestionRpcHandler({
+                bridge: { ask } as never, isManagedRun: () => false, gate: () => undefined, reportUsage: vi.fn(), newRequestId: () => 'req-1',
+            })({ question: '내 주민번호 900101-1234567 맞아?' });
+
+            expect(reply).toEqual({ success: false, error: '조직 보안 정책(입력 통제)으로 이 메시지를 AI에 보내지 않았어요. '
+        + '찾은 항목: 주민·외국인등록번호 1건(900101-1••••••). 해당 내용을 지우고 다시 보내 주세요.' });
+            expect(ask).not.toHaveBeenCalled();
+        } finally {
+            resetInputControlPolicyForTest();
+            rmSync(home, { recursive: true, force: true });
+        }
     });
 });

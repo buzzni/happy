@@ -233,6 +233,7 @@ import {
   sweepOrphanDeferredContinuationContextFiles,
 } from '@/utils/deferredContinuationContext';
 import {
+  loadSandboxDependencyChecks,
   reportSandboxDependencyPreflight,
   reportSandboxExecutionPreflight,
 } from '@/sandbox/dependencyPreflight';
@@ -801,6 +802,7 @@ export async function startDaemon(): Promise<void> {
   // 는 원래 initialize() 안에서만 불려서, 의존성이 빠진 머신은 AgentTask 워커가 실제로
   // 뜰 때까지 그 사실을 몰랐다 — 증상은 몇 분 뒤 네트워크 호출 실패로 나타나 원인과
   // 멀리 떨어졌다(2026-08-28: socat 부재).
+  await loadSandboxDependencyChecks().catch(() => {});
   reportSandboxDependencyPreflight();
 
   // 의존성이 다 있어도 비특권 컨테이너에서는 감싼 자식이 namespace 생성에서 죽는다

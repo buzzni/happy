@@ -10,6 +10,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TITLE_INSTRUCTION } from '@/utils/titlePrompt';
 import * as axIntegration from '@/orchestrator/prompts/integrate';
+import * as offTurnTitleModule from '@/utils/offTurnTitle';
+import { recordInputControlPolicy, resetInputControlPolicyForTest } from '@/inputControl/rule';
+import { stageDeferredContinuationContext } from '@/utils/deferredContinuationContext';
 
 const {
     mockApiClientCreate,
@@ -1773,6 +1776,45 @@ describe('runClaude remote JSONL scanner', () => {
         expect(queued[0].message).toBe('로그인 버튼이 안 눌려');
         expect(harness.loopOptions.offTurnTitle).toEqual(expect.objectContaining({ provide: expect.any(Function), run: expect.any(Function) }));
         await harness.finish();
+    });
+
+    it('keeps a message the input control refuses away from the title job and the pending continuation (org-input-control R9)', async () => {
+        const home = await mkdtemp(join(tmpdir(), 'runclaude-input-control-'));
+        const titled = vi.spyOn(offTurnTitleModule, 'titleCoveredForTurn');
+        try {
+            const staged = await stageDeferredContinuationContext('previous answer: write to support@example.com', home);
+            process.env.HAPPY_DEFERRED_CONTINUATION_CONTEXT_FILE = staged.file;
+            const harness = await startRemoteRunClaudeHarness();
+            // After startup: its own config lookup records the harness account's (empty) answer.
+            recordInputControlPolicy('token-a', { kind: 'response', body: { inputControl: { version: 1, categories: ['rrn', 'email'], keywords: [] } } }, join(home, 'policy'));
+            harness.sessionClient.hasTitle.mockReturnValue(false);
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+
+            await userMessageHandler({ content: { text: '고객 주민번호는 900101-1234567' }, meta: {} });
+            await userMessageHandler({ content: { text: '이어서 정리해 줘' }, meta: {} });
+
+            const [refused, accepted] = harness.loopOptions.messageQueue.queue;
+            // Queued as the person wrote it, for the launcher to refuse; nothing else took it.
+            expect(refused.message).toBe('고객 주민번호는 900101-1234567');
+            expect(refused.inputText).toBe('고객 주민번호는 900101-1234567');
+            expect(titled.mock.calls.map(([input]) => input.message)).toEqual(['이어서 정리해 줘']);
+            // The continuation waited for the next message, which is judged by its own text.
+            expect(accepted.message).toContain('support@example.com');
+            expect(accepted.message).toContain('이어서 정리해 줘');
+            expect(accepted.inputText).toBe('이어서 정리해 줘');
+            // The refused message is judged alone: the accepted one, which carries the continuation it just
+            // committed, never shares its batch and is refused along with it.
+            const first = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(first).toMatchObject({ message: '고객 주민번호는 900101-1234567', inputText: '고객 주민번호는 900101-1234567', inputCount: 1 });
+            const second = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(second).toMatchObject({ inputText: '이어서 정리해 줘', inputCount: 1 });
+            expect(second?.message).toContain('support@example.com');
+            await harness.finish();
+        } finally {
+            titled.mockRestore();
+            resetInputControlPolicyForTest();
+            await rm(home, { recursive: true, force: true });
+        }
     });
 
     it('keeps the change_title instruction for an untitled chat under a mandatory sandbox policy', async () => {

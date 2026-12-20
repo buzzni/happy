@@ -29,6 +29,7 @@ import { spawn as crossSpawn } from 'cross-spawn';
 
 import { SIDE_QUESTION_MAX_CHARS, SIDE_QUESTION_TIMEOUT_MS } from '@/claude/claudeSideQuestion';
 import { logger } from '@/ui/logger';
+import { inputControlRefusal } from '@/inputControl/rule';
 import packageJson from '../../package.json';
 import type { CodexCommandLaunch } from './codexOffTurnTitle';
 
@@ -489,6 +490,9 @@ export function createCodexSideQuestionRpcHandler(deps: {
         // A managed run answers exactly the prompt its envelope admitted (same rule as `steer`).
         if (deps.isManagedRun()) return fail('managed-run');
         const question = typeof params?.question === 'string' ? params.question : '';
+        // The organization's input control judges a side question like a turn (aplus-dev-studio-desktop specs/org-input-control R9).
+        const blocked = inputControlRefusal(question);
+        if (blocked !== null) return { success: false, error: blocked };
         const toolProfile = params?.toolProfile === 'none' ? 'none' as const : undefined;
         const gate = deps.gate();
         if (gate?.isClosed()) return fail('shutting-down');

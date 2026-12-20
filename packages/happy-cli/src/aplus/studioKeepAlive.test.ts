@@ -57,6 +57,20 @@ describe('startStudioKeepAlive', () => {
         } finally { keepAlive.stop(); }
     });
 
+    it('reuses the connection when health headers arrive before the body', async () => {
+        const platform = await studio((_req, res) => {
+            res.writeHead(200);
+            res.flushHeaders();
+            setTimeout(() => res.end('ok'), 25);
+            return true;
+        });
+        const keepAlive = startStudioKeepAlive({ configUrl: platform.configUrl, intervalMs: 100 })!;
+        try {
+            await vi.waitFor(() => expect(pings(platform.seen).length).toBeGreaterThanOrEqual(2));
+            expect(platform.seen[1].port).toBe(platform.seen[0].port);
+        } finally { keepAlive.stop(); }
+    });
+
     it('sends no credentials with a ping', async () => {
         const platform = await studio();
         const keepAlive = startStudioKeepAlive({ configUrl: platform.configUrl, intervalMs: 60_000 })!;

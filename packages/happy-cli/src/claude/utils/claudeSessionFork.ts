@@ -61,7 +61,8 @@ function jsonlPath(projectDir: string, sessionId: string): string {
 export function claudeUserPrompt(record: any): string | undefined {
     if (record?.type !== 'user' || record.isSidechain || record.isMeta) return;
     const content = record.message?.content;
-    if (typeof content === 'string') return content;
+    const isInterrupt = (text: string) => /^\[Request interrupted by user(?: for tool use)?\]$/.test(text);
+    if (typeof content === 'string') return isInterrupt(content) ? undefined : content;
     if (!Array.isArray(content)) return;
     const last = content.at(-1);
     const hasReference = last?.type === 'text' && typeof last.text === 'string' && last.text && rewindUserText(last.text) === '';
@@ -72,6 +73,7 @@ export function claudeUserPrompt(record: any): string | undefined {
     const photo = content.findIndex(part => part?.type === 'image');
     if (end > 0 && (photo < 0 || !content.slice(0, photo).every(part => part?.type === 'text')
         || !content.slice(photo, end).every(part => part?.type === 'image'))) return;
+    if (content.length === 1 && isInterrupt(prompt.text)) return;
     return prompt.text;
 }
 

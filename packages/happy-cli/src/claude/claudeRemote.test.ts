@@ -191,6 +191,21 @@ describe('claudeRemote', () => {
         } finally { prepare.mockRestore(); }
     });
 
+    // A long turn drifted into English after an English tool result (aplus-dev-studio-desktop
+    // specs/prompt-delivery-restructure local-verification §12): the turn's language goes with every tool result.
+    it('gives the SDK a tool-result line in the language the turn was written in', async () => {
+        vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+        let count = 0;
+        await claudeRemote({ sessionId: null, path: resolve('fixture session'), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+            claudeArgs: [], nextMessage: async () => count++ === 0 ? { message: '사진 올리기도 확인해 줘', mode } : null,
+            onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+            onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn() } as any);
+        const context = vi.mocked(query).mock.calls[0][0].options!.postToolUseContext!;
+
+        expect(context({ stdout: 'The upload tool only reads files inside the project folder. '.repeat(10), stderr: '' })).toContain('Korean');
+        expect(context('ok')).toBeUndefined();
+    });
+
     describe('a Claude session named by --resume in the arguments', () => {
         const sessionPath = resolve('fixture session');
         const resumeId = '22222222-3333-4444-8555-666666666666';
@@ -453,6 +468,20 @@ describe('claudeRemote', () => {
                 onSessionFound: vi.fn(), onThinkingChange, onMessage: vi.fn(), onActiveInputReady, ...overrides } as any);
             return { run, releaseFirst, inputs, order, onThinkingChange, onActiveInputReady, setMcpServers, setPermissionMode, takeTurnGrant, fetchAplusServers };
         };
+
+        it('does not take the first turn grant after the warm provider exits', async () => {
+            const child = new childProcess.ChildProcess();
+            const warm = start({ scopeProcessSandbox: { spawn: () => child, close: vi.fn() } });
+            await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+            const options = vi.mocked(query).mock.calls[0][0].options!;
+            options.spawnClaudeCodeProcess!({ command: 'claude', args: [], cwd: process.cwd(), env: {}, signal: new AbortController().signal });
+            child.emit('exit', 1, null);
+            warm.releaseFirst({ message: 'hello', mode: warmMode });
+            await expect(warm.run).rejects.toThrow('provider exited');
+            expect(warm.takeTurnGrant).not.toHaveBeenCalled();
+            expect(warm.fetchAplusServers).not.toHaveBeenCalled();
+            expect(warm.inputs).toEqual([]);
+        });
 
         // spec D7 steps 4-5: the turn's end-user grant first, then the MCP config it fetches, then the message.
         it('installs the turn grant and re-syncs MCP config with only the profile servers before the message goes in', async () => {

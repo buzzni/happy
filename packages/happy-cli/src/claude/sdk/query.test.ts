@@ -36,6 +36,34 @@ describe('query adapter', () => {
         return (sdkQuery.mock.calls as unknown as [{ options: Record<string, unknown> }][]).at(-1)![0].options;
     }
 
+    it('adds a PostToolUse callback\'s line next to a tool result, and nothing when it has none or fails', async () => {
+        const seen: unknown[] = [];
+        query({ prompt: 'p', options: { postToolUseContext: (result) => {
+            seen.push(result);
+            if (result === 'broken') throw new Error('unreadable');
+            return result === 'long' ? 'note' : undefined;
+        } } });
+        const callback = (lastOptions().hooks as { PostToolUse: Array<{ hooks: Array<(input: object) => Promise<object>> }> }).PostToolUse[0]!.hooks[0]!;
+
+        await expect(callback({ hook_event_name: 'PostToolUse', tool_response: 'long' })).resolves.toEqual({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'note' } });
+        await expect(callback({ hook_event_name: 'PostToolUse', tool_response: 'short' })).resolves.toEqual({});
+        await expect(callback({ hook_event_name: 'PostToolUse', tool_response: 'broken' })).resolves.toEqual({});
+        await expect(callback({ hook_event_name: 'PreToolUse', tool_input: {} })).resolves.toEqual({});
+        expect(seen).toEqual(['long', 'short', 'broken']);
+
+        query({ prompt: 'p', options: {} });
+        expect(lastOptions().hooks).toBeUndefined();
+    });
+
+    // The English text a real long turn drifted after was a failed tool call's error (#1542 review).
+    it('adds the same line next to a failed tool call\'s error', async () => {
+        query({ prompt: 'p', options: { postToolUseContext: (result) => result === 'long error' ? 'note' : undefined } });
+        const failure = (lastOptions().hooks as { PostToolUseFailure: Array<{ hooks: Array<(input: object) => Promise<object>> }> }).PostToolUseFailure[0]!.hooks[0]!;
+
+        await expect(failure({ hook_event_name: 'PostToolUseFailure', error: 'long error' })).resolves.toEqual({ hookSpecificOutput: { hookEventName: 'PostToolUseFailure', additionalContext: 'note' } });
+        await expect(failure({ hook_event_name: 'PostToolUseFailure', error: 'short' })).resolves.toEqual({});
+    });
+
     it('renders current instructions on resume even if Claude recorded an earlier prompt', () => {
         query({ prompt: 'next', options: { resume: 'conversation', appendSystemPrompt: '현재 지시' } });
         expect(lastOptions().systemPrompt).toEqual({ type: 'preset', preset: 'claude_code', append: '현재 지시', snapshot: false });
