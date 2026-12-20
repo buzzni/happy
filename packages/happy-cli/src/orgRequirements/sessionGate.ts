@@ -12,6 +12,7 @@
 import type { OrgRequirementsAgentState } from '@slopus/happy-wire';
 import type { AgentState } from '@/api/types';
 import { fetchAplusMcpConfigSnapshot } from '@/aplus/fetchAplusMcpServers';
+import type { WorkMachineMcpProof } from '@/aplus/workMachineMcpProof';
 import { configuration } from '@/configuration';
 import { orgEndpointMarker } from '@/daemon/orgEndpointSessionMarker';
 import { lessonStateRoot } from '@/memory/lessonSessionHost';
@@ -61,6 +62,7 @@ export function createSessionOrgRequirementsGate(input: {
     /** Null for a managed run. */
     credentials: Parameters<typeof orgAccountKey>[0] & { token: string } | null;
     machineId: string | null | undefined;
+    workMachineExecution?: WorkMachineMcpProof;
     session: {
         readonly sessionId: string;
         updateAgentState(update: (state: AgentState) => AgentState): unknown;
@@ -75,6 +77,7 @@ export function createSessionOrgRequirementsGate(input: {
         await fetchAplusMcpConfigSnapshot(credentials.token, machineId, {
             sessionId: session.sessionId,
             lifecycle: 'requirements-refresh',
+            workMachineExecution: input.workMachineExecution,
             onRequirements: (outcome) => gate.onRequirements(outcome),
         });
     };
