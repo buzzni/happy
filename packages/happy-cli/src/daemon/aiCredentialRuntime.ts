@@ -3337,12 +3337,20 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
   return { warmWindowsCapabilities, orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined), true), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
     // Never reuse binding or collector decisions across RPCs.
-    let stdout = '', runtimeMissing = false
-    try { stdout = (await probeCapabilities()).stdout } catch (error) { runtimeMissing = isObject(error) && error.kind === 'COMMAND_NOT_AVAILABLE' }
+    let stdout = ''
+    let probeFailure: 'TOKEN_RUNTIME_MISSING' | 'TOKEN_RUNTIME_PROBE_FAILED' | undefined
+    try {
+      const result = await probeCapabilities()
+      if ((result.exitCode ?? 0) !== 0) probeFailure = 'TOKEN_RUNTIME_PROBE_FAILED'
+      else stdout = result.stdout
+    } catch (error) {
+      probeFailure = isObject(error) && error.kind === 'COMMAND_NOT_AVAILABLE'
+        ? 'TOKEN_RUNTIME_MISSING' : 'TOKEN_RUNTIME_PROBE_FAILED'
+    }
     let metadata: Record<string, unknown> = {}
     try { const value: unknown = JSON.parse(stdout); if (isObject(value)) metadata = value } catch {}
     const setupToken = supportsManagedSetupTokens(stdout), personal = personalProbeSupported(metadata), origin = collectorOrigin()
-    const bindingReason = !setupToken ? (runtimeMissing ? 'TOKEN_RUNTIME_MISSING' : 'TOKEN_RUNTIME_UNSUPPORTED')
+    const bindingReason = !setupToken ? (probeFailure ?? 'TOKEN_RUNTIME_UNSUPPORTED')
       : !deps.setupTokenBinding ? 'STUDIO_ORIGIN_MISSING' : await deps.setupTokenBinding.available() ? null : 'BINDING_KEY_UNAVAILABLE'
     let collector = false
     if (machineId && origin && metadata.artifact === 'saycode-setup-token-runtime-v1' && metadata.organizationCollectorVersion === 1) {
