@@ -1787,10 +1787,12 @@ export async function runCodex(opts: {
      * the mcp-config answers this session already gets, enforced at the turn boundary (model, clipped
      * mode), in the approval policy (R10.9), at the approval boundary (R10.12) and by the tool policy gate.
      */
+    const workMachineExecution = workMachine ? api.workMachineMcpProof() : undefined;
     orgGate = createSessionOrgRequirementsGate({
         agent: 'codex',
         planModel: agentPlanSession ? agentPlanLaunch?.descriptor.model : undefined,
         credentials: opts.principal.kind === 'account' ? opts.principal.credentials : null,
+        workMachineExecution,
         machineId,
         session,
     })?.gate ?? null;
@@ -2320,7 +2322,6 @@ export async function runCodex(opts: {
     const bridgeEntrypoint = join(projectPath(), 'bin', 'happy-mcp.mjs');
     // Account-only: the aplus MCP config belongs to a user, and a managed run
     // has none. Skipped rather than attempted with a scoped bearer.
-    const workMachineExecution = workMachine ? api.workMachineMcpProof() : undefined;
     const initialAplusMcpSnapshot = accountToken === null ? null : await fetchAplusMcpConfigSnapshot(
         accountToken,
         requireAccountMachineId(machineId),
