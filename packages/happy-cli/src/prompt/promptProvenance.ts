@@ -1,6 +1,7 @@
 import {
   stripClientTurnPromptBlocks,
   stripSaycodeOwnedPromptBlocks,
+  wrapClientTurnPrompt,
 } from '@slopus/happy-wire';
 
 export type PromptProvenance =
@@ -101,9 +102,24 @@ export function isPromptCommand(text: string): boolean {
   return /^\/[^\s./\\]+(?:\s|$)/.test(text.trimStart());
 }
 
-// Fork pickers must match the user's original request. Only remove contiguous,
-// checksum-verified leading blocks with the runner's exact separator.
+// A second text item, never part of the typed prompt. Some provider histories
+// flatten input items, so retain an integrity token for the rewind picker.
+export function turnReference(prompt: string): string {
+  const body = prompt.replace(CLIENT_TURN_BLOCK_CANDIDATE, block =>
+    stripClientTurnPromptBlocks(block) === undefined ? block.slice(block.indexOf('\n') + 1, block.lastIndexOf('\n')) : block).trim();
+  const token = clientTurnBlockToken(wrapClientTurnPrompt(body) ?? '');
+  return '\n\n[Saycode context for this request ' + token + ']\n' + body;
+}
+
+// Check the exact delivered body. Quoted context inside it must not be unwrapped again.
 export function rewindUserText(text: string): string {
+  for (const match of text.matchAll(/\n\n\[Saycode context for this request ([a-z0-9]+-[a-z0-9]+)\]\n/g)) {
+    const start = match.index + match[0].length;
+    if (parseInt(match[1], 36) !== text.length - start) continue;
+    const block = wrapClientTurnPrompt(text.slice(start));
+    if (block && clientTurnBlockToken(block) === match[1]) return text.slice(0, match.index).trimEnd();
+  }
+  // Legacy runners prefixed the prompt with verified blocks.
   if (!text.startsWith('<!-- saycode:client-turn-prompt:')) return text;
   let start = 0;
   for (const { at, block } of clientTurnPromptBlockMatches(text)) {

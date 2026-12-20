@@ -1,3 +1,4 @@
+import { textFromUserItem } from '../codexThreadFork';
 import { browserQuotaFailure } from '../../utils/browserQuotaFailure';
 import { isSessionDigestMcpInvocation } from './sessionDigestMcpInvocation';
 import { randomUUID } from 'node:crypto';
@@ -202,23 +203,6 @@ export function completedTimestampMs(turn: ThreadTurn): number {
         : Date.now();
 }
 
-function textFromInputItems(items: unknown): string | null {
-    if (!Array.isArray(items)) {
-        return null;
-    }
-    const text = items
-        .filter((item): item is { type: 'text'; text: string } => (
-            Boolean(item)
-            && typeof item === 'object'
-            && (item as { type?: unknown }).type === 'text'
-            && typeof (item as { text?: unknown }).text === 'string'
-        ))
-        .map((item) => item.text)
-        .join('\n')
-        .trim();
-    return text.length > 0 ? text : null;
-}
-
 function reasoningText(item: ThreadItem): string | null {
     const summary = (item as { summary?: unknown }).summary;
     const content = (item as { content?: unknown }).content;
@@ -303,7 +287,7 @@ export function mapCodexThreadItemToSessionEnvelopes(
 
     switch (item.type) {
         case 'userMessage': {
-            const text = textFromInputItems(item.content);
+            const text = textFromUserItem(item);
             return text
                 ? [createEnvelope('user', { t: 'text', text }, {
                     id: item.id,

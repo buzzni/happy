@@ -85,7 +85,7 @@ vi.mock('@/codex/codexAppServerClient', () => ({ CodexAppServerClient: class {
     endInputAndAwaitExit = vi.fn(async () => {});
     reconnectAndResumeThread = vi.fn(async () => ({ id: 'thread-1' }));
     setGoal = setGoal;
-    clearGoal = vi.fn();
+    clearGoal = vi.fn(async () => ({ cleared: false }));
     disconnect = vi.fn(async () => {});
     dispose = vi.fn(async () => {});
 } }));
@@ -172,6 +172,60 @@ describe('Codex goal pause and resume', () => {
     }
     const goalEvent = (status: string) => eventHandler?.({ type: 'thread_goal_updated', threadId: 'thread-1', goal: goalOf(status) });
 
+    it.each([true, false])('honours stop during a pending objective unless a newer action supersedes it (resume=%s)', async resume => {
+        duringTurn = async () => {
+            setGoal.mockImplementationOnce(async () => {
+                await rpc.get('abort')!({});
+                if (resume) await rpc.get('goal-action')!({ action: 'resume' });
+                return { goal: goalOf('active') };
+            });
+            await rpc.get('goal-action')!({ action: 'edit', objective: 'ship it' });
+        };
+        await run();
+        expect(calls).toEqual(['interrupt', resume ? 'setGoal:active' : 'setGoal:paused']);
+    }, 20_000);
+
+    it.each(['clear', 'resume'])('a failed %s cannot cancel a stop while the first objective is pending', async action => {
+        let rejected = false;
+        duringTurn = async () => {
+            setGoal.mockImplementationOnce(async () => {
+                await rpc.get('abort')!({});
+                if (action === 'resume') setGoal.mockRejectedValueOnce(new Error('offline'));
+                try { await rpc.get('goal-action')!({ action }); } catch { rejected = true; }
+                return { goal: goalOf('active') };
+            });
+            await rpc.get('goal-action')!({ action: 'edit', objective: 'ship it' });
+        };
+        await run();
+        expect(rejected).toBe(true);
+        expect(calls).toEqual(['interrupt', 'setGoal:paused']);
+    }, 20_000);
+
+    it.each([true, false])('defers a compensating pause until a pending resume settles (success=%s)', async success => {
+        const before: string[] = [];
+        duringTurn = async () => {
+            let resume!: () => void;
+            let resuming!: Promise<unknown>;
+            setGoal.mockImplementationOnce(async () => {
+                await rpc.get('abort')!({});
+                setGoal.mockImplementationOnce(async () => {
+                    await new Promise<void>(resolve => { resume = resolve; });
+                    if (!success) throw new Error('offline');
+                    return { goal: goalOf('active') };
+                });
+                resuming = Promise.resolve(rpc.get('goal-action')!({ action: 'resume' })).catch(() => {});
+                return { goal: goalOf('active') };
+            });
+            await rpc.get('goal-action')!({ action: 'edit', objective: 'ship it' });
+            before.push(...calls);
+            resume();
+            await resuming;
+        };
+        await run();
+        expect(before).toEqual(['interrupt']);
+        expect(calls).toEqual(success ? ['interrupt'] : ['interrupt', 'setGoal:paused']);
+    }, 20_000);
+
     it('pauses an active goal before interrupting when the user stops the turn', async () => {
         duringTurn = async () => { goalEvent('active'); await rpc.get('abort')!({}); };
         await run();
@@ -238,6 +292,26 @@ describe('Codex goal pause and resume', () => {
         await run();
         expect(setGoal).toHaveBeenCalledWith({ threadId: 'thread-1', status: 'active' });
         expect(lastGoal()).toMatchObject({ status: 'active', text: 'ship it' });
+    }, 20_000);
+
+    it.each(['resume', 'edit', 'stop'])('orders a pending pause before a later goal action (%s)', async action => {
+        let releasePause!: (value: { goal: ReturnType<typeof goalOf> }) => void;
+        let outcome: unknown;
+        setGoal.mockImplementationOnce(() => new Promise(resolve => { releasePause = resolve; }));
+        duringTurn = async () => {
+            goalEvent('active');
+            const stopping = rpc.get('abort')!({});
+            const next = Promise.resolve(rpc.get('goal-action')!(action === 'edit'
+                ? { action, objective: 'another task' } : { action: 'resume' }));
+            const stopAgain = action === 'stop' ? rpc.get('abort')!({}) : undefined;
+            releasePause({ goal: goalOf('paused') });
+            outcome = await next.catch(error => error.message);
+            await Promise.all([stopping, stopAgain]);
+        };
+        await run();
+        expect(outcome).toEqual(action === 'stop' ? expect.stringContaining('cancelled') : { ok: true });
+        expect(calls).toEqual(action === 'stop' ? ['interrupt'] :
+            ['interrupt', action === 'edit' ? 'setGoal:undefined' : 'setGoal:active']);
     }, 20_000);
 
     it('does not let a late pause response overwrite a subsequent resume', async () => {

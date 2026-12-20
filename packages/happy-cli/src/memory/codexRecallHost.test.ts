@@ -226,5 +226,6 @@ describe('Codex event-memory host', () => {
         expect(buildCodexMemoryReferenceBlock('')).toBe('');
         expect(buildCodexMemoryReferenceBlock('a'.repeat(24_001))).toBe('');
         expect(buildCodexMemoryReferenceBlock('memory text')).toContain('historical evidence');
+        expect(buildCodexMemoryReferenceBlock('memory text')).toContain('for the current request');
     });
 });

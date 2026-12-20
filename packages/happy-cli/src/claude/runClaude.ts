@@ -1,3 +1,4 @@
+import { claudeUserPrompt } from './utils/claudeSessionFork';
 import { SESSION_PROMPT_ERROR } from '@/prompt/sessionPrompt';
 import { consumeAgentPlanLaunch, startAgentPlanSession } from '@/launcher/agentPlanSession';
 import { AgentPlanLaunchError, agentPlanAgent } from '@/launcher/agentPlanLaunch';
@@ -124,6 +125,7 @@ import {
 import { createSessionPermissionModePublisher, publishedSessionPermissionMode } from '@/utils/sessionPermissionMode';
 import { createEnvelope, isAutomationExecutionSessionId } from '@slopus/happy-wire';
 import {
+    rewindUserText,
     splitTurnOnlyPromptBlocks,
     resolveInitialSaycodeAppendSystemPrompt,
     resolveSaycodeAppendSystemPromptForMessage,
@@ -893,14 +895,14 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             // Only user-typed prompts. SDK pipeline owns assistant and
             // tool_result-bearing user messages.
             if (raw.type !== 'user') return;
-            if ((raw as any).isSidechain) return;
-            const content = (raw as any).message?.content;
-            if (typeof content !== 'string') return;
-            // Drop empty / whitespace-only lines.
-            if (content.trim().length === 0) return;
+            const content = claudeUserPrompt(raw);
+            if (!content?.trim()) return;
             // App-sent prompts will show up here because the SDK
             // writes them to the JSONL — dedupe by content.
-            if (consumeAppPrompt(content) || consumeShownFollowUp(content)) return;
+            const typed = rewindUserText(content);
+            if (consumeAppPrompt(content) || (typed !== content && consumeAppPrompt(typed)) || consumeShownFollowUp(typed)) return;
+            if (!typed.trim()) return;
+            // The mapper filters the separate reference when replaying the SDK copy.
             session.sendClaudeSessionMessage(raw);
         },
         onTranscriptEvent: updateClaudeGoalState,
@@ -1669,15 +1671,14 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             source: message.meta?.modelSource,
         });
 
-        // The receipt covers the full seed, including optional per-request memory. Only
-        // changes to the part installed at launch require a different Claude process.
-        const standing = profile === undefined ? undefined : splitTurnOnlyPromptBlocks(profile, message.meta?.turnOnlyPromptTokens).provider;
-        const sessionPromptHash = profile === undefined ? undefined : hashObject(standing ?? '');
-        const commandMode = () => ({
-            ...currentEnhancedMode(),
-            ...(sessionPromptHash ? { sessionPromptHash, customSystemPrompt: messageCustomSystemPrompt, appendSystemPrompt: standing, saycodePromptBlocks: messagePromptBlocks.turn } : {}),
-            ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
-        });
+        const commandMode = () => {
+            const standing = splitTurnOnlyPromptBlocks(profile, message.meta?.turnOnlyPromptTokens).provider;
+            return {
+                ...currentEnhancedMode(),
+                ...(profile !== undefined ? { sessionPromptHash: hashObject(standing ?? ''), customSystemPrompt: messageCustomSystemPrompt, appendSystemPrompt: standing, saycodePromptBlocks: messagePromptBlocks.turn } : {}),
+                ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
+            };
+        };
 
         // Check for special commands before processing
         const specialCommand = parseSpecialCommand(message.content.text);
@@ -1866,6 +1867,11 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             }
         }
 
+        // Compare what the process actually installs, including the current AX stage
+        // and excluding personal notes and other request-only material.
+        const appendSystemPrompt = [profile, messageAppendSystemPrompt].filter(Boolean).join('\n\n') || undefined;
+        const sessionPromptHash = profile === undefined ? undefined
+            : hashObject(splitTurnOnlyPromptBlocks(appendSystemPrompt, message.meta?.turnOnlyPromptTokens).provider ?? '');
         enhancedModeForThisMessage = {
             ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
             permissionMode: messagePermissionMode || 'default',
@@ -1873,7 +1879,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             fallbackModel: messageFallbackModel,
             customSystemPrompt: messageCustomSystemPrompt,
             // Bind to this queued mode only. A different client may omit instructions entirely.
-            appendSystemPrompt: [profile, messageAppendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
+            appendSystemPrompt,
             sessionPromptHash,
             turnOnlyPromptTokens: message.meta?.turnOnlyPromptTokens,
             carryOverPromptTokens: message.meta?.carryOverPromptTokens,

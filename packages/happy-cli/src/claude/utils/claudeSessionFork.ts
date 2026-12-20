@@ -56,16 +56,23 @@ function jsonlPath(projectDir: string, sessionId: string): string {
     return join(projectDir, `${sessionId}.jsonl`);
 }
 
-/**
- * True for non-sidechain user-typed prompts — string content, top-level
- * conversation. Tool_result follow-ups (also `type: 'user'` but with array
- * content) and sidechain entries don't count.
- */
-function isUserPrompt(parsed: any): boolean {
-    if (!parsed || parsed.type !== 'user') return false;
-    if (parsed.isSidechain) return false;
-    const content = parsed.message?.content;
-    return typeof content === 'string';
+// The SDK may keep photos before the typed text and a reference after it.
+// Never split a turn at a tool result, metadata or a sidechain record.
+export function claudeUserPrompt(record: any): string | undefined {
+    if (record?.type !== 'user' || record.isSidechain || record.isMeta) return;
+    const content = record.message?.content;
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return;
+    const last = content.at(-1);
+    const hasReference = last?.type === 'text' && typeof last.text === 'string' && last.text && rewindUserText(last.text) === '';
+    const end = content.length - (hasReference ? 2 : 1);
+    const prompt = content[end];
+    if (prompt?.type !== 'text' || typeof prompt.text !== 'string') return;
+    // Older SDK requests insert guidance and lessons before the photos.
+    const photo = content.findIndex(part => part?.type === 'image');
+    if (end > 0 && (photo < 0 || !content.slice(0, photo).every(part => part?.type === 'text')
+        || !content.slice(photo, end).every(part => part?.type === 'image'))) return;
+    return prompt.text;
 }
 
 /**
@@ -148,7 +155,7 @@ export async function forkAndTruncateSession(
             // Once we're past the marker, the next non-sidechain user-typed
             // prompt (string content) is the cut point — that line and
             // everything after it stay out of the fork.
-            if (foundMarker && parsed && isUserPrompt(parsed)) {
+            if (foundMarker && claudeUserPrompt(parsed) !== undefined) {
                 break;
             }
 
@@ -217,20 +224,17 @@ export async function listClaudeRewindPoints(
         if (line.length === 0) continue;
         let parsed: any;
         try { parsed = JSON.parse(line); } catch { continue; }
-        if (parsed?.type !== 'user') continue;
-        if (parsed.isSidechain) continue;
-        if (typeof parsed.uuid !== 'string' || parsed.uuid.length === 0) continue;
-        const content = parsed.message?.content;
-        if (typeof content !== 'string') continue;
-        const trimmed = content.trim();
-        if (trimmed.length === 0) continue;
+        const content = claudeUserPrompt(parsed);
+        if (content === undefined || typeof parsed.uuid !== 'string' || parsed.uuid.length === 0) continue;
+        const text = rewindUserText(content);
+        if (!text.trim()) continue;
         const timestampRaw = parsed.timestamp;
         const timestamp = typeof timestampRaw === 'string'
             ? Date.parse(timestampRaw)
             : (typeof timestampRaw === 'number' ? timestampRaw : Date.now());
         points.push({
             uuid: parsed.uuid,
-            text: rewindUserText(content),
+            text,
             timestamp: Number.isFinite(timestamp) ? timestamp : Date.now(),
         });
     }

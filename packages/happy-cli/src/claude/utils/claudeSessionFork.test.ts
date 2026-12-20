@@ -27,6 +27,32 @@ describe('claudeSessionFork', () => {
         }
     });
 
+    it.each([true, false])('keeps the next photo request outside a fork taken through the previous answer (profile=%s)', async profile => {
+        const { turnReference } = await import('@/prompt/promptProvenance');
+        const { wrapClientTurnPrompt } = await import('@slopus/happy-wire');
+        const photo = [{ type: 'image', source: {} }, { type: 'text', text: '사진' }];
+        const content = profile ? [...photo, { type: 'text', text: turnReference('참고') }]
+            : [{ type: 'text', text: wrapClientTurnPrompt('참고') }, { type: 'text', text: '교훈' }, ...photo];
+        await writeSource([
+            { type: 'user', uuid: 'a', message: { content: '이전' } },
+            { type: 'user', uuid: 'meta', isMeta: true, message: { content } },
+            { type: 'user', uuid: 'b', message: { content } },
+        ]);
+        expect((await listClaudeRewindPoints(projectDir, sourceId)).map(p => p.text)).toEqual(['이전', '사진']);
+        expect(await readJsonl(await forkAndTruncateSession(projectDir, sourceId, 'a'))).toHaveLength(2);
+    });
+
+    it('lists structured profile prompts without references or tool results', async () => {
+        const { turnReference } = await import('@/prompt/promptProvenance');
+        const reference = { type: 'text', text: turnReference('참고 자료') };
+        await writeSource([
+            { type: 'user', uuid: 'a', message: { content: [{ type: 'text', text: '첫 질문' }, reference] } },
+            { type: 'user', uuid: 'b', message: { content: [{ type: 'tool_result' }, reference] } },
+            { type: 'user', uuid: 'c', message: { content: '다음 질문' + reference.text } },
+        ]);
+        expect((await listClaudeRewindPoints(projectDir, sourceId)).map(p => p.text)).toEqual(['첫 질문', '다음 질문']);
+    });
+
     it('shows only the actual user request in a rewind point with validated client guidance', async () => {
         const { wrapClientTurnPrompt } = await import('@slopus/happy-wire');
         const block = wrapClientTurnPrompt('문서 안내')!;

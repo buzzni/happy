@@ -91,6 +91,24 @@ describe('mapClaudeLogMessageToSessionEnvelopes', () => {
         expect(sdk.envelopes.filter(e => e.ev.t === 'text' && !e.subagent)).toHaveLength(0);
     });
 
+    it('keeps Claude history free of runner references and leaves user quotations intact', async () => {
+        const { turnReference } = await import('@/prompt/promptProvenance');
+        const ref = turnReference('개인 메모리');
+        const replay = (content: unknown) => mapClaudeLogMessageToSessionEnvelopes({
+            type: 'user', uuid: 'u', message: { role: 'user', content },
+        } as any, { currentTurnId: null }).envelopes.map(row => row.ev);
+        const text = { type: 'text', text: '다 보여줘' };
+        const expected = [{ t: 'text', text: text.text }];
+        expect(replay([{ type: 'image' }, text, { type: 'text', text: ref }])).toEqual(expected);
+        const { wrapClientTurnPrompt } = await import('@slopus/happy-wire');
+        expect(replay([{ type: 'text', text: wrapClientTurnPrompt('참고') }, { type: 'text', text: '교훈' }, { type: 'image' }, text])).toEqual(expected);
+        expect(replay([{ type: 'text', text: '## Project lessons that may apply\n- 주의' }, { type: 'image' }, text])).toEqual(expected);
+        expect(replay([{ type: 'text', text: '사진 설명' }, { type: 'image' }, text])).toEqual([{ t: 'text', text: '사진 설명' }, ...expected]);
+        expect(replay(text.text + ref)).toEqual(expected);
+        expect(replay(ref)).toEqual([]);
+        expect(replay(ref + ' 인용')).toEqual([{ t: 'text', text: ref + ' 인용' }]);
+    });
+
     it('maps user text to a user text envelope', () => {
         const result = mapClaudeLogMessageToSessionEnvelopes({
             type: 'user',

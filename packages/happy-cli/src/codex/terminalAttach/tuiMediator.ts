@@ -13,6 +13,8 @@
  * - anything else is refused.
  */
 
+import { rewindUserText } from '@/prompt/promptProvenance'
+
 export type PermissionDecision = 'approved' | 'approved_for_session' | 'denied' | 'abort'
 
 export interface TuiMediatorDeps {
@@ -108,14 +110,20 @@ export function createTuiMediator(deps: TuiMediatorDeps) {
     const shownText = (text: string): string => {
         const known = deps.displayInput?.(text)
         if (known !== undefined && known !== text) return known
-        return text.replace(GUIDANCE_BLOCK, '').trim() || text
+        const visible = rewindUserText(text)
+        return visible.replace(GUIDANCE_BLOCK, '').trim() || visible
     }
     const showUserInput = (value: unknown): unknown => {
         if (Array.isArray(value)) return value.map(showUserInput)
         if (!value || typeof value !== 'object') return value
         const record = value as { type?: unknown; content?: unknown }
         if (record.type === 'userMessage' && Array.isArray(record.content)) {
-            return { ...record, content: record.content.map((part: any) => part?.type === 'text' && typeof part.text === 'string' ? { ...part, text: shownText(part.text) } : part) }
+            const content = record.content.flatMap((part: any) => {
+                if (part?.type !== 'text' || typeof part.text !== 'string') return [part]
+                const text = shownText(part.text)
+                return !text && part.text ? [] : [{ ...part, text }]
+            })
+            return { ...record, content }
         }
         return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, showUserInput(entry)]))
     }

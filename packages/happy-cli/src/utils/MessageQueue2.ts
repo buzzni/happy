@@ -80,7 +80,7 @@ export class MessageQueue2<T> {
     private closed = false;
     private onMessageHandler: ((message: string, mode: T) => void) | null = null;
     modeHasher: (mode: T) => string;
-    private readonly canCoalesce: (mode: T) => boolean;
+    private readonly canCoalesce: (mode: T, message: string) => boolean;
     private inputValidator: ((input: QueueInputEvidence) => boolean) | null = null;
 
     private inputAccepted: ((input: QueueInputEvidence) => void) | null = null;
@@ -104,7 +104,7 @@ export class MessageQueue2<T> {
     constructor(
         modeHasher: (mode: T) => string,
         onMessageHandler: ((message: string, mode: T) => void) | null = null,
-        options?: { canCoalesce?: (mode: T) => boolean }
+        options?: { canCoalesce?: (mode: T, message: string) => boolean }
     ) {
         this.modeHasher = modeHasher;
         this.onMessageHandler = onMessageHandler;
@@ -472,7 +472,7 @@ export class MessageQueue2<T> {
         const targetModeHash = firstItem.modeHash;
 
         // If the first message requires isolation or must not be coalesced, process it alone
-        if (firstItem.isolate || !this.canCoalesce(firstItem.mode)) {
+        if (firstItem.isolate || !this.canCoalesce(firstItem.mode, firstItem.message)) {
             const item = this.queue.shift()!;
             items.push(item);
             sameModeMessages.push(item.message);
@@ -487,7 +487,7 @@ export class MessageQueue2<T> {
             while (this.queue.length > 0 &&
                 this.queue[0].modeHash === targetModeHash &&
                 !this.queue[0].isolate &&
-                this.canCoalesce(this.queue[0].mode)) {
+                this.canCoalesce(this.queue[0].mode, this.queue[0].message)) {
                 const item = this.queue.shift()!;
                 items.push(item);
                 sameModeMessages.push(item.message);

@@ -1,6 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { mapCodexMcpMessageToSessionEnvelopes, mapCodexProcessorMessageToSessionEnvelopes, mapCodexThreadItemToSessionEnvelopes } from './sessionProtocolMapper';
 
+it('backfills the typed Codex input without exposing a separate or flattened reference', async () => {
+    const { turnReference } = await import('@/prompt/promptProvenance');
+    const ref = turnReference('개인 메모리');
+    const replay = (...texts: string[]) => mapCodexThreadItemToSessionEnvelopes({ id: 't' } as never, {
+        type: 'userMessage', id: 'id', content: texts.map(text => ({ type: 'text', text })),
+    } as never).map(item => item.ev);
+    const expected = [{ t: 'text', text: '다 보여줘' }];
+    expect(replay('다 보여줘', ref)).toEqual(expected);
+    expect(replay('다 보여줘' + ref)).toEqual(expected);
+    expect(replay(ref)).toEqual([]);
+    expect(replay(ref + ' 인용')).toEqual([{ t: 'text', text: (ref + ' 인용').trim() }]);
+});
+
 describe('channel request correlation on Codex turn boundaries', () => {
     it('records an isolated automation final without enabling unrelated input evidence', () => {
         const state = { currentTurnId: 'turn-A', currentRequestId: null };

@@ -944,6 +944,78 @@ describe('CodexAppServerClient sandbox integration', () => {
         expect(onFailure).not.toHaveBeenCalled(); await client.disconnect();
     });
 
+    it.each([false, true])('interrupts the automatic goal turn without stopping a resumed turn (resume=%s)', async resume => {
+        const requests: unknown[] = [];
+        const proc = createMockProcess({ onRequest: (msg, stdout) => {
+            if (msg.method === 'thread/start') pushJsonLine(stdout, { id: msg.id, result: { thread: { id: 't1' } } });
+            if (msg.method === 'thread/goal/set') {
+                pushJsonLine(stdout, { method: 'turn/started', params: { threadId: 't1', turn: { id: 'auto' } } });
+                pushJsonLine(stdout, { id: msg.id, result: { goal: { threadId: 't1', status: 'active' } } });
+            }
+            if (msg.method === 'turn/interrupt') {
+                requests.push(msg.params);
+                pushJsonLine(stdout, { id: msg.id, result: {} });
+                pushJsonLine(stdout, { method: 'turn/completed', params: { threadId: 't1', turn: { id: 'auto', status: 'interrupted' } } });
+                if (resume) pushJsonLine(stdout, { method: 'turn/started', params: { threadId: 't1', turn: { id: 'resumed' } } });
+            }
+        } });
+        mockSpawn.mockReturnValue(proc);
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient();
+        try {
+            await client.connect();
+            await client.startThread({ cwd: '/tmp/project' });
+            await client.setGoal({ threadId: 't1', objective: '보고서' });
+            expect(client.turnId).toBe('auto');
+            const stopped = await client.abortTurnWithFallback({ gracePeriodMs: 100, forceRestartOnTimeout: false });
+            expect(requests).toEqual([{ threadId: 't1', turnId: 'auto' }]);
+            expect(stopped).toMatchObject({ hadActiveTurn: true, aborted: true, forcedRestart: false });
+            expect(client.turnId).toBe(resume ? 'resumed' : null);
+        } finally { await client.disconnect(); }
+    });
+
+    it.each([false, true])('waits for a goal during preparation and ignores late completion before ACK (legacy=%s)', async legacy => {
+        const requests: string[] = [];
+        let completeGoal!: () => void;
+        let completeInput!: () => void;
+        const proc = createMockProcess({ onRequest: (msg, stdout) => {
+            if (msg.method === 'thread/start') pushJsonLine(stdout, { id: msg.id, result: { thread: { id: 't' } } });
+            if (msg.method === 'thread/goal/set') {
+                pushJsonLine(stdout, { method: 'turn/started', params: { threadId: 't', turn: { id: 'auto' } } });
+                pushJsonLine(stdout, { id: msg.id, result: { goal: { threadId: 't', status: 'active' } } });
+                completeGoal = () => pushJsonLine(stdout, legacy && !requests.length
+                    ? { method: 'codex/event/task_complete', params: { msg: { type: 'task_complete', turn_id: 'auto' } } }
+                    : { method: 'turn/completed', params: { threadId: 't', turn: { id: 'auto', status: 'completed' } } });
+            }
+            if (msg.method === 'turn/start') {
+                requests.push('next');
+                completeGoal();
+                pushJsonLine(stdout, { id: msg.id, result: { turn: { id: 'next' } } });
+                completeInput = () => pushJsonLine(stdout, { method: 'turn/completed', params: { threadId: 't', turn: { id: 'next', status: 'completed' } } });
+            }
+        } });
+        mockSpawn.mockReturnValue(proc);
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient();
+        try {
+            await client.connect();
+            await client.startThread({ cwd: '/tmp/project' });
+            const next = client.sendTurnAndWait('next', { beforeTurn: async () => {
+                await client.setGoal({ threadId: 't', objective: '보고서' });
+            } }).then(() => { requests.push('done'); });
+            await waitFor(() => !!completeGoal);
+            await new Promise(resolve => setImmediate(resolve));
+            const overlap = requests.length;
+            completeGoal();
+            await waitFor(() => !!completeInput);
+            await new Promise(resolve => setImmediate(resolve));
+            const premature = requests.includes('done');
+            completeInput();
+            await next;
+            expect({ overlap, premature, requests }).toEqual({ overlap: 0, premature: false, requests: ['next', 'done'] });
+        } finally { await client.disconnect(); }
+    });
+
     it('cancels storage-blocked turn admission without sending or restarting the provider', async () => {
         const requests: string[] = [];
         const proc = createMockProcess({ onRequest: (msg, stdout) => {

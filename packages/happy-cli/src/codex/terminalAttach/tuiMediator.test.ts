@@ -114,6 +114,24 @@ describe('tuiMediator (specs/terminal-native-agent T10·T11·T12·T12a)', () => 
         expect(sent.at(-1).params.item.content[0].text).toBe('예전 메시지')
     })
 
+    it('hides verified request context from both loaded history and live items', async () => {
+        const { turnReference } = await import('@/prompt/promptProvenance')
+        const hidden = turnReference('개인 메모리')
+        const text = { type: 'text', text: '질문' }
+        const image = { type: 'image', url: 'picture' }
+        const item = { type: 'userMessage', content: [text, { type: 'text', text: hidden }, image] }
+        const { mediator, sent, request } = setup({ forward: async () => ({ data: [{ items: [item] }] }) })
+        const page = await request(1, 'thread/turns/list', { threadId: THREAD })
+        expect(page.result.data[0].items[0].content).toEqual([text, image])
+        for (const method of ['item/started', 'item/completed']) {
+            mediator.onRunnerNotification(method, { threadId: THREAD, turnId: 'turn-1', item })
+            expect(sent.at(-1).params.item.content).toEqual([text, image])
+        }
+        const edited = { type: 'text', text: hidden + ' 원문' }
+        mediator.onRunnerNotification('item/completed', { threadId: THREAD, item: { ...item, content: [edited] } })
+        expect(sent.at(-1).params.item.content[0].text).toBe(edited.text.trim())
+    })
+
     it('runsTheScreensMessageThroughTheRunnersInputPathAndAnswersWithTheTurnItStarted', async () => {
         const { mediator, sent, deps } = setup()
         mediator.handleClientMessage(JSON.stringify({ id: 7, method: 'turn/start', params: { threadId: THREAD, input: [{ type: 'text', text: '첫 줄', text_elements: [] }, { type: 'text', text: '둘째 줄', text_elements: [] }], model: 'o3', approvalPolicy: 'never' } }))
