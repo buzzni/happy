@@ -1,3 +1,4 @@
+import { claudeUserPrompt } from './utils/claudeSessionFork';
 import { SESSION_PROMPT_ERROR } from '@/prompt/sessionPrompt';
 import { consumeAgentPlanLaunch, startAgentPlanSession } from '@/launcher/agentPlanSession';
 import { AgentPlanLaunchError, agentPlanAgent } from '@/launcher/agentPlanLaunch';
@@ -894,16 +895,14 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             // Only user-typed prompts. SDK pipeline owns assistant and
             // tool_result-bearing user messages.
             if (raw.type !== 'user') return;
-            if ((raw as any).isSidechain) return;
-            const content = (raw as any).message?.content;
-            if (typeof content !== 'string') return;
-            // Drop empty / whitespace-only lines.
-            if (content.trim().length === 0) return;
+            const content = claudeUserPrompt(raw);
+            if (!content?.trim()) return;
             // App-sent prompts will show up here because the SDK
             // writes them to the JSONL — dedupe by content.
             const typed = rewindUserText(content);
             if (consumeAppPrompt(content) || (typed !== content && consumeAppPrompt(typed)) || consumeShownFollowUp(typed)) return;
-            if (typed !== content) return; // runner-provided reference material must stay off the transcript
+            if (!typed.trim()) return;
+            // The mapper filters the separate reference when replaying the SDK copy.
             session.sendClaudeSessionMessage(raw);
         },
         onTranscriptEvent: updateClaudeGoalState,

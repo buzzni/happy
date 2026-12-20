@@ -437,7 +437,14 @@ export class CodexAppServerClient {
     // Turn completion tracking for the currently active sendTurnAndWait call.
     // Once known, the root provider turn ID prevents nested lifecycle events
     // from resolving the caller's completion promise.
+    private goalThreadId: string | null = null;
+
+    get automaticGoalTurn(): Promise<void> | undefined {
+        return this.pendingTurnCompletion?.automatic;
+    }
+
     private pendingTurnCompletion: {
+        automatic?: Promise<void>;
         resolve: (aborted: boolean) => void;
         turnId: string | null;
         startedTurnId: string | null;
@@ -892,15 +899,15 @@ export class CodexAppServerClient {
     ): void {
         const aborted = status === 'cancelled' || status === 'canceled' || status === 'aborted' || status === 'interrupted';
 
+        if (turnId && this.completedTurnIds.has(turnId)) {
+            return;
+        }
         if (!this.tryResolvePendingTurn(aborted, turnId, source)) {
             return;
         }
         this._turnId = null;
         this.clearAgentMessageDeltas();
 
-        if (turnId && this.completedTurnIds.has(turnId)) {
-            return;
-        }
         if (turnId) {
             this.completedTurnIds.add(turnId);
         }
@@ -933,6 +940,8 @@ export class CodexAppServerClient {
         error: unknown,
         source: string,
     ): void {
+        // A fallback may have completed this ID before the next turn/start ACK.
+        if (turnId && this.completedTurnIds.has(turnId)) return;
         if (!this.matchesPendingTurn(turnId)) {
             logger.debug(
                 `[CodexAppServer] Ignoring ${source} for turn ${turnId}; terminal event is deferred for another turn`,
@@ -1173,6 +1182,7 @@ export class CodexAppServerClient {
                 ? params.threadId
                 : (typeof params?.goal?.threadId === 'string' ? params.goal.threadId : undefined);
             const turnId = typeof params?.turnId === 'string' ? params.turnId : null;
+            if (threadId === this._threadId && params?.goal?.status === 'active') this.goalThreadId = threadId;
             this.eventHandler?.({
                 type: 'thread_goal_updated',
                 ...(threadId ? { thread_id: threadId, threadId } : {}),
@@ -1184,6 +1194,7 @@ export class CodexAppServerClient {
 
         if (method === 'thread/goal/cleared') {
             const threadId = typeof params?.threadId === 'string' ? params.threadId : undefined;
+            if (threadId === this.goalThreadId) this.goalThreadId = null;
             this.eventHandler?.({
                 type: 'thread_goal_cleared',
                 ...(threadId ? { thread_id: threadId, threadId } : {}),
@@ -2366,6 +2377,7 @@ export class CodexAppServerClient {
     }
 
     private rememberNativeThreadMetadata(thread: Thread, modelProvider: string | undefined, cwd: string, localSkillEndpoint?: boolean): void {
+        if (this.nativeThreadMetadata?.id !== thread.id) this.completedTurnIds.clear();
         const path = typeof thread.path === 'string' && thread.path.length > 0 ? thread.path : null;
         if (path) this.rolloutUsagePaths.set(thread.id, path);
         const metadata = { id: thread.id, path, modelProvider, epoch: this.processEpoch };
@@ -2533,6 +2545,9 @@ export class CodexAppServerClient {
             ...(opts.status !== undefined ? { status: opts.status } : {}),
             ...(opts.tokenBudget !== undefined ? { tokenBudget: opts.tokenBudget } : {}),
         };
+        // This thread may start work without turn/start, even before the ACK.
+        // A late command failure cannot undo a newer activation on the same thread.
+        if (opts.objective !== undefined || opts.status === 'active') this.goalThreadId = opts.threadId;
         return await this.request('thread/goal/set', params) as ThreadGoalSetResponse;
     }
 
@@ -2820,10 +2835,6 @@ export class CodexAppServerClient {
     /** Allow the authoritative terminal notification to follow the final answer. */
     private static readonly RAW_TURN_COMPLETION_FALLBACK_GRACE_MS = 250;
 
-    private hasPendingTurnCompletion(): boolean {
-        return this.pendingTurnCompletion !== null;
-    }
-
     private resolvePendingTurn(aborted: boolean): void {
         if (this.disconnectingEpoch === this.processEpoch && this.preserveDisconnectingTurn) return;
         if (!this.pendingTurnCompletion) return;
@@ -2905,6 +2916,18 @@ export class CodexAppServerClient {
 
     private markPendingTurnStarted(turnId?: string | null): boolean {
         if (!this.matchesPendingTurn(turnId)) return false;
+        if (!this.pendingTurnCompletion && turnId && this.goalThreadId && this.goalThreadId === this._threadId) {
+            if (this.completedTurnIds.has(turnId)) return false;
+            // Provider-initiated turns have no local turn/start promise. Use the same stop,
+            // disconnect and watchdog lifecycle as an ordinary turn.
+            let done!: () => void;
+            const automatic = new Promise<void>(resolve => { done = resolve; });
+            this.pendingTurnCompletion = {
+                automatic, resolve: done, turnId, startedTurnId: turnId, turnIdConfirmed: true,
+                hasSteeredInput: false, inactivityTimeoutMs: CodexAppServerClient.TURN_TIMEOUT_MS, inactivityTimer: null,
+            };
+            this.schedulePendingTurnInactivityTimeout();
+        }
         if (this.pendingTurnCompletion && turnId) {
             this.pendingTurnCompletion.startedTurnId = turnId;
             if (!this.pendingTurnCompletion.turnId) {
@@ -2933,21 +2956,6 @@ export class CodexAppServerClient {
         return true;
     }
 
-    private async waitForTurnCompletion(timeoutMs: number): Promise<boolean> {
-        if (!this.hasPendingTurnCompletion()) {
-            return true;
-        }
-
-        const deadline = Date.now() + Math.max(0, timeoutMs);
-        while (this.hasPendingTurnCompletion()) {
-            if (Date.now() >= deadline) {
-                return false;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 25));
-        }
-        return true;
-    }
-
     /**
      * Request turn interruption and optionally force-restart the app-server if
      * the turn does not settle within a short grace period.
@@ -2957,10 +2965,10 @@ export class CodexAppServerClient {
         forceRestartOnTimeout?: boolean;
     }): Promise<{ hadActiveTurn: boolean; aborted: boolean; forcedRestart: boolean; resumedThread: boolean }> {
         this.turnAdmissionAbort?.abort();
-        const hadActiveTurn = this.hasPendingTurnCompletion();
+        const stopping = this.pendingTurnCompletion;
 
         // No active turn pending in this client call-site.
-        if (!hadActiveTurn) {
+        if (!stopping) {
             return { hadActiveTurn: false, aborted: false, forcedRestart: false, resumedThread: false };
         }
 
@@ -2976,8 +2984,13 @@ export class CodexAppServerClient {
         await this.interruptTurn();
 
         const gracePeriodMs = opts?.gracePeriodMs ?? CodexAppServerClient.ABORT_GRACE_MS;
-        const settled = await this.waitForTurnCompletion(gracePeriodMs);
-        if (settled) {
+        // A resumed goal may start its next turn in the same notification batch.
+        // The interrupt and its restart deadline belong only to the original turn.
+        const deadline = Date.now() + Math.max(0, gracePeriodMs);
+        while (this.pendingTurnCompletion === stopping && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        if (this.pendingTurnCompletion !== stopping) {
             return { hadActiveTurn: true, aborted: true, forcedRestart: false, resumedThread: false };
         }
 
@@ -3183,6 +3196,8 @@ export class CodexAppServerClient {
             this.assertInputOpen();
             const turnPreparation = this.consumePreparedTurn(opts)
                 ?? await this.resolveBeforeTurn(opts)?.();
+            // Do not replace the completion handler if a goal started during preparation.
+            while (this.automaticGoalTurn) await this.automaticGoalTurn;
             this.assertInputOpen();
             // From here the prompt goes to the provider: whatever happens next, the turn's workspace is
             // no longer discardable. specs/linux-checkpoint-enforcement-backend R4.

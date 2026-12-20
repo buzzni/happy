@@ -1,3 +1,4 @@
+import { clientTurnPromptBlocks, rewindUserText } from '@/prompt/promptProvenance';
 import { browserQuotaFailure } from '../../utils/browserQuotaFailure';
 import { logger } from '@/ui/logger';
 import { BACKGROUND_HISTORY_LIMIT, BackgroundCompletionTracker } from './backgroundCompletionTracker';
@@ -1043,7 +1044,8 @@ function mapClaudeLogMessageToSessionEnvelopesInternal(
                 envelopes.push(createEnvelope('user', { t: 'text', text: message.message.content }, { claudeUuid, id: backgroundTaskNoticeId(message.message.content) }));
             } else {
                 closeTurn(state, 'completed', envelopes);
-                envelopes.push(createEnvelope('user', { t: 'text', text: message.message.content }, { claudeUuid, id: backgroundTaskNoticeId(message.message.content) }));
+                const text = rewindUserText(message.message.content);
+                if (text) envelopes.push(createEnvelope('user', { t: 'text', text }, { claudeUuid, id: backgroundTaskNoticeId(text) }));
             }
 
             return {
@@ -1065,9 +1067,16 @@ function mapClaudeLogMessageToSessionEnvelopesInternal(
         });
         if (!message.isSidechain && !hasToolResult) {
             closeTurn(state, 'completed', envelopes);
-            for (const block of blocks) {
+            const first = blocks[0];
+            const legacyPhoto = first.type === 'text' && typeof first.text === 'string' && first.text
+                && (clientTurnPromptBlocks(first.text).join('\n\n') === first.text
+                    || first.text.startsWith('## Project lessons that may apply\n')
+                    || first.text.startsWith('If this turn corrects an earlier mistake or verifies recovery from a failure, you may propose one reusable project lesson'))
+                && blocks.some(block => block.type === 'image');
+            for (const block of legacyPhoto ? blocks.slice(-1) : blocks) {
                 if (block.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) {
-                    envelopes.push(createEnvelope('user', { t: 'text', text: block.text }, { claudeUuid, id: backgroundTaskNoticeId(block.text) }));
+                    const text = block === blocks.at(-1) ? rewindUserText(block.text) : block.text;
+                    if (text) envelopes.push(createEnvelope('user', { t: 'text', text }, { claudeUuid, id: backgroundTaskNoticeId(text) }));
                 }
             }
 

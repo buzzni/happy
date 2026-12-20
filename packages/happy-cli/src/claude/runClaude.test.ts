@@ -619,7 +619,7 @@ describe('runClaude remote JSONL scanner', () => {
         }
     });
 
-    it('adds no second record for an app prompt Claude received in time', async () => {
+    it.each([false, true])('consumes the app prompt once so a terminal repeat remains visible (structured=%s)', async structured => {
         // The record made on arrival still answers for a prompt delivered within its window. One more made on delivery
         // would outlive the prompt's own JSONL copy and hide the same text arriving from a terminal on this session.
         const harness = await startRemoteRunClaudeHarness();
@@ -630,7 +630,10 @@ describe('runClaude remote JSONL scanner', () => {
             expect(delivered.startsWith('run it again')).toBe(true);
             harness.loopOptions.onUserInputDelivered([delivered]);
             const copy = { type: 'user', message: { content: delivered } };
-            harness.scannerOptions.onMessage(copy);
+            const { turnReference } = await import('@/prompt/promptProvenance');
+            harness.scannerOptions.onMessage(structured ? { type: 'user', message: { content: [
+                { type: 'text', text: delivered }, { type: 'text', text: turnReference('참고') },
+            ] } } : copy);
             expect(harness.sessionClient.sendClaudeSessionMessage).not.toHaveBeenCalled();
             harness.scannerOptions.onMessage(copy);
             expect(harness.sessionClient.sendClaudeSessionMessage).toHaveBeenCalledWith(copy);

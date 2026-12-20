@@ -58,7 +58,7 @@ function jsonlPath(projectDir: string, sessionId: string): string {
 
 // The SDK may keep photos before the typed text and a reference after it.
 // Never split a turn at a tool result, metadata or a sidechain record.
-function userPrompt(record: any): string | undefined {
+export function claudeUserPrompt(record: any): string | undefined {
     if (record?.type !== 'user' || record.isSidechain || record.isMeta) return;
     const content = record.message?.content;
     if (typeof content === 'string') return content;
@@ -67,7 +67,11 @@ function userPrompt(record: any): string | undefined {
     const hasReference = last?.type === 'text' && typeof last.text === 'string' && last.text && rewindUserText(last.text) === '';
     const end = content.length - (hasReference ? 2 : 1);
     const prompt = content[end];
-    if (prompt?.type !== 'text' || typeof prompt.text !== 'string' || !content.slice(0, end).every(part => part?.type === 'image')) return;
+    if (prompt?.type !== 'text' || typeof prompt.text !== 'string') return;
+    // Older SDK requests insert guidance and lessons before the photos.
+    const photo = content.findIndex(part => part?.type === 'image');
+    if (end > 0 && (photo < 0 || !content.slice(0, photo).every(part => part?.type === 'text')
+        || !content.slice(photo, end).every(part => part?.type === 'image'))) return;
     return prompt.text;
 }
 
@@ -151,7 +155,7 @@ export async function forkAndTruncateSession(
             // Once we're past the marker, the next non-sidechain user-typed
             // prompt (string content) is the cut point — that line and
             // everything after it stay out of the fork.
-            if (foundMarker && userPrompt(parsed) !== undefined) {
+            if (foundMarker && claudeUserPrompt(parsed) !== undefined) {
                 break;
             }
 
@@ -220,17 +224,17 @@ export async function listClaudeRewindPoints(
         if (line.length === 0) continue;
         let parsed: any;
         try { parsed = JSON.parse(line); } catch { continue; }
-        const content = userPrompt(parsed);
+        const content = claudeUserPrompt(parsed);
         if (content === undefined || typeof parsed.uuid !== 'string' || parsed.uuid.length === 0) continue;
-        const trimmed = content.trim();
-        if (trimmed.length === 0) continue;
+        const text = rewindUserText(content);
+        if (!text.trim()) continue;
         const timestampRaw = parsed.timestamp;
         const timestamp = typeof timestampRaw === 'string'
             ? Date.parse(timestampRaw)
             : (typeof timestampRaw === 'number' ? timestampRaw : Date.now());
         points.push({
             uuid: parsed.uuid,
-            text: rewindUserText(content),
+            text,
             timestamp: Number.isFinite(timestamp) ? timestamp : Date.now(),
         });
     }

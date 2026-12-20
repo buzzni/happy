@@ -27,9 +27,12 @@ describe('claudeSessionFork', () => {
         }
     });
 
-    it('keeps the next photo request outside a fork taken through the previous answer', async () => {
+    it.each([true, false])('keeps the next photo request outside a fork taken through the previous answer (profile=%s)', async profile => {
         const { turnReference } = await import('@/prompt/promptProvenance');
-        const content = [{ type: 'image', source: {} }, { type: 'text', text: '사진' }, { type: 'text', text: turnReference('참고') }];
+        const { wrapClientTurnPrompt } = await import('@slopus/happy-wire');
+        const photo = [{ type: 'image', source: {} }, { type: 'text', text: '사진' }];
+        const content = profile ? [...photo, { type: 'text', text: turnReference('참고') }]
+            : [{ type: 'text', text: wrapClientTurnPrompt('참고') }, { type: 'text', text: '교훈' }, ...photo];
         await writeSource([
             { type: 'user', uuid: 'a', message: { content: '이전' } },
             { type: 'user', uuid: 'meta', isMeta: true, message: { content } },

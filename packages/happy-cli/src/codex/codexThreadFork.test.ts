@@ -110,6 +110,8 @@ it('rewinds a profile turn with a separate request reference, preserving quoted 
     const content = [{ type: 'text', text: '원문' }, { type: 'text', text: turnReference('문서 안내') }];
     const turns = [{ id: 'turn', items: [{ type: 'userMessage', id: 'item', content }] }];
     expect(listCodexRewindPoints({ turns } as never)[0].text).toBe('원문');
+    const onlyReference = { type: 'userMessage', id: 'photo', content: [{ type: 'localImage', path: '한글.png' }, content[1]] };
+    expect(listCodexRewindPoints({ turns: [{ id: 't', items: [onlyReference] }] } as never)).toEqual([]);
     content[1].text += ' 추가';
     expect(listCodexRewindPoints({ turns } as never)[0].text).toContain('추가');
 });

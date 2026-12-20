@@ -15,8 +15,7 @@ export type CodexGoalCommand =
     | { type: 'set'; objective: string }
     | { type: 'clear' }
     /** Status-only `thread/goal/set`: the objective is kept (Codex `GoalObjectiveUpdate::Keep`). */
-    | { type: 'resume' }
-    | { type: 'pause' };
+    | { type: 'resume' };
 
 export type AgentGoalPhase = NonNullable<Extract<AgentGoalStatus, { status: 'active' }>['phase']>;
 

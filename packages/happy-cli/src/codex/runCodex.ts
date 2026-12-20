@@ -1241,8 +1241,11 @@ export async function runCodex(opts: {
 
     let abortController = new AbortController();
     let stopRevision = 0;
-    let goalActionRevision = 0;
+    let goalActionIssued = 0;
+    let goalActionRevision = 0; // Only a successful action supersedes an earlier acknowledgement.
     let goalStopRevision = 0;
+    const pendingGoalActions = new Set<number>();
+    let stoppedGoalThread: string | null = null;
 
     /**
      * Handles aborting the current task/inference without exiting the process.
@@ -1850,33 +1853,46 @@ export async function runCodex(opts: {
             messageBuffer.addMessage('A managed run cannot be given a new objective', 'status');
             return true;
         }
-        const action = ++goalActionRevision;
+        const action = ++goalActionIssued;
         const stop = goalStopRevision;
+        pendingGoalActions.add(action);
         try {
             if (command.type === 'clear') {
                 const result = await client.clearGoal({ threadId });
-                if (action === goalActionRevision && result.cleared !== false) {
-                    updateCodexGoalState({
-                        type: 'thread_goal_cleared',
-                        threadId,
-                    });
-                }
+                if (result.cleared === false) return false;
+                if (action < goalActionRevision || client.threadId !== threadId) return true;
+                goalActionRevision = action;
+                stoppedGoalThread = null;
+                updateCodexGoalState({ type: 'thread_goal_cleared', threadId });
                 messageBuffer.addMessage('Goal cleared', 'status');
                 return true;
             }
 
             const result = await client.setGoal(command.type === 'set'
                 ? { threadId, objective: command.objective }
-                : { threadId, status: command.type === 'pause' ? 'paused' : 'active' });
-            if (action !== goalActionRevision || client.threadId !== threadId) return true;
+                : { threadId, status: 'active' });
+            if (action < goalActionRevision || client.threadId !== threadId) return true;
+            goalActionRevision = action;
             updateCodexGoalState({ type: 'thread_goal_updated', threadId, goal: result.goal });
             // Stop can finish before the server acknowledges the first active goal.
-            if (stop !== goalStopRevision && command.type !== 'pause') await pauseActiveGoalForStop();
-            else messageBuffer.addMessage(command.type === 'set' ? 'Goal updated' : command.type === 'pause' ? 'Goal paused' : 'Goal resumed', 'status');
+            stoppedGoalThread = stop !== goalStopRevision ? threadId : null;
+            if (!stoppedGoalThread) messageBuffer.addMessage(command.type === 'set' ? 'Goal updated' : 'Goal resumed', 'status');
             return true;
         } catch (error) {
-            logger.debug('[Codex] Goal command API failed; falling back to normal turn:', error);
+            logger.debug('[Codex] Goal command API failed:', error);
             return false;
+        } finally {
+            pendingGoalActions.delete(action);
+            // An in-flight resume may supersede Stop. Its failure must still honour Stop.
+            if (stoppedGoalThread && stoppedGoalThread === client.threadId &&
+                ![...pendingGoalActions].some(id => id > goalActionRevision)) {
+                stoppedGoalThread = null;
+                const revision = goalActionRevision;
+                await pauseActiveGoalForStop();
+                if (revision === goalActionRevision && client.automaticGoalTurn && !abortInProgress) {
+                    await client.abortTurnWithFallback({ gracePeriodMs: 3000, forceRestartOnTimeout: true });
+                }
+            }
         }
     };
     /**
@@ -2850,6 +2866,11 @@ export async function runCodex(opts: {
                 message = batch;
             }
 
+            // A resume can start work while the queue is idle. Stop can outlive that turn
+            // and replace its signal, so wait for both before admitting the next input.
+            while (client.automaticGoalTurn || abortInProgress) {
+                await (client.automaticGoalTurn ?? abortInProgress);
+            }
             // Defensive check for TS narrowing
             if (!message) {
                 break;
@@ -3121,8 +3142,18 @@ export async function runCodex(opts: {
                         if (cancelled()) continue;
                         const activates = goalCommand.type === 'set' && !managedStartup;
                         if (activates && (!await refreshInstructions(client.threadContext()) || cancelled())) continue;
-                        if (await handleCodexGoalCommand(goalCommand, activeThreadId)) {
-                            if (activates) publishStartedThread(activeThreadId);
+                        const handled = await handleCodexGoalCommand(goalCommand, activeThreadId);
+                        if (!handled && goalCommand.type === 'clear') {
+                            messageBuffer.addMessage('No goal was cleared', 'status');
+                            latency?.finish('control');
+                            continue;
+                        }
+                        if (handled) {
+                            if (activates) {
+                                publishStartedThread(activeThreadId);
+                                // A goal can start work before the RPC returns. Keep this turn's state until it ends.
+                                while (client.automaticGoalTurn) await client.automaticGoalTurn;
+                            }
                             latency?.finish('control');
                             continue;
                         }

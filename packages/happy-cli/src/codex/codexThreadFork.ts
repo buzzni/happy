@@ -32,7 +32,7 @@ export class CodexForkRewindPointNotFoundError extends Error {
     }
 }
 
-function textFromUserItem(item: ThreadItem): string | null {
+export function textFromUserItem(item: ThreadItem): string | null {
     if (item.type !== 'userMessage') {
         return null;
     }
@@ -48,9 +48,9 @@ function textFromUserItem(item: ThreadItem): string | null {
             && typeof (part as { text?: unknown }).text === 'string'
         ))
         .map((part) => part.text)
-        .join('\n')
-        .trim();
-    return textParts.length > 0 ? rewindUserText(textParts) : null;
+        .join('\n');
+    // Whitespace starts the verified reference when a skill or photo has no typed caption.
+    return rewindUserText(textParts).trim() || null;
 }
 
 function timestampFromTurn(turn: ThreadTurn): number {

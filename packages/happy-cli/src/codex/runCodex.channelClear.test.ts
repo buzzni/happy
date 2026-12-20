@@ -87,7 +87,7 @@ let onConnect: (() => Promise<void>) | null = null;
 let onListSkills: ((cwd: string) => Promise<unknown>) | null = null;
 let personalSkillLogin = true;
 let firstTurnNeedsUpgrade = false;
-let goalSetup: 'stop' | 'fail' | null = null;
+let goalSetup: 'auto' | 'auto-stop' | 'empty' | 'stop' | 'fail' | null = null;
 let stopDuringUpgrade: 'version' | 'install' | 'retry-queued' | null = null;
 let codexUpdatesStarted = 0;
 let turnsSent: { text: string; skillInputs?: unknown }[] = [];
@@ -135,13 +135,33 @@ vi.mock('@/codex/codexAppServerClient', () => ({
             } finally { options?.onCompletionObservationSettled?.(); }
         }
         abortPreparedTurn = vi.fn();
-        abortTurnWithFallback = vi.fn(async () => {});
+        abortTurnWithFallback = vi.fn(async () => {
+            if (goalSetup === 'auto-stop') await new Promise<void>(resolve => setImmediate(() => {
+                clientLog.push('stop-end');
+                resolve();
+            }));
+            return { forcedRestart: false };
+        });
         interruptTurn = vi.fn(async () => {});
         prepareProtectedTurn = vi.fn(() => ({ release: vi.fn() }));
         endInputAndAwaitExit = vi.fn(async () => {});
         reconnectAndResumeThread = vi.fn(async () => ({ id: threadId }));
-        setGoal = vi.fn(({ objective }) => { clientLog.push('setGoal'); return { goal: { threadId, objective, status: 'active' } }; });
-        clearGoal = vi.fn(() => { clientLog.push('clearGoal'); return { cleared: true }; });
+        automaticGoalTurn?: Promise<void>;
+        setGoal = vi.fn(({ objective }) => {
+            clientLog.push('setGoal');
+            if (goalSetup === 'auto' || goalSetup === 'auto-stop') {
+                this.eventHandler?.({ type: 'task_started', turn_id: 'auto' });
+                this.automaticGoalTurn = new Promise<void>(resolve => setImmediate(() => {
+                    if (goalSetup === 'auto-stop') void rpc.get('abort')?.({});
+                    clientLog.push('goal-end');
+                    this.eventHandler?.({ type: 'task_complete', status: 'completed', turn_id: 'auto' });
+                    this.automaticGoalTurn = undefined;
+                    resolve();
+                }));
+            }
+            return { goal: { threadId, objective, status: 'active' } };
+        });
+        clearGoal = vi.fn(() => { clientLog.push('clearGoal'); return { cleared: goalSetup !== 'empty' }; });
         disconnect = vi.fn(async () => { clientLog.push('disconnect'); });
         dispose = vi.fn(async () => {});
     },
@@ -201,7 +221,7 @@ function sessionStub() {
         rpcHandlerManager: {
             registerHandler: vi.fn((name: string, handler: (params: unknown) => unknown) => { rpc.set(name, handler); }),
         },
-        keepAlive: vi.fn(),
+        keepAlive: vi.fn((busy: boolean) => { if (!busy && goalSetup === 'auto') clientLog.push('idle'); }),
         sendSessionDeath: vi.fn(),
         flush: vi.fn(async () => {}),
         close: vi.fn(async () => {}),
@@ -485,7 +505,8 @@ describe('the real Codex consumer loop', () => {
         expect(JSON.stringify(turnsSent)).not.toContain('client-turn-prompt');
     }, 60_000);
 
-    it('keeps the first successful goal on the thread used by the next input', async () => {
+    it.each([null, 'auto', 'auto-stop'] as const)('keeps the first goal and waits for its automatic turn before reporting idle or dispatching (%s)', async setup => {
+        goalSetup = setup;
         threadId = null;
         sessionMetadata = { path: '/workspace/project' };
         await run(async () => {
@@ -495,6 +516,16 @@ describe('the real Codex consumer loop', () => {
             queue.close();
         });
         expect(clientLog).toContain('setGoal');
+        if (setup === 'auto-stop') {
+            expect(clientLog).toContain('stop-end');
+            expect(clientLog.indexOf('sendTurnAndWait')).toBeGreaterThan(clientLog.indexOf('stop-end'));
+        }
+        if (setup === 'auto') {
+            const after = clientLog.slice(clientLog.indexOf('setGoal') + 1);
+            expect(after.indexOf('goal-end')).toBeGreaterThanOrEqual(0);
+            expect(after.indexOf('idle')).toBeGreaterThan(after.indexOf('goal-end'));
+            expect(after.indexOf('sendTurnAndWait')).toBeGreaterThan(after.indexOf('goal-end'));
+        }
         expect(clientLog).not.toContain('clearThreadState');
         expect(clientLog.filter(action => action === 'startThread')).toHaveLength(1);
         expect(sessionMetadata.codexThreadId).toBe('thread-after');
@@ -517,7 +548,8 @@ describe('the real Codex consumer loop', () => {
             [expect.stringMatching(/^inject .*policy B/s), ...(setup ? [] : ['setGoal'])]);
     }, 60_000);
 
-    it('never batches goal control with either neighbour in the same mode', async () => {
+    it.each([null, 'empty'] as const)('never sends goal control as a regular message, including an empty clear (%s)', async setup => {
+        goalSetup = setup;
         await run(async () => {
             const queue = queues[0]!;
             for (const text of ['이전 질문', '/goal clear', '다음 질문']) queue.push(text, { permissionMode: 'default' } as never);
