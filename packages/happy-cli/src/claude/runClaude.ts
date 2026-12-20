@@ -976,7 +976,12 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             approver: () => currentSession?.policyApprover ?? null,
             unattended: () => turnAttendance.policyUnattended(),
             terminalPrompt: () => currentSession?.mode === 'local',
-            ...(orgGate ? { orgRules: () => orgGate.toolRules(), orgAudit: (entry) => orgGate.auditToolRule(entry), chromeScope: () => orgGate.confirmedScope() } : {}),
+            ...(orgGate ? {
+                orgRules: () => orgGate.toolRules(),
+                orgAudit: (entry) => orgGate.auditToolRule(entry),
+                chromeScope: orgGate.confirmedScope,
+                recheckComputerPolicy: orgGate.recheckComputerPolicy,
+            } : {}),
             integrationCheck: createClaudeMcpCallCheck({
                 stateDir: process.env.CLAUDE_CONFIG_DIR || homedir(),
                 cwd: workingDirectory,

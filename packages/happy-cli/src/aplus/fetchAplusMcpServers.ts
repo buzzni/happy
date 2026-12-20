@@ -108,6 +108,7 @@ export function withoutRecoveredConfigFailure<T extends { name: string }>(
 }
 
 const TIMEOUT_MS = 3000
+const COMPUTER_RECHECK_TIMEOUT_MS = 1500
 /** web-ui mcp-config 가 grant 서명·만료·scope 검증에 실패했을 때의 403 error. */
 const INVALID_CALLER_GRANT_ERROR = 'Invalid MCP caller grant'
 
@@ -125,6 +126,8 @@ export type McpFetchContext = {
      * gets one outcome per fetch — after the retry, whatever the MCP part of the answer was.
      */
     onRequirements?: (outcome: OrgRequirementsFetchOutcome) => void
+    /** One bounded requirements lookup. Never reconfigure connectors or browser routing. */
+    computerPolicyRecheck?: true
 }
 
 function readExpectedNames(envName: string): string[] {
@@ -239,6 +242,7 @@ export async function fetchAplusMcpConfigSnapshot(
     const integration: { body?: Record<string, unknown> } = {}
     const fetched = await fetchConfigSnapshot(token, machineId, context, requirements, integration)
     context.onRequirements?.(requirements.outcome ?? { kind: 'failed' })
+    if (context.computerPolicyRecheck) return fetched
     // aplus-dev-studio-desktop specs/org-integration-control R8a — the account's integration rule rides on the same answer.
     // Without a config URL or machine there is no Studio to ask: nothing is recorded.
     const unasked = !fetched.result.ok && (fetched.result.reason === 'not-configured' || fetched.result.reason === 'missing-machine-id')
@@ -290,12 +294,12 @@ async function fetchConfigSnapshot(
             && workMachineMcpHeaders(configUrl, context.workMachineExecution, context.sessionId)
         if (proof === null) return snapshot({ ok: false, reason: 'http-error', error: 'Work machine execution proof is unavailable for this MCP configuration URL' })
         const ctl = new AbortController()
-        const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS)
+        const timer = setTimeout(() => ctl.abort(), context.computerPolicyRecheck ? COMPUTER_RECHECK_TIMEOUT_MS : TIMEOUT_MS)
         try {
             // Carries the account token, the caller grant and the machine id: redirects stay within Studio's origin.
             const res = await fetchWithinOrigin(fetch, configUrl, {
                 method: 'GET',
-                ...(proof ? { redirect: 'error' } : {}),
+                ...(proof || context.computerPolicyRecheck ? { redirect: 'error' } : {}),
                 headers: {
                     'Authorization': `Bearer ${proof?.['X-Aplus-Work-Machine-Execution'] ?? token}`,
                     'X-Aplus-Machine-Id': machineId,
@@ -311,7 +315,7 @@ async function fetchConfigSnapshot(
             if (!res.ok) {
                 // 5xx 는 일시적일 수 있다. 여기서 바로 포기하면 세션이 A+ MCP
                 // 0개로 시작한다. 4xx 는 재시도해도 같은 답이므로 그대로 둔다.
-                if (res.status >= 500 && attempt === 0) {
+                if (res.status >= 500 && !context.computerPolicyRecheck && attempt === 0) {
                     logger.debug(`[aplus] mcp-config 응답 ${res.status} — retry`)
                     continue
                 }
@@ -342,6 +346,7 @@ async function fetchConfigSnapshot(
                 logger.debug('[aplus] mcp-config 응답에 mcpServers 없음 — skip')
                 return snapshot({ ok: false, reason: 'invalid-response', error: 'mcp-config response is invalid' })
             }
+            if (context.computerPolicyRecheck) return snapshot({ ok: true, servers: body.mcpServers }, body.mcpServers)
             const keys = Object.keys(body.mcpServers)
             if (body.browserViewerRouting?.required === true) {
                 process.env.HAPPY_BROWSER_VIEWER_SCOPE_REQUIRED = '1'
@@ -411,7 +416,7 @@ async function fetchConfigSnapshot(
         } catch {
             const timedOut = ctl.signal.aborted
             // timeout/네트워크 오류도 일시적이다. 한 번은 다시 시도한다.
-            if (attempt === 0) {
+            if (!context.computerPolicyRecheck && attempt === 0) {
                 logger.debug(`[aplus] mcp-config fetch 실패 — retry: ${timedOut ? 'timeout' : 'network error'}`)
                 continue
             }

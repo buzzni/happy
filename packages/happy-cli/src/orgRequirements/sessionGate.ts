@@ -19,6 +19,7 @@ import { lessonStateRoot } from '@/memory/lessonSessionHost';
 import { ORG_ENDPOINT_BINDING_ENV } from '@/utils/childEnv';
 import { consumeOrgScopeHint, createOrgRequirementsGate, isOrgRequirementsEnabled, orgAccountKey, type OrgRequirementsGate } from './gate';
 import type { OrgAgent } from './resolve';
+import type { OrgRequirementsFetchOutcome } from './snapshot';
 
 export interface SessionOrgRequirements {
     gate: OrgRequirementsGate;
@@ -97,6 +98,17 @@ export function createSessionOrgRequirementsGate(input: {
             return orgRequirements ? { ...rest, orgRequirements } : rest;
         }),
         refresh: lookup,
+        fetchComputerRequirements: async () => {
+            let result: OrgRequirementsFetchOutcome = { kind: 'failed' };
+            await fetchAplusMcpConfigSnapshot(credentials.token, machineId, {
+                sessionId: session.sessionId,
+                lifecycle: 'requirements-refresh',
+                workMachineExecution: input.workMachineExecution,
+                computerPolicyRecheck: true,
+                onRequirements: outcome => { result = outcome; },
+            });
+            return result;
+        },
     });
     return { gate, lookup };
 }
