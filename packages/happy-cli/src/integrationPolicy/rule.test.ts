@@ -60,4 +60,30 @@ describe('recordIntegrationPolicy', () => {
         recordIntegrationPolicy('token-a', { kind: 'response', body: { mcpServers: {} } }, dir);
         expect(readdirSync(dir)).toEqual([]);
     });
+
+    // aplus-dev-studio-desktop specs/org-control-org-scope R14 — a conversation follows its organization's list, so the
+    // last list is kept per organization and found again for the same project when the server cannot be reached.
+    it('keeps one organization list apart from another and finds it again for the same project offline', () => {
+        const inA = { ...controlled, controlScope: { companyId: 'co-a' } };
+        const inB = { mcpServers: {}, controlScope: { companyId: 'co-b' } };
+        recordIntegrationPolicy('token-a', { kind: 'response', body: inA }, dir, { projectId: 'project-a' });
+        resetIntegrationPolicyForTest();
+        recordIntegrationPolicy('token-a', { kind: 'response', body: inB }, dir, { projectId: 'project-b' });
+        expect(currentIntegrationRule()).toBeNull();
+        resetIntegrationPolicyForTest();
+
+        recordIntegrationPolicy('token-a', { kind: 'failed' }, dir, { projectId: 'project-a' });
+        expect(integrationAllowed(currentIntegrationRule(), 'connector:slack')).toBe(false);
+        resetIntegrationPolicyForTest();
+
+        recordIntegrationPolicy('token-a', { kind: 'failed' }, dir, { projectId: 'project-b' });
+        expect(currentIntegrationRule()).toBeNull();
+    });
+
+    it('keeps the list this process follows through a lost answer, whatever organization it belongs to', () => {
+        recordIntegrationPolicy('token-a', { kind: 'response', body: { ...controlled, controlScope: { companyId: 'co-a' } } }, dir);
+        recordIntegrationPolicy('token-a', { kind: 'failed' }, dir);
+
+        expect(integrationAllowed(currentIntegrationRule(), 'connector:slack')).toBe(false);
+    });
 });

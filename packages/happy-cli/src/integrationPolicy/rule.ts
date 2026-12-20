@@ -8,17 +8,18 @@
  * that starts while Studio is unreachable keeps it. One that never received a rule runs unrestricted,
  * as a lost connection does not stop work (the requirements layer's decision, ADR-083).
  */
-import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { configuration } from '@/configuration';
 import type { LaunchMcpServer } from '@/aplus/launchMcpServers';
+import { accountKeyOf, keptRuleKey, type ControlContext } from '@/orgControl/keptScope';
 
 export type IntegrationRule = { allowed: ReadonlySet<string>; customMcp: boolean };
 
 export type IntegrationPolicyOutcome = { kind: 'response'; body: Record<string, unknown> } | { kind: 'failed' };
 
-type State = { accountKey: string; rule: IntegrationRule | null };
+/** `account` is the token's account; `key` the kept file, per organization when Studio names it (keptScope). */
+type State = { account: string; key: string; rule: IntegrationRule | null };
 
 let state: State | null = null;
 /** The servers the last mcp-config answer supplied: a user entry of the same name is not the one Claude runs. */
@@ -86,17 +87,20 @@ function keep(dir: string, accountKey: string, rule: IntegrationRule | null): vo
     }
 }
 
-/** One mcp-config answer (or its failure) for the account `token` belongs to. */
-export function recordIntegrationPolicy(token: string, outcome: IntegrationPolicyOutcome, dir: string): void {
-    const accountKey = createHash('sha256').update(token).digest('hex').slice(0, 24);
-    if (state?.accountKey !== accountKey) state = { accountKey, rule: readKept(dir, accountKey) };
+/** One mcp-config answer (or its failure) for the account `token` belongs to, in the conversation `context` names. */
+export function recordIntegrationPolicy(token: string, outcome: IntegrationPolicyOutcome, dir: string, context: ControlContext = {}): void {
+    const account = accountKeyOf(token);
+    // A lost answer keeps what this process already follows.
+    if (outcome.kind === 'failed' && state?.account === account) return;
+    const key = keptRuleKey(token, outcome, dir, context);
+    if (state?.key !== key) state = { account, key, rule: readKept(dir, key) };
     if (outcome.kind === 'failed') return;
     const next = parse(outcome.body);
     if (next === undefined) return;
     const changed = JSON.stringify(next && [...next.allowed].sort()) !== JSON.stringify(state.rule && [...state.rule.allowed].sort())
         || next?.customMcp !== state.rule?.customMcp;
     state.rule = next;
-    if (changed) keep(dir, accountKey, next);
+    if (changed) keep(dir, key, next);
 }
 
 /** Beside the requirements state: the root the daemon names for every spawn, else this process's home. */

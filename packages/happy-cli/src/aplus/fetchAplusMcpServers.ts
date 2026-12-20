@@ -247,9 +247,11 @@ export async function fetchAplusMcpConfigSnapshot(
     // Without a config URL or machine there is no Studio to ask: nothing is recorded.
     const unasked = !fetched.result.ok && (fetched.result.reason === 'not-configured' || fetched.result.reason === 'missing-machine-id')
     const answer = integration.body ? { kind: 'response' as const, body: integration.body } : { kind: 'failed' as const }
-    if (!unasked) recordIntegrationPolicy(token, answer, defaultIntegrationPolicyDir())
+    // aplus-dev-studio-desktop specs/org-control-org-scope R14 — the rules follow the conversation's organization.
+    const conversation = { projectId: context.projectId, sessionId: context.sessionId }
+    if (!unasked) recordIntegrationPolicy(token, answer, defaultIntegrationPolicyDir(), conversation)
     // aplus-dev-studio-desktop specs/org-input-control R13 — and its input control rule, read before every turn.
-    if (!unasked) recordInputControlPolicy(token, answer, defaultInputControlPolicyDir())
+    if (!unasked) recordInputControlPolicy(token, answer, defaultInputControlPolicyDir(), conversation)
     if (fetched.result.ok) noteSaycodeMcpServerNames(Object.keys(fetched.servers))
     const configUrl = context.configUrl ?? process.env.HAPPY_APLUS_MCP_CONFIG_URL
     if (integration.body && configUrl) noteIntegrationReportRequest(integration.body, { configUrl, token, machineId })

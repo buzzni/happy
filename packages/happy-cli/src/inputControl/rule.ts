@@ -8,17 +8,17 @@
  * unreachable keeps it. One that never received a rule runs unrestricted, as a lost connection does not stop
  * work (the organization integration rule's decision, ADR-083), and says so once as `unknown`.
  */
-import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describeInputControlMatches, findInputControlMatches, parseInputControlPolicy, type InputControlPolicy } from '@slopus/happy-wire';
 import { configuration } from '@/configuration';
+import { accountKeyOf, keptRuleKey, type ControlContext } from '@/orgControl/keptScope';
 import { logger } from '@/ui/logger';
 
 export type InputControlPolicyOutcome = { kind: 'response'; body: Record<string, unknown> } | { kind: 'failed' };
 
 /** `known`: a rule (or none) was received for the account, or `unknown` was already said for it. */
-type State = { accountKey: string; rule: InputControlPolicy | null; known: boolean };
+type State = { account: string; key: string; rule: InputControlPolicy | null; known: boolean };
 
 let state: State | null = null;
 
@@ -72,13 +72,18 @@ function keep(dir: string, accountKey: string, rule: InputControlPolicy | null):
     }
 }
 
-/** One mcp-config answer (or its failure) for the account `token` belongs to. */
-export function recordInputControlPolicy(token: string, outcome: InputControlPolicyOutcome, dir: string): void {
-    const accountKey = createHash('sha256').update(token).digest('hex').slice(0, 24);
-    if (state?.accountKey !== accountKey) {
-        const kept = readKept(dir, accountKey);
-        state = { accountKey, rule: kept, known: kept !== null };
+/** One mcp-config answer (or its failure) for the account `token` belongs to, in the conversation `context` names. */
+export function recordInputControlPolicy(token: string, outcome: InputControlPolicyOutcome, dir: string, context: ControlContext = {}): void {
+    const account = accountKeyOf(token);
+    // A lost answer keeps what this process already follows (aplus-dev-studio-desktop specs/org-control-org-scope R14).
+    if (outcome.kind !== 'failed' || state?.account !== account) {
+        const key = keptRuleKey(token, outcome, dir, context);
+        if (state?.key !== key) {
+            const kept = readKept(dir, key);
+            state = { account, key, rule: kept, known: kept !== null };
+        }
     }
+    if (!state) return;
     const next = outcome.kind === 'failed' ? undefined : parse(outcome.body);
     if (next === undefined) {
         if (!state.known) {
@@ -90,7 +95,7 @@ export function recordInputControlPolicy(token: string, outcome: InputControlPol
     const changed = JSON.stringify(next) !== JSON.stringify(state.rule);
     state.rule = next;
     state.known = true;
-    if (changed) keep(dir, accountKey, next);
+    if (changed) keep(dir, state.key, next);
 }
 
 /** Beside the requirements state: the root the daemon names for every spawn, else this process's home. */

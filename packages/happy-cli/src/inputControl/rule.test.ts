@@ -69,6 +69,22 @@ describe('recordInputControlPolicy', () => {
         expect(currentInputControlRule()).toBeNull();
     });
 
+    // aplus-dev-studio-desktop specs/org-control-org-scope R14 — the last rule is kept per organization and found again
+    // for the same conversation when the server cannot be reached.
+    it('keeps one organization rule apart from another and finds it again for the same session offline', () => {
+        recordInputControlPolicy('token-a', { kind: 'response', body: { ...controlled, controlScope: { companyId: 'co-a' } } }, dir, { sessionId: 'session-a' });
+        resetInputControlPolicyForTest();
+        recordInputControlPolicy('token-a', { kind: 'response', body: { mcpServers: {}, controlScope: { companyId: 'co-b' } } }, dir, { sessionId: 'session-b' });
+        resetInputControlPolicyForTest();
+
+        recordInputControlPolicy('token-a', { kind: 'failed' }, dir, { sessionId: 'session-a' });
+        expect(currentInputControlRule()?.categories).toEqual(['rrn', 'secret']);
+        resetInputControlPolicyForTest();
+
+        recordInputControlPolicy('token-a', { kind: 'failed' }, dir, { sessionId: 'session-b' });
+        expect(currentInputControlRule()).toBeNull();
+    });
+
     it('runs unrestricted when no rule was ever received and records it as unknown once (R15)', () => {
         const debug = vi.spyOn(logger, 'debug');
 
