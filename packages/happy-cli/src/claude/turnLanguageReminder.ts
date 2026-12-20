@@ -29,7 +29,8 @@ const count = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 
 /** The script a person wrote in, or null when the text shows none of these scripts. */
 export function dominantScript(text: string): ScriptLanguage | null {
     const hangul = count(text, HANGUL), kana = count(text, KANA), han = count(text, HAN);
-    if (hangul >= MIN_SCRIPT_CHARS && hangul >= kana + han) return 'ko';
+    // Korean writers quote Japanese and Chinese; Japanese and Chinese writers rarely write Hangul.
+    if (hangul >= MIN_SCRIPT_CHARS) return 'ko';
     if (kana >= MIN_SCRIPT_CHARS) return 'ja';
     if (han >= MIN_SCRIPT_CHARS) return 'zh';
     return null;

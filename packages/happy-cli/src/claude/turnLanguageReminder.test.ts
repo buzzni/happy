@@ -13,6 +13,12 @@ describe('dominantScript', () => {
         expect(dominantScript('What did you change?')).toBeNull();
         expect(dominantScript('ls -la')).toBeNull();
     });
+
+    // People writing Korean quote Japanese or Chinese text; people writing those rarely write Hangul (#1542 review).
+    it('takes a Korean request that quotes Japanese or Chinese as Korean', () => {
+        expect(dominantScript('이 문장 번역해 줘: 進捗をメールで送ってください。今週の作業内容をまとめてください')).toBe('ko');
+        expect(dominantScript('이거 뜻이 뭐야? 请把进度发邮件给我，并总结本周的工作')).toBe('ko');
+    });
 });
 
 // A long Claude turn switched to English after an English tool error and wrote its final report in English
