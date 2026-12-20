@@ -1530,11 +1530,21 @@ describe('managed Claude setup-token runtime', () => {
     })
 
     // Desktop shows "update the app" for a refusal without a reason; none of these is fixed by an update.
+    it.each(['COMMAND_TIMEOUT', 'COMMAND_CANCELLED', 'COMMAND_FAILED'])('reports a failed probe separately and retries after %s', async kind => {
+      const { runtime, execFile } = fakeMachine([], null)
+      execFile.mockRejectedValueOnce(new AiCredentialRuntimeError(kind))
+      expect(await runtime.capabilities()).toMatchObject({
+        newSessionProfileBinding: false, newSessionProfileBindingReason: 'TOKEN_RUNTIME_PROBE_FAILED',
+      })
+      expect(await runtime.capabilities()).toMatchObject({ newSessionProfileBinding: true })
+    })
+
     it('names why it cannot bind a new session', async () => {
       expect(await fakeMachine([], null).runtime.capabilities()).not.toHaveProperty('newSessionProfileBindingReason')
       for (const [options, reason] of [
         [{ runtime: 'missing' }, 'TOKEN_RUNTIME_MISSING'],
-        [{ runtime: 'unmarked' }, 'TOKEN_RUNTIME_UNSUPPORTED'],
+        [{ runtime: 'unmarked' }, 'TOKEN_RUNTIME_PROBE_FAILED'], // The command itself fails on this build.
+        [{ capabilities: { version: 1 } }, 'TOKEN_RUNTIME_UNSUPPORTED'],
         [{ binding: false }, 'STUDIO_ORIGIN_MISSING'],
         [{ binding: 'key-unavailable' }, 'BINDING_KEY_UNAVAILABLE'],
       ] as const) {

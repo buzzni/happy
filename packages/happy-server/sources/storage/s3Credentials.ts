@@ -34,6 +34,8 @@ export const S3_CREDENTIAL_REFRESH_MARGIN_MS = 20 * 60 * 1000;
  * the still-valid credentials keep serving while the next call retries.
  */
 const STALE_FALLBACK_MIN_MS = 60 * 1000;
+// Keep a minute of headroom beyond the 15-minute attachment URL lifetime.
+const BACKGROUND_REFRESH_MIN_MS = 16 * 60 * 1000;
 
 /** The SDK provider's private members this subclass relies on. */
 type IamAwsProviderInternals = {
@@ -65,6 +67,12 @@ export class EarlyRefreshIamAwsProvider extends IamAwsProvider {
             this.inflight = this.refresh().finally(() => {
                 this.inflight = null;
             });
+            // Observe a background failure once per refresh. Foreground callers still await
+            // the original promise, and the next request can retry after finally runs.
+            void this.inflight.catch(() => {});
+        }
+        if (this.current && this.now() + BACKGROUND_REFRESH_MIN_MS < this.currentExpiresAtMs) {
+            return this.current;
         }
         try {
             return await this.inflight;

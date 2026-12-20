@@ -186,18 +186,19 @@ describe('Codex goal pause and resume', () => {
     }, 20_000);
 
     it.each(['clear', 'resume'])('a failed %s cannot cancel a stop while the first objective is pending', async action => {
-        let rejected = false;
+        let rejected: unknown;
         duringTurn = async () => {
             setGoal.mockImplementationOnce(async () => {
                 await rpc.get('abort')!({});
                 if (action === 'resume') setGoal.mockRejectedValueOnce(new Error('offline'));
-                try { await rpc.get('goal-action')!({ action }); } catch { rejected = true; }
+                try { await rpc.get('goal-action')!({ action }); } catch (error) { rejected = error; }
                 return { goal: goalOf('active') };
             });
             await rpc.get('goal-action')!({ action: 'edit', objective: 'ship it' });
         };
         await run();
-        expect(rejected).toBe(true);
+        expect(rejected).toEqual(new Error(action === 'clear'
+            ? 'No goal was cleared' : 'Codex goal actions are not supported by this runtime'));
         expect(calls).toEqual(['interrupt', 'setGoal:paused']);
     }, 20_000);
 

@@ -1847,7 +1847,7 @@ export async function runCodex(opts: {
     const handleCodexGoalCommand = async (
         command: CodexGoalCommand,
         threadId: string,
-    ): Promise<boolean> => {
+    ): Promise<boolean | null> => {
         /*
          * The same refusal the `goal-action` RPC makes, here at the one place a
          * `/goal` text is executed — whichever way it reached the queue. A
@@ -1864,7 +1864,7 @@ export async function runCodex(opts: {
         try {
             if (command.type === 'clear') {
                 const result = await client.clearGoal({ threadId });
-                if (result.cleared === false) return false;
+                if (result.cleared === false) return null;
                 if (action < goalActionRevision || client.threadId !== threadId) return true;
                 goalActionRevision = action;
                 stoppedGoalThread = null;
@@ -2017,6 +2017,7 @@ export async function runCodex(opts: {
             authRecovery.assertReady();
         }
         const handled = await handleCodexGoalCommand(command, threadId);
+        if (handled === null) throw new Error('No goal was cleared');
         if (!handled) {
             throw new Error('Codex goal actions are not supported by this runtime');
         }

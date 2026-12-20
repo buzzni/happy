@@ -592,6 +592,11 @@ async function runClaudeRemote(
     const hasMcpServers = Object.keys(mergedMcpServers).length > 0;
     const isolatedAutomation = isAutomationExecutionSessionId(opts.lessons?.sessionId);
     const observeWorkspaceExit = isolatedAutomation || opts.workspaceExitObservation === true;
+    // The SDK response iterator starts only after the warm turn is admitted.
+    // Observe an earlier process exit independently so we never spend a grant on a dead provider.
+    let providerExited = false;
+    let resolveExit: (() => void) | undefined;
+    const warmExit = opts.appWarm ? new Promise<void>(resolve => { resolveExit = resolve; }) : null;
     const automationProcesses: ChildProcess[] = [];
     let automationBackgroundTasks: Set<string> | null = null;
     let automationBackgroundLevelSeen = false;
@@ -674,7 +679,7 @@ async function runClaudeRemote(
          * delivered rather than when the process dies. This seam is the only
          * place that holds the object the kernel reports to.
          */
-        spawnClaudeCodeProcess: (processSandbox || writerProcessTree || opts.providerExitObserver)
+        spawnClaudeCodeProcess: (processSandbox || writerProcessTree || opts.providerExitObserver || warmExit)
             ? (spawnOptions) => {
                 const child = processSandbox ? processSandbox.spawn(spawnOptions) : spawn(spawnOptions.command, spawnOptions.args, {
                     cwd: spawnOptions.cwd,
@@ -684,6 +689,11 @@ async function runClaudeRemote(
                     windowsHide: true,
                     stdio: ['pipe', 'pipe', 'inherit'],
                 });
+                if (warmExit) {
+                    const ended = () => { providerExited = true; resolveExit?.(); };
+                    child.once('exit', ended);
+                    child.once('error', ended);
+                }
                 writerProcessTree?.track(child);
                 if (observeWorkspaceExit) {
                     automationProcesses.push(child);
@@ -1076,7 +1086,11 @@ function readTurnText(content: unknown): string {
      * not run: its tools would answer the end user without knowing who they are.
      */
     const takeWarmTurn = async (warm: ClaudeAppWarmStart) => {
-        const first = await opts.nextMessage();
+        const first = warmExit ? await Promise.race([opts.nextMessage(), warmExit]) : await opts.nextMessage();
+        if (providerExited && !opts.signal?.aborted) {
+            messages.end();
+            throw new AppWarmTurnError('provider exited before the first turn');
+        }
         if (!first || queryClosed || opts.signal?.aborted) {
             messages.end();
             return;

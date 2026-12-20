@@ -111,6 +111,8 @@ import { configuration } from '@/configuration';
 
 const PHONE_RELAY_STATUS: Record<PhoneRelayFailure, number> = {
   METHOD_NOT_ALLOWED: 400,
+  PHONE_RELAY_FORBIDDEN: 403,
+  PHONE_RELAY_CHECK_FAILED: 503,
   PHONE_NOT_CONNECTED: 503,
   PHONE_UNREACHABLE: 504,
   PHONE_REFUSED: 502,

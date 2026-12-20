@@ -22,7 +22,7 @@ export const PHONE_RELAY_TIMEOUT_MS = 20_000
 
 export type PhoneRpcCall = (payload: { method: string; params: unknown; timeoutMs: number }) => Promise<{ ok: boolean; result?: unknown; error?: string }>
 
-export type PhoneRelayFailure = 'METHOD_NOT_ALLOWED' | 'PHONE_NOT_CONNECTED' | 'PHONE_UNREACHABLE' | 'PHONE_REFUSED' | 'PHONE_RESPONSE_INVALID'
+export type PhoneRelayFailure = 'METHOD_NOT_ALLOWED' | 'PHONE_RELAY_FORBIDDEN' | 'PHONE_RELAY_CHECK_FAILED' | 'PHONE_NOT_CONNECTED' | 'PHONE_UNREACHABLE' | 'PHONE_REFUSED' | 'PHONE_RESPONSE_INVALID'
 export type PhoneRelayResult = { ok: true; result: unknown } | { ok: false; code: PhoneRelayFailure; detail?: string }
 
 function isMethod(method: string): method is AgentBrowserPhoneMethod {
@@ -54,6 +54,14 @@ export function createAgentBrowserPhoneRelay({ machineId, machineKey, rpcCall }:
                 return { ok: false, code: 'PHONE_UNREACHABLE' }
             }
             if (!response.ok) {
+                // The server acknowledges these failures before forwarding the RPC to the phone.
+                if (response.error === 'work-machine-execution-lookup-failed') {
+                    return { ok: false, code: 'PHONE_RELAY_CHECK_FAILED', detail: response.error }
+                }
+                if (response.error === 'work-machine-execution-not-authorized' || response.error === 'work-machine-credential-required'
+                    || response.error === 'relay-machine-scope') {
+                    return { ok: false, code: 'PHONE_RELAY_FORBIDDEN', detail: response.error }
+                }
                 // The server's answer when no socket registered the method: the AI browser screen is not open.
                 return response.error === 'RPC method not available'
                     ? { ok: false, code: 'PHONE_NOT_CONNECTED' }
