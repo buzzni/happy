@@ -893,6 +893,48 @@ describe('claudeRemote', () => {
         }
     });
 
+    it('stops the earlier idle MCP retries when the provider opens another turn while waiting for input', async () => {
+        const firstStop = vi.fn();
+        const retryWhileIdle = vi.spyOn(McpRuntimeRecovery.prototype, 'retryWhileIdle')
+            .mockReturnValueOnce(firstStop)
+            .mockReturnValue(vi.fn());
+        vi.mocked(query).mockReturnValue({
+            setPermissionMode: vi.fn(),
+            mcpServerStatus: vi.fn(async () => []),
+            async *[Symbol.asyncIterator]() {
+                yield { type: 'result', subtype: 'success' };
+                // A turn the provider opens itself (e.g. a background task report) ends while input is still awaited.
+                yield { type: 'result', subtype: 'success' };
+            },
+        } as any);
+        let messageCount = 0;
+
+        try {
+            await claudeRemote({
+                sessionId: null,
+                path: process.cwd(),
+                allowedTools: [],
+                hookSettingsPath: '/tmp/happy-test-settings.json',
+                nextMessage: () => {
+                    messageCount += 1;
+                    return messageCount === 1 ? Promise.resolve({ message: 'hello', mode }) : new Promise(() => {});
+                },
+                onReady: vi.fn(),
+                canCallTool: async () => ({ behavior: 'allow' }) as any,
+                isAborted: () => false,
+                onSessionFound: vi.fn(),
+                onThinkingChange: vi.fn(),
+                onMessage: vi.fn(),
+            } as any);
+
+            expect(retryWhileIdle).toHaveBeenCalledTimes(2);
+            expect(firstStop).toHaveBeenCalled();
+            expect(firstStop.mock.invocationCallOrder[0]).toBeLessThan(retryWhileIdle.mock.invocationCallOrder[1]);
+        } finally {
+            retryWhileIdle.mockRestore();
+        }
+    });
+
     it('does not dispatch a protected turn when the checkpoint gate fails', async () => {
         const calls: string[] = [];
         vi.mocked(query).mockImplementation(() => {
