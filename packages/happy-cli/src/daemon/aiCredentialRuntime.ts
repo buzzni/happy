@@ -3307,8 +3307,10 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     // projection may be checked against disk during that read. Never overtake
     // a writer or start a second CLI read on a miss while status is running.
     const observation = deps.readWindowsSwapRoster && setupTokenListCache ? observing : undefined
+    // Taken at queue time: a mutation invalidates before it queues, so a read it overtakes in
+    // revision must not cache the list it reads before that mutation runs.
+    const revision = rosterRevision
     return serialize(async () => {
-      const revision = rosterRevision
       const cached = setupTokenListCache
       const age = cached ? deps.now() - cached.at : Number.POSITIVE_INFINITY
       if (cached && age >= 0) {

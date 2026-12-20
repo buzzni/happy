@@ -6,7 +6,7 @@ function setup() {
  const collect=vi.fn(async(_row:any,_signal:AbortSignal)=>{})
  const roster=vi.fn(async()=>rows)
  const scheduler=createPersonalProbeScheduler({now:()=>now,online:()=>online,inUse:()=>active,roster,collect})
- return {scheduler,collect,rows,reads:()=>roster.mock.calls.length,advance:(n:number)=>{now+=n},offline:()=>{online=false},inactive:()=>{active=false},active:()=>{active=true},replace:()=>{rows=[{...rows[0],credentialGeneration:2}]}}
+ return {scheduler,collect,rows,roster,reads:()=>roster.mock.calls.length,advance:(n:number)=>{now+=n},offline:()=>{online=false},inactive:()=>{active=false},active:()=>{active=true},replace:()=>{rows=[{...rows[0],credentialGeneration:2}]}}
 }
 describe('resident personal scheduler',()=>{
  it('defaults off, requires online Claude use, and waits15min between starts',async()=>{
@@ -65,6 +65,14 @@ describe('resident personal scheduler',()=>{
   s.collect.mockImplementation(async(_row,abort)=>new Promise<void>(resolve=>abort.addEventListener('abort',()=>resolve())))
   await s.scheduler.tick();await s.scheduler.tick();await s.scheduler.tick();expect(s.reads()).toBe(6)
   s.scheduler.close()
+ })
+ it('reads again when invalidated while a roster read is still pending',async()=>{
+  const s=setup();let release!:()=>void
+  s.roster.mockImplementationOnce(()=>new Promise(resolve=>{release=()=>resolve(s.rows)}))
+  const pending=s.scheduler.tick();expect(s.reads()).toBe(1)
+  // A consent change lands while cswap is still listing: the list being read predates it.
+  s.scheduler.invalidate();release();await pending
+  await s.scheduler.tick();expect(s.reads()).toBe(2)
  })
 })
 

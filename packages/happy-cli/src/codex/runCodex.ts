@@ -3403,20 +3403,28 @@ export async function runCodex(opts: {
                     if (lessonFrame.pendingSteer) preemptLessonReview();
                     if (latestCodexFailure && !upgradeRetry && codexUpgradeRequired(latestCodexFailure, await codexSelfUpdate.runningVersion)) {
                         if (owningForegroundSignal.aborted || inputWasStopped()) continue;
+                        // A channel request runs once: its lifecycle refuses a second execution, so it is not retried.
+                        const retryAfterUpdate = message.channelRequestId === undefined;
                         // Saycode Desktop's staging patch reads this tag as "self-update is built in" and leaves the bundle alone.
                         logger.debug('[codex-self-update] Codex CLI is too old for this turn; updating it and retrying once');
-                        messageBuffer.addMessage('Updating Codex CLI and retrying...', 'status');
-                        session.sendSessionEvent({ type: 'message', message: 'Codex CLI가 오래되어 자동 업데이트 중입니다. 완료 후 요청을 다시 시도합니다.' });
+                        messageBuffer.addMessage(retryAfterUpdate ? 'Updating Codex CLI and retrying...' : 'Updating Codex CLI...', 'status');
+                        session.sendSessionEvent({ type: 'message', message: retryAfterUpdate
+                            ? 'Codex CLI가 오래되어 자동 업데이트 중입니다. 완료 후 요청을 다시 시도합니다.'
+                            : 'Codex CLI가 오래되어 자동 업데이트 중입니다.' });
                         try {
                             const updatedVersion = await codexSelfUpdate.update();
                             if (owningForegroundSignal.aborted || inputWasStopped()) continue;
                             await client.reconnectAndResumeThread();
                             codexSelfUpdate.markRunning(updatedVersion);
                             if (owningForegroundSignal.aborted || inputWasStopped()) continue;
-                            upgradeQueue.pending = { message, localSkillScope, stopRevision: stopAtAdmission };
-                            messageBuffer.addMessage('Codex CLI updated; retrying request', 'status');
-                            session.sendSessionEvent({ type: 'message', message: 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.' });
-                            continue;
+                            if (retryAfterUpdate) {
+                                upgradeQueue.pending = { message, localSkillScope, stopRevision: stopAtAdmission };
+                                messageBuffer.addMessage('Codex CLI updated; retrying request', 'status');
+                                session.sendSessionEvent({ type: 'message', message: 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.' });
+                                continue;
+                            }
+                            messageBuffer.addMessage('Codex CLI updated; send the request again', 'status');
+                            session.sendSessionEvent({ type: 'message', message: 'Codex CLI 업데이트가 완료되었습니다. 요청을 다시 보내 주세요.' });
                         } catch (updateError) {
                             const detail = updateError instanceof Error ? updateError.message : String(updateError);
                             session.sendSessionEvent({ type: 'message', message: `Codex CLI 자동 업데이트에 실패했습니다: ${detail}` });
@@ -3616,7 +3624,8 @@ export async function runCodex(opts: {
                     });
                     if (exitAfterFirstTurn) {
                         runOnceTurnEnded = true;
-                        if (capacityRetryTimer === null) {
+                        // A retry queued after a Codex self-update still has to run.
+                        if (capacityRetryTimer === null && upgradeQueue.pending === null) {
                             logger.debug('[codex]: Automation turn completed, exiting run-once session');
                             shouldExit = true;
                         } else {
