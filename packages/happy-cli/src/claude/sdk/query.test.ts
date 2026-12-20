@@ -55,6 +55,15 @@ describe('query adapter', () => {
         expect(lastOptions().hooks).toBeUndefined();
     });
 
+    // The English text a real long turn drifted after was a failed tool call's error (#1542 review).
+    it('adds the same line next to a failed tool call\'s error', async () => {
+        query({ prompt: 'p', options: { postToolUseContext: (result) => result === 'long error' ? 'note' : undefined } });
+        const failure = (lastOptions().hooks as { PostToolUseFailure: Array<{ hooks: Array<(input: object) => Promise<object>> }> }).PostToolUseFailure[0]!.hooks[0]!;
+
+        await expect(failure({ hook_event_name: 'PostToolUseFailure', error: 'long error' })).resolves.toEqual({ hookSpecificOutput: { hookEventName: 'PostToolUseFailure', additionalContext: 'note' } });
+        await expect(failure({ hook_event_name: 'PostToolUseFailure', error: 'short' })).resolves.toEqual({});
+    });
+
     it('renders current instructions on resume even if Claude recorded an earlier prompt', () => {
         query({ prompt: 'next', options: { resume: 'conversation', appendSystemPrompt: '현재 지시' } });
         expect(lastOptions().systemPrompt).toEqual({ type: 'preset', preset: 'claude_code', append: '현재 지시', snapshot: false });

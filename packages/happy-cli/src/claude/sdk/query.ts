@@ -35,18 +35,20 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     const settings = resolveSettings(opts, endpointRouting, hooks)
     const postToolUseContext = opts?.postToolUseContext
     if (postToolUseContext) {
-        hooks.PostToolUse = [{ hooks: [async input => {
-            if (input.hook_event_name !== 'PostToolUse') return {}
+        // A failed call's error is a tool result Claude reads too: the same line goes after it.
+        const contextFor = (event: 'PostToolUse' | 'PostToolUseFailure', result: unknown) => {
             let additionalContext: string | undefined
             try {
-                additionalContext = postToolUseContext(input.tool_response)
+                additionalContext = postToolUseContext(result)
             } catch (error) {
-                logger.debug('[query] PostToolUse context failed', error)
+                logger.debug(`[query] ${event} context failed`, error)
             }
             if (!additionalContext) return {}
-            logger.debug(`[query] PostToolUse context added (${additionalContext.length} chars)`)
-            return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } }
-        }] }]
+            logger.debug(`[query] ${event} context added (${additionalContext.length} chars)`)
+            return { hookSpecificOutput: { hookEventName: event, additionalContext } }
+        }
+        hooks.PostToolUse = [{ hooks: [async input => input.hook_event_name === 'PostToolUse' ? contextFor('PostToolUse', input.tool_response) : {}] }]
+        hooks.PostToolUseFailure = [{ hooks: [async input => input.hook_event_name === 'PostToolUseFailure' ? contextFor('PostToolUseFailure', input.error) : {}] }]
     }
 
     // A resumed SDK session can otherwise replay its first system prompt even after a change or reset.
