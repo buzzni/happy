@@ -26,6 +26,7 @@ export class WorkflowSharing {
   constructor(
     private db: Database,
     private member: (owner: Owner, tx: Sql) => Promise<boolean>,
+    private portable: (owner: Owner, sealed: string) => Promise<Rules>,
     private seal: (recipient: Owner, rules: Rules) => Promise<string>,
   ) {}
 
@@ -35,6 +36,12 @@ export class WorkflowSharing {
     return this.db.transaction(async tx => {
       if (await this.member(actor, tx) !== true || (to !== null && (!to || to === actor.account ||
           await this.member({ ...actor, account: to }, tx) !== true))) throw Error('denied')
+      const versionRow = await tx.query<{ definition: string }>(`SELECT v.definition FROM wf_version v
+        JOIN wf_asset a ON a.id=v.asset WHERE a.org=$1 AND a.account=$2 AND a.id=$3 AND v.version=$4`,
+      [actor.org, actor.account, asset, version])
+      requireOne(versionRow.rows)
+      const stored = snapshot(await this.portable(actor, versionRow.rows[0].definition))
+      if (JSON.stringify(stored) !== JSON.stringify(rules)) throw Error('review mismatch')
       const id = update ?? randomUUID()
       const keys = [actor.org, actor.account, asset, version, to, JSON.stringify(rules), id]
       const result = update === undefined

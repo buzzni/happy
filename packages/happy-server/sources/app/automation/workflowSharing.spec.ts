@@ -12,6 +12,7 @@ const db = new WorkflowStore(pg)
 const members = new Set(['A', 'B', 'C'])
 const rules = { mode: 'pr', suggestions: 'ask', weekdays: true, cadence: 'hourly' } as const
 const service = new WorkflowSharing(pg, async actor => members.has(actor.account),
+  async (_, ref) => ({ ...rules, weekdays: ref === 'private secret' }),
   async actor => 'sealed-for-' + actor.account)
 beforeAll(async () => {
   await pg.exec(workflowSchema)
@@ -50,4 +51,8 @@ it('checks current organization membership for list, copy and explicit revision 
   expect(await service.copy(c, id, 2, 1)).toBe(copy)
   expect((await pg.query('SELECT definition FROM wf_version WHERE asset=$1 ORDER BY version', [copy])).rows)
     .toEqual([{ definition: 'sealed-for-C' }, { definition: 'sealed-for-C' }])
+})
+
+it('rejects a valid rule set that differs from the requested sealed revision', async () => {
+  await expect(service.publish(a, 'private', 1, b.account, { ...rules, cadence: 'weekly' })).rejects.toThrow()
 })
