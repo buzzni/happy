@@ -12,6 +12,7 @@ export type Execution = {
   checks?: (head: string, draft: string) => Promise<boolean>
   dm?: boolean
   journal: {
+    question(): Promise<string>
     approval?: (head: string) => Promise<{ state: string }>
     open(step: Step, subject: string): Promise<Intent>
     settle(request: string, result: string): Promise<void>
@@ -22,7 +23,7 @@ export type Execution = {
   lookup(action: Action): Promise<Receipt | null>
 }
 
-async function perform(env: Execution, step: Step, subject: string) {
+async function perform(env: Execution, step: Step, subject: string, ready?: () => Promise<boolean>) {
   if (await env.access(step) !== true) return { stop: 'blocked' } as const
   const intent = await env.journal.open(step, subject)
   if (!intent.fresh && intent.result) return { value: intent.result }
@@ -31,12 +32,15 @@ async function perform(env: Execution, step: Step, subject: string) {
   // Never release an intent after the transport has been called, even if it threw.
   let permitted = false
   try {
-    permitted = await env.access(step) === true &&
-      (!intent.fresh || step !== 'draft' || (!!env.publish && await env.current?.(subject) === true))
+    if (await env.access(step) !== true) return { stop: 'blocked' } as const
+    if (intent.fresh && ready && !await ready()) return { stop: 'checks' } as const
+    if (intent.fresh && step === 'draft' && (!env.publish || await env.current?.(subject) !== true)) {
+      return { stop: 'blocked' } as const
+    }
+    permitted = true
   } finally {
     if (intent.fresh && !permitted) await intent.cancelUnsent()
   }
-  if (!permitted) return { stop: 'blocked' } as const
   let receipt: Receipt | null
   if (!intent.fresh) receipt = await env.lookup(action)
   else if (step === 'draft') receipt = await env.publish!({ ...action, step })
@@ -51,7 +55,10 @@ async function perform(env: Execution, step: Step, subject: string) {
 }
 
 export async function runFeedback(item: string, route: 'bug' | 'ask' | 'summary', env: Execution) {
-  if (route === 'ask') return 'needs-owner'
+  if (route === 'ask') {
+    await env.journal.question()
+    return 'needs-owner'
+  }
   if (route !== 'bug' && route !== 'summary') return 'blocked'
   let reportSubject = item
   let ready = async () => true
@@ -73,11 +80,11 @@ export async function runFeedback(item: string, route: 'bug' | 'ask' | 'summary'
     ready = async () => await env.current?.(head) === true && await env.checks?.(head, draft.value) === true
   }
   if (!await ready()) return 'checks'
-  const report = await perform(env, 'report', reportSubject)
+  const report = await perform(env, 'report', reportSubject, ready)
   if (report.stop) return report.stop
   if (env.dm) {
     if (!await ready()) return 'checks'
-    const delivery = await perform(env, 'dm', report.value)
+    const delivery = await perform(env, 'dm', report.value, ready)
     if (delivery.stop) return delivery.stop
   }
   await env.journal.finish()

@@ -5,7 +5,7 @@ type Rules = {
   mode: 'pr' | 'summary'; suggestions: 'ask' | 'report'
   weekdays: boolean; cadence: 'hourly' | 'daily' | 'weekly'
 }
-type Share = { id: string; version: number; rules: Rules }
+type Share = { publisher: string; id: string; version: number; rules: Rules }
 type Copy = { asset: string; received: number; applied: number; latest: number }
 
 function snapshot(input: unknown): Rules {
@@ -19,7 +19,7 @@ function snapshot(input: unknown): Rules {
   return { mode, suggestions, weekdays, cadence }
 }
 
-const visible = `SELECT s.id,s.version,s.rules FROM wf_share s JOIN wf_asset a ON a.id=s.asset
+const visible = `SELECT a.account AS publisher,s.id,s.version,s.rules FROM wf_share s JOIN wf_asset a ON a.id=s.asset
   WHERE a.org=$1 AND a.account<>$2 AND (s.recipient IS NULL OR s.recipient=$2) AND NOT s.ended`
 
 export class WorkflowSharing {
@@ -36,6 +36,7 @@ export class WorkflowSharing {
     return this.db.transaction(async tx => {
       if (await this.member(actor, tx) !== true || (to !== null && (!to || to === actor.account ||
           await this.member({ ...actor, account: to }, tx) !== true))) throw Error('denied')
+      if ((await tx.query('SELECT 1 FROM wf_copy WHERE asset=$1', [asset])).rows.length) throw Error('denied')
       const versionRow = await tx.query<{ definition: string }>(`SELECT v.definition FROM wf_version v
         JOIN wf_asset a ON a.id=v.asset WHERE a.org=$1 AND a.account=$2 AND a.id=$3 AND v.version=$4`,
       [actor.org, actor.account, asset, version])
@@ -58,7 +59,12 @@ export class WorkflowSharing {
   async list(actor: Owner) {
     return this.db.transaction(async tx => {
       if (await this.member(actor, tx) !== true) return []
-      return (await tx.query<Share>(visible, [actor.org, actor.account])).rows
+      const { rows } = await tx.query<Share>(visible, [actor.org, actor.account])
+      const active = new Map<string, boolean>()
+      for (const { publisher } of rows) {
+        if (!active.has(publisher)) active.set(publisher, await this.member({ org: actor.org, account: publisher }, tx))
+      }
+      return rows.filter(row => active.get(row.publisher) === true).map(({ id, version, rules }) => ({ id, version, rules }))
     })
   }
 
@@ -71,7 +77,8 @@ export class WorkflowSharing {
     return this.db.transaction(async tx => {
       const keys = [actor.org, actor.account, id]
       const share = (await tx.query<Share>(visible + ' AND s.id=$3 FOR UPDATE OF s', keys)).rows[0]
-      if (!share || share.version !== reviewed || await this.member(actor, tx) !== true) throw Error('unavailable')
+      if (!share || share.version !== reviewed || await this.member(actor, tx) !== true ||
+          await this.member({ org: actor.org, account: share.publisher }, tx) !== true) throw Error('unavailable')
       const old = (await tx.query<Copy>(`SELECT c.asset,c.received,c.applied,a.latest FROM wf_copy c
         JOIN wf_asset a ON a.id=c.asset WHERE c.org=$1 AND c.account=$2 AND c.share=$3 FOR UPDATE OF a`, keys)).rows[0]
       if (old?.received === reviewed) return old.asset

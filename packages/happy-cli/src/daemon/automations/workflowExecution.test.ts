@@ -7,6 +7,7 @@ function setup() {
   const env: Execution = {
     access: async () => true,
     journal: {
+      question: async () => 'question',
       async open(step, subject) {
         const request = step + ':' + subject
         const prior = entries.get(request)
@@ -117,4 +118,30 @@ it('releases a new intent only when access stops before execution', async () => 
   expect(calls).toEqual([])
   expect(await runFeedback('글', 'summary', env)).toBe('done')
   expect(calls).toEqual(['report'])
+})
+
+it.each(['report', 'dm'] as const)('rechecks CI after opening a fresh %s intent and retries only the unsent step', async step => {
+  const { env, calls } = setup()
+  let green = true
+  let drop = true
+  const open = env.journal.open
+  env.journal.open = async (next, subject) => {
+    const intent = await open(next, subject)
+    if (drop && next === step) green = false
+    return intent
+  }
+  env.current = async () => true
+  env.checks = async () => green
+  env.journal.approval = async () => ({ state: 'approved' })
+  env.dm = true
+  env.publish = async a => { calls.push(a.step); return { ...a, result: 'draft' } }
+  const execute = env.execute
+  env.execute = async a => ({ ...(await execute(a))!, result: a.subject, reproduced: true,
+    independent: true, unresolved: 0, passed: true })
+  expect(await runFeedback('글', 'bug', env)).toBe('checks')
+  expect(calls).not.toContain(step)
+  drop = false
+  green = true
+  expect(await runFeedback('글', 'bug', env)).toBe('done')
+  expect(calls.slice(7)).toEqual(['draft', 'report', 'dm'])
 })

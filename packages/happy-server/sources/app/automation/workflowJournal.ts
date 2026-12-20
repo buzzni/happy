@@ -47,12 +47,27 @@ export class WorkflowJournal {
     })
   }
 
-  async answer(actor: Owner, answer: 'summary' | 'skip') {
+  async question() {
+    return this.locked(async tx => {
+      const now = this.clock()
+      const keys = [this.binding.id, this.item]
+      await tx.query(`UPDATE wf_item SET question_id=$3,question_expires=$4
+        WHERE binding=$1 AND item=$2 AND route='ask' AND (question_id IS NULL OR question_expires <= $5)`,
+      [...keys, randomUUID(), now + 900000, now])
+      const { rows } = await tx.query<{ question_id: string }>(
+        "SELECT question_id FROM wf_item WHERE binding=$1 AND item=$2 AND route='ask'", keys)
+      requireOne(rows)
+      return rows[0].question_id
+    })
+  }
+
+  async answer(actor: Owner, id: string, answer: 'summary' | 'skip') {
     if (actor.account !== this.binding.account || actor.org !== this.binding.org) throw Error('wrong owner')
     if (answer !== 'summary' && answer !== 'skip') throw Error('invalid answer')
     await this.locked(async tx => {
-      requireOne((await tx.query(`UPDATE wf_item SET route=$3,done=$4 WHERE binding=$1 AND item=$2
-        AND route='ask' RETURNING item`, [this.binding.id, this.item, answer, answer === 'skip'])).rows)
+      requireOne((await tx.query(`UPDATE wf_item SET route=$3,done=$4,question_id=NULL,question_expires=NULL
+        WHERE binding=$1 AND item=$2 AND route='ask' AND question_id=$5 AND question_expires>$6
+        RETURNING item`, [this.binding.id, this.item, answer, answer === 'skip', id, this.clock()])).rows)
     })
   }
 

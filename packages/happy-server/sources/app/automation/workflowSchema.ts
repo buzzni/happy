@@ -17,6 +17,7 @@ CREATE TABLE wf_binding (
 CREATE TABLE wf_item (
   binding text REFERENCES wf_binding, item text NOT NULL,
   route text CHECK (route IN ('ask','bug','summary','skip')),
+  question_id text, question_expires bigint,
   done boolean NOT NULL DEFAULT false, PRIMARY KEY(binding,item)
 );
 

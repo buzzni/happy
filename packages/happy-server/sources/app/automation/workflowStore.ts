@@ -60,6 +60,8 @@ export class WorkflowStore {
     await this.db.transaction(async tx => {
       requireOne((await tx.query(`UPDATE wf_binding b SET active=false, ticket=NULL, expires=NULL, boundary=NULL
         FROM wf_asset a WHERE ${matchBinding} RETURNING b.id`, params(b))).rows)
+      await tx.query(`UPDATE wf_item SET question_id=NULL,question_expires=NULL
+        WHERE binding=$1 AND question_id IS NOT NULL`, [b.id])
       await tx.query(`UPDATE wf_approval SET expires=0 WHERE binding=$1 AND state IN ('pending','approved')`, [b.id])
     })
   }

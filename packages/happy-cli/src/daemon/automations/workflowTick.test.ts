@@ -15,6 +15,7 @@ function host(): WorkflowHost {
     pin: async (_, route) => route,
     execution: () => ({
       journal: {
+        question: async () => 'question',
         open: async (step) => {
           expect(step).toBe('report')
           return { fresh: true, request: 'q', cancelUnsent: async () => {} }

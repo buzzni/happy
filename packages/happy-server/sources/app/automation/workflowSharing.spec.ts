@@ -56,3 +56,17 @@ it('checks current organization membership for list, copy and explicit revision 
 it('rejects a valid rule set that differs from the requested sealed revision', async () => {
   await expect(service.publish(a, 'private', 1, b.account, { ...rules, cadence: 'weekly' })).rejects.toThrow()
 })
+
+it('does not redistribute received copies or let a departed publisher keep offering them', async () => {
+  const id = await service.publish(a, 'private', 1, null, rules)
+  const copy = await service.copy(b, id, 1)
+  await expect(service.publish(b, copy, 1, c.account, rules)).rejects.toThrow('denied')
+  members.delete('A')
+  try {
+    expect(await service.list(c)).toEqual([])
+    await expect(service.copy(c, id, 1)).rejects.toThrow('unavailable')
+    expect(await db.save(b, copy, 1, 'still mine')).toBe(2)
+  } finally {
+    members.add('A')
+  }
+})
