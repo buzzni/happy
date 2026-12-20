@@ -92,7 +92,8 @@ export function recordIntegrationPolicy(token: string, outcome: IntegrationPolic
     const account = accountKeyOf(token);
     // A lost answer keeps what this process already follows.
     if (outcome.kind === 'failed' && state?.account === account) return;
-    const key = keptRuleKey(token, outcome, dir, context);
+    const kept = keptRuleKey(token, outcome, dir, context);
+    const key = kept.key;
     if (state?.key !== key) state = { account, key, rule: readKept(dir, key) };
     if (outcome.kind === 'failed') return;
     const next = parse(outcome.body);
@@ -100,7 +101,10 @@ export function recordIntegrationPolicy(token: string, outcome: IntegrationPolic
     const changed = JSON.stringify(next && [...next.allowed].sort()) !== JSON.stringify(state.rule && [...state.rule.allowed].sort())
         || next?.customMcp !== state.rule?.customMcp;
     state.rule = next;
-    if (changed) keep(dir, key, next);
+    if (!changed) return;
+    keep(dir, key, next);
+    // The account file keeps the last restriction of any organization for a conversation never seen (keptScope).
+    if (kept.scoped && next) keep(dir, kept.accountKey, next);
 }
 
 /** Beside the requirements state: the root the daemon names for every spawn, else this process's home. */

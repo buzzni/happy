@@ -75,12 +75,15 @@ function keep(dir: string, accountKey: string, rule: InputControlPolicy | null):
 /** One mcp-config answer (or its failure) for the account `token` belongs to, in the conversation `context` names. */
 export function recordInputControlPolicy(token: string, outcome: InputControlPolicyOutcome, dir: string, context: ControlContext = {}): void {
     const account = accountKeyOf(token);
+    /** The account file to keep the last restriction in, when Studio named the organization. */
+    let scoped: string | null = null;
     // A lost answer keeps what this process already follows (aplus-dev-studio-desktop specs/org-control-org-scope R14).
     if (outcome.kind !== 'failed' || state?.account !== account) {
-        const key = keptRuleKey(token, outcome, dir, context);
-        if (state?.key !== key) {
-            const kept = readKept(dir, key);
-            state = { account, key, rule: kept, known: kept !== null };
+        const kept = keptRuleKey(token, outcome, dir, context);
+        scoped = kept.scoped ? kept.accountKey : null;
+        if (state?.key !== kept.key) {
+            const rule = readKept(dir, kept.key);
+            state = { account, key: kept.key, rule, known: rule !== null };
         }
     }
     if (!state) return;
@@ -95,7 +98,10 @@ export function recordInputControlPolicy(token: string, outcome: InputControlPol
     const changed = JSON.stringify(next) !== JSON.stringify(state.rule);
     state.rule = next;
     state.known = true;
-    if (changed) keep(dir, state.key, next);
+    if (!changed) return;
+    keep(dir, state.key, next);
+    // The account file keeps the last restriction of any organization for a conversation never seen (keptScope).
+    if (scoped && next) keep(dir, scoped, next);
 }
 
 /** Beside the requirements state: the root the daemon names for every spawn, else this process's home. */

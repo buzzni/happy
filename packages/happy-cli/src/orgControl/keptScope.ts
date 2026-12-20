@@ -2,10 +2,12 @@
  * Where the last organization control rule is kept on disk (aplus-dev-studio-desktop specs/org-control-org-scope R14).
  *
  * Studio judges integration and input control by the conversation's organization, and says which one with
- * `controlScope` for an account under control. The last rule is then kept per account and organization, and the
- * conversation (its project, else its session) is remembered with its organization, so a session that starts while
- * Studio is unreachable finds the same organization's rule. An answer without `controlScope` — an earlier Studio, or an
- * account under no control — keeps one rule per account as before, and so does a conversation never seen.
+ * `controlScope` for an account under control. The last rule is then kept per account and organization, and a project
+ * is remembered with its organization (projects are few; sessions are not), so a session of that project that starts
+ * while Studio is unreachable finds the same organization's rule. A conversation never seen this way (a new personal
+ * Chat) starts offline from the account file, which keeps the last restriction of any organization — stricter than
+ * needed at worst, never unchecked. An answer without `controlScope` (an earlier Studio, or an account under no
+ * control) keeps one rule per account as before.
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -33,10 +35,14 @@ function readControlScope(body: Record<string, unknown>): string | null | undefi
 }
 
 function conversationOf(context: ControlContext): string | null {
-    if (context.projectId) return `project:${context.projectId}`;
-    if (context.sessionId) return `session:${context.sessionId}`;
-    return null;
+    return context.projectId ? `project:${context.projectId}` : null;
 }
+
+/** Notes this process already wrote, so a turn does not rewrite an unchanged one. */
+const noted = new Map<string, string | null>();
+
+/** Which file an answer reads and keeps: `scoped` when Studio named the organization, beside the account file. */
+export type KeptRuleKey = { key: string; accountKey: string; scoped: boolean };
 
 function scopedKey(accountKey: string, companyId: string | null): string {
     return `${accountKey}-${hash(`scope:${companyId ?? ''}`)}`;
@@ -47,7 +53,7 @@ function conversationFile(dir: string, accountKey: string, conversation: string)
 }
 
 /**
- * The file key for this answer (or its failure). A response with `controlScope` also remembers the conversation's
+ * The file key for this answer (or its failure). A response with `controlScope` also remembers the project's
  * organization; a failure looks it up. Writing that note never throws — only the next offline start loses it.
  */
 export function keptRuleKey(
@@ -55,27 +61,32 @@ export function keptRuleKey(
     outcome: { kind: 'response'; body: Record<string, unknown> } | { kind: 'failed' },
     dir: string,
     context: ControlContext,
-): string {
+): KeptRuleKey {
     const accountKey = accountKeyOf(token);
+    const account = { key: accountKey, accountKey, scoped: false };
     const conversation = conversationOf(context);
     if (outcome.kind === 'response') {
         const companyId = readControlScope(outcome.body);
-        if (companyId === undefined) return accountKey;
+        if (companyId === undefined) return account;
         if (conversation) {
-            try {
-                mkdirSync(join(dir, 'conversations'), { recursive: true, mode: 0o700 });
-                writeFileSync(conversationFile(dir, accountKey, conversation), JSON.stringify({ companyId }), { mode: 0o600 });
-            } catch {
-                // The rule in memory still applies.
+            const file = conversationFile(dir, accountKey, conversation);
+            if (!noted.has(file) || noted.get(file) !== companyId) {
+                try {
+                    mkdirSync(join(dir, 'conversations'), { recursive: true, mode: 0o700 });
+                    writeFileSync(file, JSON.stringify({ companyId }), { mode: 0o600 });
+                    noted.set(file, companyId);
+                } catch {
+                    // The rule in memory still applies.
+                }
             }
         }
-        return scopedKey(accountKey, companyId);
+        return { key: scopedKey(accountKey, companyId), accountKey, scoped: true };
     }
-    if (!conversation) return accountKey;
+    if (!conversation) return account;
     try {
         const { companyId } = JSON.parse(readFileSync(conversationFile(dir, accountKey, conversation), 'utf8')) as { companyId?: unknown };
-        return companyId === null || typeof companyId === 'string' ? scopedKey(accountKey, companyId) : accountKey;
+        return companyId === null || typeof companyId === 'string' ? { key: scopedKey(accountKey, companyId), accountKey, scoped: true } : account;
     } catch {
-        return accountKey;
+        return account;
     }
 }

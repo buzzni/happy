@@ -86,4 +86,14 @@ describe('recordIntegrationPolicy', () => {
 
         expect(integrationAllowed(currentIntegrationRule(), 'connector:slack')).toBe(false);
     });
+
+    it('starts an unseen conversation offline with the last restriction of any organization', () => {
+        recordIntegrationPolicy('token-a', { kind: 'response', body: { ...controlled, controlScope: { companyId: 'co-a' } } }, dir, { projectId: 'project-a' });
+        resetIntegrationPolicyForTest();
+        recordIntegrationPolicy('token-a', { kind: 'response', body: { mcpServers: {}, controlScope: { companyId: 'co-b' } } }, dir, { projectId: 'project-b' });
+        resetIntegrationPolicyForTest();
+
+        recordIntegrationPolicy('token-a', { kind: 'failed' }, dir, { sessionId: 'session-new' });
+        expect(integrationAllowed(currentIntegrationRule(), 'connector:slack')).toBe(false);
+    });
 });
