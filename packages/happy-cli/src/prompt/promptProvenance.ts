@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   stripClientTurnPromptBlocks,
   stripSaycodeOwnedPromptBlocks,
@@ -180,6 +181,15 @@ export function describeClientPromptChange(launched: string | undefined, next: s
     ...after.filter((token) => !before.includes(token)).map((token) => `+${token}`),
     ...before.filter((token) => !after.includes(token)).map((token) => `-${token}`),
   ].filter(Boolean).join(' ') || 'same';
+}
+
+/**
+ * For a restart log line: the names of the launch settings besides the prompt that differ, never their values.
+ * A prompt difference alone keeps the provider (claudeRemoteLauncher), so when a restart also shows one, one of
+ * these asked for it.
+ */
+export function changedLaunchSettings(launched: Record<string, unknown>, next: Record<string, unknown>): string[] {
+  return Object.keys({ ...launched, ...next }).filter((key) => !isDeepStrictEqual(launched[key], next[key])).sort();
 }
 
 /**

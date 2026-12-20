@@ -89,7 +89,7 @@ import {
 } from './claudeTransientRetry';
 import { SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_RESUME_REBOUND_ENV, sharedMachineSetupTokenAuthority } from '@/daemon/sessionEnv';
 import { orgEndpointLocalModeRefusal } from './utils/orgEndpointLocalMode';
-import { clientTurnPromptChange, describeClientPromptChange, launchPromptBlocks, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
+import { changedLaunchSettings, clientTurnPromptChange, describeClientPromptChange, launchPromptBlocks, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
 import { AppWarmTurnError } from './appWarm';
 
 /** Sent when the member retries a turn the organization account refused to authenticate (Saycode specs/org-auth-failure-account-switch). */
@@ -519,6 +519,12 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     /** Whether the last turn was a slash command: a note in its place would not re-run it. */
     let lastTurnCommand = false;
     const isCommandText = (content: unknown) => typeof content === 'string' && /^\/\S/.test(content.trimStart());
+    // The hashed launch settings besides the prompt (runClaude's queue hasher), for the restart log only.
+    const launchSettingsOf = (value: EnhancedMode): Record<string, unknown> => ({
+        plan: value.permissionMode === 'plan', model: value.model, fallbackModel: value.fallbackModel, customSystemPrompt: value.customSystemPrompt,
+        saycodeSystemPromptEnabled: value.saycodeSystemPromptEnabled, saycodePromptBlocks: launchPromptBlocks(value.saycodePromptBlocks),
+        allowedTools: value.allowedTools, disallowedTools: value.disallowedTools, effort: value.effort, orgModel: value.orgModel,
+    });
     /** Whether the last turn was `/compact`: the SDK answers it with no message that opens a turn. */
     let lastTurnCompact = false;
     let ongoingToolCalls = new Map<string, { parentToolCallId: string | null }>();
@@ -1743,9 +1749,13 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                     logger.debug(`[remote]: mode has changed, pending message (${[
                                         msg.isolate && 'isolated turn',
                                         engineModeChanged && 'model, effort or blocked tools',
-                                        hashChanged && !turnBlocksOnly && (promptChange?.restart
-                                            ? `prompt: ${describeClientPromptChange(providerPromptOf(launched), providerPromptOf(msg.mode))}`
-                                            : 'another launch setting'),
+                                        // A prompt difference alone never restarts (turnBlocksOnly): name what did — a command-like
+                                        // turn carrying an added block, or the other launch settings — and the prompt difference beside it.
+                                        hashChanged && !turnBlocksOnly && (promptChange?.added && isCommandText(msg.message)
+                                            ? 'added block on a command-like turn'
+                                            : `another launch setting${launched ? ` [${changedLaunchSettings(launchSettingsOf(launched), launchSettingsOf(msg.mode)).join(' ')}]` : ''}`),
+                                        hashChanged && !turnBlocksOnly && promptChange?.restart
+                                            && `prompt: ${describeClientPromptChange(providerPromptOf(launched), providerPromptOf(msg.mode))}`,
                                     ].filter(Boolean).join('; ')})`);
                                     pending = msg;
                                     if (orgClamped) orgClampedBatches.add(msg);

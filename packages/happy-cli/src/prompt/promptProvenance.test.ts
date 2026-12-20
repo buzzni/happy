@@ -11,6 +11,7 @@ import {
   resolveSaycodeAppendSystemPromptForMessage,
   clientTurnPromptChange,
   describeClientPromptChange,
+  changedLaunchSettings,
   splitClientTurnPromptBlocks,
   splitTurnOnlyPromptBlocks,
 } from './promptProvenance';
@@ -181,6 +182,16 @@ describe('clientTurnPromptChange', () => {
     const token = (block: string) => block.split('\n')[0].replace('<!-- saycode:client-turn-prompt:', '').replace(':start -->', '');
     expect(describeClientPromptChange(launched, `OTHER CONTEXT\n\n${guide}`)).toBe(`standing context [-12 +13] +${token(guide)} -${token(preview)}`);
     expect(describeClientPromptChange(launched, launched)).toBe('same');
+  });
+
+  // A prompt difference alone keeps the provider, so a restart log that only named the prompt hid its real cause:
+  // a real planning→work turn restarted on an organization model origin change (Saycode prompt-delivery-restructure §12).
+  it('names the other launch settings that differ, never their values', () => {
+    const launched = { plan: false, model: 'opus', orgModel: { requested: 'opus', origin: 'user' }, disallowedTools: ['A'] };
+    expect(changedLaunchSettings(launched, { ...launched, orgModel: { requested: 'opus', origin: 'auto' } })).toEqual(['orgModel']);
+    expect(changedLaunchSettings(launched, { ...launched, plan: true, model: 'sonnet' })).toEqual(['model', 'plan']);
+    expect(changedLaunchSettings(launched, { ...launched, disallowedTools: ['A'] })).toEqual([]);
+    expect(changedLaunchSettings({ model: 'opus' }, { model: 'opus', effort: 'high' })).toEqual(['effort']);
   });
 
   it('names a changed standing paragraph by its length only, so a restart can be traced to the block that moved', () => {
