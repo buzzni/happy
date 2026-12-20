@@ -564,6 +564,15 @@ describe('automatic continuation after a capacity failure', () => {
             expect(notices()).toHaveLength(1);
         }, 60_000);
 
+        it('retries a turn Codex refused as too old before exiting', async () => {
+            script = [{ outcome: 'codex-too-old' }, { outcome: 'ok' }];
+            await runOnce();
+
+            expect(codexSelfUpdate.update).toHaveBeenCalledTimes(1);
+            expect(turnsSent).toHaveLength(2);
+            expect(turnsSent[1]).toContain('review the pull request');
+        }, 60_000);
+
         it('exits once the retry budget is spent, telling the AgentTask server it can retry', async () => {
             script = [{ outcome: 'overloaded' }, { outcome: 'overloaded' }, { outcome: 'overloaded' }];
             await runOnce();
@@ -662,6 +671,23 @@ describe('automatic continuation after a capacity failure', () => {
             expect(updateNotices().map(e => e.message)).toEqual([
                 'Codex CLI가 오래되어 자동 업데이트 중입니다. 완료 후 요청을 다시 시도합니다.',
                 'Codex CLI 업데이트가 완료되어 요청을 다시 시도합니다.',
+            ]);
+        }, 60_000);
+
+        it('updates codex for a channel request and asks for it again instead of promising a retry', async () => {
+            // A channel request runs once; a queued retry would be refused and dropped without a word.
+            script = [{ outcome: 'codex-too-old', after: () => { setTimeout(closeQueue, 150); } }];
+            await run(async () => {
+                const accepted = await rpc.get('channel-prompt')?.({ text: 'fix the bug', requestId: 'request-1', expectedRuntimeId: 'runtime-test' });
+                expect(accepted).toMatchObject({ ok: true, accepted: true });
+            });
+
+            expect(codexSelfUpdate.update).toHaveBeenCalledTimes(1);
+            expect(codexSelfUpdate.markRunning).toHaveBeenCalledWith(expect.objectContaining({ text: '0.166.0' }));
+            expect(turnsSent).toHaveLength(1);
+            expect(updateNotices().map(e => e.message)).toEqual([
+                'Codex CLI가 오래되어 자동 업데이트 중입니다.',
+                'Codex CLI 업데이트가 완료되었습니다. 요청을 다시 보내 주세요.',
             ]);
         }, 60_000);
 
