@@ -12,7 +12,6 @@ import { reportAutomationContextExit, type AutomationContextExitEvidence } from 
 import { createFilesystemWriteAdmission, createSubprocessWriteAdmission } from '@/utils/workspaceTurnAdmission';
 import { takeWorkspaceContextControl } from '@/utils/workspaceContextControl';
 import { CodexAuthRecovery, codexDispatchFailureReason, describeCodexAuthRecoveryFailure } from './codexAuthRecovery';
-import { render } from "ink";
 import {
     createManagedGracefulStop,
     registerManagedGracefulStop,
@@ -57,6 +56,7 @@ import { installBroadKillShims } from '@/utils/broadKillShims';
 import { installHappyCommandShim } from '@/utils/happyCommandShim';
 import { Credentials, readSettings } from '@/persistence';
 import { resolveSessionSandboxConfig } from '@/sandbox/resolveSessionSandboxConfig';
+import { preloadSandboxRuntime } from '@/sandbox/manager';
 import { resolveSessionSandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import { initialMachineMetadata } from '@/daemon/run';
 import { configuration } from '@/configuration';
@@ -94,7 +94,6 @@ import { createMcpServerInstructionsReader } from '@/aplus/mcpServerInstructions
 import { bridgeAplusMcpServers } from '@/aplus/mergeAplusMcpServers';
 import { codexLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside } from '@/aplus/launchMcpServers';
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
-import { CodexDisplay } from "@/ui/ink/CodexDisplay";
 import { trimIdent } from "@/utils/trimIdent";
 import { consumeLocalCodexSkillPermit, notifyDaemonSessionStarted } from "@/daemon/controlClient";
 import { initializeScopeReportSigner, takeScopeLaunchBootstrap } from '@/daemon/sessionWriteScopeReports';
@@ -401,6 +400,8 @@ export async function runCodex(opts: {
         settings,
         policyMode: sandboxPolicyMode,
     });
+    // The app-server is wrapped once the session exists; load the runtime while that is created.
+    if (sandboxConfig?.enabled && process.platform !== 'win32') preloadSandboxRuntime();
     // See runClaude: a managed child has no account home and no machine id.
     if (!machineId && !managedStartup) {
         console.error(`[START] No machine ID found in settings, which is unexpected since authAndSetupMachineIfNeeded should have created it. Please report this issue on https://github.com/slopus/happy-cli/issues`);
@@ -1509,6 +1510,8 @@ export async function runCodex(opts: {
     let inkInstance: any = null;
 
     if (hasTTY) {
+        // Only a terminal run draws this; a daemon-started session never loads the terminal UI.
+        const [{ render }, { CodexDisplay }] = await Promise.all([import('ink'), import('@/ui/ink/CodexDisplay')]);
         console.clear();
         inkInstance = render(React.createElement(CodexDisplay, {
             messageBuffer,

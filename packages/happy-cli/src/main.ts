@@ -12,8 +12,7 @@ import { adoptInheritedRootSandbox, parseRootClaudeMode, readRootClaudeMode, ROO
 import { takeStandaloneLaunchBootstrap } from '@/daemon/standaloneLaunchProtocol'
 import { configuration } from '@/configuration'
 import chalk from 'chalk'
-import { runClaude, StartOptions } from '@/claude/runClaude'
-import { runCodex } from '@/codex/runCodex'
+import type { StartOptions } from '@/claude/runClaude'
 import { assertProviderExecArguments } from '@/launcher/providerEntry'
 import { logger } from './ui/logger'
 import { readCredentials, readSettings, updateSettings } from './persistence'
@@ -32,7 +31,6 @@ import { runDoctorCommand, runDoctorDaemon } from './ui/doctor'
 import { listDaemonSessions, stopDaemonSession } from './daemon/controlClient'
 import { handleAuthCommand } from './commands/auth'
 import { handleConnectCommand } from './commands/connect'
-import { handleSandboxCommand } from './commands/sandbox'
 import { handleRootModeCommand } from './commands/rootMode'
 import { handleBrowserCommand } from './commands/browser'
 import { handleServerCommand } from './commands/server'
@@ -190,6 +188,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
     return;
   } else if (subcommand === 'sandbox') {
     try {
+      const { handleSandboxCommand } = await import('./commands/sandbox');
       await handleSandboxCommand(args.slice(1));
     } catch (error) {
       console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')
@@ -975,12 +974,14 @@ ${chalk.bold.cyan('Claude Code Options (from `claude --help`):')}
         if (managed.envelope.agent === 'codex') {
           // Codex takes one object: the principal and the start options are
           // fields on it, not two arguments.
+          const { runCodex } = await import('@/codex/runCodex');
           await runCodex({
             principal: { kind: 'managed', startup: managed },
             ...(options.startedBy ? { startedBy: options.startedBy } : {}),
             ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
           });
         } else {
+          const { runClaude } = await import('@/claude/runClaude');
           await runClaude({ kind: 'managed', startup: managed }, options);
         }
       } catch (error) {
@@ -998,6 +999,7 @@ ${chalk.bold.cyan('Claude Code Options (from `claude --help`):')}
 
     // Start the CLI
     try {
+      const { runClaude } = await import('@/claude/runClaude');
       await runClaude({ kind: 'account', credentials }, standaloneLaunch ? { ...options, standaloneLaunch } : options);
     } catch (error) {
       console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')
