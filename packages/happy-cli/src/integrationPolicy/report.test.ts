@@ -66,6 +66,25 @@ describe('reportIntegrations', () => {
         expect(sent[1].init.headers).toMatchObject({ Authorization: 'Bearer token-a' });
     });
 
+    it('reports the same list again when the work PC ticket names another member', async () => {
+        // Studio's ticket shape: `irt1.<base64url claims>.<signature>`; only the member `u` matters here.
+        const ticket = (u: string, exp: number) => `irt1.${Buffer.from(JSON.stringify({ v: 1, u, m: 'pc-1', exp })).toString('base64url')}.sig-${exp}`;
+        noteIntegrationReportRequest({ integrationReport: true, integrationReportTicket: ticket('member-a', 1) }, target);
+        await reportIntegrations('claude', items, { dir, send });
+
+        // A fresh ticket for the same member: Studio already has this list for them.
+        resetIntegrationReportForTest();
+        noteIntegrationReportRequest({ integrationReport: true, integrationReportTicket: ticket('member-a', 2) }, target);
+        await reportIntegrations('claude', items, { dir, send });
+        expect(send).toHaveBeenCalledTimes(1);
+
+        // The PC's member changed under the same company token: Studio keeps reports per member.
+        noteIntegrationReportRequest({ integrationReport: true, integrationReportTicket: ticket('구성원-b', 3) }, target);
+        await reportIntegrations('claude', items, { dir, send });
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(sent[1].init.headers).toMatchObject({ Authorization: `Bearer ${ticket('구성원-b', 3)}` });
+    });
+
     it('does not report an unchanged list again, even from the next session', async () => {
         noteIntegrationReportRequest({ integrationReport: true }, target);
         await reportIntegrations('claude', items, { dir, send });
