@@ -56,6 +56,7 @@ import { installBroadKillShims } from '@/utils/broadKillShims';
 import { installHappyCommandShim } from '@/utils/happyCommandShim';
 import { Credentials, readSettings } from '@/persistence';
 import { resolveSessionSandboxConfig } from '@/sandbox/resolveSessionSandboxConfig';
+import { preloadSandboxRuntime } from '@/sandbox/manager';
 import { resolveSessionSandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import { initialMachineMetadata } from '@/daemon/run';
 import { configuration } from '@/configuration';
@@ -398,6 +399,8 @@ export async function runCodex(opts: {
         settings,
         policyMode: sandboxPolicyMode,
     });
+    // The app-server is wrapped once the session exists; load the runtime while that is created.
+    if (sandboxConfig?.enabled && process.platform !== 'win32') preloadSandboxRuntime();
     // See runClaude: a managed child has no account home and no machine id.
     if (!machineId && !managedStartup) {
         console.error(`[START] No machine ID found in settings, which is unexpected since authAndSetupMachineIfNeeded should have created it. Please report this issue on https://github.com/slopus/happy-cli/issues`);

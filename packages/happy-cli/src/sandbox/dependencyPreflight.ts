@@ -8,7 +8,6 @@
  *
  * 사전 점검은 진단 도구다 — 실패해도 데몬 기동을 막지 않는다.
  */
-import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { SandboxConfigSchema } from '@/persistence';
 import { initializeSandbox } from './manager';
 import {
@@ -18,13 +17,31 @@ import {
 } from './executionCapability';
 import { resolveSessionSandboxPolicyMode, type SandboxPolicyMode } from './sandboxPolicy';
 
+type SandboxRuntime = typeof import('@anthropic-ai/sandbox-runtime');
+let sandboxRuntime: SandboxRuntime | null = null;
+
+/**
+ * The dependency checks below are synchronous, but the runtime is loaded on demand (see manager.ts):
+ * a Codex conversation process never checks dependencies and should not pay for it. The daemon
+ * loads it before its startup preflight. Until it is loaded a check throws, so the checkpoint gate
+ * fails closed and the startup preflight reports that it could not run.
+ */
+export async function loadSandboxDependencyChecks(): Promise<void> {
+  sandboxRuntime ??= await import('@anthropic-ai/sandbox-runtime');
+}
+
+function checkSandboxDependencies(): { errors: string[]; warnings: string[] } {
+  if (!sandboxRuntime) throw new Error('sandbox runtime not loaded');
+  return sandboxRuntime.SandboxManager.checkDependencies();
+}
+
 export type SandboxDependencyPreflightDeps = {
   check: () => { errors: string[]; warnings: string[] };
   log: (message: string) => void;
 };
 
 const defaultDeps: SandboxDependencyPreflightDeps = {
-  check: () => SandboxManager.checkDependencies(),
+  check: checkSandboxDependencies,
   log: (message) => console.warn(message),
 };
 
@@ -65,7 +82,7 @@ export type LinuxSandboxDependencyStatus = { ok: true } | { ok: false; missing: 
 const KNOWN_BINARIES = ['bwrap', 'socat', 'rg'] as const;
 
 export function probeLinuxSandboxDependencies(
-  check: () => { errors: string[]; warnings: string[] } = () => SandboxManager.checkDependencies(),
+  check: () => { errors: string[]; warnings: string[] } = checkSandboxDependencies,
   log: (message: string) => void = () => {},
 ): LinuxSandboxDependencyStatus {
   let result: { errors: string[]; warnings: string[] };
@@ -92,6 +109,8 @@ let cachedStatus: LinuxSandboxDependencyStatus | null = null;
 
 /** Memoized for the daemon lifetime — the checkpoint authority re-resolves on every RPC. */
 export function cachedLinuxSandboxDependencyStatus(): LinuxSandboxDependencyStatus {
+  // Not cached before the runtime is loaded: that failure says nothing about this machine.
+  if (!sandboxRuntime) return probeLinuxSandboxDependencies(undefined, (message) => console.warn(message));
   cachedStatus ??= probeLinuxSandboxDependencies(undefined, (message) => console.warn(message));
   return cachedStatus;
 }

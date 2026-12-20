@@ -6,7 +6,7 @@ import { startDaemon } from './run';
 import { createSessionWriteScopeRuntime } from './sessionWriteScopeRuntime';
 import { startDaemonControlServer } from './controlServer';
 
-vi.mock('@/sandbox/dependencyPreflight', () => ({ reportSandboxDependencyPreflight: vi.fn(), reportSandboxExecutionPreflight: vi.fn() }));
+vi.mock('@/sandbox/dependencyPreflight', () => ({ loadSandboxDependencyChecks: vi.fn(async () => {}), reportSandboxDependencyPreflight: vi.fn(), reportSandboxExecutionPreflight: vi.fn() }));
 vi.mock('@/ui/auth', () => ({ authAndSetupMachineIfNeeded: vi.fn(async () => ({
   credentials: { token: 'fixture', encryption: { type: 'dataKey', publicKey: new Uint8Array(32),
     machineKey: new Uint8Array(32), neverEscrowed: true } }, machineId: 'machine', serverPublicKey: null,

@@ -12,9 +12,11 @@ import packageJson from '../../package.json'
  * Every daemon-spawned Codex conversation starts a fresh `happy codex` process,
  * so whatever its startup imports is paid on each new conversation. The
  * terminal UI (ink), terminal prompts (inquirer) and the Claude Agent SDK are
- * not used by a daemon-started Codex runner, and loading them cost about 0.15s per start (specs: Saycode
- * end-to-end speed, priority 2). This runs the built CLI down the daemon spawn
- * path and records every module it resolves until the Codex runner starts.
+ * not used by a daemon-started Codex runner, and loading them cost about 0.15s
+ * per start. The sandbox runtime (lodash-es under it, about 0.09s) is needed
+ * only by a sandboxed session (specs: Saycode end-to-end speed, priority 2).
+ * This runs the built CLI down the daemon spawn path of an unsandboxed session
+ * and records every module it resolves until the Codex runner starts.
  */
 
 const children: ChildProcess[] = []
@@ -87,7 +89,7 @@ async function waitForLog(home: string, marker: string, timeoutMs: number) {
     throw new Error(`"${marker}" was not logged within ${timeoutMs}ms:\n${text}`)
 }
 
-it('starts a daemon-spawned Codex runner without loading the terminal UI, prompts or the Claude SDK', async () => {
+it('starts a daemon-spawned Codex runner without loading the terminal UI, prompts, the Claude SDK or an unused sandbox', async () => {
     const { home, resolved, child } = await startDaemonStyleCodex()
 
     await waitForLog(home, '[codex] Starting with options', 20_000)
@@ -95,6 +97,6 @@ it('starts a daemon-spawned Codex runner without loading the terminal UI, prompt
 
     const urls = (await readFile(resolved, 'utf8')).split('\n').filter(Boolean)
     expect(urls.some(url => url.endsWith('/dist/index.mjs'))).toBe(true)
-    const heavy = urls.filter(url => /\/node_modules\/(ink|@anthropic-ai\/claude-agent-sdk|inquirer)\//.test(url))
-    expect([...new Set(heavy.map(url => url.match(/\/node_modules\/(ink|@anthropic-ai\/claude-agent-sdk|inquirer)\//)![1]))]).toEqual([])
+    const heavy = urls.filter(url => /\/node_modules\/(ink|@anthropic-ai\/claude-agent-sdk|inquirer|@anthropic-ai\/sandbox-runtime)\//.test(url))
+    expect([...new Set(heavy.map(url => url.match(/\/node_modules\/(ink|@anthropic-ai\/claude-agent-sdk|inquirer|@anthropic-ai\/sandbox-runtime)\//)![1]))]).toEqual([])
 }, 40_000)
