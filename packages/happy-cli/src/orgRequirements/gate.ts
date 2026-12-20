@@ -141,6 +141,7 @@ export interface OrgRequirementsGate {
     allowedRoute(route: { model: string; effort: string | null }): { model: string; effort: string | null } | null;
     toolRules(): OrgToolRules | null;
     confirmedScope(): ConfirmedOrgScope | null;
+    recheckComputerPolicy(): Promise<void> | undefined;
     /** Tool globs of `blocked` rules naming no target or action: blocked whatever the call says (R10.2, R10.3). */
     blockedTools(): string[];
     autopilotDisabled(): boolean;
@@ -203,6 +204,7 @@ export function createOrgRequirementsGate(options: {
     publish: (state: OrgRequirementsAgentState | null) => void;
     /** One `/api/me/mcp-config` lookup with `lifecycle: 'requirements-refresh'` that ends in `onRequirements`. */
     refresh: () => Promise<void>;
+    fetchComputerRequirements?: () => Promise<OrgRequirementsFetchOutcome>;
     now?: () => number;
 }): OrgRequirementsGate {
     const now = options.now ?? Date.now;
@@ -285,14 +287,36 @@ export function createOrgRequirementsGate(options: {
         return max ? clampPermissionMode(agent, mode, max) : { mode, clamped: false };
     };
 
+    const applyRequirements = (outcome: OrgRequirementsFetchOutcome, source: 'regular' | 'computer-recheck') => {
+        snapshot.ingest(outcome, source);
+        // No document and not merely unknown: the organization let go (or there is none). A summary an
+        // earlier process left would otherwise keep the daemon refusing the quality gate; this process's
+        // own document never changed, so no change listener fires for it.
+        if (summaryWritten && !document() && !snapshot.publicState()) writeSummary();
+        republish();
+    };
+
+    // A regular answer supersedes any in-flight retry. Never re-arm a retry from its own failure.
+    let retryable = false;
+    let pending: Promise<void> | undefined;
     return {
         onRequirements: (outcome) => {
-            snapshot.ingest(outcome);
-            // No document and not merely unknown: the organization let go (or there is none). A summary an
-            // earlier process left would otherwise keep the daemon refusing the quality gate; this process's
-            // own document never changed, so no change listener fires for it.
-            if (summaryWritten && !document() && !snapshot.publicState()) writeSummary();
-            republish();
+            pending = undefined;
+            applyRequirements(outcome, 'regular');
+            retryable = outcome.kind !== 'not-configured' && !snapshot.confirmedScope();
+        },
+        recheckComputerPolicy: () => {
+            if (!retryable || !options.fetchComputerRequirements) return pending;
+            retryable = false;
+            const request = options.fetchComputerRequirements()
+                .catch(() => ({ kind: 'failed' as const }))
+                .then(outcome => {
+                    if (pending !== request) return;
+                    pending = undefined;
+                    applyRequirements(outcome, 'computer-recheck');
+                });
+            pending = request;
+            return request;
         },
         prepare: (permissionMode) => {
             const result = clampMode(permissionMode);

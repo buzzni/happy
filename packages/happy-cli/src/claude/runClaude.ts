@@ -925,10 +925,12 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
      * home does not lose the last known good; a runner started outside a daemon uses its own home.
      */
     const orgRequirementsHome = lessonStateRoot(process.env) ?? configuration.happyHomeDir;
+    const workMachineExecution = workMachine ? api.workMachineMcpProof() : undefined;
     const orgGate = createSessionOrgRequirementsGate({
         agent: 'claude',
         planModel: planSession ? planLaunch?.descriptor.model : undefined,
         credentials: principal.kind === 'account' ? principal.credentials : null,
+        workMachineExecution,
         machineId,
         session,
     })?.gate ?? null;
@@ -974,7 +976,12 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             approver: () => currentSession?.policyApprover ?? null,
             unattended: () => turnAttendance.policyUnattended(),
             terminalPrompt: () => currentSession?.mode === 'local',
-            ...(orgGate ? { orgRules: () => orgGate.toolRules(), orgAudit: (entry) => orgGate.auditToolRule(entry), chromeScope: () => orgGate.confirmedScope() } : {}),
+            ...(orgGate ? {
+                orgRules: () => orgGate.toolRules(),
+                orgAudit: (entry) => orgGate.auditToolRule(entry),
+                chromeScope: orgGate.confirmedScope,
+                recheckComputerPolicy: orgGate.recheckComputerPolicy,
+            } : {}),
             integrationCheck: createClaudeMcpCallCheck({
                 stateDir: process.env.CLAUDE_CONFIG_DIR || homedir(),
                 cwd: workingDirectory,
@@ -2212,7 +2219,6 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     // 'happy' MCP 옆에 머지한다. 실패는 silent (graceful degrade).
     // Account-only: the aplus MCP config belongs to a user, and a managed run
     // has none. Skipped rather than attempted with a scoped bearer.
-    const workMachineExecution = workMachine ? api.workMachineMcpProof() : undefined;
     const initialAplusMcpSnapshot = accountToken === null ? null : await fetchAplusMcpConfigSnapshot(
         accountToken,
         requireAccountMachineId(machineId),

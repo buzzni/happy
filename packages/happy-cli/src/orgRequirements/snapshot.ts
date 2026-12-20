@@ -43,7 +43,7 @@ export interface OrgRequirementsSnapshot {
     confirmedScope(): ConfirmedOrgScope | null;
     /** agentState `orgRequirements` without `lastEnforcement`; null outside any organization. */
     publicState(): Pick<OrgRequirementsAgentState, 'state' | 'revision'> | null;
-    ingest(outcome: OrgRequirementsFetchOutcome): void;
+    ingest(outcome: OrgRequirementsFetchOutcome, source?: 'regular' | 'computer-recheck'): void;
     /** A turn is starting and the snapshot is older than five minutes: refresh in the background. */
     shouldRefresh(): boolean;
     onChange(listener: () => void): () => void;
@@ -158,10 +158,11 @@ export function createOrgRequirementsSnapshot(options: {
             }
             return unknown ? { state: 'unknown' } : null;
         },
-        ingest: (outcome) => {
+        ingest: (outcome, source = 'regular') => {
             confirmedScope = null;
             if (outcome.kind === 'not-configured') return;
-            lastLookupAt = now();
+            // An opportunistic control retry must not postpone the scheduled turn refresh.
+            if (source === 'regular') lastLookupAt = now();
             if (outcome.kind === 'response' && outcome.status === 'ok') return accept(outcome.requirements);
             if (outcome.kind === 'response' && outcome.status === 'no-company') {
                 confirmedScope = { companyId: null, revision: null };
