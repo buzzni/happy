@@ -12,7 +12,6 @@ import { reportAutomationContextExit, type AutomationContextExitEvidence } from 
 import { createFilesystemWriteAdmission, createSubprocessWriteAdmission } from '@/utils/workspaceTurnAdmission';
 import { takeWorkspaceContextControl } from '@/utils/workspaceContextControl';
 import { CodexAuthRecovery, codexDispatchFailureReason, describeCodexAuthRecoveryFailure } from './codexAuthRecovery';
-import { render } from "ink";
 import {
     createManagedGracefulStop,
     registerManagedGracefulStop,
@@ -94,7 +93,6 @@ import { createMcpServerInstructionsReader } from '@/aplus/mcpServerInstructions
 import { bridgeAplusMcpServers } from '@/aplus/mergeAplusMcpServers';
 import { codexLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside } from '@/aplus/launchMcpServers';
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
-import { CodexDisplay } from "@/ui/ink/CodexDisplay";
 import { trimIdent } from "@/utils/trimIdent";
 import { consumeLocalCodexSkillPermit, notifyDaemonSessionStarted } from "@/daemon/controlClient";
 import { initializeScopeReportSigner, takeScopeLaunchBootstrap } from '@/daemon/sessionWriteScopeReports';
@@ -1498,6 +1496,8 @@ export async function runCodex(opts: {
     let inkInstance: any = null;
 
     if (hasTTY) {
+        // Only a terminal run draws this; a daemon-started session never loads the terminal UI.
+        const [{ render }, { CodexDisplay }] = await Promise.all([import('ink'), import('@/ui/ink/CodexDisplay')]);
         console.clear();
         inkInstance = render(React.createElement(CodexDisplay, {
             messageBuffer,
