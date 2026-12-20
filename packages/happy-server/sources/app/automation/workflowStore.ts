@@ -5,6 +5,7 @@ export type Binding = Owner & {
   id: string; asset: string; version: number; machine: string
   source: string; destination: string; config: string
 }
+type Route = 'ask' | 'bug' | 'summary' | 'skip'
 type Lease = { ticket: string; after: number; until: number; definition: string }
 export interface Sql {
   query<T>(sql: string, args?: unknown[]): Promise<{ rows: T[] }>
@@ -86,10 +87,26 @@ export class WorkflowStore {
     })
   }
 
-  async pending(b: Binding) {
-    const result = await this.db.query<{ item: string }>(`SELECT i.item FROM wf_item i
+  async active(b: Binding) {
+    const result = await this.db.query<{ definition: string }>(`SELECT v.definition FROM wf_binding b
+      JOIN wf_asset a ON a.id=b.asset JOIN wf_version v ON v.asset=b.asset AND v.version=b.version
+      WHERE ${matchBinding} AND b.active`, params(b))
+    return result.rows[0]?.definition ?? null
+  }
+
+  async pin(b: Binding, item: string, route: Route) {
+    const result = await this.db.query<{ route: Route }>(`UPDATE wf_item i SET route=COALESCE(i.route,$11),
+      done=COALESCE(i.route,$11)='skip' FROM wf_binding b, wf_asset a
+      WHERE ${matchBinding} AND b.active AND i.binding=b.id AND i.item=$10 AND NOT i.done RETURNING i.route`,
+    [...params(b), item, route])
+    requireOne(result.rows)
+    return result.rows[0].route
+  }
+
+  async backlog(b: Binding) {
+    const result = await this.db.query<{ item: string; route: Route | null }>(`SELECT i.item,i.route FROM wf_item i
       JOIN wf_binding b ON b.id=i.binding JOIN wf_asset a ON a.id=b.asset
       WHERE ${matchBinding} AND b.active AND NOT i.done ORDER BY i.item`, params(b))
-    return result.rows.map(r => r.item)
+    return result.rows
   }
 }

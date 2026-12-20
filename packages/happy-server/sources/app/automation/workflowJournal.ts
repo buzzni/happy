@@ -12,12 +12,13 @@ type Entry = { request: string; subject: string; result: string | null }
 export class WorkflowJournal {
   constructor(private db: Database, private binding: Binding, private item: string, private clock = Date.now) {}
 
-  private locked<T>(fn: (tx: Sql) => Promise<T>) {
+  private locked<T>(fn: (tx: Sql, route: string | null) => Promise<T>) {
     return this.db.transaction(async tx => {
-      requireOne((await tx.query(`SELECT b.id FROM wf_binding b JOIN wf_asset a ON a.id=b.asset
+      const { rows } = await tx.query<{ route: string | null }>(`SELECT i.route FROM wf_binding b JOIN wf_asset a ON a.id=b.asset
         JOIN wf_item i ON i.binding=b.id WHERE ${matchBinding} AND b.active AND i.item=$10 AND NOT i.done
-        FOR UPDATE OF b,i`, [...params(this.binding), this.item])).rows)
-      return fn(tx)
+        FOR UPDATE OF b,i`, [...params(this.binding), this.item])
+      requireOne(rows)
+      return fn(tx, rows[0].route)
     })
   }
 
@@ -46,17 +47,31 @@ export class WorkflowJournal {
     })
   }
 
+  async answer(actor: Owner, answer: 'summary' | 'skip') {
+    if (actor.account !== this.binding.account || actor.org !== this.binding.org) throw Error('wrong owner')
+    if (answer !== 'summary' && answer !== 'skip') throw Error('invalid answer')
+    await this.locked(async tx => {
+      requireOne((await tx.query(`UPDATE wf_item SET route=$3,done=$4 WHERE binding=$1 AND item=$2
+        AND route='ask' RETURNING item`, [this.binding.id, this.item, answer, answer === 'skip'])).rows)
+    })
+  }
+
   async decide(actor: Owner, id: string, head: string, allow: boolean) {
     if (actor.account !== this.binding.account || actor.org !== this.binding.org) throw Error('wrong owner')
     await this.locked(async tx => {
       requireOne((await tx.query(`UPDATE wf_approval SET state=$1 WHERE binding=$2 AND item=$3 AND id=$4
         AND head=$5 AND expires > $6 AND state='pending' RETURNING id`,
       [allow === true ? 'approved' : 'declined', this.binding.id, this.item, id, head, this.clock()])).rows)
+      if (allow !== true) await tx.query('UPDATE wf_item SET done=true WHERE binding=$1 AND item=$2',
+        [this.binding.id, this.item])
     })
   }
 
   async open(step: string, subject: string) {
-    return this.locked(async tx => {
+    return this.locked(async (tx, route) => {
+      if (route !== 'bug' && route !== 'summary') throw Error('unresolved route')
+      if (route === 'summary' && step !== 'report' && step !== 'dm') throw Error('report only')
+      if (step === 'report' && route === 'summary' && subject !== this.item) throw Error('wrong item')
       const b = this.binding
       const keys = [b.id, this.item, step]
       const prior = (await tx.query<Entry>(`SELECT request,subject,result FROM wf_effect
@@ -69,7 +84,7 @@ export class WorkflowJournal {
         if (subject !== this.item) throw Error('wrong item')
         await this.reserve(tx, 'post', b.source, this.item)
       }
-      const predecessor = previous.get(step)
+      const predecessor = step === 'report' && route === 'bug' ? 'draft' : previous.get(step)
       if (predecessor) {
         requireOne((await tx.query(`SELECT request FROM wf_effect WHERE binding=$1 AND item=$2
           AND step=$3 AND result=$4`, [b.id, this.item, predecessor, subject])).rows)

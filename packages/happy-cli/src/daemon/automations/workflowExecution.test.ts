@@ -54,6 +54,7 @@ it('requires fresh independent evidence and approval, then recovers DM without a
   env.current = async () => true
   env.checks = async () => ci
   env.dm = true
+  env.publish = async a => { calls.push(a.step); return { ...a, result: 'draft' } }
   const execute = env.execute
   env.execute = async a => {
     const receipt = (await execute(a))!
@@ -85,10 +86,22 @@ it('refuses to verify a review on the wrong commit', async () => {
 it('rechecks the commit after approval before invoking the publisher', async () => {
   const { env, calls } = setup()
   env.current = async () => true
+  env.publish = async a => { calls.push(a.step); return { ...a, result: 'draft' } }
   env.journal.approval = async () => {
     env.current = async () => false
     return { state: 'approved' }
   }
+  const execute = env.execute
+  env.execute = async a => ({ ...(await execute(a))!, result: a.subject, reproduced: true,
+    independent: true, unresolved: 0, passed: true })
+  expect(await runFeedback('글', 'bug', env)).toBe('blocked')
+  expect(calls).not.toContain('draft')
+})
+
+it('never falls back to the development transport when a publisher is unavailable', async () => {
+  const { env, calls } = setup()
+  env.current = async () => true
+  env.journal.approval = async () => ({ state: 'approved' })
   const execute = env.execute
   env.execute = async a => ({ ...(await execute(a))!, result: a.subject, reproduced: true,
     independent: true, unresolved: 0, passed: true })

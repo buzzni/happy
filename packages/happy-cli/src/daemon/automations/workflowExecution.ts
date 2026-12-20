@@ -15,7 +15,8 @@ export type Execution = {
     settle(request: string, result: string): Promise<void>
     finish(): Promise<void>
   }
-  execute(action: Action): Promise<Receipt | null>
+  publish?(action: Action & { step: 'draft' }): Promise<Receipt | null>
+  execute(action: Action & { step: Exclude<Step, 'draft'> }): Promise<Receipt | null>
   lookup(action: Action): Promise<Receipt | null>
 }
 
@@ -26,7 +27,12 @@ async function perform(env: Execution, step: Step, subject: string) {
   const action = { request, step, subject }
   // A crash between intent and receipt is ambiguous. Only the first caller may write.
   if (await env.access(step) !== true) return { stop: 'blocked' } as const
-  const receipt = fresh ? await env.execute(action) : await env.lookup(action)
+  let receipt: Receipt | null
+  if (!fresh) receipt = await env.lookup(action)
+  else if (step === 'draft') {
+    if (!env.publish || await env.current?.(subject) !== true) return { stop: 'blocked' } as const
+    receipt = await env.publish({ ...action, step })
+  } else receipt = await env.execute({ ...action, step })
   if (!receipt || receipt.request !== request || receipt.step !== step || receipt.subject !== subject ||
       typeof receipt.result !== 'string' || !receipt.result.trim()) return { stop: 'uncertain' } as const
   if ((step === 'reproduce' && receipt.reproduced !== true) ||
@@ -53,7 +59,7 @@ export async function runFeedback(item: string, route: 'bug' | 'ask' | 'summary'
     const approval = await env.journal.approval?.(head)
     if (approval?.state === 'declined') return 'declined'
     if (approval?.state !== 'approved' && approval?.state !== 'used') return 'approval'
-    if (await env.current?.(head) !== true) return 'blocked'
+    if (!env.publish || await env.current?.(head) !== true) return 'blocked'
     const draft = await perform(env, 'draft', head)
     if (draft.stop) return draft.stop
     reportSubject = draft.value

@@ -17,7 +17,10 @@ beforeAll(async () => {
     await db.activate(target)
   }
   now += 3600000
-  for (const target of [b, other]) await db.commit(target, (await db.claim(target))!, ['한글', 'duplicate', '승인'])
+  for (const target of [b, other]) {
+    await db.commit(target, (await db.claim(target))!, ['한글', 'duplicate', '승인', '질문', '거절'])
+    for (const item of ['한글', 'duplicate', '승인']) await db.pin(target, item, 'bug')
+  }
 }, 30000)
 afterAll(async () => { await pg.close() })
 
@@ -70,4 +73,31 @@ it('binds a single publication to owner, verified head, expiry and active bindin
 it('does not accept isolated verification without an independently reviewed change', async () => {
   const j = new WorkflowJournal(pg, other, 'duplicate')
   await expect(j.open('verify', 'arbitrary')).rejects.toThrow()
+})
+
+it('prevents reporting cases from opening issues and keeps questions scoped to their owner', async () => {
+  const j = new WorkflowJournal(pg, other, '질문', () => now)
+  await db.pin(other, '질문', 'ask')
+  await expect(j.open('issue', '질문')).rejects.toThrow()
+  await expect(j.answer({ ...other, account: 'C' }, 'summary')).rejects.toThrow()
+  await j.answer(other, 'summary')
+  await expect(j.answer(other, 'skip')).rejects.toThrow()
+  await expect(j.open('issue', '질문')).rejects.toThrow()
+  expect((await j.open('report', '질문')).fresh).toBe(true)
+})
+
+it('retires an explicit decline without permitting a draft or reporting success', async () => {
+  const j = new WorkflowJournal(pg, other, '거절', () => now)
+  await db.pin(other, '거절', 'bug')
+  let ref = '거절'
+  for (const step of ['issue', 'delegate', 'reproduce', 'fix', 'clean', 'review', 'verify']) {
+    const { request } = await j.open(step, ref)
+    ref = 'tip'
+    await j.settle(request, ref)
+  }
+  await expect(j.open('report', 'tip')).rejects.toThrow()
+  const approval = await j.approval('tip')
+  await j.decide(other, approval.id, 'tip', false)
+  await expect(j.open('draft', 'tip')).rejects.toThrow()
+  expect((await db.backlog(other)).map(row => row.item)).not.toContain('거절')
 })

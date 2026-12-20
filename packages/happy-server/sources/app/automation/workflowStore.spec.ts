@@ -31,11 +31,27 @@ it('pins an immutable version and schedules only after confirmation by its owner
   expect(next?.after).toBe(100)
   await expect(db.commit(binding, lease, ['old'])).rejects.toThrow()
   await db.commit(binding, next!, ['one', 'one', 'two'])
-  expect(await db.pending(binding)).toEqual(['one', 'two'])
+  expect((await db.backlog(binding)).map(r => r.item)).toEqual(['one', 'two'])
   expect(await db.claim(binding)).toBeNull()
   await db.pause(binding)
-  expect(await db.pending(binding)).toEqual([])
+  expect((await db.backlog(binding)).map(r => r.item)).toEqual([])
   await db.activate(binding)
   now += 3600000
   expect((await db.claim(binding))?.after).toBe(next?.until)
+})
+
+it('pins the first route and never silently switches an approved case to another branch', async () => {
+  const own = { ...binding, id: 'separate' }
+  await db.register(own)
+  expect(await db.active(own)).toBeNull()
+  await db.activate(own)
+  now += 3600000
+  await db.commit(own, (await db.claim(own))!, ['a', 'b'])
+  expect(await db.active(own)).toBe('cipher-v1')
+  expect(await db.pin(own, 'a', 'summary')).toBe('summary')
+  expect(await db.pin(own, 'a', 'bug')).toBe('summary')
+  await db.pin(own, 'b', 'skip')
+  expect(await db.backlog(own)).toEqual([{ item: 'a', route: 'summary' }])
+  await db.pause(own)
+  await expect(db.pin(own, 'a', 'summary')).rejects.toThrow()
 })
