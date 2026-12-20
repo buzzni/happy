@@ -454,6 +454,20 @@ describe('claudeRemote', () => {
             return { run, releaseFirst, inputs, order, onThinkingChange, onActiveInputReady, setMcpServers, setPermissionMode, takeTurnGrant, fetchAplusServers };
         };
 
+        it('does not take the first turn grant after the warm provider exits', async () => {
+            const child = new childProcess.ChildProcess();
+            const warm = start({ scopeProcessSandbox: { spawn: () => child, close: vi.fn() } });
+            await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+            const options = vi.mocked(query).mock.calls[0][0].options!;
+            options.spawnClaudeCodeProcess!({ command: 'claude', args: [], cwd: process.cwd(), env: {}, signal: new AbortController().signal });
+            child.emit('exit', 1, null);
+            warm.releaseFirst({ message: 'hello', mode: warmMode });
+            await expect(warm.run).rejects.toThrow('provider exited');
+            expect(warm.takeTurnGrant).not.toHaveBeenCalled();
+            expect(warm.fetchAplusServers).not.toHaveBeenCalled();
+            expect(warm.inputs).toEqual([]);
+        });
+
         // spec D7 steps 4-5: the turn's end-user grant first, then the MCP config it fetches, then the message.
         it('installs the turn grant and re-syncs MCP config with only the profile servers before the message goes in', async () => {
             const warm = start();
