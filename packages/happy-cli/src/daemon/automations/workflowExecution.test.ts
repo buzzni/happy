@@ -45,3 +45,53 @@ it('does not delegate a suggestion or trust a receipt for another request', asyn
   expect(await runFeedback('글', 'bug', env)).toBe('uncertain')
   expect(calls).toEqual([])
 })
+
+it('requires fresh independent evidence and approval, then recovers DM without a new draft', async () => {
+  const { env, calls } = setup()
+  let approved = false
+  let ci = false
+  env.journal.approval = async () => ({ state: approved ? 'approved' : 'pending' })
+  env.current = async () => true
+  env.checks = async () => ci
+  env.dm = true
+  const execute = env.execute
+  env.execute = async a => {
+    const receipt = (await execute(a))!
+    if (a.step === 'dm') return null
+    if (a.step === 'reproduce') return { ...receipt, reproduced: true }
+    if (a.step === 'review') return { ...receipt, independent: true, unresolved: 0, result: a.subject }
+    if (a.step === 'verify') return { ...receipt, passed: true, result: a.subject }
+    return receipt
+  }
+  expect(await runFeedback('글', 'bug', env)).toBe('approval')
+  expect(calls).toEqual(['issue', 'delegate', 'reproduce', 'fix', 'clean', 'review', 'verify'])
+  approved = true
+  expect(await runFeedback('글', 'bug', env)).toBe('checks')
+  ci = true
+  expect(await runFeedback('글', 'bug', env)).toBe('uncertain')
+  env.lookup = async a => ({ ...a, result: 'receipt' })
+  expect(await runFeedback('글', 'bug', env)).toBe('done')
+  expect(calls.slice(7)).toEqual(['draft', 'report', 'dm'])
+})
+
+it('refuses to verify a review on the wrong commit', async () => {
+  const { env, calls } = setup()
+  const execute = env.execute
+  env.execute = async a => ({ ...(await execute(a))!, reproduced: true, independent: true, unresolved: 0 })
+  expect(await runFeedback('글', 'bug', env)).toBe('quality')
+  expect(calls).not.toContain('verify')
+})
+
+it('rechecks the commit after approval before invoking the publisher', async () => {
+  const { env, calls } = setup()
+  env.current = async () => true
+  env.journal.approval = async () => {
+    env.current = async () => false
+    return { state: 'approved' }
+  }
+  const execute = env.execute
+  env.execute = async a => ({ ...(await execute(a))!, result: a.subject, reproduced: true,
+    independent: true, unresolved: 0, passed: true })
+  expect(await runFeedback('글', 'bug', env)).toBe('blocked')
+  expect(calls).not.toContain('draft')
+})

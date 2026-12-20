@@ -18,10 +18,8 @@ CREATE TABLE wf_item (
   binding text REFERENCES wf_binding, item text NOT NULL,
   done boolean NOT NULL DEFAULT false, PRIMARY KEY(binding,item)
 );
-`
 
-// Kept separate from the existing per-automation slot, which does not own a repository issue.
-export const journalSchema = `
+-- Kept separate from the existing per-automation slot, which does not own a repository issue.
 CREATE TABLE wf_guard (
   destination text NOT NULL, kind text NOT NULL, source text NOT NULL, identity text NOT NULL,
   binding text NOT NULL, item text NOT NULL,
@@ -31,5 +29,10 @@ CREATE TABLE wf_effect (
   request text PRIMARY KEY, binding text NOT NULL, item text NOT NULL, step text NOT NULL,
   subject text NOT NULL, result text, UNIQUE(binding,item,step),
   FOREIGN KEY(binding,item) REFERENCES wf_item
+);
+CREATE TABLE wf_approval (
+  id text PRIMARY KEY, binding text NOT NULL, item text NOT NULL, head text NOT NULL,
+  expires bigint NOT NULL, state text NOT NULL DEFAULT 'pending',
+  UNIQUE(binding,item), FOREIGN KEY(binding,item) REFERENCES wf_item
 );
 `

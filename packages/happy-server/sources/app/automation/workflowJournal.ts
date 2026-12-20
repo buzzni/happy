@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { matchBinding, params, requireOne, type Binding, type Database, type Sql } from './workflowStore'
+import { matchBinding, params, requireOne, type Owner, type Binding, type Database, type Sql } from './workflowStore'
+
+const previous = new Map([
+  ['delegate', 'issue'], ['reproduce', 'delegate'], ['fix', 'reproduce'], ['clean', 'fix'],
+  ['review', 'clean'], ['verify', 'review'], ['draft', 'verify'], ['dm', 'report'],
+])
 
 type Entry = { request: string; subject: string; result: string | null }
 
@@ -24,6 +29,32 @@ export class WorkflowJournal {
     if (!result.rows.length) throw Error('conflict')
   }
 
+  async approval(head: string) {
+    return this.locked(async tx => {
+      const keys = [this.binding.id, this.item, head]
+      requireOne((await tx.query(`SELECT request FROM wf_effect WHERE binding=$1 AND item=$2
+        AND step='verify' AND subject=$3 AND result=$3`, keys)).rows)
+      const now = this.clock()
+      await tx.query(`INSERT INTO wf_approval(binding,item,head,id,expires) VALUES($1,$2,$3,$4,$5)
+        ON CONFLICT(binding,item) DO UPDATE SET id=EXCLUDED.id,expires=EXCLUDED.expires,state='pending'
+        WHERE wf_approval.expires <= $6 AND wf_approval.state IN ('pending','approved')
+        AND wf_approval.head=EXCLUDED.head`, [...keys, randomUUID(), now + 900000, now])
+      const { rows } = await tx.query<{ id: string; state: string }>(
+        'SELECT id,state FROM wf_approval WHERE binding=$1 AND item=$2 AND head=$3', keys)
+      requireOne(rows)
+      return rows[0]
+    })
+  }
+
+  async decide(actor: Owner, id: string, head: string, allow: boolean) {
+    if (actor.account !== this.binding.account || actor.org !== this.binding.org) throw Error('wrong owner')
+    await this.locked(async tx => {
+      requireOne((await tx.query(`UPDATE wf_approval SET state=$1 WHERE binding=$2 AND item=$3 AND id=$4
+        AND head=$5 AND expires > $6 AND state='pending' RETURNING id`,
+      [allow === true ? 'approved' : 'declined', this.binding.id, this.item, id, head, this.clock()])).rows)
+    })
+  }
+
   async open(step: string, subject: string) {
     return this.locked(async tx => {
       const b = this.binding
@@ -34,11 +65,21 @@ export class WorkflowJournal {
         if (prior.subject !== subject) throw Error('target changed')
         return { request: prior.request, fresh: false, result: prior.result ?? undefined }
       }
-      if (step === 'issue') await this.reserve(tx, 'post', b.source, this.item)
-      if (step === 'delegate') {
+      if (step === 'issue') {
+        if (subject !== this.item) throw Error('wrong item')
+        await this.reserve(tx, 'post', b.source, this.item)
+      }
+      const predecessor = previous.get(step)
+      if (predecessor) {
         requireOne((await tx.query(`SELECT request FROM wf_effect WHERE binding=$1 AND item=$2
-          AND step='issue' AND result=$3`, [b.id, this.item, subject])).rows)
+          AND step=$3 AND result=$4`, [b.id, this.item, predecessor, subject])).rows)
+      } else if (step !== 'issue' && step !== 'report') throw Error('unsupported step')
+      if (step === 'delegate') {
         await this.reserve(tx, 'issue', '', subject)
+      }
+      if (step === 'draft') {
+        requireOne((await tx.query(`UPDATE wf_approval SET state='used' WHERE binding=$1 AND item=$2
+          AND head=$3 AND expires > $4 AND state='approved' RETURNING id`, [b.id, this.item, subject, this.clock()])).rows)
       }
       const request = randomUUID()
       await tx.query(`INSERT INTO wf_effect(binding,item,step,subject,request) VALUES($1,$2,$3,$4,$5)`,
@@ -51,7 +92,7 @@ export class WorkflowJournal {
     if (!result.trim()) throw Error('invalid result')
     await this.locked(async tx => {
       requireOne((await tx.query(`UPDATE wf_effect SET result=$1 WHERE request=$2 AND binding=$3
-        AND item=$4 AND (result IS NULL OR result=$1) RETURNING request`,
+        AND item=$4 AND (step NOT IN ('verify','review') OR subject=$1) AND (result IS NULL OR result=$1) RETURNING request`,
       [result, request, this.binding.id, this.item])).rows)
     })
   }

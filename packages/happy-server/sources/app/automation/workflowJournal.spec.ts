@@ -1,6 +1,6 @@
 import { PGlite } from '@electric-sql/pglite'
 import { afterAll, beforeAll, expect, it } from 'vitest'
-import { workflowSchema, journalSchema } from './workflowSchema'
+import { workflowSchema } from './workflowSchema'
 import { WorkflowStore } from './workflowStore'
 import { WorkflowJournal } from './workflowJournal'
 
@@ -10,14 +10,14 @@ const db = new WorkflowStore(pg, () => now)
 const b = { account: 'A', org: '팀', id: 'one', asset: 'a', version: 1, machine: 'pc', source: 's', destination: 'repo', config: 'sealed' }
 const other = { ...b, id: 'two', machine: 'pc2' }
 beforeAll(async () => {
-  await pg.exec(workflowSchema + journalSchema)
+  await pg.exec(workflowSchema)
   await db.save(b, 'a', 0, 'v1')
   for (const target of [b, other]) {
     await db.register(target)
     await db.activate(target)
   }
   now += 3600000
-  for (const target of [b, other]) await db.commit(target, (await db.claim(target))!, ['한글', 'duplicate'])
+  for (const target of [b, other]) await db.commit(target, (await db.claim(target))!, ['한글', 'duplicate', '승인'])
 }, 30000)
 afterAll(async () => { await pg.close() })
 
@@ -36,4 +36,38 @@ it('serializes the same source on one destination across bindings and also locks
   await expect(resume.open('delegate', '43')).rejects.toThrow()
   await db.pause(b)
   await expect(resume.open('issue', '한글')).rejects.toThrow()
+})
+
+it('binds a single publication to owner, verified head, expiry and active binding', async () => {
+  const j = new WorkflowJournal(pg, other, '승인', () => now)
+  await expect(j.approval('head')).rejects.toThrow()
+  let ref = '승인'
+  for (const step of ['issue', 'delegate', 'reproduce', 'fix', 'clean', 'review', 'verify']) {
+    const { request } = await j.open(step, ref)
+    ref = 'head'
+    await j.settle(request, ref)
+  }
+  await expect(j.open('draft', 'head')).rejects.toThrow()
+  const pending = await j.approval('head')
+  await expect(j.decide({ ...other, account: 'B' }, pending.id, 'head', true)).rejects.toThrow()
+  await expect(j.decide(other, pending.id, 'other', true)).rejects.toThrow()
+  now += 3600000
+  await expect(j.decide(other, pending.id, 'head', true)).rejects.toThrow()
+  const renewed = await j.approval('head')
+  expect(renewed.id).not.toBe(pending.id)
+  await j.decide(other, renewed.id, 'head', true)
+  await expect(j.decide(other, renewed.id, 'head', true)).rejects.toThrow()
+  await db.pause(other)
+  await db.activate(other)
+  await expect(j.open('draft', 'head')).rejects.toThrow()
+  const again = await j.approval('head')
+  await j.decide(other, again.id, 'head', true)
+  await expect(j.open('draft', 'changed')).rejects.toThrow()
+  expect((await j.open('draft', 'head')).fresh).toBe(true)
+  expect((await j.open('draft', 'head')).fresh).toBe(false)
+})
+
+it('does not accept isolated verification without an independently reviewed change', async () => {
+  const j = new WorkflowJournal(pg, other, 'duplicate')
+  await expect(j.open('verify', 'arbitrary')).rejects.toThrow()
 })

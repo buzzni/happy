@@ -1,10 +1,16 @@
-export type Step = 'issue' | 'delegate' | 'report'
+export type Step = 'issue' | 'delegate' | 'reproduce' | 'fix' | 'clean' | 'review' | 'verify' | 'draft' | 'report' | 'dm'
 type Action = { step: Step; subject: string; request: string }
-type Receipt = Action & { result: string }
+type Receipt = Action & {
+  result: string; reproduced?: boolean; independent?: boolean; unresolved?: number; passed?: boolean
+}
 type Intent = { request: string; fresh: boolean; result?: string }
 export type Execution = {
   access: (step: Step) => Promise<boolean>
+  current?: (head: string) => Promise<boolean>
+  checks?: (head: string, draft: string) => Promise<boolean>
+  dm?: boolean
   journal: {
+    approval?: (head: string) => Promise<{ state: string }>
     open(step: Step, subject: string): Promise<Intent>
     settle(request: string, result: string): Promise<void>
     finish(): Promise<void>
@@ -23,22 +29,44 @@ async function perform(env: Execution, step: Step, subject: string) {
   const receipt = fresh ? await env.execute(action) : await env.lookup(action)
   if (!receipt || receipt.request !== request || receipt.step !== step || receipt.subject !== subject ||
       typeof receipt.result !== 'string' || !receipt.result.trim()) return { stop: 'uncertain' } as const
+  if ((step === 'reproduce' && receipt.reproduced !== true) ||
+      (step === 'review' && (receipt.independent !== true || receipt.unresolved !== 0 || receipt.result !== subject)) ||
+      (step === 'verify' && (receipt.passed !== true || receipt.result !== subject))) return { stop: 'quality' } as const
   await env.journal.settle(request, receipt.result)
   return { value: receipt.result }
 }
 
 export async function runFeedback(item: string, route: 'bug' | 'ask' | 'summary', env: Execution) {
   if (route === 'ask') return 'needs-owner'
+  if (route !== 'bug' && route !== 'summary') return 'blocked'
+  let reportSubject = item
+  let ready = async () => true
   if (route === 'bug') {
-    const issue = await perform(env, 'issue', item)
-    if (issue.stop) return issue.stop
-    const session = await perform(env, 'delegate', issue.value)
-    if (session.stop) return session.stop
-    return 'delegated'
+    let ref = item
+    for (const step of ['issue', 'delegate', 'reproduce', 'fix', 'clean', 'review', 'verify'] as const) {
+      const action = await perform(env, step, ref)
+      if (action.stop) return action.stop
+      ref = action.value
+    }
+    const head = ref
+    if (await env.current?.(head) !== true || await env.access('draft') !== true) return 'blocked'
+    const approval = await env.journal.approval?.(head)
+    if (approval?.state === 'declined') return 'declined'
+    if (approval?.state !== 'approved' && approval?.state !== 'used') return 'approval'
+    if (await env.current?.(head) !== true) return 'blocked'
+    const draft = await perform(env, 'draft', head)
+    if (draft.stop) return draft.stop
+    reportSubject = draft.value
+    ready = async () => await env.current?.(head) === true && await env.checks?.(head, draft.value) === true
   }
-  if (route !== 'summary') return 'blocked'
-  const report = await perform(env, 'report', item)
+  if (!await ready()) return 'checks'
+  const report = await perform(env, 'report', reportSubject)
   if (report.stop) return report.stop
+  if (env.dm) {
+    if (!await ready()) return 'checks'
+    const delivery = await perform(env, 'dm', report.value)
+    if (delivery.stop) return delivery.stop
+  }
   await env.journal.finish()
   return 'done'
 }
