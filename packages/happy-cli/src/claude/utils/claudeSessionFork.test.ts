@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { existsSync } from 'node:fs';
 import {
+    claudeUserPrompt,
     listClaudeRewindPoints,
     forkSession,
     forkAndTruncateSession,
@@ -13,6 +14,13 @@ import {
 import { markOrgEndpointConversation } from './orgEndpointConversation';
 
 describe('claudeSessionFork', () => {
+    it.each(['[Request interrupted by user]', '[Request interrupted by user for tool use]'])('ignores SDK marker %s', text => {
+        const read = (content: unknown) => claudeUserPrompt({ type: 'user', message: { content } });
+        expect(read(text)).toBeUndefined();
+        expect(read([{ type: 'text', text }])).toBeUndefined();
+        expect(read(text + ' explain')).toBe(text + ' explain');
+    });
+
     let projectDir: string;
     const sourceId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 
