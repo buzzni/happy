@@ -135,9 +135,11 @@ export class MessageQueue2<T> {
 
     /**
      * Push a message to the queue with a mode and an optional list of
-     * attachments that travel with this message.
+     * attachments that travel with this message. `isolate` keeps it out of
+     * any batch, e.g. a message the input control will refuse, so it never
+     * takes the next accepted message down with it.
      */
-    push(message: string, mode: T, attachments?: PendingAttachment[], requestIds?: string[], latencyTrace?: QueueLatencyTrace, attendance?: InputAttendance, evidence?: QueueInputEvidence, inputText?: string): void {
+    push(message: string, mode: T, attachments?: PendingAttachment[], requestIds?: string[], latencyTrace?: QueueLatencyTrace, attendance?: InputAttendance, evidence?: QueueInputEvidence, inputText?: string, isolate = false): void {
         if (evidence && this.inputValidator && !this.inputValidator(evidence)) return;
         if (this.closed) {
             throw new Error('Cannot push to closed queue');
@@ -151,7 +153,7 @@ export class MessageQueue2<T> {
             mode,
             evidence,
             modeHash,
-            isolate: false,
+            isolate,
             attachments,
             requestIds,
             latencyTrace,

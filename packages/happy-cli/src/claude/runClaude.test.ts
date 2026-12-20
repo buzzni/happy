@@ -1802,6 +1802,13 @@ describe('runClaude remote JSONL scanner', () => {
             expect(accepted.message).toContain('support@example.com');
             expect(accepted.message).toContain('이어서 정리해 줘');
             expect(accepted.inputText).toBe('이어서 정리해 줘');
+            // The refused message is judged alone: the accepted one, which carries the continuation it just
+            // committed, never shares its batch and is refused along with it.
+            const first = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(first).toMatchObject({ message: '고객 주민번호는 900101-1234567', inputText: '고객 주민번호는 900101-1234567', inputCount: 1 });
+            const second = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(second).toMatchObject({ inputText: '이어서 정리해 줘', inputCount: 1 });
+            expect(second?.message).toContain('support@example.com');
             await harness.finish();
         } finally {
             titled.mockRestore();
