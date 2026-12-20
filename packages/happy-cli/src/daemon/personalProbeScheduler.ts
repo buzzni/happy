@@ -13,13 +13,15 @@ export function createPersonalProbeScheduler(deps:Deps) {
  const next=new Map<string,number>();let closed=false,reading=false
  let flight:{row:PersonalProbeCandidate;controller:AbortController}|null=null
  let cached:{at:number;rows:PersonalProbeCandidate[]}|null=null
+ // Bumped by invalidate: a read that was already running when it came must not be reused.
+ let epoch=0
  const permitted=(r:PersonalProbeCandidate)=>r.scope==='personal'&&r.enabled&&r.ackCost&&r.credentialType==='setup_token'&&!['disabled','managed','account-disabled','scope-missing'].includes(r.eligibility)
  function cancel(ref?:string){if(flight&&(!ref||flight.row.accountRef===ref))flight.controller.abort()}
- function invalidate(){cached=null}
+ function invalidate(){epoch++;cached=null}
  async function roster() {
-  const at=deps.now()
+  const at=deps.now(),seen=epoch
   if(!flight&&cached&&at-cached.at<(cached.rows.some(permitted)?PERSONAL_ROSTER_REUSE_MS:PERSONAL_ROSTER_IDLE_REUSE_MS))return cached.rows
-  const rows=await deps.roster();cached={at,rows};return rows
+  const rows=await deps.roster();if(seen===epoch)cached={at,rows};return rows
  }
  async function tick() {
   if(closed)return
