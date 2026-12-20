@@ -33,6 +33,19 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     const endpointRouting = orgEndpointRoutingSettingsEnv(process.env)
     const hooks: NonNullable<Options['hooks']> = {}
     const settings = resolveSettings(opts, endpointRouting, hooks)
+    const postToolUseContext = opts?.postToolUseContext
+    if (postToolUseContext) {
+        hooks.PostToolUse = [{ hooks: [async input => {
+            if (input.hook_event_name !== 'PostToolUse') return {}
+            let additionalContext: string | undefined
+            try {
+                additionalContext = postToolUseContext(input.tool_response)
+            } catch (error) {
+                logger.debug('[query] PostToolUse context failed', error)
+            }
+            return additionalContext ? { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } } : {}
+        }] }]
+    }
 
     // A resumed SDK session can otherwise replay its first system prompt even after a change or reset.
     const refreshPrompt = Boolean(opts?.resume || opts?.continue)
@@ -68,7 +81,7 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
         plugins: opts?.plugins,
         systemPrompt,
         settings,
-        ...(hooks.SessionStart ? { hooks } : {}),
+        ...(Object.keys(hooks).length > 0 ? { hooks } : {}),
         strictMcpConfig: opts?.isolatedAutomationContext ? true : opts?.strictMcpConfig,
         sessionId: undefined,
         effort: opts?.effort,

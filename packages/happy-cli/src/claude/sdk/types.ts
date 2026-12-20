@@ -39,6 +39,11 @@ export interface QueryOptions {
     abort?: AbortSignal
     allowedTools?: string[]
     appendSystemPrompt?: string
+    /**
+     * A line to add next to a tool result (an in-process PostToolUse hook), or undefined for none. Never a
+     * decision: whatever it returns or throws, the tool result itself reaches Claude unchanged.
+     */
+    postToolUseContext?: (toolResponse: unknown) => string | undefined
     customSystemPrompt?: string
     cwd?: string
     additionalDirectories?: string[]
