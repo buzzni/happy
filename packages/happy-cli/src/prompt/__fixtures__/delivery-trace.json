@@ -16,7 +16,7 @@
       },
       "codex": {
         "legacy": {
-          "sentChars": 102612,
+          "sentChars": 108012,
           "duplicates": 64
         },
         "current": {
@@ -41,7 +41,7 @@
       },
       "codex": {
         "legacy": {
-          "sentChars": 77638,
+          "sentChars": 83038,
           "duplicates": 51
         },
         "current": {
@@ -54,23 +54,23 @@
       "id": "planning-to-work",
       "claude": {
         "legacy": {
-          "sentChars": 195,
+          "sentChars": 0,
           "duplicates": 0,
           "restarts": 1
         },
         "current": {
-          "sentChars": 1206,
+          "sentChars": 1011,
           "duplicates": 0,
           "restarts": 0
         }
       },
       "codex": {
         "legacy": {
-          "sentChars": 74227,
+          "sentChars": 78530,
           "duplicates": 48
         },
         "current": {
-          "sentChars": 195,
+          "sentChars": 0,
           "duplicates": 0
         }
       }
@@ -91,7 +91,7 @@
       },
       "codex": {
         "legacy": {
-          "sentChars": 50942,
+          "sentChars": 54542,
           "duplicates": 31
         },
         "current": {
@@ -116,7 +116,7 @@
       },
       "codex": {
         "legacy": {
-          "sentChars": 27876,
+          "sentChars": 29676,
           "duplicates": 12
         },
         "current": {
@@ -270,7 +270,7 @@
           {
             "label": "first request",
             "restart": false,
-            "sentChars": 16631,
+            "sentChars": 17531,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -293,7 +293,7 @@
           {
             "label": "question, not a usage question",
             "restart": false,
-            "sentChars": 16631,
+            "sentChars": 17531,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -316,7 +316,7 @@
           {
             "label": "connective follow-up",
             "restart": false,
-            "sentChars": 16631,
+            "sentChars": 17531,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -339,7 +339,7 @@
           {
             "label": "real usage question",
             "restart": false,
-            "sentChars": 16847,
+            "sentChars": 17747,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -363,7 +363,7 @@
           {
             "label": "say browser connected",
             "restart": false,
-            "sentChars": 17785,
+            "sentChars": 18685,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -386,7 +386,7 @@
           {
             "label": "easy turn on a hard route",
             "restart": false,
-            "sentChars": 18087,
+            "sentChars": 18987,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -632,7 +632,7 @@
           {
             "label": "first request",
             "restart": false,
-            "sentChars": 14806,
+            "sentChars": 15706,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -654,7 +654,7 @@
           {
             "label": "additional directory registered",
             "restart": false,
-            "sentChars": 14806,
+            "sentChars": 15706,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -676,7 +676,7 @@
           {
             "label": "inline preview block off",
             "restart": false,
-            "sentChars": 11423,
+            "sentChars": 12323,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -699,7 +699,7 @@
           {
             "label": "saycode instructions off",
             "restart": false,
-            "sentChars": 6991,
+            "sentChars": 7891,
             "sent": [
               "browserConfirmation",
               "documentGuide",
@@ -722,7 +722,7 @@
           {
             "label": "saycode instructions on again",
             "restart": false,
-            "sentChars": 14806,
+            "sentChars": 15706,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -744,7 +744,7 @@
           {
             "label": "deploy card available",
             "restart": false,
-            "sentChars": 14806,
+            "sentChars": 15706,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -840,10 +840,8 @@
           {
             "label": "planning request",
             "restart": false,
-            "sentChars": 195,
-            "sent": [
-              "saycodeGuide"
-            ],
+            "sentChars": 0,
+            "sent": [],
             "duplicates": 0,
             "missing": [],
             "stale": []
@@ -891,10 +889,8 @@
           {
             "label": "planning request",
             "restart": false,
-            "sentChars": 195,
-            "sent": [
-              "saycodeGuide"
-            ],
+            "sentChars": 0,
+            "sent": [],
             "duplicates": 0,
             "missing": [],
             "stale": []
@@ -944,7 +940,7 @@
           {
             "label": "planning request",
             "restart": false,
-            "sentChars": 15003,
+            "sentChars": 15706,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -955,7 +951,6 @@
               "localBrowserOpen",
               "nonDeveloperScope",
               "responseInstructions",
-              "saycodeGuide",
               "sendDraftCard",
               "skillConflictGuard",
               "verificationReport"
@@ -967,7 +962,7 @@
           {
             "label": "planning follow-up",
             "restart": false,
-            "sentChars": 14806,
+            "sentChars": 15706,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -989,7 +984,7 @@
           {
             "label": "start work",
             "restart": false,
-            "sentChars": 14806,
+            "sentChars": 15706,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1011,7 +1006,7 @@
           {
             "label": "work follow-up",
             "restart": false,
-            "sentChars": 14806,
+            "sentChars": 15706,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1033,7 +1028,7 @@
           {
             "label": "deploy",
             "restart": false,
-            "sentChars": 14806,
+            "sentChars": 15706,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1057,10 +1052,8 @@
           {
             "label": "planning request",
             "restart": false,
-            "sentChars": 195,
-            "sent": [
-              "saycodeGuide"
-            ],
+            "sentChars": 0,
+            "sent": [],
             "duplicates": 0,
             "missing": [],
             "stale": []
@@ -1199,7 +1192,7 @@
           {
             "label": "first request with memory",
             "restart": false,
-            "sentChars": 12819,
+            "sentChars": 13719,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1220,7 +1213,7 @@
           {
             "label": "english question",
             "restart": false,
-            "sentChars": 12819,
+            "sentChars": 13719,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1241,7 +1234,7 @@
           {
             "label": "meeting source",
             "restart": false,
-            "sentChars": 12652,
+            "sentChars": 13552,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1261,7 +1254,7 @@
           {
             "label": "mail draft",
             "restart": false,
-            "sentChars": 12652,
+            "sentChars": 13552,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",
@@ -1374,7 +1367,7 @@
           {
             "label": "bot proposal",
             "restart": false,
-            "sentChars": 14033,
+            "sentChars": 14933,
             "sent": [
               "botWorkflow",
               "browserConfirmation",
@@ -1397,7 +1390,7 @@
           {
             "label": "plain follow-up",
             "restart": false,
-            "sentChars": 13843,
+            "sentChars": 14743,
             "sent": [
               "browserConfirmation",
               "conversationLanguage",

@@ -4,7 +4,7 @@
  * tests/promptDelivery/saycodePromptPack.test.ts. Copy it again whenever Desktop's pack version changes.
  */
 export const SAYCODE_PROMPT_PACK = {
-  "version": "v1-p50-17krl2i",
+  "version": "v1-pu7-1itudjm",
   "blocks": {
     "githubFallback": {
       "provenance": "saycode",
@@ -77,13 +77,13 @@ export const SAYCODE_PROMPT_PACK = {
     "sendDraftCard": {
       "provenance": "saycode",
       "variants": {
-        "default": "Before you send, or ask to send, an email, message, post, or comment for the user, show the draft in a\nfenced block: email for email, message for chats, channels, posts, and comments. Start with a To: line\n(add Cc:, Bcc:, Attachments: lines when set), then Subject: if any, a blank line, and the body. Keep\nexplanations outside the block."
+        "default": "When the user asks you to send, or to write for sending, an email, message, post, or comment, show the draft\nfirst, before you send it or ask for anything else, in a fenced block: email for email, message for chats,\nchannels, posts, and comments. Start with a To: line (add Cc:, Bcc:, Attachments: lines when set), then\nSubject: if any, a blank line, and the body. Keep explanations outside the block. Write the draft even when the\naddress, the account to send from, or some facts are still unknown: fill in what you know, mark each gap in\n[brackets], and ask about the gaps after the block. Send only after the user confirms the draft."
       }
     },
     "documentGuide": {
       "provenance": "saycode",
       "variants": {
-        "default": "Before you create or edit a DOCX, PPTX, XLSX, or PDF deliverable for the user, read and follow the Saycode\ndocument guide at {{path}}. It covers where to save files, visual QA, keeping the generator for later\nedits, and environments where security software encrypts saved documents."
+        "default": "When the user asks for a document, report, or other file to read, keep, or share (for example DOCX, PPTX,\nXLSX, PDF, Markdown, or a self-contained HTML page), read and follow the Saycode document guide at {{path}}\nbefore you start. It covers where to save the file in this workspace, the completion marker that shows it to\nthe user as a file card, visual QA, keeping the generator for later edits, and environments where security\nsoftware encrypts saved documents. If the user wants to share it and names no format, make a self-contained\nHTML page: Saycode can create a share link for an HTML file card. To show it in the chat, point the preview line at that\ndocuments/ file instead of saving another copy. Keep the work in this workspace. Do not publish it to an outside\nservice (such as ChatGPT Pages, claude.ai Artifacts, Notion, or Google Docs) unless the user names that service."
       }
     },
     "sessionLifecycle": {
