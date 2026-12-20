@@ -476,3 +476,18 @@ describe('automationRoutes', () => {
         expect(mocks.updateAutomation).not.toHaveBeenCalled();
     });
 });
+
+it('checks move authentication without accessing project data and rejects mismatched configuration', async () => {
+    vi.stubEnv('INTERNAL_FEED_TOKEN', 'configured');
+    const app = await makeApp();
+    try {
+        const probe = (token: string) => app.inject({ method: 'GET', url: '/internal/automation-move/check', headers: { 'x-internal-token': token } });
+        expect((await probe('wrong')).statusCode).toBe(403);
+        expect((await probe('configured')).statusCode).toBe(204);
+        vi.stubEnv('INTERNAL_FEED_TOKEN', '');
+        expect((await probe('configured')).statusCode).toBe(403);
+        const result = await app.inject({ method: 'POST', url: '/v1/projects/p/automation-move',
+            headers: { 'x-internal-token': 'wrong' }, payload: { action: 'inspect' } });
+        expect(result.json()).toEqual({ error: 'automation-move-auth-unavailable' });
+    } finally { vi.unstubAllEnvs(); await app.close(); }
+});
