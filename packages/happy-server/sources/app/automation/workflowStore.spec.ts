@@ -55,3 +55,17 @@ it('pins the first route and never silently switches an approved case to another
   await db.pause(own)
   await expect(db.pin(own, 'a', 'summary')).rejects.toThrow()
 })
+
+it('does not wake a weekly job hourly and rejects a past next slot', async () => {
+  const weekly = { ...binding, id: 'weekly' }
+  await db.register(weekly)
+  const week = 7 * 86400000
+  await db.activate(weekly, now + week)
+  now += 3600000
+  expect(await db.claim(weekly)).toBeNull()
+  now += week
+  const lease = (await db.claim(weekly))!
+  await expect(db.commit(weekly, lease, ['old'], now)).rejects.toThrow()
+  await db.commit(weekly, lease, ['new'], now + week)
+  expect(await db.backlog(weekly)).toEqual([{ item: 'new', route: null }])
+})

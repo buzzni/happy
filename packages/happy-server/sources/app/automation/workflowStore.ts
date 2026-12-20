@@ -6,7 +6,7 @@ export type Binding = Owner & {
   source: string; destination: string; config: string
 }
 type Route = 'ask' | 'bug' | 'summary' | 'skip'
-type Lease = { ticket: string; after: number; until: number; definition: string }
+type Lease = { due: number; ticket: string; after: number; until: number; definition: string }
 export interface Sql {
   query<T>(sql: string, args?: unknown[]): Promise<{ rows: T[] }>
 }
@@ -48,11 +48,13 @@ export class WorkflowStore {
       SELECT $1,id,$5,$6,$7,$8,$9 FROM wf_asset WHERE account=$2 AND org=$3 AND id=$4 RETURNING id`, params(b))).rows)
   }
 
-  // First pilot cadence only. Re-enabling keeps the last committed watermark.
-  async activate(b: Binding) {
+  // Re-enabling keeps the last committed watermark.
+  async activate(b: Binding, firstDue?: number) {
     const now = this.clock()
+    const due = firstDue ?? now + 3600000
+    if (!Number.isSafeInteger(due) || due <= now) throw Error('invalid schedule')
     requireOne((await this.db.query(`UPDATE wf_binding b SET active=true, position=COALESCE(position,$10), due=$11
-      FROM wf_asset a WHERE ${matchBinding} AND NOT b.active RETURNING b.id`, [...params(b), now, now + 3600000])).rows)
+      FROM wf_asset a WHERE ${matchBinding} AND NOT b.active RETURNING b.id`, [...params(b), now, due])).rows)
   }
 
   async pause(b: Binding) {
@@ -66,22 +68,23 @@ export class WorkflowStore {
   async claim(b: Binding): Promise<Lease | null> {
     const until = this.clock()
     const ticket = randomUUID()
-    const result = await this.db.query<{ position: string; definition: string }>(`
+    const result = await this.db.query<{ due: string; position: string; definition: string }>(`
       UPDATE wf_binding b SET ticket=$10, expires=$11, boundary=$12
       FROM wf_asset a, wf_version v WHERE ${matchBinding} AND b.active
       AND v.asset=b.asset AND v.version=b.version AND b.due <= $12 AND (b.ticket IS NULL OR b.expires <= $12)
-      RETURNING b.position,v.definition`, [...params(b), ticket, until + 60000, until])
+      RETURNING b.position,b.due,v.definition`, [...params(b), ticket, until + 60000, until])
     const row = result.rows[0]
-    return row ? { ticket, after: Number(row.position), until, definition: row.definition } : null
+    return row ? { due: Number(row.due), ticket, after: Number(row.position), until, definition: row.definition } : null
   }
 
-  async commit(b: Binding, lease: Lease, items: string[]) {
+  async commit(b: Binding, lease: Lease, items: string[], nextDue?: number) {
+    if (nextDue !== undefined && (!Number.isSafeInteger(nextDue) || nextDue <= lease.until)) throw Error('invalid schedule')
     await this.db.transaction(async tx => {
       requireOne((await tx.query(`UPDATE wf_binding b SET ticket=NULL, expires=NULL, boundary=NULL,
-        position=$11, due=due + (1 + ($11::bigint - due) / 3600000) * 3600000
+        position=$11, due=COALESCE($14::bigint, due + (1 + ($11::bigint - due) / 3600000) * 3600000)
         FROM wf_asset a WHERE ${matchBinding} AND b.active AND b.ticket=$10 AND b.boundary=$11
         AND b.position=$12 AND expires > $13 RETURNING b.id`,
-      [...params(b), lease.ticket, lease.until, lease.after, this.clock()])).rows)
+      [...params(b), lease.ticket, lease.until, lease.after, this.clock(), nextDue ?? null])).rows)
       await tx.query(`INSERT INTO wf_item(binding,item) SELECT $1,unnest($2::text[])
         ON CONFLICT DO NOTHING`, [b.id, items])
     })
