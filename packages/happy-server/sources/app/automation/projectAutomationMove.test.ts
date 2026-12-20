@@ -31,7 +31,7 @@ it('refuses other users and active runs before freezing', async () => {
     const { tx, update, run } = fixture();
     await expect(moveAutomations(tx, 'other', 'p', prepare)).rejects.toThrow();
     run.mockResolvedValue({ id: 'active' });
-    await expect(moveAutomations(tx, 'owner', 'p', prepare)).rejects.toThrow();
+    await expect(moveAutomations(tx, 'owner', 'p', prepare)).rejects.toThrow('automation-move-running');
     expect(update).not.toHaveBeenCalled();
 });
 
