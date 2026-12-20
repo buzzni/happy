@@ -68,6 +68,7 @@ describe('choosing S3 credentials', () => {
 
 describe('refreshing web-identity credentials', () => {
     it('relies on SDK internals that still exist', () => {
+        expect(new IamAwsProvider({})).toHaveProperty('accessExpiresAt', '');
         // A minio upgrade that renames these would silently disable the margin.
         expect(typeof (IamAwsProvider.prototype as unknown as { fetchCredentials: unknown }).fetchCredentials).toBe('function');
     });
@@ -82,7 +83,29 @@ describe('refreshing web-identity credentials', () => {
         expect(fetchCredentials).toHaveBeenCalledTimes(1);
 
         clock.now += 2 * MINUTE; // 19 minutes left: a 15-minute URL signed now would still be safe, but only just
-        expect((await provider.getCredentials()).getAccessKey()).toBe('ASIA2');
+        expect((await provider.getCredentials()).getAccessKey()).toBe('ASIA1');
+        await vi.waitFor(async () => expect((await provider.getCredentials()).getAccessKey()).toBe('ASIA2'));
+        expect(fetchCredentials).toHaveBeenCalledTimes(2);
+    });
+
+    it('serves safe cached keys during a slow refresh and waits near the URL lifetime', async () => {
+        const clock = { now: Date.now() };
+        const { provider, fetchCredentials } = stubbedProvider(clock);
+        const first = await provider.getCredentials();
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        const issue = fetchCredentials.getMockImplementation()!;
+        fetchCredentials.mockImplementationOnce(async function (this: { accessExpiresAt: string }) {
+            await gate;
+            return issue.call(this);
+        });
+        clock.now += 41 * MINUTE;
+        expect(await provider.getCredentials()).toBe(first);
+        expect(await provider.getCredentials()).toBe(first);
+        clock.now += 4 * MINUTE;
+        const waiting = provider.getCredentials();
+        release();
+        expect((await waiting).getAccessKey()).toBe('ASIA2');
         expect(fetchCredentials).toHaveBeenCalledTimes(2);
     });
 
