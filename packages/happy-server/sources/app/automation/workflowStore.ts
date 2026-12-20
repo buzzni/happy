@@ -49,9 +49,8 @@ export class WorkflowStore {
   }
 
   // Re-enabling keeps the last committed watermark.
-  async activate(b: Binding, firstDue?: number) {
+  async activate(b: Binding, due: number) {
     const now = this.clock()
-    const due = firstDue ?? now + 3600000
     if (!Number.isSafeInteger(due) || due <= now) throw Error('invalid schedule')
     requireOne((await this.db.query(`UPDATE wf_binding b SET active=true, position=COALESCE(position,$10), due=$11
       FROM wf_asset a WHERE ${matchBinding} AND NOT b.active RETURNING b.id`, [...params(b), now, due])).rows)
@@ -77,14 +76,14 @@ export class WorkflowStore {
     return row ? { due: Number(row.due), ticket, after: Number(row.position), until, definition: row.definition } : null
   }
 
-  async commit(b: Binding, lease: Lease, items: string[], nextDue?: number) {
-    if (nextDue !== undefined && (!Number.isSafeInteger(nextDue) || nextDue <= lease.until)) throw Error('invalid schedule')
+  async commit(b: Binding, lease: Lease, items: string[], nextDue: number) {
+    if (!Number.isSafeInteger(nextDue) || nextDue <= lease.until) throw Error('invalid schedule')
     await this.db.transaction(async tx => {
       requireOne((await tx.query(`UPDATE wf_binding b SET ticket=NULL, expires=NULL, boundary=NULL,
-        position=$11, due=COALESCE($14::bigint, due + (1 + ($11::bigint - due) / 3600000) * 3600000)
+        position=$11, due=$14
         FROM wf_asset a WHERE ${matchBinding} AND b.active AND b.ticket=$10 AND b.boundary=$11
         AND b.position=$12 AND expires > $13 RETURNING b.id`,
-      [...params(b), lease.ticket, lease.until, lease.after, this.clock(), nextDue ?? null])).rows)
+      [...params(b), lease.ticket, lease.until, lease.after, this.clock(), nextDue])).rows)
       await tx.query(`INSERT INTO wf_item(binding,item) SELECT $1,unnest($2::text[])
         ON CONFLICT DO NOTHING`, [b.id, items])
     })

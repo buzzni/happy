@@ -14,11 +14,11 @@ beforeAll(async () => {
   await db.save(b, 'a', 0, 'v1')
   for (const target of [b, other]) {
     await db.register(target)
-    await db.activate(target)
+    await db.activate(target, now + 3600000)
   }
   now += 3600000
   for (const target of [b, other]) {
-    await db.commit(target, (await db.claim(target))!, ['한글', 'duplicate', '승인', '질문', '거절'])
+    await db.commit(target, (await db.claim(target))!, ['한글', 'duplicate', '승인', '질문', '거절'], now + 3600000)
     for (const item of ['한글', 'duplicate', '승인']) await db.pin(target, item, 'bug')
   }
 }, 30000)
@@ -61,7 +61,7 @@ it('binds a single publication to owner, verified head, expiry and active bindin
   await j.decide(other, renewed.id, 'head', true)
   await expect(j.decide(other, renewed.id, 'head', true)).rejects.toThrow()
   await db.pause(other)
-  await db.activate(other)
+  await db.activate(other, now + 3600000)
   await expect(j.open('draft', 'head')).rejects.toThrow()
   const again = await j.approval('head')
   await j.decide(other, again.id, 'head', true)

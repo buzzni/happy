@@ -66,3 +66,15 @@ it('follows a zoned calendar through daylight saving and rejects an unreviewed w
   expect(() => nextWorkflowDue({ ...rules, cadence: 'weekly', weekdays: true }, sat, { ...calendar, day: 0 }))
     .toThrow()
 })
+
+it('leaves a conflicting item for review while continuing unrelated reports', async () => {
+  const h = host()
+  h.pending = async () => [{ item: '중복', route: 'summary' }, { item: '정상', route: 'summary' }]
+  const execution = h.execution
+  h.execution = item => {
+    const env = execution(item)
+    if (item === '중복') env.journal.open = async () => { throw Error('conflict') }
+    return env
+  }
+  expect(await tickWorkflow(h)).toEqual([{ item: '중복', state: 'conflict' }, { item: '정상', state: 'done' }])
+})

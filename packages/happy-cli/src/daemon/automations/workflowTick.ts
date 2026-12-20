@@ -97,8 +97,14 @@ export async function tickWorkflow(host: WorkflowHost) {
     }
     if (route === 'skip') continue
     if (route === 'bug' && rules.mode !== 'pr') throw Error('inconsistent route')
-    const state = await runFeedback(item, route, { ...host.execution(item), access })
-    results.push({ item, state })
+    try {
+      const state = await runFeedback(item, route, { ...host.execution(item), access })
+      results.push({ item, state })
+    } catch (error) {
+      // Only a known ownership conflict is item-local. Propagate failures of the host or account.
+      if (!(error instanceof Error) || error.message !== 'conflict') throw error
+      results.push({ item, state: 'conflict' as const })
+    }
   }
   return results
 }
