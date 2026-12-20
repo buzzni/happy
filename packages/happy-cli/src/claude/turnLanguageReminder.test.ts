@@ -50,6 +50,13 @@ describe('turn language reminder', () => {
         expect(reminder.afterTool(englishLog)).toBeDefined();
     });
 
+    // A real run read a 26 KB English man page with Read, whose result nests the text in `file.content`.
+    it('reads text wherever a tool result nests it, such as a Read result\'s file content', () => {
+        const reminder = createTurnLanguageReminder();
+        reminder.startTurn('man ls 내용을 읽고 정리해 줘');
+        expect(reminder.afterTool({ type: 'text', file: { filePath: '/tmp/한글 폴더/ls.txt', content: englishLog, numLines: 525 } })).toBeDefined();
+    });
+
     it('reads text out of MCP content blocks and ignores what it cannot read', () => {
         const reminder = createTurnLanguageReminder();
         reminder.startTurn('페이지 열어 줘');

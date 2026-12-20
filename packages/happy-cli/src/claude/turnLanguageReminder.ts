@@ -41,23 +41,27 @@ function scriptChars(text: string, language: ScriptLanguage): number {
     return count(text, HAN);
 }
 
-/** The text of a tool result: a string, Bash's stdout and stderr, or MCP text blocks. */
+/** Keys that hold encoded bytes or labels, never text a person reads. */
+const NON_TEXT_KEYS = new Set(['data', 'source', 'type', 'mimeType', 'media_type', 'base64']);
+const MAX_SCAN_CHARS = 20_000;
+
+/**
+ * The text of a tool result. Each tool shapes it differently (Bash `stdout`/`stderr`, Read `file.content`, MCP
+ * text blocks), so this gathers the strings wherever they sit, skipping images and encoded bytes, up to a bound.
+ */
 function resultText(result: unknown): string {
-    if (typeof result === 'string') return result;
-    if (!result || typeof result !== 'object') return '';
-    const record = result as { stdout?: unknown; stderr?: unknown; content?: unknown };
     const parts: string[] = [];
-    if (typeof record.stdout === 'string') parts.push(record.stdout);
-    if (typeof record.stderr === 'string') parts.push(record.stderr);
-    if (Array.isArray(record.content)) {
-        for (const block of record.content) {
-            if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text' && typeof (block as { text?: unknown }).text === 'string') {
-                parts.push((block as { text: string }).text);
-            }
-        }
-    }
-    if (typeof record.content === 'string') parts.push(record.content);
-    return parts.join('\n');
+    let length = 0;
+    const visit = (value: unknown, depth: number) => {
+        if (length >= MAX_SCAN_CHARS || depth > 4) return;
+        if (typeof value === 'string') { parts.push(value); length += value.length; return; }
+        if (!value || typeof value !== 'object') return;
+        if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
+        if ((value as { type?: unknown }).type === 'image') return;
+        for (const [key, item] of Object.entries(value)) if (!NON_TEXT_KEYS.has(key)) visit(item, depth + 1);
+    };
+    visit(result, 0);
+    return parts.join('\n').slice(0, MAX_SCAN_CHARS);
 }
 
 export function createTurnLanguageReminder(options: { every?: number } = {}) {

@@ -43,7 +43,9 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
             } catch (error) {
                 logger.debug('[query] PostToolUse context failed', error)
             }
-            return additionalContext ? { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } } : {}
+            if (!additionalContext) return {}
+            logger.debug(`[query] PostToolUse context added (${additionalContext.length} chars)`)
+            return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } }
         }] }]
     }
 
