@@ -77,6 +77,8 @@ $end = (Get-Date).AddSeconds(${seconds}); while ((Get-Date) -lt $end) { if ([W]:
     /**
      * Like a session spawnHappyCLI starts: detached, so no console; it starts cmd.exe without windowsHide.
      * cmd.exe leaves a marker, so "no window" can only mean a hidden one, never a session that did not get that far.
+     * cmd.exe stays up about 14 s, longer than the window check takes: on a cold CI runner PowerShell compiled its
+     * window probe after a 4-second cmd.exe had already closed, and the shown-window case failed (#1540 CI).
      */
     function detachedSession(title: string, installDefault: boolean): string {
         // No quotes for cmd.exe: Node escapes them as \" in the command line, which cmd.exe does not read.
@@ -85,7 +87,7 @@ $end = (Get-Date).AddSeconds(${seconds}); while ((Get-Date) -lt $end) { if ([W]:
         writeFileSync(session, `import { spawn } from 'node:child_process';
 ${installDefault ? `const { installWindowsHiddenConsoleDefault } = await import(${JSON.stringify(pathToFileURL(join(__dirname, 'windowsHiddenConsole.ts')).href)});
 installWindowsHiddenConsoleDefault();` : ''}
-spawn('cmd.exe', ['/d', '/c', ${JSON.stringify(`title ${title} & echo ran>${marker} & ping -n 5 127.0.0.1 >nul`)}], { stdio: 'ignore' }).on('exit', () => process.exit(0));
+spawn('cmd.exe', ['/d', '/c', ${JSON.stringify(`title ${title} & echo ran>${marker} & ping -n 15 127.0.0.1 >nul`)}], { stdio: 'ignore' }).on('exit', () => process.exit(0));
 `);
         spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', session], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
         return marker;
