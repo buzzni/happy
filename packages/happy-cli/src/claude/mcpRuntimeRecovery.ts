@@ -88,7 +88,10 @@ export class McpRuntimeRecovery {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const run = async (): Promise<void> => {
             await this.recoverFailedServers();
-            const nextRetryAt = Math.min(...this.cooldownUntil.values());
+            // Only cooldowns still ahead: one that ran out for a server no longer 'failed' (reconnecting, gone, or a
+            // status check that threw) is never renewed, and waiting on it would reschedule at 0 ms forever.
+            const now = this.now();
+            const nextRetryAt = Math.min(...[...this.cooldownUntil.values()].filter((until) => until > now));
             if (stopped || !Number.isFinite(nextRetryAt)) return;
             timer = setTimeout(() => { void run().catch(onError); }, Math.max(0, nextRetryAt - this.now()));
             timer.unref?.();

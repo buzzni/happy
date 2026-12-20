@@ -293,6 +293,38 @@ describe('McpRuntimeRecovery', () => {
         }
     });
 
+    it.each([
+        ['is reconnecting on its own', async () => [{ name: 'argos', status: 'pending' as const }]],
+        ['is gone from the status list', async () => []],
+        ['cannot be read because the status check throws', async () => { throw new Error('query closed'); }],
+    ])('stops idle retries once a cooldown has run out and the server %s', async (_case, laterStatus) => {
+        vi.useFakeTimers();
+        try {
+            let stop = () => {};
+            let statusChecks = 0;
+            const mcpServerStatus = vi.fn(async () => {
+                statusChecks++;
+                // Guard: without it a 0 ms reschedule loop never yields to the test.
+                if (statusChecks > 50) stop();
+                return statusChecks === 1 ? [{ name: 'argos', status: 'failed' as const }] : laterStatus();
+            });
+            const recovery = new McpRuntimeRecovery({
+                mcpServerStatus,
+                reconnectMcpServer: vi.fn(async () => { throw new Error('still offline'); }),
+            }, { maxAttempts: 1, backoffMs: 0, cooldownMs: 5_000 });
+
+            stop = recovery.retryWhileIdle(vi.fn());
+            await vi.advanceTimersByTimeAsync(5_001);
+            await vi.advanceTimersByTimeAsync(60_000);
+
+            // One check that fails the server, one when its cooldown runs out, then nothing to wait for.
+            expect(statusChecks).toBe(2);
+            stop();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('deduplicates concurrent manual reconnect requests and returns a wire result', async () => {
         let releaseReconnect!: () => void;
         const blocked = new Promise<void>((resolve) => { releaseReconnect = resolve; });
