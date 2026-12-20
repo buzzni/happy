@@ -67,6 +67,40 @@ export class McpRuntimeRecovery {
     }
 
     async recoverFailedServers(): Promise<void> {
+        await this.recoverFailed(false);
+    }
+
+    /**
+     * Before a turn: waits for reconnects already running, then reconnects only servers that had not failed yet.
+     * A server that keeps failing is retried between turns (`recoverFailedServers`), so it no longer holds a turn.
+     */
+    async recoverBeforeTurn(): Promise<void> {
+        await Promise.allSettled(this.inFlight.values());
+        await this.recoverFailed(true);
+    }
+
+    /**
+     * Between turns: retries failed servers now and again whenever a cooldown runs out, until the returned stop is called.
+     * A server that came back while the session sat idle is connected before the next turn instead of one turn later.
+     */
+    retryWhileIdle(onError: (error: unknown) => void): () => void {
+        let stopped = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const run = async (): Promise<void> => {
+            await this.recoverFailedServers();
+            const nextRetryAt = Math.min(...this.cooldownUntil.values());
+            if (stopped || !Number.isFinite(nextRetryAt)) return;
+            timer = setTimeout(() => { void run().catch(onError); }, Math.max(0, nextRetryAt - this.now()));
+            timer.unref?.();
+        };
+        void run().catch(onError);
+        return () => {
+            stopped = true;
+            clearTimeout(timer);
+        };
+    }
+
+    private async recoverFailed(skipKnownFailures: boolean): Promise<void> {
         let statuses: McpServerStatus[];
         try {
             statuses = await this.query.mcpServerStatus();
@@ -80,7 +114,7 @@ export class McpRuntimeRecovery {
             if (status.status === 'connected') {
                 this.cooldownUntil.delete(status.name);
                 this.consecutiveFailures.delete(status.name);
-            } else if (status.status === 'failed') {
+            } else if (status.status === 'failed' && !(skipKnownFailures && this.consecutiveFailures.has(status.name))) {
                 recoveries.push(this.recoverServer(status.name));
             }
         }
