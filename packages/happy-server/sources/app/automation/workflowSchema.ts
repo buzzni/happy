@@ -19,3 +19,17 @@ CREATE TABLE wf_item (
   done boolean NOT NULL DEFAULT false, PRIMARY KEY(binding,item)
 );
 `
+
+// Kept separate from the existing per-automation slot, which does not own a repository issue.
+export const journalSchema = `
+CREATE TABLE wf_guard (
+  destination text NOT NULL, kind text NOT NULL, source text NOT NULL, identity text NOT NULL,
+  binding text NOT NULL, item text NOT NULL,
+  PRIMARY KEY(destination,kind,source,identity), FOREIGN KEY(binding,item) REFERENCES wf_item
+);
+CREATE TABLE wf_effect (
+  request text PRIMARY KEY, binding text NOT NULL, item text NOT NULL, step text NOT NULL,
+  subject text NOT NULL, result text, UNIQUE(binding,item,step),
+  FOREIGN KEY(binding,item) REFERENCES wf_item
+);
+`
