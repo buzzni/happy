@@ -1492,6 +1492,8 @@ function readTurnText(content: unknown): string {
                 if (messages.done) continue;
                 // aplus-dev-studio specs/platform-speed-optimization V1-4(b) — reconnects run while the provider waits for
                 // input, so they no longer hold the turn's completion; the next turn's check waits for any still running.
+                // A turn the provider opened itself ends here too while input is still awaited: stop the earlier loop first.
+                stopIdleMcpRetries();
                 stopIdleMcpRetries = mcpRecovery.retryWhileIdle((error) => {
                     logger.debug('[claudeRemote] MCP recovery between turns failed', error);
                 });
