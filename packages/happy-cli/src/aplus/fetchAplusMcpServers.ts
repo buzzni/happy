@@ -462,7 +462,7 @@ export async function fetchAplusMcpServerNames(
     const ctl = new AbortController()
     const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS)
     try {
-        const res = await fetch(configUrl, {
+        const res = await fetchWithinOrigin(fetch, configUrl, {
             method: 'GET',
             headers: {
                 'Authorization': `Bearer ${token}`,

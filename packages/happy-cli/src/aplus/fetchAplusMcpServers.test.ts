@@ -649,6 +649,16 @@ describe('the mcp-config request across redirects', () => {
         process.env.HAPPY_APLUS_MCP_CALLER_GRANT = 'end-user-grant';
         return { studio, elsewhere };
     };
+    it('applies the same redirect boundary when looking up server names', async () => {
+        const { elsewhere } = await setUp(other => other + '/moved');
+        await expect(fetchAplusMcpServerNames(process.env, 'account-token', 'machine-1')).resolves.toBeNull();
+        expect(elsewhere.seen).toEqual([]);
+
+        const { studio } = await setUp(() => '/api/me/mcp-config-moved');
+        await expect(fetchAplusMcpServerNames(process.env, 'account-token', 'machine-1')).resolves.toEqual([]);
+        expect(studio.seen).toHaveLength(2);
+    });
+
     it('never sends the credentials to another origin', async () => {
         const { elsewhere } = await setUp((other) => `${other}/collect`);
 
