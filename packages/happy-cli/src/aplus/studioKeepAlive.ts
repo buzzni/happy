@@ -43,7 +43,16 @@ export function startStudioKeepAlive(input: {
             redirect: 'manual',
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(input.pingTimeoutMs ?? STUDIO_KEEP_ALIVE_PING_TIMEOUT_MS)]),
         })
-            .then((response) => response.body?.cancel())
+            .then(async response => {
+                // Cancelling a partially received health check closes the connection.
+                const reader = response.body?.getReader();
+                if (!reader) return;
+                try {
+                    while (!(await reader.read()).done) { /* discard each chunk within the ping deadline */ }
+                } finally {
+                    reader.releaseLock();
+                }
+            })
             .catch((error: unknown) => { if (!controller.signal.aborted) input.onPingFailure?.(error); })
             .finally(() => { if (ping === controller) ping = null; });
     };
