@@ -35,4 +35,14 @@ CREATE TABLE wf_approval (
   expires bigint NOT NULL, state text NOT NULL DEFAULT 'pending',
   UNIQUE(binding,item), FOREIGN KEY(binding,item) REFERENCES wf_item
 );
+CREATE TABLE wf_share (
+  id text PRIMARY KEY, asset text NOT NULL, version integer NOT NULL, recipient text,
+  rules jsonb NOT NULL, ended boolean NOT NULL DEFAULT false,
+  FOREIGN KEY(asset,version) REFERENCES wf_version
+);
+CREATE TABLE wf_copy (
+  share text REFERENCES wf_share, account text NOT NULL, org text NOT NULL,
+  asset text UNIQUE NOT NULL REFERENCES wf_asset, received integer NOT NULL, applied integer NOT NULL,
+  PRIMARY KEY(share,account,org)
+);
 `
