@@ -90,6 +90,7 @@ import { CUA_DRIVER_SERVER } from '@/toolPolicy/cuaShadow';
 import { integrationReportRequested, reportIntegrations } from '@/integrationPolicy/report';
 import { currentIntegrationRule, defaultIntegrationPolicyDir, notedLaunchMcpServers } from '@/integrationPolicy/rule';
 import { AppWarmTurnError, type ClaudeAppWarmStart } from './appWarm';
+import { createTurnLanguageReminder } from './turnLanguageReminder';
 
 export type ClaudeActiveInputSender = (text: string) => Promise<boolean>;
 
@@ -640,8 +641,11 @@ async function runClaudeRemote(
         logger.debug(`[integration-policy] turned off ${blocked.map(item => item.key).join(', ')}`);
         opts.onIntegrationsBlocked?.(blocked.map(item => item.label));
     }
+    // One line after a long tool result in another script, so a long turn stays in its person's language.
+    const languageReminder = createTurnLanguageReminder();
     const assembledOptions: QueryOptions = {
         isolatedAutomationContext: isolatedAutomation || undefined,
+        postToolUseContext: languageReminder.afterTool,
         personalClaudeAuth: opts.personalClaudeAuth,
         cwd: providerPath,
         additionalDirectories: readAdditionalDirectoriesEnvironment(process.env),
@@ -761,6 +765,7 @@ async function runClaudeRemote(
     const proposalToolCallIds = new Set<string>();
     /** Text of the user message each turn carried, for the review evidence. */
     let currentTurnMessages = [readTurnText(initial.message)];
+    languageReminder.startTurn(currentTurnMessages[0]);
     /**
      * One id per accepted user input, created once and shared by recall, the
      * acknowledgement and the evidence.
@@ -1116,6 +1121,7 @@ function readTurnText(content: unknown): string {
         }
         mode = { ...first.mode, model, effort };
         currentTurnMessages = [readTurnText(first.message)];
+        languageReminder.startTurn(currentTurnMessages[0]);
         activateTurnLatency(first.latency, preparationFor(first.latency));
         messages.push({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: first.message } });
         updateThinking(true);
@@ -1582,6 +1588,7 @@ function readTurnText(content: unknown): string {
                         // runs on the whole message rather than on a flattened
                         // copy that would drop every attachment.
                         currentTurnMessages = [readTurnText(next.message)];
+                        languageReminder.startTurn(currentTurnMessages[0]);
                         currentTurnId = `${sessionIdForLessons}:${randomUUID()}`;
                         /*
                          * After the `acceptsPromptSuggestion` flip and the MCP

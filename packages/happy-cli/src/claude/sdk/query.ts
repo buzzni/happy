@@ -33,6 +33,23 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
     const endpointRouting = orgEndpointRoutingSettingsEnv(process.env)
     const hooks: NonNullable<Options['hooks']> = {}
     const settings = resolveSettings(opts, endpointRouting, hooks)
+    const postToolUseContext = opts?.postToolUseContext
+    if (postToolUseContext) {
+        // A failed call's error is a tool result Claude reads too: the same line goes after it.
+        const contextFor = (event: 'PostToolUse' | 'PostToolUseFailure', result: unknown) => {
+            let additionalContext: string | undefined
+            try {
+                additionalContext = postToolUseContext(result)
+            } catch (error) {
+                logger.debug(`[query] ${event} context failed`, error)
+            }
+            if (!additionalContext) return {}
+            logger.debug(`[query] ${event} context added (${additionalContext.length} chars)`)
+            return { hookSpecificOutput: { hookEventName: event, additionalContext } }
+        }
+        hooks.PostToolUse = [{ hooks: [async input => input.hook_event_name === 'PostToolUse' ? contextFor('PostToolUse', input.tool_response) : {}] }]
+        hooks.PostToolUseFailure = [{ hooks: [async input => input.hook_event_name === 'PostToolUseFailure' ? contextFor('PostToolUseFailure', input.error) : {}] }]
+    }
 
     // A resumed SDK session can otherwise replay its first system prompt even after a change or reset.
     const refreshPrompt = Boolean(opts?.resume || opts?.continue)
@@ -68,7 +85,7 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
         plugins: opts?.plugins,
         systemPrompt,
         settings,
-        ...(hooks.SessionStart ? { hooks } : {}),
+        ...(Object.keys(hooks).length > 0 ? { hooks } : {}),
         strictMcpConfig: opts?.isolatedAutomationContext ? true : opts?.strictMcpConfig,
         sessionId: undefined,
         effort: opts?.effort,
