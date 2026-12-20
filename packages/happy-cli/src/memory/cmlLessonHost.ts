@@ -19,9 +19,10 @@
  * like a store with nothing in it.
  */
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { platform, userInfo } from 'node:os';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { loadExternalEsModule } from './externalModuleLoader';
@@ -88,6 +89,22 @@ const SERVICE_ENTRY = 'claude-memory-layer/dist/services/lesson-host-service.js'
 const SERVICE_PATH = join('claude-memory-layer', 'dist', 'services', 'lesson-host-service.js');
 const SERVICE_EXPORTS = ['openLessonHostService', 'hashLessonCandidatePayload'] as const;
 
+// Desktop installs CML with an explicit prefix. A different npm on PATH may
+// never see it, or may exceed the owner selection budget. Use the OS account,
+// not HOME, PATH or a project-provided directory, to locate host code.
+function managedMacServiceEntry(): string | null {
+    if (platform() !== 'darwin') return null;
+    try {
+        const home = userInfo().homedir;
+        if (!home || !isAbsolute(home)) return null;
+        const entry = join(realpathSync(home), '.aplus', 'tools', 'npm-packages', 'lib', 'node_modules', SERVICE_PATH);
+        // A managed npm install is a regular file, never a link into a checkout.
+        return realpathSync(entry) === entry && statSync(entry).isFile() ? entry : null;
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Finds the installed package.
  *
@@ -115,11 +132,16 @@ export async function resolveServiceEntry(env: NodeJS.ProcessEnv): Promise<strin
     try {
         return createRequire(import.meta.url).resolve(SERVICE_ENTRY);
     } catch {
-        // Expected in every real deployment; the global root is next.
+        // Most deployments install CML separately.
+    }
+    const npm = env.CLAUDE_MEMORY_NPM_BIN?.trim();
+    if (!npm) {
+        const managed = managedMacServiceEntry();
+        if (managed) return managed;
     }
     try {
         const { stdout } = await run(
-            env.CLAUDE_MEMORY_NPM_BIN?.trim() || 'npm',
+            npm || 'npm',
             ['root', '-g'],
             { timeout: 5_000, windowsHide: true },
         );

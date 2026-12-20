@@ -64,6 +64,42 @@ describe('Codex event-memory host', () => {
         expect(await prepareCodexRecallHost({ ...options, deps: { ...options.deps, runtimeCompatible: async () => false } })).toBeNull();
     });
 
+    it('probes the installed CML SQLite wrapper and rejects a failing query before taking ownership', async () => {
+        const { root, options } = fixture();
+        const { resolveEntry, load } = options.deps;
+        const probe = () => prepareCodexRecallHost({ ...options, deps: { resolveEntry, load } });
+        const core = join(root, 'core');
+        mkdirSync(core);
+        const entry = join(core, 'index.js');
+        const wrapper = (value: number) => `exports.createSQLiteDatabase = name => {
+            if (name !== ':memory:') throw new Error('non-isolated probe');
+            return { prepare: () => ({ get: () => ({ ok: ${value} }) }), close() {} };
+        };`;
+        writeFileSync(entry, wrapper(1));
+        expect(await probe()).not.toBeNull();
+        writeFileSync(entry, wrapper(0));
+        expect(await probe()).toBeNull();
+    });
+
+    it('retains the driver probe for legacy packages without the CML wrapper', async () => {
+        const { root, options } = fixture();
+        const { load } = options.deps;
+        const driver = join(root, 'node_modules', 'better-sqlite3');
+        mkdirSync(driver, { recursive: true });
+        writeFileSync(join(driver, 'index.js'), `module.exports = class {
+            constructor(name) { if (name !== ':memory:') throw new Error('non-isolated probe'); }
+            prepare() { return { get: () => ({ ok: 1 }) }; }
+            close() {}
+        };`);
+        const resolveEntry = async () => join(root, 'dist', 'services', 'lesson-host-service.js');
+        const exists = () => true;
+        const probe = () => prepareCodexRecallHost({ ...options, deps: { resolveEntry, load, exists } });
+        expect(await probe()).not.toBeNull();
+        mkdirSync(join(root, 'dist', 'core'), { recursive: true });
+        writeFileSync(join(root, 'dist', 'core', 'index.js'), 'exports.createSQLiteDatabase = () => { throw new Error("unavailable"); };');
+        expect(await probe()).toBeNull();
+    });
+
     it('runs trusted host node with original project scope and unwrapped prompt, warms once per native thread', async () => {
         const { options, root } = fixture();
         const spawnSpy = vi.fn((command: string, args: string[], options: SpawnOptionsWithoutStdio) => spawn(command, args, options));
