@@ -191,6 +191,21 @@ describe('claudeRemote', () => {
         } finally { prepare.mockRestore(); }
     });
 
+    // A long turn drifted into English after an English tool result (aplus-dev-studio-desktop
+    // specs/prompt-delivery-restructure local-verification §12): the turn's language goes with every tool result.
+    it('gives the SDK a tool-result line in the language the turn was written in', async () => {
+        vi.mocked(query).mockReturnValue({ async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success' }; } } as any);
+        let count = 0;
+        await claudeRemote({ sessionId: null, path: resolve('fixture session'), allowedTools: [], hookSettingsPath: '/tmp/synthetic-settings.json',
+            claudeArgs: [], nextMessage: async () => count++ === 0 ? { message: '사진 올리기도 확인해 줘', mode } : null,
+            onReady: vi.fn(), canCallTool: async () => ({ behavior: 'allow' }) as any, isAborted: () => false,
+            onSessionFound: vi.fn(), onThinkingChange: vi.fn(), onMessage: vi.fn() } as any);
+        const context = vi.mocked(query).mock.calls[0][0].options!.postToolUseContext!;
+
+        expect(context({ stdout: 'The upload tool only reads files inside the project folder. '.repeat(10), stderr: '' })).toContain('Korean');
+        expect(context('ok')).toBeUndefined();
+    });
+
     describe('a Claude session named by --resume in the arguments', () => {
         const sessionPath = resolve('fixture session');
         const resumeId = '22222222-3333-4444-8555-666666666666';
