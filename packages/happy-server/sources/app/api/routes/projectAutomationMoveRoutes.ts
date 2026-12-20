@@ -7,12 +7,18 @@ import { verifyInternalToken } from './internalFeedRoutes';
 import type { Fastify } from '../types';
 
 export function projectAutomationMoveRoutes(app: Fastify) {
+    if (!process.env.INTERNAL_FEED_TOKEN?.trim()) console.warn('[automation-move] internal authentication unavailable');
+    const authorized = (token: unknown) => typeof token === 'string' && !!token.trim()
+        && verifyInternalToken(token, process.env.INTERNAL_FEED_TOKEN);
+    app.get('/internal/automation-move/check', async (request, reply) => {
+        return reply.code(authorized(request.headers['x-internal-token']) ? 204 : 403).send();
+    });
     app.post('/v1/projects/:projectId/automation-move', {
         preHandler: app.authenticate, schema: { params: z.object({ projectId: z.string().min(1) }), body: moveSchema },
     }, async (request, reply) => {
         const token = request.headers['x-internal-token'];
-        if (typeof token !== 'string' || !verifyInternalToken(token, process.env.INTERNAL_FEED_TOKEN)) {
-            return reply.code(403).send({ error: 'forbidden' });
+        if (!authorized(token)) {
+            return reply.code(403).send({ error: 'automation-move-auth-unavailable' });
         }
         if (!isServerBackedAutomationEnabled()) {
             if (request.body.action === 'inspect') return reply.send({ disabled: true, absent: true, moveId: null });
@@ -26,7 +32,7 @@ export function projectAutomationMoveRoutes(app: Fastify) {
             }
             return reply.send(result);
         } catch (error) {
-            if (error instanceof Error && error.message === 'automation-move-conflict') return reply.code(409).send({ error: error.message });
+            if (error instanceof Error && ['automation-move-conflict', 'automation-move-running'].includes(error.message)) return reply.code(409).send({ error: error.message });
             throw error;
         }
     });

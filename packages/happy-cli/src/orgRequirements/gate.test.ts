@@ -34,6 +34,7 @@ describe('organization requirements session gate', () => {
         projectHint: 'p1',
         publish: (state) => published.push(state),
         refresh,
+        fetchComputerRequirements: async () => ({ kind: 'failed' }),
         now: () => clock,
         planModel: overrides.planModel,
     });
@@ -256,6 +257,16 @@ describe('organization requirements session gate', () => {
     });
 
     describe('freshness and state', () => {
+        it('keeps the regular refresh deadline after a failed computer recheck', async () => {
+            const gate = make();
+            gate.onRequirements({ kind: 'failed' });
+            clock += 4 * 60 * 1000;
+            await gate.recheckComputerPolicy();
+            clock += 60 * 1000;
+            gate.checkTurn({ permissionMode: 'default', model: undefined, modelOrigin: 'none' });
+            expect(refresh).toHaveBeenCalledTimes(1);
+        });
+
         it('refreshes in the background when a turn starts more than five minutes after the last lookup', () => {
             const gate = make();
             gate.onRequirements({ kind: 'response', status: 'ok', requirements: doc(CEILING_DEFAULT) });

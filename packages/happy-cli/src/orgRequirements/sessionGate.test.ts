@@ -1,5 +1,9 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentState } from '@/api/types';
+import { createToolPolicyRuntime } from '@/toolPolicy/runtime';
 import { createLiteRuntimeTurnGate, createSessionOrgRequirementsGate, liteRuntimeAgent } from './sessionGate';
 import { ORG_SCOPE_HINT_ENV } from './gate';
 
@@ -43,6 +47,57 @@ describe('session gate assembly', () => {
         expect(s.state()).toEqual({});
         await org.lookup();
         expect(s.state().orgRequirements).toEqual({ state: 'ok', revision: 2 });
+    });
+
+    it('preserves linked computer access across remote refresh and applies a new organization block', async () => {
+        vi.stubEnv('HAPPY_APLUS_STUDIO_ORIGIN', 'https://studio.test');
+        vi.stubEnv('HAPPY_APLUS_MCP_CONFIG_URL', 'https://studio.test/api/me/mcp-config');
+        const workMachineExecution = { sessionId: 's1', token: () => 'wmx_test-proof' };
+        const toolName = 'mcp__happy__local_tool_control';
+        let requirements = doc({});
+        const fetchMock = vi.fn(async (_url: unknown, init: RequestInit) => {
+            const headers = new Headers(init.headers);
+            if (headers.get('X-Aplus-Work-Machine-Execution') !== workMachineExecution.token()
+                || headers.get('Authorization') !== `Bearer ${workMachineExecution.token()}`
+                || headers.get('X-Aplus-Mcp-Lifecycle') !== 'requirements-refresh'
+                || headers.get('X-Aplus-Session-Id') !== workMachineExecution.sessionId) {
+                return new Response(null, { status: 403 });
+            }
+            return Response.json({ mcpServers: {}, requirementsStatus: 'ok', requirements });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const happyHomeDir = mkdtempSync(join(tmpdir(), 'remote-policy-refresh-'));
+        vi.stubEnv('HAPPY_LESSON_DAEMON_HOME', happyHomeDir);
+        const input = { agent: 'codex' as const, credentials: { token: 't' }, machineId: 'm', session: session(), workMachineExecution };
+        const org = createSessionOrgRequirementsGate(input)!;
+        org.gate.onRequirements({ kind: 'response', status: 'ok', requirements: doc({}) });
+        const approve = vi.fn(async () => ({ approved: false, policyGrant: 'once' as const }));
+        const runtime = createToolPolicyRuntime({
+            happyHomeDir, sessionId: () => 's1', publishRecent: () => {},
+            approver: () => ({ requestPolicyApproval: approve }), unattended: () => false, terminalPrompt: () => false,
+            orgRules: () => org.gate.toolRules(), chromeScope: () => org.gate.confirmedScope(),
+            grantTtlMs: null, rpc: { registerHandler: () => {} },
+        });
+        const snapshot = (windowId: number) => runtime.protectedAccess.run({
+            toolName, binding: 's1',
+            target: { tool: 'buzzni.computer-control', machine: 'm', generalControl: true },
+            args: { action: 'run', extensionId: 'buzzni.computer-control', operation: 'snapshot', parameters: { windowId } },
+        }, new AbortController().signal, async () => windowId);
+
+        try {
+            await expect(snapshot(1)).resolves.toBe(1);
+            await org.lookup();
+            await expect(snapshot(2)).resolves.toBe(2);
+            expect(approve).not.toHaveBeenCalled();
+
+            requirements = { ...doc({ 'tools.rules': { kind: 'rules', rules: [{ id: 'block-computer', tool: toolName, decision: 'blocked', since: 3 }] } }), revision: 3 };
+            await org.lookup();
+            await expect(snapshot(3)).rejects.toThrow('TOOL_ACCESS_POLICY_DENIED');
+            expect(approve).not.toHaveBeenCalled();
+        } finally {
+            runtime.dispose();
+            rmSync(happyHomeDir, { recursive: true, force: true });
+        }
     });
 
     it('passes the verified plan model to the session gate without relaxing ordinary sessions', async () => {

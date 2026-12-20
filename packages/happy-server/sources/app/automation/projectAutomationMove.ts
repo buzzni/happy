@@ -55,7 +55,9 @@ export async function moveAutomations(tx: Tx, actor: string, projectId: string, 
         where: { automation: { projectId }, status: 'RUNNING', OR: [{ runLeaseExpiresAt: null }, { runLeaseExpiresAt: { lt: now } }] },
         data: { status: 'ABANDONED', completedAt: now, holdCode: null },
     });
-    check(!await tx.automationRun.findFirst({ where: { automation: { projectId }, status: { in: ['CLAIMED', 'RUNNING'] } }, select: { id: true } }));
+    if (await tx.automationRun.findFirst({ where: { automation: { projectId }, status: { in: ['CLAIMED', 'RUNNING'] } }, select: { id: true } })) {
+        throw new Error('automation-move-running');
+    }
     check(!await tx.automationExecutionQuestion.findFirst({ where: { automation: { projectId }, cancelledAt: null, runId: null }, select: { id: true } }));
     const machine = rows.length ? await tx.machine.findUnique({ where: { accountId_id: { accountId: actor, id: body.target } } }) : null;
     if (rows.length) {

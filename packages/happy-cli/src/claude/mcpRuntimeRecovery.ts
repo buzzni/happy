@@ -67,6 +67,46 @@ export class McpRuntimeRecovery {
     }
 
     async recoverFailedServers(): Promise<void> {
+        await this.recoverFailed(false);
+    }
+
+    /**
+     * Before a turn: waits for reconnects already running, then reconnects only servers that had not failed yet.
+     * A server that keeps failing is retried between turns (`recoverFailedServers`), so it no longer holds a turn.
+     */
+    async recoverBeforeTurn(): Promise<void> {
+        await Promise.allSettled(this.inFlight.values());
+        await this.recoverFailed(true);
+    }
+
+    /**
+     * Between turns: retries failed servers now and again whenever a cooldown runs out, until the returned stop is called.
+     * A server that came back while the session sat idle is connected before the next turn instead of one turn later.
+     */
+    retryWhileIdle(onError: (error: unknown) => void): () => void {
+        let stopped = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const run = async (): Promise<void> => {
+            await this.recoverFailedServers();
+            const cooldowns = [...this.cooldownUntil.values()];
+            if (stopped || cooldowns.length === 0) return;
+            // A cooldown that ran out for a server no longer 'failed' (reconnecting, gone, or a status check that threw)
+            // is never renewed: waiting on it would reschedule at 0 ms forever, so such a server is checked again after
+            // the base cooldown in case it fails again.
+            const now = this.now();
+            const upcoming = cooldowns.filter((until) => until > now);
+            const delay = upcoming.length > 0 ? Math.min(...upcoming) - now : this.cooldownMs;
+            timer = setTimeout(() => { void run().catch(onError); }, delay);
+            timer.unref?.();
+        };
+        void run().catch(onError);
+        return () => {
+            stopped = true;
+            clearTimeout(timer);
+        };
+    }
+
+    private async recoverFailed(skipKnownFailures: boolean): Promise<void> {
         let statuses: McpServerStatus[];
         try {
             statuses = await this.query.mcpServerStatus();
@@ -80,7 +120,7 @@ export class McpRuntimeRecovery {
             if (status.status === 'connected') {
                 this.cooldownUntil.delete(status.name);
                 this.consecutiveFailures.delete(status.name);
-            } else if (status.status === 'failed') {
+            } else if (status.status === 'failed' && !(skipKnownFailures && this.consecutiveFailures.has(status.name))) {
                 recoveries.push(this.recoverServer(status.name));
             }
         }

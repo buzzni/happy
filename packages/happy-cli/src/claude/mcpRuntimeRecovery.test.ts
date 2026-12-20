@@ -217,6 +217,137 @@ describe('McpRuntimeRecovery', () => {
         expect(reconnectMcpServer).toHaveBeenCalledTimes(4);
     });
 
+    // aplus-dev-studio specs/platform-speed-optimization V1-4(b) — a server that keeps failing is retried between turns, not before one.
+    it('reconnects a server that has just failed before the turn', async () => {
+        const reconnectMcpServer = vi.fn(async () => { throw new Error('offline'); });
+        const recovery = new McpRuntimeRecovery({
+            mcpServerStatus: vi.fn(async () => [{ name: 'argos', status: 'failed' as const }]),
+            reconnectMcpServer,
+        }, { maxAttempts: 1, backoffMs: 0 });
+
+        await recovery.recoverBeforeTurn();
+
+        expect(reconnectMcpServer).toHaveBeenCalledOnce();
+    });
+
+    it('leaves a server that keeps failing to the retries between turns', async () => {
+        let now = 1_000;
+        const reconnectMcpServer = vi.fn(async () => { throw new Error('still offline'); });
+        const recovery = new McpRuntimeRecovery({
+            mcpServerStatus: vi.fn(async () => [{ name: 'argos', status: 'failed' as const }]),
+            reconnectMcpServer,
+        }, { maxAttempts: 1, backoffMs: 0, cooldownMs: 5_000, now: () => now });
+
+        await recovery.recoverBeforeTurn();
+        now += 5_001;
+        await recovery.recoverBeforeTurn();
+        expect(reconnectMcpServer).toHaveBeenCalledOnce();
+
+        await recovery.recoverFailedServers();
+        expect(reconnectMcpServer).toHaveBeenCalledTimes(2);
+    });
+
+    it('waits before the turn for a reconnect that is still running', async () => {
+        let releaseReconnect!: () => void;
+        const reconnectMcpServer = vi.fn(() => new Promise<void>((resolve) => { releaseReconnect = resolve; }));
+        const recovery = new McpRuntimeRecovery({
+            mcpServerStatus: vi.fn()
+                .mockResolvedValueOnce([{ name: 'argos', status: 'failed' }])
+                .mockResolvedValue([{ name: 'argos', status: 'connected' }]),
+            reconnectMcpServer,
+        }, { maxAttempts: 1 });
+
+        const between = recovery.recoverFailedServers();
+        await vi.waitFor(() => expect(reconnectMcpServer).toHaveBeenCalledOnce());
+        let turnMayStart = false;
+        const beforeTurn = recovery.recoverBeforeTurn().then(() => { turnMayStart = true; });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(turnMayStart).toBe(false);
+
+        releaseReconnect();
+        await Promise.all([between, beforeTurn]);
+        expect(turnMayStart).toBe(true);
+    });
+
+    it('retries a failing server again whenever its cooldown runs out while idle, until stopped', async () => {
+        vi.useFakeTimers();
+        try {
+            const reconnectMcpServer = vi.fn(async () => { throw new Error('still offline'); });
+            const recovery = new McpRuntimeRecovery({
+                mcpServerStatus: vi.fn(async () => [{ name: 'argos', status: 'failed' as const }]),
+                reconnectMcpServer,
+            }, { maxAttempts: 1, backoffMs: 0, cooldownMs: 5_000, maxCooldownMs: 20_000 });
+
+            const stop = recovery.retryWhileIdle(vi.fn());
+            await vi.waitFor(() => expect(reconnectMcpServer).toHaveBeenCalledOnce());
+            await vi.advanceTimersByTimeAsync(5_001);
+            expect(reconnectMcpServer).toHaveBeenCalledTimes(2);
+            await vi.advanceTimersByTimeAsync(10_001);
+            expect(reconnectMcpServer).toHaveBeenCalledTimes(3);
+
+            stop();
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(reconnectMcpServer).toHaveBeenCalledTimes(3);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each([
+        ['is reconnecting on its own', async () => [{ name: 'argos', status: 'pending' as const }]],
+        ['is gone from the status list', async () => []],
+        ['cannot be read because the status check throws', async () => { throw new Error('query closed'); }],
+    ])('checks again only every base cooldown, never at 0 ms, once a cooldown has run out and the server %s', async (_case, laterStatus) => {
+        vi.useFakeTimers();
+        try {
+            let stop = () => {};
+            let statusChecks = 0;
+            const mcpServerStatus = vi.fn(async () => {
+                statusChecks++;
+                // Guard: without it a 0 ms reschedule loop never yields to the test.
+                if (statusChecks > 50) stop();
+                return statusChecks === 1 ? [{ name: 'argos', status: 'failed' as const }] : laterStatus();
+            });
+            const recovery = new McpRuntimeRecovery({
+                mcpServerStatus,
+                reconnectMcpServer: vi.fn(async () => { throw new Error('still offline'); }),
+            }, { maxAttempts: 1, backoffMs: 0, cooldownMs: 5_000 });
+
+            stop = recovery.retryWhileIdle(vi.fn());
+            await vi.advanceTimersByTimeAsync(5_001);
+            await vi.advanceTimersByTimeAsync(60_000);
+
+            // The check that fails the server, then one every 5 s from its cooldown's end (5 s to 65 s).
+            expect(statusChecks).toBe(14);
+            stop();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('still retries while idle a server that was reconnecting when its cooldown ran out and then failed again', async () => {
+        vi.useFakeTimers();
+        try {
+            const reconnectMcpServer = vi.fn(async () => { throw new Error('still offline'); });
+            const statuses = ['failed', 'pending', 'failed'] as const;
+            let statusChecks = 0;
+            const recovery = new McpRuntimeRecovery({
+                mcpServerStatus: vi.fn(async () => [{ name: 'argos', status: statuses[Math.min(statusChecks++, 2)] }]),
+                reconnectMcpServer,
+            }, { maxAttempts: 1, backoffMs: 0, cooldownMs: 5_000 });
+
+            const stop = recovery.retryWhileIdle(vi.fn());
+            await vi.waitFor(() => expect(reconnectMcpServer).toHaveBeenCalledOnce());
+            await vi.advanceTimersByTimeAsync(5_001);
+            expect(reconnectMcpServer).toHaveBeenCalledOnce();
+            await vi.advanceTimersByTimeAsync(5_001);
+            expect(reconnectMcpServer).toHaveBeenCalledTimes(2);
+            stop();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('deduplicates concurrent manual reconnect requests and returns a wire result', async () => {
         let releaseReconnect!: () => void;
         const blocked = new Promise<void>((resolve) => { releaseReconnect = resolve; });

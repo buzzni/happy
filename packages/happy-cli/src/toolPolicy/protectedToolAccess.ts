@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { logger } from '@/ui/logger';
 import type { PolicyGrantStore } from './grants';
 import { APPROVAL_TIMEOUT_MS, type PolicyApprover } from './policyGate';
 import { GENERAL_CHROME_APPROVAL, chromePolicyRevision, SETTINGS_CHROME_APPROVAL, type ChromeBasicAccess, type ChromeBasicGrant } from '@/daemon/chromeBasicAccess';
@@ -21,6 +22,7 @@ interface ProtectedToolPolicy {
     /** Binds only the remembered Chrome grant; session grants use `revision`. */
     chromeRevision?: string;
     mayUseComputer?: boolean;
+    orgUnconfirmed?: boolean;
     mayRememberChrome?: boolean;
     previousChromeRevision?: string;
 }
@@ -32,13 +34,14 @@ export function createProtectedToolAccess(deps: {
     approver(): PolicyApprover | null;
     unattended(): boolean;
     timeoutMs?: number;
+    recheckComputerPolicy?: () => Promise<void> | undefined;
     /** Enforce current machine/organization policy; the returned revision binds reusable consent. */
     checkPolicy?(scope: ProtectedToolScope): ProtectedToolPolicy;
 }) {
     let disposed = false;
     const pending = new Set<AbortController>();
     const lifetime = new AbortController();
-    const authorize = async (scope: ProtectedToolScope, signal: AbortSignal, chrome?: ChromeContinuingAccess): Promise<{ key: string | null; chromeBasicGrant?: ChromeBasicGrant }> => {
+    const authorize = async (scope: ProtectedToolScope, signal: AbortSignal, chrome?: ChromeContinuingAccess, rechecked = false): Promise<{ policy: ProtectedToolPolicy; key: string | null; chromeBasicGrant?: ChromeBasicGrant }> => {
         if (disposed || signal.aborted) throw new Error('TOOL_ACCESS_CANCELLED');
         scope = snapshotScope(scope);
         const policy = deps.checkPolicy?.(scope) ?? DEFAULT_POLICY;
@@ -46,29 +49,48 @@ export function createProtectedToolAccess(deps: {
         const target = Object.fromEntries(Object.entries(scope.target).sort(([a], [b]) => a.localeCompare(b)));
         const digest = createHash('sha256').update(JSON.stringify([scope.toolName, scope.binding, target, scope.args ?? {}, policyRevision])).digest('hex');
         const key = `protected-tool:${scope.toolName}:${digest}`;
-        if (deps.grants.view().hasGrant(key)) return { key };
+        if (deps.grants.view().hasGrant(key)) return { policy, key };
         if (deps.grants.view().recentlyDenied(key)) throw new Error('TOOL_ACCESS_DENIED');
-        const operationKey = policy.mayUseComputer === true && scope.toolName === 'mcp__happy__local_tool_control'
-            && target.tool === 'buzzni.computer-control' && typeof target.machine === 'string' && target.machine
-            && scope.args?.action === 'run' && scope.args.extensionId === target.tool
-            && typeof scope.args.operation === 'string' && ['windows', 'snapshot', 'click', 'typeText', 'endSession'].includes(scope.args.operation)
-            ? 'protected-tool:' + scope.toolName + ':' + createHash('sha256').update(JSON.stringify([
-                'computer-operation-v1', scope.toolName, scope.binding, target,
-                Object.keys(scope.args).filter(name => name !== 'parameters').sort().map(name => [name, scope.args![name]]), policyRevision,
-            ])).digest('hex') : null;
         const approver = deps.approver();
         if (deps.unattended() || !approver) throw new Error('TOOL_ACCESS_APPROVER_REQUIRED');
-        if (scope.toolName === 'mcp__happy__local_tool_control' && target.tool === 'buzzni.computer-control'
-            && target.generalControl === true && policy.mayUseComputer && scope.args?.action === 'run'
-            && ['windows', 'snapshot', 'click', 'typeText', 'endSession'].includes(String(scope.args.operation))) return { key: null };
-        if (operationKey && deps.grants.view().hasGrant(operationKey)) return { key: operationKey };
+        const args = scope.args ?? {};
+        const computer = scope.toolName === 'mcp__happy__local_tool_control' && target.tool === 'buzzni.computer-control'
+            && args.action === 'run' && typeof args.operation === 'string'
+            && ['windows', 'snapshot', 'click', 'typeText', 'endSession'].includes(args.operation);
+        if (computer && policy.orgUnconfirmed && !rechecked) {
+            const retry = deps.recheckComputerPolicy?.();
+            if (retry) {
+                const revision = deps.grants.revision();
+                await retry;
+                if (revision !== deps.grants.revision()) throw new Error('TOOL_ACCESS_CHANGED');
+                // Rebuild the grant keys and execution guard from the same post-lookup policy.
+                return authorize(scope, signal, chrome, true);
+            }
+        }
+        const operationKey = computer && policy.mayUseComputer === true && typeof target.machine === 'string'
+            && target.machine && args.extensionId === target.tool
+            ? 'protected-tool:' + scope.toolName + ':' + createHash('sha256').update(JSON.stringify([
+                'computer-operation-v1', scope.toolName, scope.binding, target,
+                Object.keys(args).filter(name => name !== 'parameters').sort().map(name => [name, args[name]]), policyRevision,
+            ])).digest('hex') : null;
+        if (computer) {
+            const general = target.generalControl === true;
+            const operationGranted = operationKey && deps.grants.view().hasGrant(operationKey);
+            const reason = policy.orgUnconfirmed ? 'org_unconfirmed' : !policy.mayUseComputer ? 'policy_ask'
+                : general ? 'setting' : operationGranted ? 'operation_grant'
+                : deps.grants.list().some(grant => grant.key.startsWith('protected-tool:' + scope.toolName + ':'))
+                    ? 'scope_mismatch' : 'no_grant';
+            logger.debug('[computer-policy]', { operation: args.operation, general, rechecked, reason });
+            if (general && policy.mayUseComputer) return { policy, key: null };
+            if (operationKey && operationGranted) return { policy, key: operationKey };
+        }
         const parsedChromeRevision = chromePolicyRevision.safeParse(policy.chromeRevision);
         const chromeBasicGrant = chrome && policy.mayRememberChrome && parsedChromeRevision.success
             ? { generation: chrome.current.generation, policyRevision: parsedChromeRevision.data } : undefined;
         const savedRevision = chrome?.current.policyRevision;
         if (chromeBasicGrant && savedRevision) {
             const savedGrant = { ...chromeBasicGrant, policyRevision: savedRevision };
-            if (chromeGrantCurrent(savedGrant, policy)) return { key: null, chromeBasicGrant: savedGrant };
+            if (chromeGrantCurrent(savedGrant, policy)) return { policy, key: null, chromeBasicGrant: savedGrant };
         }
         const revision = deps.grants.revision();
         const controller = new AbortController();
@@ -97,15 +119,15 @@ export function createProtectedToolAccess(deps: {
             if (answer.hostToolConsentVersion !== 1) throw new Error('TOOL_ACCESS_CLIENT_UPDATE_REQUIRED');
             if (chrome && chromeBasicGrant && answer.chromeBasicAccessConsent === 1) {
                 await Promise.race([chrome.remember(chromeBasicGrant, controller.signal), cancelled]);
-                return { key: null, chromeBasicGrant };
+                return { policy, key: null, chromeBasicGrant };
             }
             if (operationKey && answer.policyGrant === 'session' && answer.computerOperationConsent === 1) {
                 if (currentPolicy.mayUseComputer !== true) throw new Error('TOOL_ACCESS_POLICY_CHANGED');
                 deps.grants.grant([operationKey], revision);
-                return { key: operationKey };
+                return { policy, key: operationKey };
             }
-            if (answer.policyGrant === 'session') { deps.grants.grant([key], revision); return { key }; }
-            return { key: null };
+            if (answer.policyGrant === 'session') { deps.grants.grant([key], revision); return { policy, key }; }
+            return { policy, key: null };
         } finally {
             clearTimeout(timer);
             signal.removeEventListener('abort', abort);
@@ -118,9 +140,8 @@ export function createProtectedToolAccess(deps: {
         async run<T>(scope: ProtectedToolScope, signal: AbortSignal, work: (approvedScope: ProtectedToolScope, assertCurrent: () => void, signal: AbortSignal, chromeBasicGrant?: ChromeBasicGrant) => Promise<T>, chrome?: ChromeContinuingAccess): Promise<T> {
             scope = snapshotScope(scope);
             const revision = deps.grants.revision();
-            const policy = deps.checkPolicy?.(scope) ?? DEFAULT_POLICY;
             signal = AbortSignal.any([signal, lifetime.signal]);
-            const { key: grantKey, chromeBasicGrant } = await authorize(scope, signal, chrome);
+            const { policy, key: grantKey, chromeBasicGrant } = await authorize(scope, signal, chrome);
             const assertCurrent = () => {
             if (disposed || signal.aborted) throw new Error('TOOL_ACCESS_CANCELLED');
             const currentPolicy = deps.checkPolicy?.(scope) ?? DEFAULT_POLICY;

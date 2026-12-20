@@ -1,3 +1,4 @@
+import { logger } from '@/ui/logger';
 import { createProtectedToolAccess } from './protectedToolAccess';
 import { evaluateToolCall } from './evaluate';
 /**
@@ -43,6 +44,7 @@ export function createToolPolicyRuntime(input: {
     /** The session's organization tool rules (codexcli-org-requirements R10.4); absent outside any organization. */
     orgRules?: () => OrgToolRules | null;
     chromeScope?: () => ConfirmedOrgScope | null;
+    recheckComputerPolicy?: () => Promise<void> | undefined;
     orgAudit?: (entry: { tool: string; decision: string; reasonCode: string; ruleId: string }) => void;
     /** aplus-dev-studio-desktop specs/org-integration-control R12c — see `createToolPolicyGate`. */
     integrationCheck?: (serverName: string) => Promise<string | null>;
@@ -63,14 +65,21 @@ export function createToolPolicyRuntime(input: {
     const loadMachinePolicy = createMachinePolicyLoader(policyFile);
     const protectedAccess = createProtectedToolAccess({
         grants, approver: input.approver, unattended: input.unattended,
+        recheckComputerPolicy: input.recheckComputerPolicy,
         checkPolicy(scope) {
             const machine = loadMachinePolicy();
             const org = input.orgRules?.() ?? null;
             const chrome = scope.toolName.startsWith('mcp__happy__browser_');
-            const chromeScope = chrome ? input.chromeScope?.() ?? null : null;
+            const confirmed = input.chromeScope?.() ?? null;
+            const chromeScope = chrome ? confirmed : null;
             const verdict = evaluateToolCall({ toolName: scope.toolName, args: scope.args ?? {}, platform: process.platform }, machine,
                 { hasGrant: () => false, recentlyDenied: () => false }, undefined, Date.now(), org);
-            if (verdict.decision === 'blocked') throw new Error('TOOL_ACCESS_POLICY_DENIED');
+            if (verdict.decision === 'blocked') {
+                if (scope.toolName === 'mcp__happy__local_tool_control' && scope.target.tool === 'buzzni.computer-control') {
+                    logger.debug('[computer-policy]', { general: scope.target.generalControl === true, reason: 'blocked', rule: verdict.reasonCode });
+                }
+                throw new Error('TOOL_ACCESS_POLICY_DENIED');
+            }
             const hash = (policy: unknown) => createHash('sha256').update(JSON.stringify(policy)).digest('hex');
             // A failed org refresh clears chromeScope without changing session consent.
             // Desktop process identities affect CUA classification, not remembered Chrome consent.
@@ -82,7 +91,8 @@ export function createToolPolicyRuntime(input: {
                     chromeRevision: hash([{ status, rules, askWriteTools }, ...chromePolicy]),
                     previousChromeRevision: hash([machine, ...chromePolicy]),
                 } : {}),
-                mayUseComputer: verdict.decision === 'allow' && (!input.orgRules || !!input.chromeScope?.()),
+                orgUnconfirmed: !!input.orgRules && !confirmed,
+                mayUseComputer: verdict.decision === 'allow' && (!input.orgRules || !!confirmed),
                 mayRememberChrome: chromeScope !== null && verdict.decision === 'allow',
             };
         },
