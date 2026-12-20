@@ -270,15 +270,22 @@ jobs:
         src/utils/windowsHiddenConsole.test.ts
         -t "Chrome Tools|withWindowsHideDefault"
 
-    # Windows-only cases the filtered step above leaves out (reviews of #1333, #1334 and #1446): the console or
-    # GUI probe, cmd.exe window hiding from a detached process, and ConPTY attach for Claude and Codex (Korean
-    # paths included). The probes run TypeScript directly with --experimental-strip-types, which Node 20 lacks.
-    - name: Verify Windows console windows and terminal attach
+    # Windows-only cases the filtered step above leaves out (reviews of #1333, #1334 and #1446). The console or
+    # GUI probe and cmd.exe window hiding from a detached process run TypeScript directly with
+    # --experimental-strip-types, which Node 20 lacks.
+    - name: Verify Windows console windows
       if: matrix.node-version == 24
       timeout-minutes: 10
       run: >-
         pnpm --filter @buzzni/happy-cli exec vitest run --project unit
         src/utils/windowsHiddenConsole.test.ts
+        --maxWorkers=1 --minWorkers=1 --testTimeout=60000
+
+    # ConPTY attach for Claude and Codex in a Korean Windows path, on both Node versions.
+    - name: Verify Claude and Codex terminal attach on Windows
+      timeout-minutes: 10
+      run: >-
+        pnpm --filter @buzzni/happy-cli exec vitest run --project unit
         src/claude/terminalAttach/ptyHost.test.ts
         src/codex/terminalAttach/attachServer.test.ts
         --maxWorkers=1 --minWorkers=1 --testTimeout=60000
