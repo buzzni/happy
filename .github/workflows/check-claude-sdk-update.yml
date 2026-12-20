@@ -41,8 +41,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # The schedule lives on main. Build and target the Desktop release line.
-          ref: desktop-cli
           fetch-depth: 0
           # Pushing under a real PAT is what lets the resulting PR get CI.
           # Falls back to github.token (no checks — see CI CAVEAT).
@@ -117,7 +115,7 @@ jobs:
             process.stdout.write(next);
           ")"
           if git show-ref --verify --quiet "refs/tags/happy-cli-v$NEW_VERSION"; then
-            echo "::error::happy-cli $NEW_VERSION is already tagged. Reconcile desktop-cli before retrying."
+            echo "::error::happy-cli $NEW_VERSION is already tagged. Reconcile main before retrying."
             exit 1
           fi
           echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
@@ -206,7 +204,7 @@ jobs:
 
           # Draft: under github.token this PR carries no checks at all, and a
           # draft cannot be merged without a deliberate "ready for review".
-          gh pr create --repo buzzni/happy --base desktop-cli --head "$BRANCH" \
+          gh pr create --repo buzzni/happy --base main --head "$BRANCH" \
             --draft \
             --title "fix(cli): bump claude-agent-sdk $CURRENT -> $LATEST" \
             --body-file /tmp/pr-body.md
@@ -219,5 +217,5 @@ jobs:
           CURRENT: ${{ steps.versions.outputs.current }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          echo "::error title=Claude SDK check failed::desktop-cli ($CURRENT to $LATEST). Inspect $RUN_URL"
-          printf '### Claude SDK update failed on desktop-cli\n\nCurrent %s, candidate %s. [Review failed steps](%s) before retrying.\n' "$CURRENT" "$LATEST" "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Claude SDK check failed::main ($CURRENT to $LATEST). Inspect $RUN_URL"
+          printf '### Claude SDK update failed on main\n\nCurrent %s, candidate %s. [Review failed steps](%s) before retrying.\n' "$CURRENT" "$LATEST" "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
