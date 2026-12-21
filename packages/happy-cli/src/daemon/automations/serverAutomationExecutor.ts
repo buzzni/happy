@@ -56,6 +56,7 @@ import {
 import { shouldGiveUpWorktreeCleanup } from './worktreeCleanupGiveUp'
 import { AGENT_TASK_CLIENT_PATH } from './agentTaskClient'
 import type { GithubTriggerWorktreePlan } from './githubTriggerWorktree'
+import { CONVERSATION_TARGET_UNAVAILABLE } from './automationConversationRunner'
 import type {
   AutomationAgentTaskDispatch,
   AutomationAgentTaskEvent,
@@ -2226,6 +2227,7 @@ async function executeStartedRun(
       }
     : {
         outcome: 'ERROR', sessionId: null,
+        ...(payload.conversation && spawned.error === CONVERSATION_TARGET_UNAVAILABLE ? { failureCode: 'CONVERSATION_TARGET_UNAVAILABLE' } : {}),
         ...(degradedCode ? { degradedCode } : {}),
       }
 }
