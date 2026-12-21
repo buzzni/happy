@@ -134,7 +134,6 @@ function runtimeProviderArgs(baseUrl: string): string[] {
     '-c', `${provider}.env_key="OPENAI_API_KEY"`,
     '-c', `${provider}.requires_openai_auth=false`,
     '-c', `${provider}.wire_api="responses"`,
-    '-c', 'disable_response_storage=false',
     '-c', `model_provider="${PROVIDER_ID}"`,
   ]
 }
