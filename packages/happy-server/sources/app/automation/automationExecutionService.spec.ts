@@ -967,7 +967,7 @@ it('retains follow-up progress while rotating a supported machine key', async ()
     expect(result.ok).toBe(true);
     expect(tx.sessionFollowup.findMany).not.toHaveBeenCalled();
     expect(tx.automation.updateMany).toHaveBeenCalledWith({
-        where: { machineAccountId: 'account-1', machineId: 'machine-1', deletedAt: null,
+        where: { machineAccountId: 'account-1', machineId: 'machine-1', deletedAt: null, legacyMigrationPending: false,
             machineKeyVersion: { lt: 4 }, appliedRevision: { gt: 0 } },
         data: { appliedRevision: 0, appliedAt: null },
     });

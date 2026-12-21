@@ -94,8 +94,11 @@ export async function registerAutomationMachineKey(
     if (changed.count === 0) return { ok: false, error: 'key-version-conflict' };
     // Readiness only covers the key the executor actually opened. This also
     // clears the stale badge on clients that have no local approval proof.
+    // Pending adoptions are paused. Their ACK records durable transfer from
+    // the legacy scheduler. Activation consumes it and advances the revision,
+    // which still needs key recovery and a fresh ACK before execution.
     await tx.automation.updateMany({
-        where: { machineAccountId: accountId, machineId, deletedAt: null,
+        where: { machineAccountId: accountId, machineId, deletedAt: null, legacyMigrationPending: false,
             machineKeyVersion: { lt: expectedKeyVersion + 1 }, appliedRevision: { gt: 0 } },
         data: { appliedRevision: 0, appliedAt: null },
     });

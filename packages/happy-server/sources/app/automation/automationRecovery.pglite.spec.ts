@@ -35,7 +35,8 @@ beforeEach(async () => {
 afterEach(async () => { await client?.$disconnect(); await pg?.close(); });
 
 import { recoveryPage, recoverAccess } from './automationRecovery';
-import { ackAutomationSync, syncAutomations } from './automationExecutionService';
+import { activateAutomationAdoption } from './automationService';
+import { registerAutomationMachineKey, ackAutomationSync, syncAutomations } from './automationExecutionService';
 import { createHash } from 'node:crypto';
 const bytes = (size: number, first = 1) => { const a = new Uint8Array(size); a[0] = first; return a; };
 const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64');
@@ -46,6 +47,28 @@ const fields = { projectId: '프로젝트', ownerAccountId: 'owner', machineAcco
     machineKeyEnvelope: bytes(137, 3), machineKeyVersion: 1 };
 const replacement = { payloadCiphertext: b64(bytes(51)), viewerKeyEnvelope: b64(bytes(105)), machineKeyEnvelope: b64(bytes(137, 3)) };
 const page = () => recoveryPage(client, 'owner', { machineId: 'pc' });
+
+it('preserves the pending adoption handoff receipt across rotation without activating or acknowledging a new key', async () => {
+    await client.machine.update({ where: { accountId_id: { accountId: 'owner', id: 'pc' } },
+        data: { automationKeyVersion: 1, automationPublicKey: bytes(32, 3) } });
+    for (const id of ['a', 'b']) {
+        await client.automation.update({ where: { id }, data: { legacyMigrationPending: true, legacyDesiredPaused: false,
+            paused: true, legacyMachineId: 'pc', legacyAutomationId: 'local-' + id, appliedRevision: id === 'a' ? 3 : 0 } });
+    }
+    await client.$transaction(tx => registerAutomationMachineKey(tx, 'owner', 'pc',
+        { expectedKeyVersion: 1, publicKey: key, protocolVersion: 5, contextIsolationVersion: 1 }));
+    expect(await client.automation.findUnique({ where: { id: 'a' } })).toMatchObject({
+        legacyMigrationPending: true, paused: true, appliedRevision: 3, machineKeyVersion: 1 });
+    expect(await client.automation.findUnique({ where: { id: 'c' } })).toMatchObject({ appliedRevision: 0 });
+    const activate = (id: string) => client.$transaction(tx => activateAutomationAdoption(tx, 'owner', fields.projectId, id, 3));
+    expect(await activate('b')).toMatchObject({ ok: false, error: 'migration-not-applied' });
+    expect(await activate('a')).toMatchObject({ ok: true, value: { revision: 4, generation: 7, legacyMigrationPending: false } });
+    const item = (await page()).items.find(row => row.id === 'a');
+    expect(item?.expected).toMatchObject({ revision: 4, machineKeyVersion: 1, targetKeyVersion: 2 });
+    expect(await client.$transaction(tx => recoverAccess(tx, 'owner', { ...item!.expected, replacement }))).toBe(true);
+    expect(await client.automation.findUnique({ where: { id: 'a' } })).toMatchObject({
+        legacyMigrationPending: false, paused: false, appliedRevision: 0, machineKeyVersion: 2 });
+});
 
 describe('key handoff', () => {
     it('discovers pre-existing stalls despite applied revision, preserves progress, and refuses stale writes', async () => {
