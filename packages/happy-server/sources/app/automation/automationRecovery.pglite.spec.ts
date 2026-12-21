@@ -136,6 +136,8 @@ it('recovers only the unclaimed question of a current isolated run, preserving r
     await client.automationExecutionQuestion.update({ where: { id }, data: { runId: null } });
     expect(await commit()).toBe(true);
     expect(await commit()).toBe(false);
+    const inventory = await recoveryPage(client, 'owner', { machineId: 'pc', currentOnly: true });
+    expect(inventory.items.find(row => row.id === id)?.expected).toMatchObject({ kind: 'question', machineKeyVersion: 2 });
     await expect(client.$transaction(tx => claimAutomationExecutionQuestion(tx, 'owner', 'pc', id, 'a'.repeat(43)))).rejects.toThrow('AUTOMATION_QUESTION_TARGET_UNAVAILABLE');
     expect(await client.automationExecutionQuestion.findUnique({ where: { id } })).toMatchObject({
         id, runId: null, sourceRunId: 'source', displaySessionId: 'original', requestHash: 'same', encrypted: { machineKeyVersion: 2 } });
@@ -178,4 +180,14 @@ it('preserves a scheduled script slot and its empty input, refusing external or 
         snapshot: { ...snapshot, payloadCiphertext: JSON.stringify(encrypted) } });
     expect(decryptScriptValue({ encrypted: JSON.parse(rows[0].inputCiphertext), recipient: 'machine', secretKey: machine.secretKey,
         context: { projectId: fields.projectId, resourceId: rows[0].id, purpose: 'input' } })).toEqual({});
+});
+
+it('enumerates only live current originals for approval migration, separately from repair candidates', async () => {
+    await client.automation.update({ where: { id: 'a' }, data: { machineKeyVersion: 2 } });
+    await client.automation.update({ where: { id: 'b' }, data: { machineKeyVersion: 2, legacyMigrationPending: true } });
+    await client.sessionFollowup.update({ where: { id: 'f' }, data: { machineKeyVersion: 2 } });
+    const inventory = { machineId: 'pc', currentOnly: true } as const;
+    expect((await recoveryPage(client, 'owner', inventory)).items.map(row => row.id)).toEqual(['a', 'f']);
+    expect((await recoveryPage(client, 'other', inventory)).items).toEqual([]);
+    expect((await page()).items.map(row => row.id)).toEqual(['c']);
 });
