@@ -4,7 +4,7 @@
  * keeps the last rule received, kept on disk for the next session; an account that never received one is
  * unrestricted, and that is recorded as `unknown`.
  */
-import { mkdtempSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -67,6 +67,41 @@ describe('recordInputControlPolicy', () => {
         recordInputControlPolicy('token-b', { kind: 'failed' }, dir);
 
         expect(currentInputControlRule()).toBeNull();
+    });
+
+    // aplus-dev-studio-desktop specs/org-control-org-scope R14 — the last rule is kept per organization and found again
+    // for the same conversation when the server cannot be reached.
+    it('keeps one organization rule apart from another and finds it again for the same project offline', () => {
+        recordInputControlPolicy('token-a', { kind: 'response', body: { ...controlled, controlScope: { companyId: 'co-a' } } }, dir, { projectId: 'project-a' });
+        resetInputControlPolicyForTest();
+        recordInputControlPolicy('token-a', { kind: 'response', body: { mcpServers: {}, controlScope: { companyId: 'co-b' } } }, dir, { projectId: 'project-b' });
+        resetInputControlPolicyForTest();
+
+        recordInputControlPolicy('token-a', { kind: 'failed' }, dir, { projectId: 'project-a' });
+        expect(currentInputControlRule()?.categories).toEqual(['rrn', 'secret']);
+        resetInputControlPolicyForTest();
+
+        recordInputControlPolicy('token-a', { kind: 'failed' }, dir, { projectId: 'project-b' });
+        expect(currentInputControlRule()).toBeNull();
+    });
+
+    // A conversation this PC never saw (a new personal Chat) starts offline with the last restriction of any
+    // organization, as before organization scope — not unchecked.
+    it('starts an unseen conversation offline with the last restriction of any organization', () => {
+        recordInputControlPolicy('token-a', { kind: 'response', body: { ...controlled, controlScope: { companyId: 'co-a' } } }, dir, { sessionId: 'session-a' });
+        resetInputControlPolicyForTest();
+        recordInputControlPolicy('token-a', { kind: 'response', body: { mcpServers: {}, controlScope: { companyId: 'co-b' } } }, dir, { sessionId: 'session-b' });
+        resetInputControlPolicyForTest();
+
+        recordInputControlPolicy('token-a', { kind: 'failed' }, dir, { sessionId: 'session-new' });
+        expect(currentInputControlRule()?.categories).toEqual(['rrn', 'secret']);
+    });
+
+    it('notes only projects, once each', () => {
+        recordInputControlPolicy('token-a', { kind: 'response', body: { ...controlled, controlScope: { companyId: 'co-a' } } }, dir, { sessionId: 'session-a' });
+        expect(existsSync(join(dir, 'conversations'))).toBe(false);
+        recordInputControlPolicy('token-a', { kind: 'response', body: { ...controlled, controlScope: { companyId: 'co-a' } } }, dir, { projectId: 'project-a' });
+        expect(readdirSync(join(dir, 'conversations'))).toHaveLength(1);
     });
 
     it('runs unrestricted when no rule was ever received and records it as unknown once (R15)', () => {
