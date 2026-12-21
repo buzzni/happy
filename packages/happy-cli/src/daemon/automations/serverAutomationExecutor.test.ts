@@ -4902,6 +4902,15 @@ describe('ordinary scheduled conversation execution', () => {
     f.input.deliverConversation = async () => ({ ok: false, error: 'target unavailable' });
     expect(await runServerAutomationTick(f.input)).toEqual([{ automationId: 'automation-1', outcome: 'ERROR' }]); expect(f.spawnSession).not.toHaveBeenCalled();
   });
+  // A Project that moved to another work PC leaves its conversations on the old one; the run says so instead of a bare error.
+  it('reports the conversation as unavailable when it is not on this work PC', async () => {
+    const f = setup({ claim: { ok: true, value: { runId: 'r', claimToken: 't' } } });
+    f.input.resolveMcpSpawnContext = async () => ({ ok: true, value: { mcpCallerGrant: 'grant', mcpConfigProjectId: 'project', bindingStatus: 'BOUND', connectorPolicy: 'optional', requiredConnectors: [] } });
+    const base = f.input.decryptPayload(cacheRecord(), new Uint8Array(32)); f.input.decryptPayload = () => ({ ...base, conversation: { sessionId: 'on-old-pc' } });
+    f.input.deliverConversation = async () => ({ ok: false, error: 'conversation target unavailable' });
+    await runServerAutomationTick(f.input);
+    expect(f.transport.report).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'ERROR', failureCode: 'CONVERSATION_TARGET_UNAVAILABLE' }));
+  });
 });
 
 // specs/automation-unreachable-retry — 프롬프트가 세션에 닿기 전 연결 실패는 같은 run 으로

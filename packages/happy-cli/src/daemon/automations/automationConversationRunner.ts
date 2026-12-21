@@ -1,5 +1,7 @@
 import type { AutomationConversationDeliverRequest } from '@slopus/happy-wire'
 import type { AutomationMcpSpawnContext } from './automationMcpCallerGrant'
+/** Returned when the conversation is not this work PC's (its Project moved away) or lives in another folder. */
+export const CONVERSATION_TARGET_UNAVAILABLE = 'conversation target unavailable'
 type Binding = { directory: string; encryptionKey: Uint8Array; encryptionVariant: 'legacy' | 'dataKey' }
 /**
  * `resultTargetMachineId`: the machine the schedule's result goes out from. When it is this one (`deps.machineId`) the app
@@ -17,7 +19,7 @@ export async function deliverAutomationConversation(input: { runId: string; clai
   deliver(input: AutomationConversationDeliverRequest): Promise<{ ok: boolean; error?: string }>
 }): Promise<{ ok: true; sessionId: string } | { ok: false; error: string }> {
   const binding = deps.resolveSession(input.sessionId)
-  if (!binding || !await deps.sameDirectory(binding.directory, input.directory)) return { ok: false, error: 'conversation target unavailable' }
+  if (!binding || !await deps.sameDirectory(binding.directory, input.directory)) return { ok: false, error: CONVERSATION_TARGET_UNAVAILABLE }
   if (!await deps.ensureRunning(input.sessionId, input.mcpSpawnContext)) return { ok: false, error: 'conversation resume failed' }
   const contentCiphertext = deps.encryptUserMessage(binding, {
     role: 'user', content: { type: 'text', text: input.prompt },
