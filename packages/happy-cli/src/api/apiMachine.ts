@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { testPersonalEndpoint } from '@/daemon/personalEndpointProbe';
 import { assertTerminalAttachSpawn } from '@/daemon/terminalAttachSpawn';
 import { callPersonalEndpointBroker, parsePersonalEndpointSelection, type PersonalEndpointSelection } from '@/daemon/personalLlmEndpoint';
@@ -828,6 +829,19 @@ async function withCodexAppServerClient<T>(handler: (client: CodexAppServerClien
 
 /** How long a keep-alive capability update may await the server before another may start. */
 const CAPABILITY_UPDATE_WAIT_MS = 2 * 60_000;
+// aplus-dev-studio specs/platform-speed-optimization V6-5 — every keep-alive wrote a new daemon-state blob (a server
+// compare-and-swap, a sequence and a fan-out) although only `activity.reportedAt` had moved. An unchanged state is
+// rewritten only this often: web-ui reads a report older than 120 s as "idle unknown" (machineUnion readDaemonIdle).
+// `machine-alive` still goes every tick and is what keeps the machine online.
+const DAEMON_STATE_REFRESH_MS = 60_000;
+// Installed-CLI detection runs `command -v` four times synchronously on POSIX; an install shows up within a minute.
+const CLI_DETECTION_INTERVAL_MS = 60_000;
+
+/** The state as compared between ticks: JSON-shaped like the server's copy, without the report time that moves every tick. */
+function daemonStateWithoutReportTime(state: DaemonState): unknown {
+    const comparable = state.activity ? { ...state, activity: { ...state.activity, reportedAt: 0 } } : state;
+    return JSON.parse(JSON.stringify(comparable));
+}
 
 /** The legacy group-sync lane may carry OAuth/Codex payloads, never managed setup-token plaintext. */
 function isLegacyManagedSetupTokenPayload(value: unknown): boolean {
@@ -889,6 +903,7 @@ export class ApiMachineClient {
     /** aplus terminal-survive-runner-restart HR4·HR10 — null while terminal workers are off. */
     private terminalSurvivalProvider: (() => TerminalSurvivalState | null) | null = null;
     private lastKnownCLIAvailability: CLIAvailability | null = null;
+    private detectedCLIAvailability: { value: CLIAvailability; at: number } | null = null;
     private lastKnownResumeSupport: ResumeSupport | null = null;
     // specs/20260521-happy-cli-version-republish — daemon 재시작 후 새 cli
     // 버전을 server metadata 에 re-publish 못 하던 회귀 fix. null 초기
@@ -4119,6 +4134,15 @@ export class ApiMachineClient {
         });
     }
 
+    /** Whether the keep-alive must write: the server's copy differs beyond the report time, or that report is due a refresh. */
+    private daemonStateNeedsWrite(handler: (state: DaemonState | null) => DaemonState): boolean {
+        const held = this.machine.daemonState;
+        const reportedAt = held?.activity?.reportedAt;
+        if (!held || typeof reportedAt !== 'number' || Date.now() - reportedAt >= DAEMON_STATE_REFRESH_MS) return true;
+        const next = { ...handler(held), ...this.processState };
+        return !isDeepStrictEqual(daemonStateWithoutReportTime(next), daemonStateWithoutReportTime(held));
+    }
+
     private acceptDaemonState(state: DaemonState | null, version: number): void {
         if (!state || version < this.machine.daemonStateVersion) return;
         this.machine.daemonState = { ...state, ...this.processState };
@@ -4829,7 +4853,7 @@ export class ApiMachineClient {
             this.socket.emit('machine-alive', payload);
             const activity = this.runtimeActivityProvider?.();
             if (activity) {
-                this.updateDaemonState((state) => withRestartLifecycle(withTerminalSurvival({
+                const withActivity = (state: DaemonState | null): DaemonState => withRestartLifecycle(withTerminalSurvival({
                     ...state,
                     status: state?.status ?? 'running',
                     activity: {
@@ -4838,14 +4862,22 @@ export class ApiMachineClient {
                         ...(typeof activity.inTurnCount === 'number' ? { inTurnCount: Math.max(0, Math.floor(activity.inTurnCount)) } : {}),
                         reportedAt: Date.now(),
                     },
-                }, this.terminalSurvivalProvider?.() ?? null), this.restartLifecycleProvider?.() ?? null)).catch((err) => {
-                    logger.debug('[API MACHINE] Failed to publish runtime activity:', err);
-                });
+                }, this.terminalSurvivalProvider?.() ?? null), this.restartLifecycleProvider?.() ?? null);
+                if (configuration.disableMachineStateDiet || this.daemonStateNeedsWrite(withActivity)) {
+                    this.updateDaemonState(withActivity).catch((err) => {
+                        logger.debug('[API MACHINE] Failed to publish runtime activity:', err);
+                    });
+                }
             }
             if (this.automationServerKeyVersion !== null) this.requestServerAutomationSync();
 
             // Re-detect CLI availability and push metadata update if changed
-            const newAvailability = detectCLIAvailability();
+            const detectedAt = Date.now();
+            if (configuration.disableMachineStateDiet || !this.detectedCLIAvailability
+                || detectedAt - this.detectedCLIAvailability.at >= CLI_DETECTION_INTERVAL_MS) {
+                this.detectedCLIAvailability = { value: detectCLIAvailability(), at: detectedAt };
+            }
+            const newAvailability = this.detectedCLIAvailability.value;
             const prev = this.lastKnownCLIAvailability;
             const newResumeSupport = detectResumeSupport();
             const prevResume = this.lastKnownResumeSupport;
