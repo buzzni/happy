@@ -5844,7 +5844,7 @@ export async function startDaemon(): Promise<void> {
       ).read(),
     });
     if (!standaloneWindows) await apiMachine.setLessonHosts(lessonHosts);
-    apiMachine.setServerAutomationCache(serverAutomationCache);
+    apiMachine.setServerAutomationCache(serverAutomationCache, true);
     const contextTransportForRun = (run: AutomationContextLaunchRequest) => createAutomationContextTransport({ serverUrl: configuration.serverUrl,
       token: credentials.token, machineId, runId: run.runId, claimToken: run.claimToken,
       authorize: createAutomationContextAuthorizer({ studioOrigin: trustedStudioOrigin, token: credentials.token,
@@ -5932,6 +5932,7 @@ export async function startDaemon(): Promise<void> {
         signal,
         delivery: automationDelivery,
         cache: serverAutomationCache,
+        onSchedulesReady: rows => { void apiMachine.acknowledgeReadySchedules(rows); },
         runtimeStore: serverAutomationRuntimeStore,
         machineSecretKey: machineAutomationKey.secretKey,
         now: Date.now(),

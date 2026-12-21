@@ -31,7 +31,8 @@ vi.mock('@/app/automation/automationUpdate', () => ({
 vi.mock('@/app/automation/sessionFollowupUpdate', () => ({
     emitSessionFollowupMessageUpdate: services.emitSessionFollowupMessageUpdate,
 }));
-vi.mock('@/storage/inTx', () => ({ inTx: (callback: (tx: unknown) => unknown) => callback({}) }));
+const tx = vi.hoisted(() => ({ machine: { findUnique: vi.fn(async () => ({ automationKeyVersion: 1 })) } }));
+vi.mock('@/storage/inTx', () => ({ inTx: (callback: (tx: unknown) => unknown) => callback(tx) }));
 vi.mock('@/app/machine/workMachineExecution', () => ({
     // These sockets carry no device credential: the worker lock is the legacy one.
     lockWorkMachineWorker: (tx: unknown, worker: { accountId: string; machineId: string }, device: unknown) => {
@@ -58,7 +59,7 @@ describe('automationSocketHandler', () => {
         automationSocketHandler('account-1', 'machine-1', socket as never);
         const callback = vi.fn();
         await handlers.get('automation-claim')!({ automationId: 'a1', generation: 1, scheduledFor: 0 }, callback);
-        expect(services.lockLegacyWorkMachineExecution).toHaveBeenCalledWith({}, 'account-1', 'machine-1');
+        expect(services.lockLegacyWorkMachineExecution).toHaveBeenCalledWith(tx, 'account-1', 'machine-1');
         expect(services.claimAutomationRun).not.toHaveBeenCalled();
         expect(callback).toHaveBeenCalledWith({ ok: false, error: 'forbidden' });
     });
@@ -74,7 +75,7 @@ describe('automationSocketHandler', () => {
         if (contextIsolationVersion === 99) {
             expect(services.registerAutomationMachineKey).not.toHaveBeenCalled();
             expect(callback).toHaveBeenCalledWith({ ok: false, error: 'invalid-input' });
-        } else expect(services.registerAutomationMachineKey).toHaveBeenCalledWith({}, 'account-1', 'machine-1', {
+        } else expect(services.registerAutomationMachineKey).toHaveBeenCalledWith(tx, 'account-1', 'machine-1', {
             expectedKeyVersion: 0, publicKey: new Uint8Array(32), protocolVersion: 99, contextIsolationVersion: contextIsolationVersion ?? 0,
         });
     });
@@ -86,7 +87,7 @@ describe('automationSocketHandler', () => {
         automationSocketHandler('account-1', 'machine-1', socket as never);
         const callback = vi.fn();
         await handlers.get('automation-sync')!({ afterSeq: '0', limit: 100, payloadVersions: [1, 4, 6] }, callback);
-        expect(services.syncAutomations).toHaveBeenCalledWith({}, 'account-1', 'machine-1', { afterSeq: 0n, limit: 100, payloadVersions: [1, 4, 6] });
+        expect(services.syncAutomations).toHaveBeenCalledWith(tx, 'account-1', 'machine-1', { afterSeq: 0n, limit: 100, payloadVersions: [1, 4, 6] });
         expect(callback).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
     });
 
@@ -111,13 +112,13 @@ describe('automationSocketHandler', () => {
 
         await handlers.get('automation-run-delivery')!({ runId: 'r1', code: 'NOT_OWNER', machineId: 'foreign' }, callback);
 
-        expect(services.automationRunDeliveryRecord).toHaveBeenCalledWith({}, 'account-1', 'machine-1', { runId: 'r1', code: 'NOT_OWNER' });
+        expect(services.automationRunDeliveryRecord).toHaveBeenCalledWith(tx, 'account-1', 'machine-1', { runId: 'r1', code: 'NOT_OWNER' });
         expect(callback).toHaveBeenCalledWith({ ok: true, value: { projectId: 'p1', automationId: 'a1', changed: true } });
         expect(services.emitProjectAutomationUpdate).toHaveBeenCalledWith('p1', { projectId: 'p1', automationId: 'a1', runId: 'r1', reason: 'run' }, 'account-1');
 
         services.automationRunDeliveryRecord.mockResolvedValueOnce({ ok: true, value: { projectId: 'p1', automationId: 'a1', changed: false } });
         await handlers.get('automation-run-delivery')!({ runId: 'r1', code: null }, callback);
-        expect(services.automationRunDeliveryRecord).toHaveBeenLastCalledWith({}, 'account-1', 'machine-1', { runId: 'r1', code: null });
+        expect(services.automationRunDeliveryRecord).toHaveBeenLastCalledWith(tx, 'account-1', 'machine-1', { runId: 'r1', code: null });
         expect(services.emitProjectAutomationUpdate).toHaveBeenCalledTimes(1);
 
         for (const code of ['not closed', 'X'.repeat(65), 7, undefined]) {
@@ -146,7 +147,7 @@ describe('automationSocketHandler', () => {
         ]);
         const callback = vi.fn();
         await handlers.get('automation-sync')!({ afterSeq: '0', limit: 100, machineId: 'foreign' }, callback);
-        expect(services.syncAutomations).toHaveBeenCalledWith({}, 'account-1', 'machine-1', { afterSeq: 0n, limit: 100 });
+        expect(services.syncAutomations).toHaveBeenCalledWith(tx, 'account-1', 'machine-1', { afterSeq: 0n, limit: 100 });
         expect(callback).toHaveBeenCalledWith({ ok: true, value: expect.objectContaining({
             nextSeq: '2',
             changes: [expect.objectContaining({ payloadCiphertext: 'AQ==', machineKeyEnvelope: 'Ag==' })],
@@ -161,7 +162,7 @@ describe('automationSocketHandler', () => {
         const callback = vi.fn();
         await handlers.get('automation-sync')!({ afterSeq: '0', limit: 100, payloadVersions: [1, 4, 5] }, callback);
         expect(callback).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
-        expect(services.syncAutomations).toHaveBeenCalledWith({}, 'account-1', 'machine-1', { afterSeq: 0n, limit: 100, payloadVersions: [1, 4, 5] });
+        expect(services.syncAutomations).toHaveBeenCalledWith(tx, 'account-1', 'machine-1', { afterSeq: 0n, limit: 100, payloadVersions: [1, 4, 5] });
     });
 
     it('registers run-now protocol support and treats an older daemon as version 1', async () => {
@@ -178,12 +179,12 @@ describe('automationSocketHandler', () => {
             expectedKeyVersion: 3, publicKey: key, protocolVersion: 2,
         }, vi.fn());
         expect(services.registerAutomationMachineKey).toHaveBeenLastCalledWith(
-            {}, 'account-1', 'machine-1', expect.objectContaining({ protocolVersion: 2 }),
+            tx, 'account-1', 'machine-1', expect.objectContaining({ protocolVersion: 2 }),
         );
 
         await handlers.get('automation-key-register')!({ expectedKeyVersion: 3, publicKey: key }, vi.fn());
         expect(services.registerAutomationMachineKey).toHaveBeenLastCalledWith(
-            {}, 'account-1', 'machine-1', expect.objectContaining({ protocolVersion: 1 }),
+            tx, 'account-1', 'machine-1', expect.objectContaining({ protocolVersion: 1 }),
         );
         expect(services.emitProjectAutomationUpdate).toHaveBeenCalledWith(
             'project-1', { projectId: 'project-1', reason: 'sync' }, 'account-1',
@@ -198,7 +199,7 @@ describe('automationSocketHandler', () => {
         const callback = vi.fn();
         await handlers.get('automation-run-report')!({ runId: 'old', claimToken: 'claim', reportId: 'report', status: 'COMPLETED', outcome: 'NO_CHANGE', sessionId: null, detailCiphertext: null }, callback);
         expect(callback).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
-        expect(services.reportAutomationRun).toHaveBeenCalledWith({}, 'account-1', 'machine-1', expect.objectContaining({ outcome: 'NO_CHANGE' }));
+        expect(services.reportAutomationRun).toHaveBeenCalledWith(tx, 'account-1', 'machine-1', expect.objectContaining({ outcome: 'NO_CHANGE' }));
     });
 
     it.each([undefined, null, 'WORKSPACE_BUSY'])('preserves the heartbeat state field without accepting body identity (%s)', async holdCode => {
@@ -208,7 +209,7 @@ describe('automationSocketHandler', () => {
         automationSocketHandler('account-1', 'machine-1', socket as never);
         const input = { runId: 'run-1', claimToken: 'claim', ...(holdCode !== undefined ? { holdCode } : {}) }, callback = vi.fn();
         await handlers.get('automation-run-heartbeat')!({ ...input, machineId: 'foreign', accountId: 'foreign' }, callback);
-        expect(services.heartbeatAutomationRun).toHaveBeenCalledWith({}, 'account-1', 'machine-1', input);
+        expect(services.heartbeatAutomationRun).toHaveBeenCalledWith(tx, 'account-1', 'machine-1', input);
         expect(callback).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
     });
 
@@ -238,7 +239,7 @@ describe('automationSocketHandler', () => {
             degradedCode: null,
         }, accepted);
         expect(services.reportAutomationRun).toHaveBeenCalledWith(
-            {}, 'account-1', 'machine-1', expect.objectContaining({
+            tx, 'account-1', 'machine-1', expect.objectContaining({
                 failureCode: 'CONNECTOR_RUNTIME_UNAVAILABLE',
                 degradedCode: null,
             }),
@@ -253,7 +254,7 @@ describe('automationSocketHandler', () => {
             queueDepth: 2, queuePosition: 1, queueTotal: 3, queueEstimatedAt: 1234,
         }, degraded);
         expect(services.reportAutomationRun).toHaveBeenLastCalledWith(
-            {}, 'account-1', 'machine-1', expect.objectContaining({
+            tx, 'account-1', 'machine-1', expect.objectContaining({
                 degradedCode: 'GRANT_MISSING', notificationOnly: true,
                 queueDepth: 2, queuePosition: 1, queueTotal: 3,
                 queueEstimatedAt: new Date(1234),
@@ -293,7 +294,7 @@ describe('automationSocketHandler', () => {
             machineId: 'foreign-machine',
         }, callback);
         expect(services.deliverSessionFollowupMessage).toHaveBeenCalledWith(
-            {}, 'account-1', 'machine-1', expect.objectContaining({ followupId: 'followup-1' }),
+            tx, 'account-1', 'machine-1', expect.objectContaining({ followupId: 'followup-1' }),
         );
         expect(callback).toHaveBeenCalledWith({ ok: true, value: expect.objectContaining({ messageSeq: 12 }) });
         expect(services.emitSessionFollowupMessageUpdate).toHaveBeenCalledWith({
@@ -343,8 +344,39 @@ describe('automationSocketHandler', () => {
         return handlers;
     }
 
-    it('invalidates only the projects the acknowledgement actually advanced', async () => {
+    it('denies claims, starts and acknowledgements on a socket without a current key registration', async () => {
         const handlers = bind();
+        for (const [event, body] of [
+            ['automation-claim', { automationId: 'a1', generation: 1, scheduledFor: 0 }],
+            ['automation-run-start', { runId: 'r1', claimToken: 'token' }],
+            ['automation-sync-ack', { items: [{ automationId: 'a1', revision: 2, machineKeyVersion: 1 }] }],
+        ] as const) {
+            const callback = vi.fn();
+            await handlers.get(event)!(body, callback);
+            expect(callback).toHaveBeenCalledWith({ ok: false, error: 'key-version-conflict' });
+        }
+    });
+
+    async function registered() {
+        const handlers = bind();
+        services.registerAutomationMachineKey.mockResolvedValueOnce({ ok: true, value: { keyVersion: 1 } });
+        await handlers.get('automation-key-register')!({ expectedKeyVersion: 1, publicKey: Buffer.alloc(32).toString('base64') }, vi.fn());
+        return handlers;
+    }
+
+    it('rejects a mismatched ACK and a stale socket after a concurrent rotation', async () => {
+        const handlers = await registered();
+        const callback = vi.fn();
+        await handlers.get('automation-sync-ack')!({ items: [{ automationId: 'x', revision: 3, machineKeyVersion: 2 }] }, callback);
+        expect(services.ackAutomationSync).not.toHaveBeenCalled();
+        tx.machine.findUnique.mockResolvedValueOnce({ automationKeyVersion: 2 });
+        await handlers.get('automation-claim')!({ automationId: 'x', generation: 3, scheduledFor: 0 }, callback);
+        expect(services.claimAutomationRun).not.toHaveBeenCalled();
+        expect(callback.mock.calls).toEqual(Array(2).fill([{ ok: false, error: 'key-version-conflict' }]));
+    });
+
+    it('invalidates only the projects the acknowledgement actually advanced', async () => {
+        const handlers = await registered();
         services.ackAutomationSync.mockResolvedValue({
             ok: true,
             value: { acknowledged: 2, affectedProjectIds: ['project-1', 'project-2'] },
@@ -363,7 +395,7 @@ describe('automationSocketHandler', () => {
     });
 
     it('emits nothing for an acknowledgement that changed no automation', async () => {
-        const handlers = bind();
+        const handlers = await registered();
         services.ackAutomationSync.mockResolvedValue({
             ok: true,
             value: { acknowledged: 0, affectedProjectIds: [] },
@@ -380,7 +412,7 @@ describe('automationSocketHandler', () => {
     });
 
     it('emits nothing when an acknowledgement fails', async () => {
-        const handlers = bind();
+        const handlers = await registered();
         services.ackAutomationSync.mockResolvedValue({ ok: false, error: 'sync-failed' });
 
         await handlers.get('automation-sync-ack')!({
@@ -392,7 +424,7 @@ describe('automationSocketHandler', () => {
     });
 
     it('scopes a claimed run to the project the service resolved', async () => {
-        const handlers = bind();
+        const handlers = await registered();
         services.claimAutomationRun.mockResolvedValue({
             ok: true,
             value: { runId: 'run-1', claimToken: 'token', projectId: 'project-7' },
@@ -413,7 +445,7 @@ describe('automationSocketHandler', () => {
 
     it('forwards a catch-up claim only when the daemon sends an explicit true', async () => {
         // specs/scheduled-missed-run-policy R11 — a truthy string or number must not widen the claim window.
-        const handlers = bind();
+        const handlers = await registered();
         services.claimAutomationRun.mockResolvedValue({ ok: false, error: 'claim-denied' });
         const claimInputs = () => services.claimAutomationRun.mock.calls.map((call: unknown[]) => call[3]);
 
@@ -431,7 +463,7 @@ describe('automationSocketHandler', () => {
     it('acknowledges the daemon before the project update fan-out settles', async () => {
         // 데몬의 자동화 tick 은 이 ack 를 기다린다. fan-out 이 늦으면 ack 도 늦었고,
         // 2026-10-24 에는 ack 하나가 영영 오지 않아 한 머신의 자동화가 재시작 전까지 멈췄다.
-        const handlers = bind();
+        const handlers = await registered();
         services.claimAutomationRun.mockResolvedValue({
             ok: true,
             value: { runId: 'run-1', claimToken: 'token', projectId: 'project-7' },
@@ -454,7 +486,7 @@ describe('automationSocketHandler', () => {
     it('answers invalid-input when the result cannot be put on the wire, instead of leaving the ack unanswered', async () => {
         // ack 를 fan-out 앞으로 옮기면서 wire() 를 감싸던 try 가 빠지면, 직렬화 예외가 핸들러 밖으로
         // 새어 ack 없는 요청이 된다 — 데몬 쪽에서는 30초 타임아웃으로만 보인다.
-        const handlers = bind();
+        const handlers = await registered();
         services.claimAutomationRun.mockResolvedValue({
             ok: true,
             value: { get runId(): string { throw new Error('unserializable'); } },
@@ -471,7 +503,7 @@ describe('automationSocketHandler', () => {
     });
 
     it('keeps a successful acknowledgement when the project update fan-out fails', async () => {
-        const handlers = bind();
+        const handlers = await registered();
         services.reportAutomationRun.mockResolvedValue({
             ok: true, value: { idempotent: false, projectId: 'project-7' },
         });
@@ -489,7 +521,7 @@ describe('automationSocketHandler', () => {
     });
 
     it('scopes a started run to the project the service resolved', async () => {
-        const handlers = bind();
+        const handlers = await registered();
         services.startAutomationRun.mockResolvedValue({
             ok: true,
             value: { runLeaseExpiresAt: new Date(10), projectId: 'project-7' },
@@ -506,7 +538,7 @@ describe('automationSocketHandler', () => {
     });
 
     it('scopes a reported run to its project and stays silent on an idempotent replay', async () => {
-        const handlers = bind();
+        const handlers = await registered();
         services.reportAutomationRun.mockResolvedValue({
             ok: true, value: { idempotent: false, projectId: 'project-7' },
         });
@@ -535,7 +567,7 @@ describe('automationSocketHandler', () => {
     });
 
     it('records a missed gap for the socket machine, scoped to its project, silent on a replay', async () => {
-        const handlers = bind();
+        const handlers = await registered();
         services.recordMissedAutomationRuns.mockResolvedValue({
             ok: true, value: { runId: 'run-9', idempotent: false, countRaised: false, projectId: 'project-7' },
         });
@@ -546,7 +578,7 @@ describe('automationSocketHandler', () => {
         const callback = vi.fn();
 
         await handlers.get('automation-missed-record')!(gap, callback);
-        expect(services.recordMissedAutomationRuns).toHaveBeenCalledWith({}, 'account-1', 'machine-1', {
+        expect(services.recordMissedAutomationRuns).toHaveBeenCalledWith(tx, 'account-1', 'machine-1', {
             automationId: 'automation-1', generation: 3, firstMissedAt: new Date(1000), missedCount: 8,
             failureCode: 'MISSED_OFFLINE',
         });
@@ -573,7 +605,7 @@ describe('automationSocketHandler', () => {
     });
 
     it('answers record-failed, not invalid-input, when storing the gap fails so the daemon retries', async () => {
-        const handlers = bind();
+        const handlers = await registered();
         services.recordMissedAutomationRuns.mockRejectedValue(new Error('connection terminated'));
         const callback = vi.fn();
         await handlers.get('automation-missed-record')!({
@@ -591,7 +623,7 @@ describe('automationSocketHandler', () => {
         { firstMissedAt: 8_640_000_000_000_001 },
         { generation: 0 },
     ])('rejects a malformed missed gap %o before touching the database', async (patch) => {
-        const handlers = bind();
+        const handlers = await registered();
         const callback = vi.fn();
         await handlers.get('automation-missed-record')!({
             automationId: 'automation-1', generation: 3, firstMissedAt: 1000, missedCount: 8, failureCode: 'MISSED_OFFLINE',

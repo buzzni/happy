@@ -98,9 +98,16 @@ export function createAutomationQuestionWorker(deps: AutomationQuestionWorkerInp
     }
     return result
   }
-  async function persist(question: Question) {
+  async function persist(question: Question, replacing?: Record) {
     return withOwnedFileLock(path(question.requestId) + '.lock', async () => {
       const saved = await read(question.requestId)
+      if (replacing) {
+        if (saved?.phase !== 'claiming' || saved.claimToken !== replacing.claimToken
+          || JSON.stringify(saved.question) !== JSON.stringify(replacing.question)) throw new Error('AUTOMATION_QUESTION_IDENTITY_CONFLICT')
+        const updated = { ...saved, question }
+        await write(updated)
+        return updated
+      }
       if (saved) {
         if (JSON.stringify(saved.question) !== JSON.stringify(question)) throw new Error('AUTOMATION_QUESTION_IDENTITY_CONFLICT')
         return saved
@@ -110,10 +117,10 @@ export function createAutomationQuestionWorker(deps: AutomationQuestionWorkerInp
       return record
     })
   }
-  async function request(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<unknown> {
+  async function request(path: string, method = 'GET', body?: unknown, signal?: AbortSignal, keyVersion?: number): Promise<unknown> {
     let response: Response
     try { response = await fetch(base + path, { method, redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
-      headers: { Authorization: `Bearer ${deps.token()}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }) }
+      headers: { ...(keyVersion && { 'x-automation-key-version': String(keyVersion) }), Authorization: `Bearer ${deps.token()}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }) }
     catch { throw new Error('AUTOMATION_QUESTION_REQUEST_UNCONFIRMED') }
     if (!response.ok) { await response.body?.cancel(); throw new Error(`AUTOMATION_QUESTION_HTTP_${response.status}`) }
     const reader = response.body?.getReader(), chunks: Uint8Array[] = []; let size = 0
@@ -148,10 +155,16 @@ export function createAutomationQuestionWorker(deps: AutomationQuestionWorkerInp
   }
   async function consume(raw: unknown, saved: Record | null, signal?: AbortSignal) {
     const current = currentSchema.parse(raw), question = questionSchema.parse(current), id = question.requestId
+    const before = saved?.question.encrypted, after = question.encrypted
+    const rotated = saved?.phase === 'claiming' && before && current.state === 'QUEUED' && current.runId === null
+      && current.available === true && after.machineKeyVersion > before.machineKeyVersion
+      && after.viewerKeyId === before.viewerKeyId && after.viewerKeyVersion === before.viewerKeyVersion
+      && after.payloadVersion === before.payloadVersion && JSON.stringify({ ...saved.question, encrypted: after }) === JSON.stringify(question)
     if (question.machineId !== deps.machineId || current.runId !== null && current.runId !== id
-      || saved && JSON.stringify(saved.question) !== JSON.stringify(question)) throw new Error('AUTOMATION_QUESTION_IDENTITY_CONFLICT')
+      || saved && !rotated && JSON.stringify(saved.question) !== JSON.stringify(question))
+      return held(saved?.question ?? question, saved, new Error('AUTOMATION_QUESTION_IDENTITY_CONFLICT'))
     if (current.state === 'CANCEL_REQUESTED' || current.available === false) {
-      if (saved) await stop(saved)
+      if (saved && !(saved.phase === 'claiming' && current.state === 'QUEUED' && current.runId === null)) await stop(saved)
       else await held(question, null, new Error('AUTOMATION_AUTHORIZATION_UNCONFIRMED'))
       return
     }
@@ -178,12 +191,13 @@ export function createAutomationQuestionWorker(deps: AutomationQuestionWorkerInp
       const prepared = await deps.host.prepare(identity)
       buildAutomationContextInput({ ...identity, ...prepared })
       if (signal?.aborted) return
+      if (rotated && saved) record = await persist(question, saved)
       record ??= await persist(question) // fsync before the first claim request, including retries after unknown ACKs.
       const claim = z.object({ requestId: z.literal(id), sourceRunId: z.literal(question.sourceRunId), runId: z.literal(id),
         automationId: z.literal(question.automationId), projectId: z.literal(question.projectId), generation: z.literal(question.generation), revision: z.literal(question.revision),
         displaySessionId: z.literal(question.displaySessionId), encrypted: automationExecutionQuestionRequestSchema.shape.encrypted,
         state: z.enum(['CLAIMED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED', 'ABANDONED']) }).parse(
-        await request(`${queuePath}/${id}/claim`, 'POST', { claimToken: record.claimToken }, signal))
+        await request(`${queuePath}/${id}/claim`, 'POST', { claimToken: record.claimToken }, signal, after.machineKeyVersion))
       if (JSON.stringify(claim.encrypted) !== JSON.stringify(question.encrypted)) throw new Error('AUTOMATION_QUESTION_IDENTITY_CONFLICT')
       record = { ...record, phase: 'active' }; await write(record)
       if (claim.state === 'COMPLETED') return // Dispatch acceptance does not imply native exit.

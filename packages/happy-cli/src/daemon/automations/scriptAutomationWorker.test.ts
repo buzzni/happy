@@ -162,7 +162,7 @@ it('continues other automations when one record needs a new key binding', async 
   request.mockImplementation(async (method, path, body) => {
     if (method === 'GET' && path.endsWith('/artifact')) return original(method, path, body);
     if (method === 'GET') return { automations: [{ ...metadata, id: 'stale' }, metadata], nextCursor: null };
-    if (path.includes('/stale/')) throw new ScriptRequestError(409, 'KEY_VERSION_CONFLICT');
+    if (/\/(stale|retired)\//.test(path)) throw new ScriptRequestError(409, 'KEY_VERSION_CONFLICT');
     return original(method, path, body);
   });
   await worker.tick();
@@ -318,4 +318,12 @@ it('refuses an input the signed input schema does not admit, and never runs it',
   await worker.tick();
   expect(execute).not.toHaveBeenCalled();
   expect(request).toHaveBeenCalledWith('POST', '/v1/machines/machine/script-runs/run/fail', { failureCode: 'INPUT_SCHEMA_INVALID', token: 'token' });
+});
+
+it('skips a stale-key script before fetching its artifact while checking other scripts', async () => {
+  const { worker, request, execute } = setup();
+  request.mockResolvedValueOnce({ automations: [{ ...metadata, id: 'stale', keyPending: true }, { ...metadata, id: 'retired', machinePublicKey: 'retired' }, metadata], nextCursor: null });
+  await worker.tick();
+  expect(request.mock.calls.flatMap(call => call[1]).some(path => path.includes('/stale/'))).toBe(false);
+  expect(execute).toHaveBeenCalledTimes(1);
 });

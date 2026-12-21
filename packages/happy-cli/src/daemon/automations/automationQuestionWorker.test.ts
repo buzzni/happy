@@ -103,6 +103,17 @@ it.each(['claim', 'start'] as const)('recovers a lost %s ACK on restart with the
   await createAutomationQuestionWorker(f.deps).maintain()
   expect(f.host.dispatch).toHaveBeenCalledOnce()
 })
+it('reopens a rotated queued question only before claim and keeps the journal token', async () => {
+  const f = fixture(); lostClaim = true
+  await f.worker.maintain()
+  state = 'QUEUED'
+  row = { ...row, state, runId: null, encrypted: { ...row.encrypted, machineKeyVersion: 2 } }
+  await createAutomationQuestionWorker(f.deps).maintain()
+  const tokens = requests.filter(item => item.path.endsWith('/claim')).map(item => item.body.claimToken)
+  expect(tokens).toHaveLength(2)
+  expect(new Set(tokens).size).toBe(1)
+  expect(f.host.dispatch).toHaveBeenCalledOnce()
+})
 it.each(['oversize', 'unavailable', 'identity'] as const)('holds an unsafe question before claim (%s)', async reason => {
   const f = fixture()
   if (reason === 'oversize') f.previousResult.answer = 'x'.repeat(16384)

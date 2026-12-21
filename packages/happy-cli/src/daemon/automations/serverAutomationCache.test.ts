@@ -107,6 +107,28 @@ describe('serverAutomationCache', () => {
     expect(statSync(file).mode & 0o777).toBe(0o600)
   })
 
+  it('installs only a newer machine envelope for the same revision and never regresses on replay', () => {
+    const cache = createServerAutomationCache({ filePath: file })
+    const record = (version: number) => ({
+      automationId: 'a', generation: 2, revision: 3, kind: 'UPSERT', payloadVersion: 1,
+      ...bundle({ name: '매일', prompt: '보고', schedule: { kind: 'interval', minutes: 30 },
+        directory: '/작업 폴더', scriptCommand: null, suppressSilent: true, agent: 'codex' }, tweetnacl.box.keyPair().publicKey),
+      machineKeyVersion: version, paused: false, enabledAt: 500, runRequestedAt: 900,
+    })
+    const old = record(1), current = record(2)
+    for (const [index, change] of [old, current, old].entries()) {
+      const seq = String(index + 1)
+      cache.applySync({ serverTime: 1000, nextSeq: seq, changes: [{ ...change, seq }] })
+    }
+    expect(createServerAutomationCache({ filePath: file }).read().automations[0]).toMatchObject({
+      revision: 3, generation: 2, machineKeyVersion: 2, machineKeyEnvelope: current.machineKeyEnvelope, runRequestedAt: 900,
+    })
+    cache.markAcknowledged([{ automationId: 'a', revision: 3, machineKeyVersion: 1 }])
+    expect(cache.read().pendingAcknowledgements).toHaveLength(1)
+    cache.applySync({ serverTime: 1001, nextSeq: '4', changes: [{ automationId: 'a', revision: 4, generation: 2, kind: 'TOMBSTONE', seq: '4' }] })
+    expect(cache.read().pendingAcknowledgements).toEqual([])
+  })
+
   it('atomically stores only encrypted deltas and advances the durable cursor', () => {
     const keyPair = tweetnacl.box.keyPair()
     const encrypted = bundle({

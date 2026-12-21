@@ -957,3 +957,18 @@ it('does not claim a retired v5 definition even when its lease would otherwise b
   expect(await claimAutomationRun(tx as never, 'account-1', 'machine-1', { automationId: 'automation-1', generation: 3, scheduledFor: now }, now)).toEqual({ ok: false, error: 'claim-denied' });
   expect(tx.automationRun.createMany).not.toHaveBeenCalled();
 });
+
+it('retains follow-up progress while rotating a supported machine key', async () => {
+    const tx = makeTx();
+    tx.machine.findFirst.mockResolvedValue({ automationPublicKey: new Uint8Array(32).fill(7), automationKeyVersion: 3, automationProtocolVersion: 5 });
+    const result = await registerAutomationMachineKey(tx as never, 'account-1', 'machine-1', {
+        expectedKeyVersion: 3, publicKey: new Uint8Array(32), protocolVersion: 5,
+    });
+    expect(result.ok).toBe(true);
+    expect(tx.sessionFollowup.findMany).not.toHaveBeenCalled();
+    expect(tx.automation.updateMany).toHaveBeenCalledWith({
+        where: { machineAccountId: 'account-1', machineId: 'machine-1', deletedAt: null, legacyMigrationPending: false,
+            machineKeyVersion: { lt: 4 }, appliedRevision: { gt: 0 } },
+        data: { appliedRevision: 0, appliedAt: null },
+    });
+});

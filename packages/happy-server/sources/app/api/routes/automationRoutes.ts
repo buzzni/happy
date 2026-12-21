@@ -33,7 +33,8 @@ import { automationExecutionRoutes } from './automationExecutionRoutes';
 import { listAutomationPage } from '@/app/automation/automationPageService';
 import { serializeScriptAutomation } from './scriptAutomationRoutes';
 import { readChatAutomationImpact, transitionChatAutomations } from '@/app/automation/automationChatLifecycle';
-import { verifyChatAutomationLifecycle } from '@slopus/happy-wire/chatAutomationLifecycleToken';
+import { recoverAccess, recoveryCommit, recoveryPage, recoveryScan } from '@/app/automation/automationRecovery';
+import { verifyAutomationRecovery, verifyChatAutomationLifecycle } from '@slopus/happy-wire/chatAutomationLifecycleToken';
 import { inTx } from '@/storage/inTx';
 import { db } from '@/storage/db';
 import { isServerBackedAutomationEnabled } from '@/app/automation/automationRollout';
@@ -134,6 +135,33 @@ function rejectWhenDisabled(reply: FastifyReply): boolean {
 export function automationRoutes(app: Fastify) {
     automationExecutionRoutes(app);
     projectAutomationMoveRoutes(app);
+    app.post('/v1/automation-recovery/scan', {
+        preHandler: app.authenticate, schema: { body: recoveryScan },
+    }, async (request, reply) => {
+        if (rejectWhenDisabled(reply)) return;
+        return reply.header('Cache-Control', 'no-store').send(await recoveryPage(db, request.userId, request.body));
+    });
+    app.post('/v1/projects/:projectId/automation-recovery', {
+        preHandler: app.authenticate, bodyLimit: 8 * 1024 * 1024,
+        schema: { params: paramsSchema, body: z.object({ payload: z.string().min(1) }).strict() },
+    }, async (request, reply) => {
+        if (rejectWhenDisabled(reply)) return;
+        if (process.env.HAPPY_AUTOMATION_RECOVERY_DISABLED === '1') return reply.code(503).send({ error: 'recovery-disabled' });
+        const token = request.headers['x-automation-recovery-proof'];
+        if (typeof token !== 'string' || !request.headers.authorization || !verifyAutomationRecovery({
+            token, bearer: request.headers.authorization.replace(/^Bearer /i, ''), projectId: request.params.projectId,
+            secret: process.env.SCRIPT_AUTOMATION_ADMISSION_SECRET || (process.env.HAPPY_STANDALONE_CONTROL === 'stdin-v1' ? process.env.HANDY_MASTER_SECRET : '') || '',
+            now: Date.now(), body: request.body.payload,
+        })) return reply.code(403).send({ error: 'owner-proof-required' });
+        let payload: unknown;
+        try { payload = JSON.parse(request.body.payload); } catch { return reply.code(400).send({ error: 'invalid-request' }); }
+        const parsed = recoveryCommit.safeParse(payload);
+        if (!parsed.success || parsed.data.projectId !== request.params.projectId) return reply.code(400).send({ error: 'invalid-request' });
+        const accepted = await inTx(tx => recoverAccess(tx, request.userId, parsed.data));
+        if (!accepted) return reply.code(409).send({ error: 'recovery-conflict' });
+        await emitProjectAutomationUpdate(request.params.projectId, { projectId: request.params.projectId, reason: 'sync' }, request.userId);
+        return reply.send({ accepted: true });
+    });
     const lifecycleProof = (authorization: unknown, proof: unknown, projectId: string, state: 'impact' | 'active' | 'archived' | 'deleted') => typeof authorization === 'string' && typeof proof === 'string' && verifyChatAutomationLifecycle({
         token: proof, bearer: authorization.replace(/^Bearer /i, ''), projectId, state, now: Date.now(),
         secret: process.env.SCRIPT_AUTOMATION_ADMISSION_SECRET || (process.env.HAPPY_STANDALONE_CONTROL === 'stdin-v1' ? process.env.HANDY_MASTER_SECRET : '') || '',

@@ -426,3 +426,11 @@ describe('sessionFollowupExecutionService', () => {
         expect(tx.session.updateMany).not.toHaveBeenCalled();
     });
 });
+
+it('denies a stale claim without terminating a pending follow-up while the machine key catches up', async () => {
+    const tx = makeTx();
+    tx.machine.findUnique.mockResolvedValue({ automationKeyVersion: 8 });
+    expect(await claimSessionFollowup(tx, 'account-1', 'machine-1', { followupId: 'followup-1', generation: 3, step: 5 }, now))
+        .toEqual({ ok: false, error: 'claim-denied' });
+    expect(tx.sessionFollowup.findMany).not.toHaveBeenCalled();
+});

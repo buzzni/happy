@@ -101,7 +101,8 @@ export function automationExecutionRoutes(app: Fastify) {
     if (!isServerBackedAutomationEnabled()) return reply.code(404).send({ error: 'feature-disabled' });
     try {
       const result = await workerTransaction(request,
-        tx => claimAutomationExecutionQuestion(tx, request.userId, request.params.machineId, request.params.requestId, request.body.claimToken),
+        tx => claimAutomationExecutionQuestion(tx, request.userId, request.params.machineId, request.params.requestId, request.body.claimToken,
+          new Date(), request.headers['x-automation-key-version'] === undefined ? undefined : Number(request.headers['x-automation-key-version'])),
         { startedWork: claim => claim.state === 'CLAIMED' || claim.state === 'RUNNING' });
       return reply.header('Cache-Control', 'no-store').send(result);
     } catch (error) {

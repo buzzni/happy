@@ -1538,7 +1538,7 @@ describe('work machine execution authority', () => {
     it('lets the current device run scheduled automation: claims stop at drain, claimed runs finish until the freeze', async () => {
         vi.stubEnv('SAYCODE_AUTOMATION_ENABLED', 'true');
         const project = await db.project.create({ data: { accountId, name: 'device-automation', automationViewerKeyVersion: 1 } });
-        await db.machine.update({ where: { id: machineId }, data: { automationKeyVersion: 1 } });
+        await db.machine.update({ where: { id: machineId }, data: { automationKeyVersion: 1, automationPublicKey: new Uint8Array(32) } });
         const automations = await Promise.all(['first', 'second', 'third'].map(name => db.automation.create({ data: {
             projectId: project.id, ownerAccountId: accountId, machineAccountId: accountId, machineId, payloadVersion: 1,
             payloadCiphertext: new Uint8Array(1), viewerKeyId: `viewer-${name}`, viewerKeyVersion: 1,
@@ -1561,6 +1561,7 @@ describe('work machine execution authority', () => {
             send('automation-run-report', { ...run, reportId, status: 'COMPLETED', outcome: 'WOKE', sessionId, detailCiphertext: null });
         try {
             expect(await claim(worker(null), automations[0].id)).toEqual({ ok: false, error: 'forbidden' });
+            expect(await current('automation-key-register', { expectedKeyVersion: 1, publicKey: Buffer.alloc(32).toString('base64'), protocolVersion: 5 })).toMatchObject({ ok: true });
             const first = await claim(current, automations[0].id);
             const second = await claim(current, automations[1].id);
             expect(first.ok && second.ok).toBe(true);
@@ -1589,7 +1590,9 @@ describe('work machine execution authority', () => {
             expect(await replaceWorkMachineExecution(db, original, replacement.deviceId)).toBe(true);
             expect(await report(current, runs[1], null, 'report-old-generation')).toEqual({ ok: false, error: 'forbidden' });
             expect((await db.automationRun.findUniqueOrThrow({ where: { id: runs[1].runId } })).status).toBe('RUNNING');
-            expect(await claim(worker({ ...replacement, purpose: 'daemon', expiresAt }), automations[2].id)).toMatchObject({ ok: true });
+            const next = worker({ ...replacement, purpose: 'daemon', expiresAt });
+            expect(await next('automation-key-register', { expectedKeyVersion: 1, publicKey: Buffer.alloc(32).toString('base64'), protocolVersion: 5 })).toMatchObject({ ok: true });
+            expect(await claim(next, automations[2].id)).toMatchObject({ ok: true });
         } finally {
             await db.workMachineExecution.update({ where: { machineId }, data: { drainingAt: null } });
             await db.project.delete({ where: { id: project.id } });
@@ -1602,7 +1605,7 @@ describe('work machine execution authority', () => {
         const project = await db.project.create({ data: {
             accountId, name: 'replacement-claims', automationViewerKeyVersion: 1, config: { machineId },
         } });
-        await db.machine.update({ where: { id: machineId }, data: { automationKeyVersion: 1 } });
+        await db.machine.update({ where: { id: machineId }, data: { automationKeyVersion: 1, automationPublicKey: new Uint8Array(32) } });
         const keys = {
             viewerKeyVersion: 1, viewerKeyEnvelope: new Uint8Array(1), machineKeyVersion: 1, machineKeyEnvelope: new Uint8Array(1),
         };
@@ -1625,6 +1628,7 @@ describe('work machine execution authority', () => {
             expect(await freezeWorkMachineExecution(db, original)).toBe(true);
             expect(await replaceWorkMachineExecution(db, original, replacement.deviceId)).toBe(true);
 
+            expect(await send('automation-key-register', { expectedKeyVersion: 1, publicKey: Buffer.alloc(32).toString('base64'), protocolVersion: 5 })).toMatchObject({ ok: true });
             expect(await send('automation-claim', { automationId: automation.id, generation: 99, scheduledFor: Date.now() }))
                 .toEqual({ ok: false, error: 'claim-denied' });
             expect(await send('session-followup-claim', { wireVersion: SESSION_FOLLOWUP_WIRE_VERSION, followupId: followup.id, generation: 1, step: 99 }))

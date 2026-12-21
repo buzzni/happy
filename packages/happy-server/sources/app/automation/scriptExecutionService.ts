@@ -20,7 +20,7 @@ export function compileScriptInputSchema(schema: Record<string, unknown>) {
   catch { throw new Error('INPUT_SCHEMA_INVALID'); }
 }
 
-export async function validateScriptTarget(tx: Prisma.TransactionClient, id: string, accountId?: string, machineId?: string) {
+export async function validateScriptTarget(tx: Prisma.TransactionClient, id: string, accountId?: string, machineId?: string, workerKey?: string | null) {
   await tx.$queryRaw`SELECT id FROM "Automation" WHERE id=${id} FOR UPDATE`;
   const row = await tx.automation.findUnique({ where: { id } });
   if (!row || row.deletedAt || row.payloadVersion !== 3) throw new Error('NOT_FOUND');
@@ -31,13 +31,16 @@ export async function validateScriptTarget(tx: Prisma.TransactionClient, id: str
   if (!target.ok || target.value.automationProtocolVersion < SCRIPT_AUTOMATION_PROTOCOL_VERSION) throw new Error('SCRIPT_RUNNER_UNSUPPORTED');
   const keys = target.value;
   if (keys.machineAccountId !== row.machineAccountId || keys.machineId !== row.machineId) throw new Error('MACHINE_DENIED');
+  // Internal readers omit the fence. A legacy worker (null) is safe only before the first rotation.
+  if (workerKey === null ? row.machineKeyVersion > 1 : workerKey !== undefined && Buffer.from(keys.machinePublicKey).toString('base64') !== workerKey)
+    throw new Error('KEY_VERSION_CONFLICT');
   if (!keys.viewerPublicKey || keys.machineKeyVersion !== row.machineKeyVersion || keys.viewerKeyVersion !== row.viewerKeyVersion) throw new Error('KEY_VERSION_CONFLICT');
   return { row, keys: { ...keys, viewerPublicKey: keys.viewerPublicKey } };
 }
 
 /** The authenticated target calls this only after decrypting and verifying code/config admission. */
-export async function markScriptReady(tx: Prisma.TransactionClient, accountId: string, machineId: string, id: string, revision: number, now: number) {
-  const { row } = await validateScriptTarget(tx, id, accountId, machineId);
+export async function markScriptReady(tx: Prisma.TransactionClient, accountId: string, machineId: string, id: string, revision: number, now: number, workerKey?: string) {
+  const { row } = await validateScriptTarget(tx, id, accountId, machineId, workerKey ?? null);
   if (row.revision !== revision) throw new Error('REVISION_CONFLICT');
   const current = await tx.scriptAutomationRevision.findUniqueOrThrow({ where: { automationId_revision: { automationId: id, revision } } });
   if (current.ready) return;
@@ -118,8 +121,8 @@ export async function enqueueDueScript(tx: Prisma.TransactionClient, accountId: 
   return run;
 }
 
-export async function markScriptValidationFailed(tx: Prisma.TransactionClient, accountId: string, machineId: string, id: string, revision: number) {
-  const { row } = await validateScriptTarget(tx, id, accountId, machineId);
+export async function markScriptValidationFailed(tx: Prisma.TransactionClient, accountId: string, machineId: string, id: string, revision: number, workerKey?: string) {
+  const { row } = await validateScriptTarget(tx, id, accountId, machineId, workerKey ?? null);
   if (row.revision !== revision) throw new Error('REVISION_CONFLICT');
   await tx.scriptAutomationRevision.updateMany({ where: { automationId: id, revision, ready: false }, data: { validationFailure: 'SCRIPT_REVISION_INVALID' } });
 }

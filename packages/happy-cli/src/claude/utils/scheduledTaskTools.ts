@@ -105,7 +105,15 @@ export function createScheduledTaskTools(options: {
     const input = scheduledTaskToolRequestSchema.parse(raw);
     if (input.operation === 'list') {
       const rows = z.object({ automations: z.array(responseRow) }).parse(await options.request(input)).automations;
-      return Promise.all(rows.map(summary));
+      // Keep get/mutations strict. Never infer a prompt or session from an
+      // envelope that this machine cannot open, or mask a foreign scope.
+      return Promise.all(rows.map(async row => {
+        try { return await summary(row); }
+        catch (error) {
+          if (!(error instanceof Error) || error.message !== 'SCHEDULED_TASK_MACHINE_KEY_MISMATCH') throw error;
+          return { id: row.id, availability: 'machine-key-mismatch', runnerApplied: false, executionConfirmed: false };
+        }
+      }));
     }
     if (input.operation === 'get') {
       const { row, value } = await read(input.automationId);

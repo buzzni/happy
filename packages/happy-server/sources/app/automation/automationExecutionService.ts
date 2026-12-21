@@ -92,11 +92,21 @@ export async function registerAutomationMachineKey(
         },
     });
     if (changed.count === 0) return { ok: false, error: 'key-version-conflict' };
-    const invalidated = await invalidateSessionFollowups(
-        tx,
-        { machineAccountId: accountId, machineId },
-        'DECRYPT_FAILED',
-    );
+    // Readiness only covers the key the executor actually opened. This also
+    // clears the stale badge on clients that have no local approval proof.
+    // Pending adoptions are paused. Their ACK records durable transfer from
+    // the legacy scheduler. Activation consumes it and advances the revision,
+    // which still needs key recovery and a fresh ACK before execution.
+    await tx.automation.updateMany({
+        where: { machineAccountId: accountId, machineId, deletedAt: null, legacyMigrationPending: false,
+            machineKeyVersion: { lt: expectedKeyVersion + 1 }, appliedRevision: { gt: 0 } },
+        data: { appliedRevision: 0, appliedAt: null },
+    });
+    // Rotation revokes access to the previous envelopes, not the owner's
+    // request. Admission holds them until this machine can open them again.
+    const invalidated = input.protocolVersion >= AUTOMATION_SESSION_FOLLOWUP_PROTOCOL_VERSION
+        ? []
+        : await invalidateSessionFollowups(tx, { machineAccountId: accountId, machineId }, 'TARGET_MISMATCH');
     return {
         ok: true,
         value: {
@@ -187,7 +197,7 @@ export async function ackAutomationSync(
     tx: Tx,
     accountId: string,
     machineId: string,
-    items: Array<{ automationId: string; revision: number }>,
+    items: Array<{ automationId: string; revision: number; machineKeyVersion?: number }>,
     now: Date = new Date(),
 ): Promise<Result<{ acknowledged: number; affectedProjectIds: string[] }>> {
     let acknowledged = 0;
@@ -202,6 +212,8 @@ export async function ackAutomationSync(
                 machineAccountId: accountId,
                 machineId,
                 revision: item.revision,
+                ...(item.machineKeyVersion === undefined ? {} : { machineKeyVersion: item.machineKeyVersion,
+                    targetMachine: { automationKeyVersion: item.machineKeyVersion } }),
                 appliedRevision: { lt: item.revision },
             },
             data: { appliedRevision: item.revision, appliedAt: now },

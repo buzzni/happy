@@ -593,3 +593,14 @@ describe('kept automation viewer key', () => {
     expect(await runScheduledTaskTool(create, { sessionId: 'session', machineId: 'pc', directory: '/work/chat' })).toMatchObject({ id: 'reservation' });
   });
 });
+
+it('lists healthy tasks alongside a redacted stale-key row without authorizing a mutation', async () => {
+  const f = fixture(true);
+  await f.tools.execute(create);
+  f.rows.push({ ...f.rows[0], id: 'old', machineKeyVersion: 2 });
+  const result = await f.tools.execute({ operation: 'list' });
+  expect(result).toEqual([expect.objectContaining({ name: create.name }),
+    { id: 'old', availability: 'machine-key-mismatch', runnerApplied: false, executionConfirmed: false }]);
+  await expect(f.tools.execute({ operation: 'set_paused', automationId: 'old', expectedRevision: 2, paused: true }))
+    .rejects.toThrow('SCHEDULED_TASK_MACHINE_KEY_MISMATCH');
+});

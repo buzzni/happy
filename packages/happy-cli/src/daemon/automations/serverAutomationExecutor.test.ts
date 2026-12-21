@@ -6077,3 +6077,34 @@ describe('돌아오면 1회 실행', () => {
     expect(store.state().schedules[0]).toMatchObject({ generation: 3, nextRunAt: NEVER_RUN_AT })
   })
 })
+
+it('holds the due occurrence across an unreadable key and resumes once on the next tick', async () => {
+  const { input, store, transport, now, decryptPayload } = setup({ claim: { ok: true, value: { runId: 'run-1', claimToken: 'token' } } })
+  const before = store.state().schedules
+  const ready = vi.fn()
+  Object.assign(input, { onSchedulesReady: ready })
+  decryptPayload.mockImplementationOnce(() => { throw new Error('PAYLOAD_FORGED') })
+  await runServerAutomationTick(input)
+  expect(transport.claim).not.toHaveBeenCalled()
+  expect(store.state().schedules).toEqual(before)
+  expect(ready).not.toHaveBeenCalled()
+  await runServerAutomationTick(input)
+  expect(ready).toHaveBeenCalledWith([expect.objectContaining({ automationId: 'automation-1', machineKeyVersion: 1 })])
+  await runServerAutomationTick(input)
+  expect(transport.claim).toHaveBeenCalledTimes(1)
+  expect(transport.claim).toHaveBeenCalledWith({ automationId: 'automation-1', generation: 2, scheduledFor: now })
+})
+
+it('cleans an old isolated tombstone only through a confirmed run journal, without opening a retired envelope', async () => {
+  const f = setup(), state = f.input.cache.read()
+  const cancel = vi.fn(async () => true), finished = vi.fn(), manual = vi.fn(async () => true)
+  f.input.cache.read = () => ({ ...state, automations: [], pendingCancellations: [{ ...cacheRecord(), payloadVersion: 6 }] })
+  f.input.cache.markCancelled = finished
+  f.input.cancelIsolatedContext = cancel
+  f.input.cancelScheduledSession = manual
+  f.input.decryptPayload = () => { throw new Error('PAYLOAD_FORGED') }
+  await runServerAutomationTick(f.input)
+  expect(cancel).toHaveBeenCalledWith({ automationId: 'automation-1', generation: 2, revision: 2 })
+  expect(finished).toHaveBeenCalledTimes(1)
+  expect(manual).not.toHaveBeenCalled()
+})
