@@ -49,6 +49,8 @@ describe('Codex multi-auth proxy adapter', () => {
       },
       args: expect.arrayContaining([
         '-c', 'model_provider="codex-multi-auth-runtime-proxy"',
+        'model_providers.codex-multi-auth-runtime-proxy.base_url="http://127.0.0.1:4567"',
+        'model_providers.codex-multi-auth-runtime-proxy.env_key="OPENAI_API_KEY"',
       ]),
     })
     expect(getCodexMultiAuthProxyStatus()).toEqual({ activeRoutes: 1 })
@@ -57,6 +59,7 @@ describe('Codex multi-auth proxy adapter', () => {
 
     expect(close).toHaveBeenCalledOnce()
     expect(getCodexMultiAuthProxyStatus()).toEqual({ activeRoutes: 0 })
+    expect(prepared?.args).not.toContainEqual(expect.stringMatching(/^disable_response_storage=/))
   })
 
   it('does not route machines without an enabled managed configuration', async () => {
