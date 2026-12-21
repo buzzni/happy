@@ -11,7 +11,7 @@ const id = z.string().min(1).max(256);
 const positive = z.number().int().positive();
 const kind = z.enum(['automation', 'followup', 'question']);
 const cursor = z.object({ kind, id });
-export const recoveryScan = z.object({ machineId: id, after: cursor.optional() }).strict();
+export const recoveryScan = z.object({ machineId: id, after: cursor.optional(), currentOnly: z.literal(true).optional() }).strict();
 const encoded = (size: number, version?: number) => z.string().max(Math.ceil(size / 3) * 4).refine(value => {
     const bytes = Buffer.from(value, 'base64');
     return bytes.length === size && bytes.toString('base64') === value && (version === undefined || bytes[0] === version);
@@ -41,13 +41,13 @@ function questionSource(row: AutomationExecutionQuestion) {
         row.requestHash, row.encrypted])).digest('hex');
 }
 
-/** Indexed stale-only scan. A cursor remains valid if the previous page has already been repaired. */
+/** The opt-in inventory is only for migrating existing owner receipts. It never authorizes a write. */
 export async function recoveryPage(tx: Tx, actor: string, scan: z.infer<typeof recoveryScan>) {
     const machine = await tx.machine.findUnique({ where: { accountId_id: { accountId: actor, id: scan.machineId } },
         select: { automationKeyVersion: true, automationPublicKey: true } });
     if (!machine?.automationPublicKey) return { items: [], after: null };
     const where = { machineAccountId: actor, ownerAccountId: actor, machineId: scan.machineId, deletedAt: null,
-        machineKeyVersion: { lt: machine.automationKeyVersion }, project: { accountId: actor } };
+        machineKeyVersion: scan.currentOnly ? machine.automationKeyVersion : { lt: machine.automationKeyVersion }, project: { accountId: actor } };
     const rows: Array<Automation | SessionFollowup> = scan.after && scan.after.kind !== 'automation' ? [] :
         await tx.automation.findMany({ where: { ...where, legacyMigrationPending: false,
             ...(scan.after && { id: { gt: scan.after.id } }) }, orderBy: { id: 'asc' }, take: limit + 1 });
@@ -73,7 +73,7 @@ export async function recoveryPage(tx: Tx, actor: string, scan: z.infer<typeof r
         requestedByAccountId: actor, machineAccountId: actor, machineId: scan.machineId, cancelledAt: null, runId: null,
         automation: { deletedAt: null, legacyMigrationPending: false, ownerAccountId: actor, machineId: scan.machineId,
             machineAccountId: actor, payloadVersion: 6, project: { accountId: actor } },
-        encrypted: { path: ['machineKeyVersion'], lt: machine.automationKeyVersion },
+        encrypted: { path: ['machineKeyVersion'], ...(scan.currentOnly ? { equals: machine.automationKeyVersion } : { lt: machine.automationKeyVersion }) },
         ...(scan.after?.kind === 'question' && { id: { gt: scan.after.id } }) },
         include: { automation: { select: { projectId: true, revision: true, generation: true } } }, orderBy: { id: 'asc' }, take: room + 1 });
     const pending = questions.slice(0, room).flatMap(row => {
