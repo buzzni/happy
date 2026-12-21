@@ -2,6 +2,7 @@ import nacl from 'tweetnacl';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTOMATION_PROTOCOL_VERSION, RPC_BINDING_CAPABILITY, SEALED_SPAWN_ENV_CAPABILITY, TERMINAL_BINDING_CAPABILITY, VIEWER_CHANNEL_CAPABILITY, WORKSPACE_SYNC_CAPABILITY, WORKTREE_OPS_CAPABILITY, bindRpcRequest, terminalFrameKeyInfo } from '@slopus/happy-wire';
 import { configuration } from '@/configuration';
+import { detectCLIAvailability } from '@/utils/detectCLI';
 import {
     ApiMachineClient,
     PREVIEW_BOUND_PROXY_EVENT,
@@ -1952,12 +1953,88 @@ describe('ApiMachineClient socket reconnection', () => {
         socketHandlers.connect![0]!();
         await vi.advanceTimersByTimeAsync(20_000);
 
+        // Written on the connect tick; the unchanged activity at 20 s is not rewritten (V6-5, see 'keep-alive writes').
         expect(machine.daemonState?.activity).toEqual({
             activeSessionCount: 2,
             activeAutomationCount: 1,
-            reportedAt: 20_000,
+            reportedAt: 0,
         });
         client.shutdown();
+    });
+
+    describe('keep-alive writes (specs/platform-speed-optimization V6-5)', () => {
+        const startKeepAlive = (activity: () => { activeSessionCount: number; activeAutomationCount: number }) => {
+            vi.useFakeTimers();
+            vi.setSystemTime(0);
+            mockSocket.emitWithAck.mockImplementation(async (event: string, data: any) => {
+                if (event === 'machine-update-state') return { result: 'success', version: 1, daemonState: data.daemonState };
+                if (event === 'machine-update-metadata') return { result: 'success', version: 1, metadata: data.metadata };
+                return { result: 'success' };
+            });
+            const machine = makeMachine();
+            const client = new ApiMachineClient('fake-token', machine);
+            client.setRuntimeActivityProvider(activity);
+            client.connect();
+            socketHandlers.connect![0]!();
+            return { machine, client };
+        };
+        const stateWrites = () => mockSocket.emitWithAck.mock.calls.filter(([event]: [string]) => event === 'machine-update-state').length;
+        const aliveBeats = () => mockSocket.emit.mock.calls.filter(([event]: [string]) => event === 'machine-alive').length;
+
+        it('skips an unchanged daemon state but rewrites it once a minute so its report time stays fresh', async () => {
+            const { machine, client } = startKeepAlive(() => ({ activeSessionCount: 1, activeAutomationCount: 0 }));
+            try {
+                await vi.advanceTimersByTimeAsync(1);
+                const writes = stateWrites();
+                await vi.advanceTimersByTimeAsync(120_000);
+                // Ticks at 20 … 120 s after the connect tick: written at 60 and 120 s only. The liveness beat still goes every tick.
+                expect(stateWrites() - writes).toBe(2);
+                expect(aliveBeats()).toBe(7);
+                expect(machine.daemonState?.activity?.reportedAt).toBe(120_000);
+            } finally { client.shutdown(); }
+        });
+
+        it('writes on the next tick when the activity changes', async () => {
+            let sessions = 1;
+            const { machine, client } = startKeepAlive(() => ({ activeSessionCount: sessions, activeAutomationCount: 0 }));
+            try {
+                await vi.advanceTimersByTimeAsync(1);
+                const writes = stateWrites();
+                await vi.advanceTimersByTimeAsync(20_000);
+                expect(stateWrites()).toBe(writes);
+                sessions = 2;
+                await vi.advanceTimersByTimeAsync(20_000);
+                expect(stateWrites()).toBe(writes + 1);
+                expect(machine.daemonState?.activity).toEqual({ activeSessionCount: 2, activeAutomationCount: 0, reportedAt: 40_000 });
+            } finally { client.shutdown(); }
+        });
+
+        it('checks the installed CLIs once a minute, not on every tick', async () => {
+            const { client } = startKeepAlive(() => ({ activeSessionCount: 0, activeAutomationCount: 0 }));
+            try {
+                await vi.advanceTimersByTimeAsync(1);
+                vi.mocked(detectCLIAvailability).mockClear();
+                await vi.advanceTimersByTimeAsync(120_000);
+                // Ticks at 20 … 120 s after the connect tick: detected at 60 and 120 s.
+                expect(vi.mocked(detectCLIAvailability)).toHaveBeenCalledTimes(2);
+            } finally { client.shutdown(); }
+        });
+
+        it('writes and detects on every tick when HAPPY_DISABLE_MACHINE_STATE_DIET is set', async () => {
+            (configuration as { disableMachineStateDiet?: boolean }).disableMachineStateDiet = true;
+            const { client } = startKeepAlive(() => ({ activeSessionCount: 1, activeAutomationCount: 0 }));
+            try {
+                await vi.advanceTimersByTimeAsync(1);
+                const writes = stateWrites();
+                vi.mocked(detectCLIAvailability).mockClear();
+                await vi.advanceTimersByTimeAsync(120_000);
+                expect(stateWrites() - writes).toBe(6);
+                expect(vi.mocked(detectCLIAvailability)).toHaveBeenCalledTimes(6);
+            } finally {
+                client.shutdown();
+                delete (configuration as { disableMachineStateDiet?: boolean }).disableMachineStateDiet;
+            }
+        });
     });
 
     it.each(['available', 'absent', 'managed'])('publishes daemon session state capability only with a usable reader: %s', async (mode) => {

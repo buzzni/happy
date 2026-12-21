@@ -39,6 +39,8 @@ class Configuration {
 
   public readonly isExperimentalEnabled: boolean
   public readonly disableCaffeinate: boolean
+  /** aplus-dev-studio specs/platform-speed-optimization V6-5 — off switch: daemon-state write and CLI detection on every keep-alive tick again. */
+  public readonly disableMachineStateDiet: boolean
   /**
    * aplus-dev-studio specs/e2ee-machine-control-boundary — whether the server
    * may hold this machine's key. Read once per process, so every check in it
@@ -109,6 +111,7 @@ class Configuration {
 
     this.isExperimentalEnabled = ['true', '1', 'yes'].includes(process.env.HAPPY_EXPERIMENTAL?.toLowerCase() || '');
     this.disableCaffeinate = ['true', '1', 'yes'].includes(process.env.HAPPY_DISABLE_CAFFEINATE?.toLowerCase() || '');
+    this.disableMachineStateDiet = ['true', '1', 'yes'].includes(process.env.HAPPY_DISABLE_MACHINE_STATE_DIET?.toLowerCase() || '');
 
     this.currentCliVersion = packageJson.version
 
