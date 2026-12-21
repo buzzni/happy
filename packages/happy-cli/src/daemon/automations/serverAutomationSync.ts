@@ -4,6 +4,7 @@ type TransportResult = { ok: boolean; value?: unknown; error?: string }
 
 export async function syncServerAutomationDeltas(input: {
   cache: ServerAutomationCache
+  deferAcknowledgement?: boolean
   sync: (request: { afterSeq: string; limit: number }) => Promise<TransportResult>
   ack: (request: { items: Array<{ automationId: string; revision: number }> }) => Promise<TransportResult>
 }): Promise<{ cursor: bigint; changed: number }> {
@@ -20,7 +21,7 @@ export async function syncServerAutomationDeltas(input: {
     const changes = (response.value as { changes: unknown[] }).changes
     changed += changes.length
 
-    if (applied.acknowledgements.length > 0) {
+    if (!input.deferAcknowledgement && applied.acknowledgements.length > 0) {
       const acknowledged = await input.ack({ items: applied.acknowledgements })
       if (!acknowledged.ok) throw new Error(`automation-sync-ack-failed:${acknowledged.error ?? 'invalid-response'}`)
       input.cache.markAcknowledged(applied.acknowledgements)

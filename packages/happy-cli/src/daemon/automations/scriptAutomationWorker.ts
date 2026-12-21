@@ -1,3 +1,4 @@
+import nacl from 'tweetnacl';
 import { createHash } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ import { assertScriptInputAdmitted } from './scriptInputSchema';
 
 const artifactSchema = z.object({ id: z.string(), projectId: z.string(), digest: z.string(), encrypted: scriptEncryptedValueSchema });
 const recordSchema = z.object({ id: z.string(), projectId: z.string(), registrationKey: z.string(), revision: z.number().int(),
-  generation: z.number().int(), ready: z.boolean(), machineId: z.string(), machineAccountId: z.string(),
+  generation: z.number().int(), ready: z.boolean(), keyPending: z.boolean().optional(), keyFence: z.literal(1).optional(), machineId: z.string(), machineAccountId: z.string(),
   machinePublicKey: z.string(), viewerPublicKey: z.string() });
 const snapshotSchema = z.object({ artifactId: z.string(), digest: z.string(), payloadCiphertext: z.string(),
   admission: scriptAdmissionSchema, projectId: z.string(), registrationKey: z.string(), machineId: z.string(), machineAccountId: z.string() });
@@ -56,6 +57,7 @@ export function createScriptAutomationWorker(options: {
   let activeController: AbortController | null = null;
   const prefix = `/v1/machines/${encodeURIComponent(options.machineId)}`;
   const file = (id: string) => join(options.directory, `${id}.json`);
+  const machinePublicKey = Buffer.from(nacl.box.keyPair.fromSecretKey(options.machineSecretKey).publicKey).toString('base64');
   const post = (path: string, body: unknown, signal?: AbortSignal) => signal
     ? options.request('POST', prefix + path, body, signal)
     : options.request('POST', prefix + path, body);
@@ -204,6 +206,8 @@ export function createScriptAutomationWorker(options: {
           for (const record of page.automations) {
             if (stopped) return;
             if (record.machineId !== options.machineId || record.machineAccountId !== options.accountId) throw new Error('MACHINE_DENIED');
+            if (record.keyPending || record.machinePublicKey !== machinePublicKey) continue;
+            const fence = record.keyFence ? { machinePublicKey } : {};
             if (!record.ready) {
               const revision = z.object({ encrypted: scriptEncryptedValueSchema, admission: scriptAdmissionSchema,
                 artifact: artifactSchema }).parse(await options.request('GET',
@@ -213,14 +217,14 @@ export function createScriptAutomationWorker(options: {
               } catch (error) {
                 const reason = error instanceof Error && /^[A-Z0-9_]{1,100}$/.test(error.message) ? error.message : 'SCRIPT_REVISION_INVALID';
                 options.log(`Script revision validation failed: ${record.id}@${record.revision} (${reason})`);
-                try { await post(`/script-automations/${encodeURIComponent(record.id)}/validation-failed`, { revision: record.revision }); }
+                try { await post(`/script-automations/${encodeURIComponent(record.id)}/validation-failed`, { revision: record.revision, ...fence }); }
                 catch (error) {
                   if (!(error instanceof ScriptRequestError) || ![403, 404, 409].includes(error.status)) throw error;
                   options.log(`Script validation report unavailable: ${record.id} (${error.code})`);
                 }
                 continue;
               }
-              try { await post(`/script-automations/${encodeURIComponent(record.id)}/ready`, { revision: record.revision }); }
+              try { await post(`/script-automations/${encodeURIComponent(record.id)}/ready`, { revision: record.revision, ...fence }); }
               catch (error) {
                 if (!(error instanceof ScriptRequestError) || ![403, 404, 409].includes(error.status)) throw error;
                 options.log(`Script revision unavailable: ${record.id} (${error.code})`);
@@ -228,7 +232,7 @@ export function createScriptAutomationWorker(options: {
               }
             }
             let raw: unknown;
-            try { raw = await post(`/script-automations/${encodeURIComponent(record.id)}/claim`, {}); }
+            try { raw = await post(`/script-automations/${encodeURIComponent(record.id)}/claim`, fence); }
             catch (error) {
               if (!(error instanceof ScriptRequestError) || ![403, 404, 409, 429].includes(error.status)) throw error;
               options.log(`Script claim unavailable: ${record.id} (${error.code})`);

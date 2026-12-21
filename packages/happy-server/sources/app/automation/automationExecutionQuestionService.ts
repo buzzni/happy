@@ -55,14 +55,14 @@ export async function queueAutomationExecutionQuestion(tx: Tx, actorId: string, 
 }
 
 /** The daemon persists this caller-generated token before sending the claim. An ACK replay reuses the same run. */
-export async function claimAutomationExecutionQuestion(tx: Tx, accountId: string, machineId: string, requestId: string, claimToken: string, now = new Date()) {
+export async function claimAutomationExecutionQuestion(tx: Tx, accountId: string, machineId: string, requestId: string, claimToken: string, now = new Date(), keyVersion?: number) {
   if (!/^[A-Za-z0-9_-]{43}$/.test(claimToken)) return reject(400, 'INVALID_AUTOMATION_QUESTION_CLAIM');
   const question = await tx.automationExecutionQuestion.findUnique({ where: { id: requestId }, include: {
     automation: { include: { project: true, targetMachine: true } },
   } });
   if (!question || question.machineAccountId !== accountId || question.machineId !== machineId) return reject(404, 'AUTOMATION_QUESTION_NOT_FOUND');
   const snapshot = readCurrentAutomationQuestion(question, question.automation);
-  if (!snapshot) return reject(409, 'AUTOMATION_QUESTION_TARGET_UNAVAILABLE');
+  if (!snapshot || !question.runId && (keyVersion ?? 1) !== snapshot.encrypted.machineKeyVersion) return reject(409, 'AUTOMATION_QUESTION_TARGET_UNAVAILABLE');
   const access = await projectAccess(tx, question.requestedByAccountId, question.automation.projectId);
   if (!access?.canEdit) return reject(403, 'AUTOMATION_QUESTION_REQUESTER_REVOKED');
   const identity = { requestId, sourceRunId: question.sourceRunId, automationId: question.automationId,
@@ -103,7 +103,8 @@ export async function claimAutomationExecutionQuestion(tx: Tx, accountId: string
     const collision = await tx.automationRun.findUnique({ where: { id: requestId }, select: { id: true } });
     return reject(409, collision ? 'AUTOMATION_QUESTION_CLAIM_CONFLICT' : 'AUTOMATION_QUESTION_BUSY');
   }
-  const bound = await tx.automationExecutionQuestion.updateMany({ where: { id: requestId, runId: null, cancelledAt: null }, data: { runId: requestId, holdCode: null } });
+  const bound = await tx.automationExecutionQuestion.updateMany({ where: { id: requestId, runId: null, cancelledAt: null,
+    encrypted: { path: ['machineKeyVersion'], equals: snapshot.encrypted.machineKeyVersion } }, data: { runId: requestId, holdCode: null } });
   if (bound.count !== 1) return reject(409, 'AUTOMATION_QUESTION_CLAIM_CONFLICT');
   return { ...identity, runId: requestId, state: 'CLAIMED' as const, claimExpiresAt: claimExpiresAt.getTime(), runLeaseExpiresAt: null };
 }

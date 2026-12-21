@@ -26,3 +26,21 @@ export function verifyChatAutomationLifecycle(input: Omit<Input, 'actorUserId'> 
       && value.issuedAt <= input.now + 5000 && value.expiresAt > input.now && value.expiresAt - value.issuedAt === 30000;
   } catch { return false; }
 }
+
+// A shared Happy bearer does not prove Studio ownership. Bind this grant to
+// precisely one request body, project and actor. It cannot authorize lifecycle changes.
+type RecoveryGrant = { bearer: string; secret: string; now: number; projectId: string; body: string };
+export function signAutomationRecovery(input: RecoveryGrant & { actorUserId: string }) {
+  if (!input.actorUserId || Buffer.byteLength(input.secret) < 32) throw new Error('RECOVERY_GRANT_UNAVAILABLE');
+  const payload = Buffer.from(JSON.stringify([input.actorUserId, input.projectId, hash(input.bearer), hash(input.body), input.now])).toString('base64url');
+  return payload + '.' + createHmac('sha256', input.secret).update('happy-recovery-v1.').update(payload).digest('base64url');
+}
+export function verifyAutomationRecovery(input: RecoveryGrant & { token: string }) {
+  try {
+    if (input.token.length > 4096) return false;
+    const [actorUserId, , , , now] = JSON.parse(Buffer.from(input.token.split('.')[0]!, 'base64url').toString());
+    if (typeof actorUserId !== 'string' || !Number.isSafeInteger(now) || now > input.now + 5000 || now <= input.now - 30000) return false;
+    const expected = signAutomationRecovery({ ...input, actorUserId, now });
+    return timingSafeEqual(Buffer.from(expected), Buffer.from(input.token));
+  } catch { return false; }
+}

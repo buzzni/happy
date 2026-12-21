@@ -30,6 +30,7 @@ type ScriptRow = Prisma.AutomationGetPayload<{ include: typeof includes }>;
 export function serializeScriptAutomation(row: ScriptRow) {
   const revision = row.scriptRevisions[0];
   if (!revision || revision.revision !== row.revision) throw new Error('SCRIPT_REVISION_MISSING');
+  const keyPending = row.targetMachine?.automationKeyVersion !== row.machineKeyVersion || row.project.automationViewerKeyVersion !== row.viewerKeyVersion;
   const admission = scriptAdmissionSchema.parse(revision.admission);
   return {
     id: row.id, projectId: row.projectId, registrationKey: row.scriptRegistrationKey,
@@ -38,7 +39,7 @@ export function serializeScriptAutomation(row: ScriptRow) {
     machinePublicKey: row.targetMachine?.automationPublicKey ? Buffer.from(row.targetMachine.automationPublicKey).toString('base64') : null,
     viewerPublicKey: row.project.automationViewerPublicKey ? Buffer.from(row.project.automationViewerPublicKey).toString('base64') : null,
     encrypted: scriptEncryptedValueSchema.parse(JSON.parse(revision.payloadCiphertext)),
-    admission, ready: revision.ready, nextRunAt: revision.ready && !row.paused && admission.schedule?.enabled ? revision.nextRunAt : null,
+    admission, ...(keyPending ? { keyPending: true } : {}), ready: !keyPending && revision.ready, nextRunAt: !keyPending && revision.ready && !row.paused && admission.schedule?.enabled ? revision.nextRunAt : null,
     validationFailure: revision.validationFailure, machineOnline: row.targetMachine?.active ?? false,
     machineLastActiveAt: row.targetMachine?.lastActiveAt.getTime() ?? null,
     createdAt: row.createdAt.getTime(), updatedAt: row.updatedAt.getTime(),
@@ -218,9 +219,9 @@ export function scriptAutomationRoutes(app: Fastify, dependencies: ScriptRouteDe
     const rows = await tx.automation.findMany({ where: { machineAccountId: request.userId, machineId: request.params.machineId,
       payloadVersion: 3, deletedAt: null, ...(request.query.after ? { id: { gt: request.query.after } } : {}) },
       include: includes, orderBy: { id: 'asc' }, take: 100 });
-    return { automations: rows.map((row) => {
+    return { automations: rows.filter(row => row.machineKeyVersion === row.targetMachine?.automationKeyVersion && row.viewerKeyVersion === row.project.automationViewerKeyVersion).map((row) => {
       const { encrypted: _encrypted, admission: _admission, ...metadata } = serializeScriptAutomation(row);
-      return metadata;
+      return { ...metadata, keyFence: 1 };
     }), nextCursor: rows.length === 100 ? rows[99].id : null };
   })));
 
@@ -238,25 +239,26 @@ export function scriptAutomationRoutes(app: Fastify, dependencies: ScriptRouteDe
     };
   })));
 
+  const workerKey = { machinePublicKey: z.string().max(64).optional() };
   app.post('/v1/machines/:machineId/script-automations/:automationId/ready', {
-    preHandler: authenticateWorker, schema: { params: machineAutomationParams, body: z.strictObject({ revision: z.number().int().positive() }) },
+    preHandler: authenticateWorker, schema: { params: machineAutomationParams, body: z.strictObject({ ...workerKey, revision: z.number().int().positive() }) },
   }, (request, reply) => handle(reply, async () => workerTransaction(request, async (tx) => {
-    await markScriptReady(tx, request.userId, request.params.machineId, request.params.automationId, request.body.revision, Date.now());
+    await markScriptReady(tx, request.userId, request.params.machineId, request.params.automationId, request.body.revision, Date.now(), request.body.machinePublicKey);
     return { ok: true };
   })));
 
   app.post('/v1/machines/:machineId/script-automations/:automationId/validation-failed', {
-    preHandler: authenticateWorker, schema: { params: machineAutomationParams, body: z.strictObject({ revision: z.number().int().positive() }) },
+    preHandler: authenticateWorker, schema: { params: machineAutomationParams, body: z.strictObject({ ...workerKey, revision: z.number().int().positive() }) },
   }, (request, reply) => handle(reply, async () => workerTransaction(request, async (tx) => {
-    await markScriptValidationFailed(tx, request.userId, request.params.machineId, request.params.automationId, request.body.revision);
+    await markScriptValidationFailed(tx, request.userId, request.params.machineId, request.params.automationId, request.body.revision, request.body.machinePublicKey);
     return { ok: true };
   })));
 
   app.post('/v1/machines/:machineId/script-automations/:automationId/claim', {
-    preHandler: authenticateWorker, schema: { params: machineAutomationParams, body: z.strictObject({}) },
+    preHandler: authenticateWorker, schema: { params: machineAutomationParams, body: z.strictObject(workerKey) },
   }, (request, reply) => handle(reply, async () => {
     const existing = await workerTransaction(request, async (tx) => {
-      await validateScriptTarget(tx, request.params.automationId, request.userId, request.params.machineId);
+      await validateScriptTarget(tx, request.params.automationId, request.userId, request.params.machineId, request.body.machinePublicKey ?? null);
       const claim = await scriptQueueInTransaction(tx).claim(request.params.automationId, request.userId, request.params.machineId, Date.now());
       const artifact = claim ? await tx.scriptArtifact.findUniqueOrThrow({ where: { id: claim.run.snapshot.artifactId } }) : null;
       return { claim, artifact };
@@ -270,6 +272,7 @@ export function scriptAutomationRoutes(app: Fastify, dependencies: ScriptRouteDe
       return existing;
     }
     return workerTransaction(request, async (tx) => {
+      await validateScriptTarget(tx, request.params.automationId, request.userId, request.params.machineId, request.body.machinePublicKey ?? null);
       await enqueueDueScript(tx, request.userId, request.params.machineId, request.params.automationId, Date.now());
       const queued = await scriptQueueInTransaction(tx).claim(request.params.automationId, request.userId, request.params.machineId, Date.now());
       const artifact = queued ? await tx.scriptArtifact.findUniqueOrThrow({ where: { id: queued.run.snapshot.artifactId } }) : null;

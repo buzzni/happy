@@ -57,6 +57,8 @@ it('claims a separate question run with the durable caller token and the selecte
     createdAt: new Date(1), automation: { ...f.definition, project: { id: 'p1', accountId: 'owner', config: { machineId: 'm1' }, automationViewerKeyVersion: 1 } } });
   Object.assign(f.tx.automationExecutionQuestion, { updateMany: vi.fn(async () => ({ count: 1 })) });
   f.tx.automationRun.createMany.mockResolvedValue({ count: 1 } as never);
+  await expect(claimAutomationExecutionQuestion(f.tx as never, 'owner', 'm1', f.input.requestId, token, now, 2)).rejects.toThrow('AUTOMATION_QUESTION_TARGET_UNAVAILABLE');
+  expect(f.tx.automationRun.createMany).not.toHaveBeenCalled();
   const result = await claimAutomationExecutionQuestion(f.tx as never, 'owner', 'm1', f.input.requestId, token, now);
   expect(result).toMatchObject({ requestId: f.input.requestId, runId: f.input.requestId, state: 'CLAIMED', automationId: 'a1',
     sourceRunId: 'source', generation: 3, revision: 2, encrypted: f.input.encrypted });

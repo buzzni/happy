@@ -109,6 +109,7 @@ export interface ServerAutomationExecutorInput {
   cache: { read(): ServerAutomationCacheState; markCancelled?(items: Array<{ automationId: string; revision: number }>): void }
   runtimeStore: ServerAutomationRuntimeStore
   machineSecretKey: Uint8Array
+  onSchedulesReady?: (rows: EncryptedServerAutomation[]) => void
   now: number
   /** 틱 러너가 이 tick 을 버리면 abort 된다. 없으면 끝까지 돈다. */
   signal?: AbortSignal
@@ -706,7 +707,9 @@ function reconcileSchedules(
    */
   knownAutomations: EncryptedServerAutomation[] = cache.automations,
 ): ServerAutomationRuntimeState {
-  const activeIds = new Set([...cache.automations, ...cache.pendingCancellations ?? []].map((automation) => automation.automationId))
+  // A key handoff can temporarily make a definition unreadable. Only a tombstone
+  // removes its checkpoint. The execution loop still requires an opened payload.
+  const activeIds = new Set([...knownAutomations, ...cache.pendingCancellations ?? []].map((automation) => automation.automationId))
   const schedules = state.schedules.filter((schedule) => activeIds.has(schedule.automationId))
   const byId = new Map(schedules.map((schedule) => [schedule.automationId, schedule]))
   for (const automation of cache.automations) {
@@ -2232,14 +2235,16 @@ export async function runServerAutomationTick(
 ): Promise<Array<{ automationId: string; outcome: ServerAutomationReportOutcome }>> {
   for (const cancelled of input.cache.read().pendingCancellations ?? []) {
     try {
-      const payload = input.decryptPayload(cancelled, input.machineSecretKey)
-      if (payload.contextPolicy) {
-        if (cancelled.payloadVersion === 6 && await input.cancelIsolatedContext?.({ automationId: cancelled.automationId,
+      // Only the run-owned supervisor can match and confirm an isolated exit after rotation.
+      if (cancelled.payloadVersion === 6) {
+        if (await input.cancelIsolatedContext?.({ automationId: cancelled.automationId,
           revision: cancelled.revision, generation: cancelled.generation })) {
           input.cache.markCancelled?.([{ automationId: cancelled.automationId, revision: cancelled.revision }])
         } else input.logDebug?.(`[server-automation] ${cancelled.automationId} isolated cancellation pending: run-owned exit unconfirmed`)
         continue
       }
+      const payload = input.decryptPayload(cancelled, input.machineSecretKey)
+      if (payload.contextPolicy) continue
       const sessionId = payload.conversation?.sessionId ?? input.runtimeStore.read().schedules.find(row => row.automationId === cancelled.automationId)?.lastSessionId
       if (sessionId && await input.cancelScheduledSession?.({ sessionId, directory: payload.directory })) {
         input.cache.markCancelled?.([{ automationId: cancelled.automationId, revision: cancelled.revision }])
@@ -2274,6 +2279,7 @@ export async function runServerAutomationTick(
     || JSON.stringify(reconciled.githubTriggers) !== JSON.stringify(before.githubTriggers ?? [])) {
     input.runtimeStore.write(reconciled)
   }
+  if (decryptableAutomations.length) input.onSchedulesReady?.(decryptableAutomations)
   // 정규 실행·즉시 실행과 겹친 보류 run 은 claim 전에 실패로 마감해야 서버의 active run 이 빈다.
   maintainUnreachableRetries({
     runtimeStore: input.runtimeStore,

@@ -12,6 +12,20 @@ describe('syncServerAutomationDeltas', () => {
   beforeEach(() => { dir = mkdtempSync(path.join(tmpdir(), 'server-automation-sync-')) })
   afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
+  it('retains the acknowledgment while the runner has not yet opened the cache', async () => {
+    const cache = createServerAutomationCache({ filePath: path.join(dir, 'cache.json') })
+    const sync = vi.fn(async () => ({ ok: true, value: { serverTime: 100, nextSeq: '1', changes: [{
+      seq: '1', automationId: 'old', revision: 3, generation: 1, kind: 'UPSERT', payloadVersion: 1,
+      payloadCiphertext: Buffer.alloc(41, 1).toString('base64'), machineKeyVersion: 1,
+      machineKeyEnvelope: Buffer.alloc(105, 1).toString('base64'), paused: false, enabledAt: 1,
+    }] } }))
+    const ack = vi.fn(async () => ({ ok: true }))
+    const request = { cache, sync, ack, deferAcknowledgement: true }
+    await syncServerAutomationDeltas(request)
+    expect(ack).not.toHaveBeenCalled()
+    expect(cache.read().pendingAcknowledgements).toEqual([{ automationId: 'old', revision: 3 }])
+  })
+
   it('persists deltas before ack and retries a durable pending ack after failure', async () => {
     const cache = createServerAutomationCache({ filePath: path.join(dir, 'cache.json') })
     const payload = Buffer.from(new Uint8Array(41).fill(1)).toString('base64')

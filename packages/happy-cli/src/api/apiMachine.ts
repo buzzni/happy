@@ -927,6 +927,8 @@ export class ApiMachineClient {
     private automationLegacyFallbackEnabled = false;
     private lastKnownAutomationServerKeyVersion: number | null = null;
     private serverAutomationCache: ServerAutomationCache | null = null;
+    private waitForAutomationSchedules = false;
+    private readyAckInFlight = false;
     private serverAutomationSyncInFlight: Promise<void> | null = null;
     private rpcHandlerManager: RpcHandlerManager;
     /** General daemons reuse the protected device key; managed runtimes keep their existing ephemeral recipient. */
@@ -2972,7 +2974,8 @@ export class ApiMachineClient {
         };
     }
 
-    setServerAutomationCache(cache: ServerAutomationCache): void {
+    setServerAutomationCache(cache: ServerAutomationCache, waitForSchedules = false): void {
+        this.waitForAutomationSchedules = waitForSchedules;
         this.serverAutomationCache = cache;
         this.refreshAutomationCatchUpClaim();
     }
@@ -3775,10 +3778,33 @@ export class ApiMachineClient {
         this.browserCdpPipes.set(cdpPort, cdpPipe);
     }
 
+    /** Called after the executor has opened the payloads and persisted schedules.
+     * Never block a due occurrence on a readiness ACK. Lost ACKs stay on disk. */
+    async acknowledgeReadySchedules(rows: Array<{ automationId: string; revision: number; machineKeyVersion: number }>): Promise<void> {
+        const cache = this.serverAutomationCache;
+        const version = this.automationServerKeyVersion;
+        if (!cache || !version || this.readyAckInFlight || !this.socket?.connected) return;
+        this.readyAckInFlight = true;
+        try {
+            const pending = new Map(cache.read().pendingAcknowledgements.map(item => [item.automationId, item.revision]));
+            const items = rows.filter(row => row.machineKeyVersion === version && pending.get(row.automationId) === row.revision)
+                .map(({ automationId, revision, machineKeyVersion }) => ({ automationId, revision, machineKeyVersion }));
+            for (let i = 0; i < items.length; i += 500) {
+                const batch = items.slice(i, i + 500);
+                const reply = await this.socket.timeout(AUTOMATION_ACK_TIMEOUT_MS).emitWithAck('automation-sync-ack', { items: batch });
+                if (!reply.ok || version !== this.automationServerKeyVersion || cache !== this.serverAutomationCache) return;
+                cache.markAcknowledged(batch);
+            }
+        } catch {
+            logger.debug('[API MACHINE] Schedule readiness pending');
+        } finally { this.readyAckInFlight = false; }
+    }
+
     private requestServerAutomationSync(): void {
         if (!this.serverAutomationCache || this.serverAutomationSyncInFlight) return;
         const sync = syncServerAutomationDeltas({
             cache: this.serverAutomationCache,
+            deferAcknowledgement: this.waitForAutomationSchedules,
             sync: (request) => this.socket.timeout(AUTOMATION_ACK_TIMEOUT_MS).emitWithAck('automation-sync', { ...request,
                 payloadVersions: this.automationContextIsolationVersion === 1 ? [1, 4, 6] : [1, 4] }),
             ack: (request) => this.socket.timeout(AUTOMATION_ACK_TIMEOUT_MS).emitWithAck('automation-sync-ack', request),

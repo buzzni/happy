@@ -116,14 +116,21 @@ export function automationSocketHandler(
     device: Extract<WorkMachineExecutionClaims, { purpose: 'daemon' }> | null = null,
 ): void {
     const grant: WorkMachineDeviceGrant | null = device && device.accountId === accountId && device.machineId === machineId ? device : null;
+    let registeredKeyVersion: number | undefined;
     function workerTransaction<T extends Parameters<Callback>[0]>(
         operation: (tx: Tx) => Promise<T>,
-        { newWork = false, startsWork = false } = {},
+        { newWork = false, startsWork = false, needsCurrentKey = false } = {},
     ) {
         return inTx(async tx => {
             const allowed = await lockWorkMachineWorker(tx, { accountId, machineId }, device, { newWork: newWork || startsWork });
             if (!allowed) {
                 return { ok: false as const, error: 'forbidden' };
+            }
+            if (newWork || startsWork || needsCurrentKey) {
+                if (registeredKeyVersion === undefined) return { ok: false as const, error: 'key-version-conflict' };
+                const current = await tx.machine.findUnique({ where: { accountId_id: { accountId, id: machineId } },
+                    select: { automationKeyVersion: true } });
+                if (current?.automationKeyVersion !== registeredKeyVersion) return { ok: false as const, error: 'key-version-conflict' };
             }
             const result = await operation(tx);
             // A claim that went through is work this generation runs: it
@@ -163,6 +170,7 @@ export function automationSocketHandler(
             : integer(data.protocolVersion, 1, Number.MAX_SAFE_INTEGER),
         ...(grant ? { currentWorkMachineDevice: true as const } : {}),
     })), async (value) => {
+        registeredKeyVersion = (value as { keyVersion: number }).keyVersion;
         const result = value as { invalidatedProjectIds?: string[]; targetChanged?: boolean };
         // 계정 전체 이벤트는 그 계정의 모든 Desktop 이 전 프로젝트를 다시 읽게 한다. 재접속한
         // 데몬의 같은 키 재등록까지 보내면 CLI 일괄 업데이트 때 요청이 폭주한다.
@@ -188,8 +196,15 @@ export function automationSocketHandler(
         const items = data.items.map((item: any) => ({
             automationId: requiredString(item?.automationId),
             revision: integer(item?.revision, 1, Number.MAX_SAFE_INTEGER),
+            machineKeyVersion: item?.machineKeyVersion === undefined ? registeredKeyVersion
+                : integer(item.machineKeyVersion, 1, Number.MAX_SAFE_INTEGER),
         }));
-        return workerTransaction((tx) => ackAutomationSync(tx, accountId, machineId, items));
+        return workerTransaction(async tx => {
+            if (items.some((item: { machineKeyVersion?: number }) => item.machineKeyVersion !== registeredKeyVersion)) {
+                return { ok: false as const, error: 'key-version-conflict' };
+            }
+            return ackAutomationSync(tx, accountId, machineId, items);
+        }, { needsCurrentKey: true });
     }, async (value) => {
         // specs/automation-request-surge — an acknowledgement that advanced nothing
         // announces nothing, and one that did announces only its own projects.
@@ -246,7 +261,7 @@ export function automationSocketHandler(
 
     on('automation-run-start', async (data, callback) => answer(callback, () => workerTransaction((tx) => startAutomationRun(tx, accountId, machineId, {
         runId: requiredString(data?.runId), claimToken: requiredString(data?.claimToken),
-    })), (value) => {
+    }), { needsCurrentKey: true }), (value) => {
         const { projectId } = value as { projectId: string };
         return emitProjectAutomationUpdate(projectId, {
             projectId,

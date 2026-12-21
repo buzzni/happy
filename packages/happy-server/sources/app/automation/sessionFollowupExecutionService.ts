@@ -37,7 +37,7 @@ function executable(row: any, accountId: string, machineId: string, generation: 
         && !row.deletedAt;
 }
 
-async function authorityDenial(tx: Tx, row: any): Promise<SessionFollowupInvalidationCode | null> {
+async function authorityDenial(tx: Tx, row: any): Promise<SessionFollowupInvalidationCode | 'KEY_PENDING' | null> {
     const configuredMachineId = row?.project?.config && typeof row.project.config === 'object'
         && typeof row.project.config.machineId === 'string'
         ? row.project.config.machineId
@@ -48,17 +48,18 @@ async function authorityDenial(tx: Tx, row: any): Promise<SessionFollowupInvalid
     });
     if (row.project?.accountId !== row.machineAccountId
         || configuredMachineId !== row.machineId
-        || row.machineKeyVersion !== targetMachine?.automationKeyVersion
+        || !targetMachine
         || row.viewerKeyVersion !== row.project?.automationViewerKeyVersion) {
         return 'TARGET_MISMATCH';
     }
-    if (row.ownerAccountId === row.project.accountId) return null;
+    const keyStatus = row.machineKeyVersion === targetMachine.automationKeyVersion ? null : 'KEY_PENDING';
+    if (row.ownerAccountId === row.project.accountId) return keyStatus;
     const member = await tx.projectMember.findUnique({
         where: { projectId_accountId: { projectId: row.projectId, accountId: row.ownerAccountId } },
         select: { role: true, status: true },
     });
     return member?.status === 'accepted' && (member.role === 'owner' || member.role === 'editor')
-        ? null
+        ? keyStatus
         : 'PERMISSION_REVOKED';
 }
 
@@ -167,7 +168,7 @@ export async function claimSessionFollowup(
     }
     const denial = await authorityDenial(tx, row);
     if (denial) {
-        await invalidateDenied(tx, row, denial, now);
+        if (denial !== 'KEY_PENDING') await invalidateDenied(tx, row, denial, now);
         return { ok: false, error: 'claim-denied' };
     }
     const claimToken = randomBytes(32).toString('base64url');
@@ -267,6 +268,7 @@ export async function reportSessionFollowupEvaluation(
     const row = await claimed(tx, accountId, machineId, input, now);
     if (!row) return { ok: false, error: 'claim-not-found' };
     const denial = await authorityDenial(tx, row);
+    if (denial === 'KEY_PENDING') return { ok: false, error: 'claim-denied' };
     if (denial) {
         const updated = await invalidateDenied(tx, row, denial, now);
         return { ok: true, value: daemonView(updated) };
@@ -435,6 +437,7 @@ export async function deliverSessionFollowupMessage(
         return { ok: false, error: 'claim-not-found' };
     }
     const denial = await authorityDenial(tx, row);
+    if (denial === 'KEY_PENDING') return { ok: false, error: 'claim-denied' };
     if (denial) {
         const updated = await invalidateDenied(tx, row, denial, now);
         return {

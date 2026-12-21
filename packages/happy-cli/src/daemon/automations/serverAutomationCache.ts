@@ -59,7 +59,7 @@ export interface ServerAutomationCache {
   read(): ServerAutomationCacheState
   resetCursor?(): void
   applySync(value: unknown): { nextSeq: bigint; acknowledgements: Array<{ automationId: string; revision: number }> }
-  markAcknowledged(items: Array<{ automationId: string; revision: number }>): void
+  markAcknowledged(items: Array<{ automationId: string; revision: number; machineKeyVersion?: number }>): void
   markCancelled?(items: Array<{ automationId: string; revision: number }>): void
 }
 
@@ -244,10 +244,13 @@ export function createServerAutomationCache(options: { filePath: string; now?: (
             if ((cancellations.get(automationId)?.revision ?? 0) <= revision) cancellations.set(automationId, cancelled)
           }
           if (!existing || revision >= existing.revision) byId.delete(automationId)
+          if ((acknowledgements.get(automationId) ?? 0) <= revision) acknowledgements.delete(automationId)
           continue
         }
         const upsert = parseUpsert(row, isolated)
-        if (!existing || upsert.revision > existing.revision) byId.set(automationId, upsert)
+        if (!existing || upsert.revision > existing.revision
+          || (upsert.revision === existing.revision && upsert.generation === existing.generation
+            && upsert.machineKeyVersion > existing.machineKeyVersion)) byId.set(automationId, upsert)
         acknowledgements.set(automationId, Math.max(acknowledgements.get(automationId) ?? 0, revision))
       }
 
@@ -275,7 +278,9 @@ export function createServerAutomationCache(options: { filePath: string; now?: (
     },
     markAcknowledged(items) {
       const state = readState(options.filePath, isolated)
-      const acknowledged = new Map(items.map((item) => [item.automationId, item.revision]))
+      const keys = new Map(state.automations.map(row => [row.automationId, row.machineKeyVersion]))
+      const acknowledged = new Map(items.filter(item => item.machineKeyVersion === undefined
+        || item.machineKeyVersion === keys.get(item.automationId)).map(item => [item.automationId, item.revision]))
       const pendingAcknowledgements = state.pendingAcknowledgements.filter((item) => (
         (acknowledged.get(item.automationId) ?? 0) < item.revision
       ))
