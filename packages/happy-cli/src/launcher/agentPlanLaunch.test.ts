@@ -140,8 +140,8 @@ describe('readAgentPlanDescriptor (canonical shape)', () => {
 })
 
 describe('agentPlanCodexArgs', () => {
-    it('pins the plan provider, the grant model and its context, with web search off', () => {
-        const descriptor = readAgentPlanDescriptor(serialized('gpt-6.1-sol'), ORIGIN)
+    it('pins the plan provider, model and context without the unsupported disable_response_storage override', () => {
+        const descriptor = readAgentPlanDescriptor(serialized('gpt-6.2-sol'), ORIGIN)
         expect(agentPlanCodexArgs(descriptor, 'http://127.0.0.1:43210/v1')).toEqual([
             '-c', `model_provider="${AGENT_PLAN_PROVIDER_ID}"`,
             '-c', `model_providers.${AGENT_PLAN_PROVIDER_ID}.name="Saycode plan"`,
@@ -149,10 +149,9 @@ describe('agentPlanCodexArgs', () => {
             '-c', `model_providers.${AGENT_PLAN_PROVIDER_ID}.wire_api="responses"`,
             '-c', `model_providers.${AGENT_PLAN_PROVIDER_ID}.requires_openai_auth=false`,
             '-c', `model_providers.${AGENT_PLAN_PROVIDER_ID}.env_key="HAPPY_AGENT_PLAN_PROXY_KEY"`,
-            '-c', 'model="gpt-6.1-sol"',
+            '-c', 'model="gpt-6.2-sol"',
             '-c', 'model_context_window=1050000',
             '-c', 'model_auto_compact_token_limit=900000',
-            '-c', 'disable_response_storage=true',
             '-c', 'web_search="disabled"',
         ])
     })

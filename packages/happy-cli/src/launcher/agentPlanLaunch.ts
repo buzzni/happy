@@ -185,8 +185,8 @@ export function agentPlanGatewayResponsesUrl(descriptor: AgentPlanDescriptor): s
  * `web_search="disabled"` is the top-level key: on Codex 0.162.1 it removes the hosted `web_search` tool from
  * the request, while `tools.web_search=false` parses but leaves the tool in place (checked against a local fake
  * provider). The gateway refuses hosted tools, so a left-in tool would fail every turn.
- * `disable_response_storage` is not a key Codex 0.162.1 knows (unknown keys are ignored); it is kept because the
- * spec lists it, and the request carries `store:false` regardless.
+ * Codex rejects the unknown `disable_response_storage` override before initialization. The plan gateway
+ * enforces `store: false` on Responses requests.
  */
 export function agentPlanCodexArgs(descriptor: AgentPlanDescriptor, proxyBaseUrl: string): string[] {
     const provider = `model_providers.${AGENT_PLAN_PROVIDER_ID}`
@@ -200,7 +200,6 @@ export function agentPlanCodexArgs(descriptor: AgentPlanDescriptor, proxyBaseUrl
         '-c', `model=${JSON.stringify(descriptor.model)}`,
         '-c', `model_context_window=${descriptor.contextWindow}`,
         '-c', `model_auto_compact_token_limit=${descriptor.autoCompactTokenLimit}`,
-        '-c', 'disable_response_storage=true',
         '-c', 'web_search="disabled"',
     ]
 }
