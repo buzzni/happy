@@ -20,10 +20,26 @@ const execFileAsync = promisify(execFile);
 /** Check native runtime compatibility without opening any canonical database. */
 async function probeRecallRuntime(entry: string, env: NodeJS.ProcessEnv): Promise<boolean> {
     const packageJson = join(dirname(entry), '..', '..', 'package.json');
-    const script = "const{createRequire}=require('node:module');const requireCml=createRequire(process.argv[1]);const DB=requireCml('better-sqlite3');const db=new DB(':memory:');db.close();";
+    const core = join(dirname(entry), '..', 'core', 'index.js');
+    // The signed macOS runtime can reject npm's SQLite addon while the CML
+    // wrapper successfully opens the app's compatible binding. Exercise that
+    // same wrapper when shipped. Older artifacts only expose the raw driver.
+    const script = `
+        const requireCml = require('node:module').createRequire(process.argv[1]);
+        const core = require('node:fs').existsSync(process.argv[2]) ? requireCml(process.argv[2]) : null;
+        const db = typeof core?.createSQLiteDatabase === 'function'
+            ? core.createSQLiteDatabase(':memory:', { walMode: false })
+            : new (requireCml('better-sqlite3'))(':memory:');
+        try {
+            if (db.prepare('SELECT 1 AS ok').get()?.ok !== 1) throw new Error('probe failed');
+        } finally { db.close(); }
+        process.stdout.write('ok');
+    `;
     try {
-        await execFileAsync(process.execPath, ['-e', script, packageJson], { env, timeout: 1_000, maxBuffer: 4_096, windowsHide: true });
-        return true;
+        const { stdout } = await execFileAsync(process.execPath, ['-e', script, packageJson, core], {
+            env, timeout: 1_000, maxBuffer: 4_096, windowsHide: true,
+        });
+        return stdout === 'ok';
     } catch { return false; }
 }
 
