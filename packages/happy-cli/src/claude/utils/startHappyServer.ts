@@ -72,7 +72,7 @@ export interface HappyServerHandlers {
     hostedTools?: ReturnType<typeof createHostedTools>;
     chromeAvailable?: boolean;
     localToolAvailable?: boolean;
-    /** Desktop login vault requests (browserLoginTool.ts); fixed at startup like localToolAvailable. */
+    /** Desktop login vault requests (browserLoginTool.ts); fixed at startup. */
     browserLoginAvailable?: boolean;
     checkpointReader?: CheckpointAgentReader;
     admitTool?: <T>(work: () => Promise<T>) => Promise<T>;
@@ -763,28 +763,13 @@ export async function startHappyServer(
         servers: options.hostMcpServers, cwd: client.getMetadata?.()?.path ?? process.cwd(),
         allowed: () => options.hostToolsAllowed === true && !managedBrowserHost, admit: options.admitTool,
         ...(options.hostIntegrationAllowed ? { integrationAllowed: options.hostIntegrationAllowed } : {}) }) : undefined;
-    const computerAvailable = async () => {
-        if (managedBrowserHost) return false;
-        if (protectedSession) return true;
-        try {
-            const context = await localToolAgentContext(client.sessionId, client.getMetadata()?.machineId);
-            if (!context) return false;
-            // A new personal chat starts before the server records its session, so describe cannot prove the caller yet:
-            // ask only whether this PC offers consented control (calls still prove the caller). Older Desktops answer INVALID_REQUEST.
-            try {
-                const offered = (await requestLocalToolAgent(context, { action: 'availability' }, AbortSignal.timeout(1000))).available;
-                if (typeof offered === 'boolean') return offered;
-            } catch (error) { if (!(error instanceof Error && error.message === 'INVALID_REQUEST')) return false; }
-            // Every runner awaits startup; a slow Desktop must cost at most 2s, not the 3s+35s call budget.
-            const result = await requestLocalToolAgent(context, { action: 'describe' }, AbortSignal.timeout(2000));
-            return Array.isArray(result.tools) && result.tools.length > 0;
-        } catch { return false; }
-    };
-    const initialComputerAvailable = await computerAvailable();
-    // No Desktop round trip: a missing or refusing Desktop answers each call with `unsupported` (specs/browser-login-vault R10).
-    // Organization-mandated sandbox sessions keep their reviewed tool surface.
-    const initialBrowserLoginAvailable = !managedBrowserHost && !options.mandatorySandbox && process.env.HAPPY_SANDBOX_POLICY_MODE !== 'mandatory'
-        && browserLoginAvailable(await localToolAgentContext(client.sessionId, client.getMetadata?.()?.machineId).catch(() => null));
+    const localCaller = managedBrowserHost || options.mandatorySandbox || process.env.HAPPY_SANDBOX_POLICY_MODE === 'mandatory'
+        ? null
+        : await localToolAgentContext(client.sessionId, client.getMetadata?.()?.machineId).catch(() => null);
+    // Keep tool registration stable so a consent change takes effect in an open conversation.
+    // Desktop proves the caller and checks current consent when a tool is invoked.
+    const computerAvailable = !managedBrowserHost && (protectedSession || localCaller !== null);
+    const initialBrowserLoginAvailable = browserLoginAvailable(localCaller);
     const changeTitle = createChangeTitleHandler(client);
     const linkedPullRequestTools = options.linkedPullRequestTools === true && !options.mandatorySandbox
         && process.env.HAPPY_WRITE_SCOPE_SESSION !== '1';
@@ -840,7 +825,7 @@ export async function startHappyServer(
         const mcp = createMcpServer({
             // Keep the advertised tools and stateless request registration in sync.
             // Invocation still resolves the caller and enforces current grants.
-            localToolAvailable: initialComputerAvailable,
+            localToolAvailable: computerAvailable,
             browserLoginAvailable: initialBrowserLoginAvailable,
             protectedToolAccess: options.protectedToolAccess, hostedTools, chromeAvailable,
             changeTitle,
@@ -940,7 +925,7 @@ export async function startHappyServer(
         socketPath,
         mcpConfig,
         bridgeEnv,
-        toolNames: [...(hostedTools ? ['host_tool'] : []), ...(chromeAvailable ? BROWSER_TOOL_NAMES : []), ...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(linkedPullRequestTools ? LINKED_PULL_REQUEST_TOOL_NAMES : []), ...(options.webSearch && !options.mandatorySandbox ? ['web_search'] : []), ...(initialComputerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(initialBrowserLoginAvailable ? [BROWSER_LOGIN_TOOL_NAME] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
+        toolNames: [...(hostedTools ? ['host_tool'] : []), ...(chromeAvailable ? BROWSER_TOOL_NAMES : []), ...(browserTask?.localClients ? LOCAL_CLIENT_TOOL_NAMES : []), ...(options.mandatorySandbox ? [] : TURN_CARD_TOOL_NAMES), ...(linkedPullRequestTools ? LINKED_PULL_REQUEST_TOOL_NAMES : []), ...(options.webSearch && !options.mandatorySandbox ? ['web_search'] : []), ...(computerAvailable ? ['local_tool_capabilities', 'local_tool_control'] : []), ...(initialBrowserLoginAvailable ? [BROWSER_LOGIN_TOOL_NAME] : []), ...(options.checkpointReader ? ['checkpoint_status', 'checkpoint_list', 'checkpoint_preview', 'checkpoint_diff'] : []), ...(options.mandatorySandbox
             ? ['change_title', ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])]
             : [...(options.readProjectLesson && !protectedSession ? ['read_project_lesson'] : []), ...(options.proposeLesson ? ['propose_lesson'] : []), 'change_title', ...(process.env.HAPPY_WRITE_SCOPE_SESSION === '1' ? [] : ['bash_stream', 'script_automations', 'scheduled_tasks']), ...(browserTaskRuntime ? BROWSER_TASK_TOOL_NAMES : [])])],
         stop: () => {
