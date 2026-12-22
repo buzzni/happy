@@ -10,7 +10,7 @@ const record = (value: unknown): value is Record<string, unknown> =>
  * admission with a successful CLI observation. Never introduce a new account,
  * issue a credential or authorize a launch from the file.
  */
-export function matchesWindowsSetupTokenRoster(text: string, expected: readonly Account[]): boolean {
+export function matchesSetupTokenRoster(text: string, expected: readonly Account[]): boolean {
   if (!expected.length || text.length > 1024 * 1024) return false
   let data: unknown
   try { data = JSON.parse(text) } catch { return false }

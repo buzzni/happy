@@ -1,5 +1,5 @@
 import { containsClaudeRefreshSecret, hasClaudeSubscriptionAccounts, claudeOwnerEnvironment, holdsNoClaudeRefreshToken, hasClaudeOwnerAccounts, isClaudeOwnerAccount, newerClaudeOwnerAccounts } from './claudeOwnerBundle'
-import { matchesWindowsSetupTokenRoster } from './windowsSetupTokenRoster'
+import { matchesSetupTokenRoster } from './setupTokenRoster'
 import { createHash } from 'node:crypto'
 import { createPersonalProbeScheduler } from './personalProbeScheduler'
 import { createTokenProbe, personalProbeSupported, readTokenRuntime } from './tokenProbe'
@@ -105,7 +105,7 @@ const SHARED_START_ROSTER_MS = 60_000
 /** Short TTL for setup-token disabled/id reads on turn admission; invalidated immediately on any runtime mutation. */
 const SETUP_TOKEN_LIST_CACHE_MS = 10_000
 // A matching, freshly read Windows roster can corroborate a CLI result for at most five minutes.
-const WINDOWS_ROSTER_RECHECK_MS = 300_000
+const ROSTER_RECHECK_MS = 300_000
 // Keep readable historical bundles separate from supported installed runtimes.
 // Bundles from supported runtimes are readable; parseCodexMultiAuthBundle still
 // requires the OAuth account v3 / settings v1 contract.
@@ -205,7 +205,7 @@ type Supervisor = {
 
 export type AiCredentialRuntimeDependencies = {
   /** Windows only. No custom homes or third-party credential directories. */
-  readWindowsSwapRoster?: () => Promise<string>
+  readSwapRoster?: () => Promise<string>
   windowsSwapIdentity?: () => Promise<string | null>
   probeCodex?: typeof probeHappyCodex
   homeDir: string
@@ -2684,7 +2684,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     ])
     // The launch already read a fresh list. Retain only the two non-secret
     // fields needed by capacity; never cache the export or skip a launch read.
-    if (deps.readWindowsSwapRoster) cacheClaudeSetupTokenList({ setupToken: setupTokenRuntimeStatus(listed, null) }, revision)
+    if (deps.readSwapRoster) cacheClaudeSetupTokenList({ setupToken: setupTokenRuntimeStatus(listed, null) }, revision)
     return { listed, exported }
   }
 
@@ -3291,7 +3291,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   // synchronously, even before its operation runs and invalidates the roster.
   let readingRoster: { tail: Promise<void>; revision: number; result: ReturnType<typeof readSetupTokenAccounts> } | undefined
   async function setupTokenAccounts() {
-    if (!deps.readWindowsSwapRoster) return readSetupTokenAccounts()
+    if (!deps.readSwapRoster) return readSetupTokenAccounts()
     if (readingRoster && readingRoster.tail === operationTail && readingRoster.revision === rosterRevision) {
       return readingRoster.result
     }
@@ -3306,7 +3306,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     // A status RPC can spend tens of seconds in cswap on Windows. A verified
     // projection may be checked against disk during that read. Never overtake
     // a writer or start a second CLI read on a miss while status is running.
-    const observation = deps.readWindowsSwapRoster && setupTokenListCache ? observing : undefined
+    const observation = deps.readSwapRoster && setupTokenListCache ? observing : undefined
     // Taken at queue time: a mutation invalidates before it queues, so a read it overtakes in
     // revision must not cache the list it reads before that mutation runs.
     const revision = rosterRevision
@@ -3314,14 +3314,14 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       const cached = setupTokenListCache
       const age = cached ? deps.now() - cached.at : Number.POSITIVE_INFINITY
       if (cached && age >= 0) {
-        if (!deps.readWindowsSwapRoster && age < SETUP_TOKEN_LIST_CACHE_MS) return cached.accounts
-        if (deps.readWindowsSwapRoster && age < WINDOWS_ROSTER_RECHECK_MS) {
+        if (!deps.readSwapRoster && age < SETUP_TOKEN_LIST_CACHE_MS) return cached.accounts
+        if (deps.readSwapRoster && age < ROSTER_RECHECK_MS) {
           const started = deps.now()
-          const matches = await deps.readWindowsSwapRoster()
-            .then(text => matchesWindowsSetupTokenRoster(text, cached.accounts), () => false)
+          const matches = await deps.readSwapRoster()
+            .then(text => matchesSetupTokenRoster(text, cached.accounts), () => false)
           const elapsed = deps.now() - started
           if (matches && cached === setupTokenListCache && revision === rosterRevision
-            && elapsed >= 0 && age + elapsed < WINDOWS_ROSTER_RECHECK_MS) {
+            && elapsed >= 0 && age + elapsed < ROSTER_RECHECK_MS) {
             logger.debug(`[timing] setup-token roster matched ${elapsed}ms`)
             return cached.accounts
           }
@@ -3896,7 +3896,7 @@ export function createNodeAiCredentialRuntime(
     homeDir,
     ...(process.platform === 'win32' && homeDir === homedir() ? {
       windowsSwapIdentity: async () => windowsSwapRuntimeIdentity(await claudeSwapPython.get()),
-      readWindowsSwapRoster: () => readFile(join(homeDir, '.claude-swap-backup', 'sequence.json'), 'utf8'),
+      readSwapRoster: () => readFile(join(homeDir, '.claude-swap-backup', 'sequence.json'), 'utf8'),
     } : {}),
     now: Date.now,
     env,

@@ -4876,13 +4876,13 @@ describe('Windows turn admission', () => {
   it('shares concurrent Windows roster reads only until an intervening operation or change', async () => {
     let disabled = false
     const execFile = vi.fn(async () => listed(disabled))
-    const readWindowsSwapRoster = vi.fn(async () => roster(disabled))
-    const { runtime } = setup({ execFile, readWindowsSwapRoster })
+    const readSwapRoster = vi.fn(async () => roster(disabled))
+    const { runtime } = setup({ execFile, readSwapRoster })
     await runtime.setupTokenAccounts()
     const first = runtime.setupTokenAccounts()
     const second = runtime.setupTokenAccounts()
     await Promise.all([first, second])
-    expect(readWindowsSwapRoster).toHaveBeenCalledTimes(1)
+    expect(readSwapRoster).toHaveBeenCalledTimes(1)
     disabled = true
     expect(await runtime.setupTokenAccounts()).toEqual([{ managedAccountId: id, disabled: true }])
     expect(execFile).toHaveBeenCalledTimes(2)
@@ -4896,8 +4896,8 @@ describe('Windows turn admission', () => {
   it('checks the live flags on every turn, re-probes on a change and bounds reuse', async () => {
     let now = 0, disabled = false
     const execFile = vi.fn(async () => listed(disabled))
-    const readWindowsSwapRoster = vi.fn(async () => roster(disabled))
-    const { runtime } = setup({ execFile, readWindowsSwapRoster, now: () => now })
+    const readSwapRoster = vi.fn(async () => roster(disabled))
+    const { runtime } = setup({ execFile, readSwapRoster, now: () => now })
     const first = await runtime.setupTokenAccounts()
     now += 240_000
     expect(await runtime.setupTokenAccounts()).toEqual(first)
@@ -4908,7 +4908,7 @@ describe('Windows turn admission', () => {
     disabled = true
     expect(await runtime.setupTokenAccounts()).toEqual([{ managedAccountId: id, disabled: true }])
     expect(execFile).toHaveBeenCalledTimes(3)
-    expect(readWindowsSwapRoster).toHaveBeenCalledTimes(2)
+    expect(readSwapRoster).toHaveBeenCalledTimes(2)
     await runtime.rotation({ action: 'stop' })
     await runtime.setupTokenAccounts()
     expect(execFile).toHaveBeenCalledTimes(4)
@@ -4917,7 +4917,7 @@ describe('Windows turn admission', () => {
   it('does not accept a missing, malformed, duplicated or replaced local roster', async () => {
     let text = ''
     const execFile = vi.fn(async () => listed())
-    const { runtime } = setup({ execFile, readWindowsSwapRoster: async () => {
+    const { runtime } = setup({ execFile, readSwapRoster: async () => {
       if (!text) throw new Error('locked')
       return text
     } })
@@ -5028,7 +5028,7 @@ describe('Windows turn admission', () => {
       if (++reads === 2) await blocked
       return listed()
     })
-    const { runtime } = setup({ execFile, readWindowsSwapRoster: async () => roster() })
+    const { runtime } = setup({ execFile, readSwapRoster: async () => roster() })
     const expected = await runtime.setupTokenAccounts()
     const status = runtime.status({ provider: 'claude' })
     const read = runtime.setupTokenAccounts()
