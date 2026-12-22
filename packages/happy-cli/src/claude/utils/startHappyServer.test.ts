@@ -914,68 +914,18 @@ describe('session write scope protected tool surface', () => {
 });
 
 describe('approved Desktop computer tools in the session MCP', () => {
-    it('bounds the startup availability probe so a slow Desktop cannot stall session start', async () => {
+    it.each([true, false])('registers computer tools without probing Desktop when local caller context exists: %s', async eligible => {
         const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller' };
         const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
-        vi.mocked(localToolAgentContext).mockResolvedValue(context);
-        vi.mocked(requestLocalToolAgent).mockImplementation((_context, _request, signal) => new Promise((_resolve, reject) => {
-            signal?.addEventListener('abort', () => reject(new Error('aborted')));
-        }));
-        const started = Date.now();
+        vi.mocked(localToolAgentContext).mockResolvedValue(eligible ? context : null);
+        vi.mocked(requestLocalToolAgent).mockClear().mockResolvedValue({ version: 1, available: false });
         const server = await startHappyServer(client);
         try {
-            expect(Date.now() - started).toBeLessThan(5000);
-            expect(server.toolNames).not.toContain('local_tool_control');
-        } finally {
-            server.stop();
-            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
-            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
-            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
-        }
-    }, 15000);
-    it.each([true, false])('keeps registration aligned with startup toolNames when initial availability is %s', async available => {
-        const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller' };
-        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
-        vi.mocked(localToolAgentContext).mockResolvedValue(context);
-        vi.mocked(requestLocalToolAgent).mockResolvedValue({ version: 1, tools: available ? [] : [{ extensionId: 'buzzni.test' }] })
-            .mockResolvedValueOnce({ version: 1, available });
-        const server = await startHappyServer(client);
-        try {
-            const response = await mcpFetch(server)(server.url, {
-                method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-            });
-            expect(response.status).toBe(200);
-            const raw = await response.text();
-            const payload = JSON.parse(raw.startsWith('event:') ? raw.slice(raw.indexOf('data: ') + 6) : raw);
-            const names = payload.result.tools.map((tool: { name: string }) => tool.name);
-            expect(names.includes('local_tool_control')).toBe(available);
-            expect(names.includes('local_tool_control')).toBe(server.toolNames.includes('local_tool_control'));
-        } finally {
-            server.stop();
-            const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
-            vi.mocked(localToolAgentContext).mockReset().mockImplementation(actual.localToolAgentContext);
-            vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(actual.requestLocalToolAgent);
-        }
-    });
-
-    // A new personal chat's runner starts before the server records the chat's session, so describe (caller proof) fails then.
-    it.each([
-        ['Desktop offers control before the session is bound', { version: 1, available: true }, true, false],
-        ['Desktop offers nothing', { version: 1, available: false }, false, false],
-        ['an older Desktop without availability', new Error('INVALID_REQUEST'), true, true],
-    ] as const)('registers computer tools at startup when %s', async (_name, availability, registered, describes) => {
-        const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
-        vi.mocked(localToolAgentContext).mockResolvedValue({ serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: null, callerGrant: 'signed-caller' });
-        vi.mocked(requestLocalToolAgent).mockReset().mockImplementation(async (_context, request) => {
-            if (request.action === 'availability') { if (availability instanceof Error) throw availability; return availability; }
-            if (availability instanceof Error) return { version: 1, tools: [{ extensionId: 'buzzni.test' }] };
-            throw new Error('CALLER_REQUIRED');
-        });
-        const server = await startHappyServer(client);
-        try {
-            expect(server.toolNames.includes('local_tool_control')).toBe(registered);
-            expect(vi.mocked(requestLocalToolAgent).mock.calls.some(([, request]) => request.action === 'describe')).toBe(describes);
+            const names = (await listTools(server)).map(tool => tool.name);
+            expect(names.includes('local_tool_capabilities')).toBe(eligible);
+            expect(names.includes('local_tool_control')).toBe(eligible);
+            expect(server.toolNames.includes('local_tool_control')).toBe(eligible);
+            expect(requestLocalToolAgent).not.toHaveBeenCalled();
         } finally {
             server.stop();
             const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
@@ -1020,27 +970,40 @@ describe('approved Desktop computer tools in the session MCP', () => {
         }
     });
 
-    it('advertises current grants, fixes caller attribution, rejects overrides and rechecks revocation', async () => {
+    it('uses a new or revoked grant in the same running session and fixes caller attribution', async () => {
         const context = { serverUrl: 'https://saycode.test', machineId: 'M1', sessionId: 'S1', projectId: 'P1', callerGrant: 'signed-caller' };
         const client = { ...makeFakeClient(false), sessionId: 'S1', getMetadata: () => ({ machineId: 'M1' }) } as unknown as ApiSessionClient;
-        let denied = false;
+        let granted = false;
+        const extensionId = 'buzzni.test';
         vi.mocked(localToolAgentContext).mockResolvedValue(context);
         vi.mocked(requestLocalToolAgent).mockImplementation(async (_context, request) => {
-            if (request.action === 'describe') return { version: 1, tools: [{ extensionId: 'buzzni.test' }] };
-            if (denied) throw new Error('PERMISSION_REQUIRED');
+            if (request.action === 'availability') return { version: 1, available: granted };
+            if (request.action === 'describe') return { version: 1, tools: granted ? [{ extensionId }] : [] };
+            if (!granted) throw new Error('PERMISSION_REQUIRED');
             return { version: 1, state: 'succeeded' };
         });
         const server = await startHappyServer(client);
         try {
             expect(server.toolNames).toContain('local_tool_control');
-            const result = await callTool(server, 1, 'local_tool_control', { action: 'run', extensionId: 'buzzni.test', operation: 'windows' });
-            expect(JSON.parse(result.result.content[0].text)).toMatchObject({ state: 'succeeded' });
-            expect(requestLocalToolAgent).toHaveBeenLastCalledWith(context, { action: 'run', extensionId: 'buzzni.test', operation: 'windows', parameters: {} }, expect.any(AbortSignal));
-            const invalid = await callTool(server, 2, 'local_tool_control', { action: 'run', extensionId: 'buzzni.test', operation: 'windows', sessionId: 'S-other' });
+            const run = (id: number) => callTool(server, id, 'local_tool_control', { action: 'run', extensionId, operation: 'windows' });
+            const describe = async (id: number) => {
+                const result = await callTool(server, id, 'local_tool_capabilities', {});
+                return JSON.parse(result.result.content[0].text);
+            };
+            const denial = { isError: true, content: [{ type: 'text', text: 'PERMISSION_REQUIRED' }] };
+            expect(await describe(1)).toEqual({ version: 1, tools: [] });
+            expect((await run(2)).result).toMatchObject(denial);
+
+            granted = true;
+            expect(await describe(3)).toEqual({ version: 1, tools: [{ extensionId }] });
+            expect(JSON.parse((await run(4)).result.content[0].text)).toMatchObject({ state: 'succeeded' });
+            expect(requestLocalToolAgent).toHaveBeenLastCalledWith(context, { action: 'run', extensionId, operation: 'windows', parameters: {} }, expect.any(AbortSignal));
+            const invalid = await callTool(server, 5, 'local_tool_control', { action: 'run', extensionId, operation: 'windows', sessionId: 'S-other' });
             expect(invalid.result?.isError ?? Boolean(invalid.error)).toBe(true);
-            denied = true;
-            const revoked = await callTool(server, 3, 'local_tool_control', { action: 'run', extensionId: 'buzzni.test', operation: 'windows' });
-            expect(revoked.result).toMatchObject({ isError: true, content: [{ type: 'text', text: 'PERMISSION_REQUIRED' }] });
+
+            granted = false;
+            expect(await describe(6)).toEqual({ version: 1, tools: [] });
+            expect((await run(7)).result).toMatchObject(denial);
         } finally {
             server.stop();
             const actual = await vi.importActual<typeof import('@/daemon/localToolAgentRelay')>('@/daemon/localToolAgentRelay');
