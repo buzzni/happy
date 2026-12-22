@@ -1,5 +1,5 @@
 import { containsClaudeRefreshSecret, hasClaudeSubscriptionAccounts, claudeOwnerEnvironment, holdsNoClaudeRefreshToken, hasClaudeOwnerAccounts, isClaudeOwnerAccount, newerClaudeOwnerAccounts } from './claudeOwnerBundle'
-import { matchesSetupTokenRoster } from './setupTokenRoster'
+import { matchesSetupTokenRoster, rosterHoldsSetupToken, swapRosterPath } from './setupTokenRoster'
 import { createHash } from 'node:crypto'
 import { createPersonalProbeScheduler } from './personalProbeScheduler'
 import { createTokenProbe, personalProbeSupported, readTokenRuntime } from './tokenProbe'
@@ -104,7 +104,7 @@ const SHARED_ACCOUNT_UNKNOWN_RESET_MS = 5 * 60 * 60_000
 const SHARED_START_ROSTER_MS = 60_000
 /** Short TTL for setup-token disabled/id reads on turn admission; invalidated immediately on any runtime mutation. */
 const SETUP_TOKEN_LIST_CACHE_MS = 10_000
-// A matching, freshly read Windows roster can corroborate a CLI result for at most five minutes.
+// How long the slot file alone vouches for a CLI result. Past it the turn still uses that result, and the CLI confirms it behind the turn.
 const ROSTER_RECHECK_MS = 300_000
 // Keep readable historical bundles separate from supported installed runtimes.
 // Bundles from supported runtimes are readable; parseCodexMultiAuthBundle still
@@ -204,8 +204,9 @@ type Supervisor = {
 }
 
 export type AiCredentialRuntimeDependencies = {
-  /** Windows only. No custom homes or third-party credential directories. */
+  /** cswap's slot file. No custom homes or third-party credential directories. */
   readSwapRoster?: () => Promise<string>
+  /** Windows only. */
   windowsSwapIdentity?: () => Promise<string | null>
   probeCodex?: typeof probeHappyCodex
   homeDir: string
@@ -2911,23 +2912,39 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
   /**
    * Saycode specs/shared-pc-start-budget — what a shared-PC session proves when it asks Studio to start a turn: the company
-   * and generation this PC holds the account at. Every turn asks, so the roster read is reused for a minute; a stale
-   * generation is only refused by Studio, and a refused start still runs (decision D1).
+   * and generation this PC holds the account at. Every turn asks, so the roster read is reused for a minute, and longer
+   * while the slot file still shows the account unchanged; a stale generation is only refused by Studio, and a refused
+   * start still runs (decision D1).
    */
-  type SharedStartRoster = { readAt: number; companyId: string | null; generations: Map<string, number> }
+  type SharedStartRoster = { readAt: number; revision: number; companyId: string | null; generations: Map<string, number> }
   let sharedStartRoster: SharedStartRoster | null = null
   let sharedStartRosterRefresh: Promise<SharedStartRoster> | null = null
+  /** No account change was asked of this daemon since that read, and the slot file still shows the account as read. */
+  async function sharedAccountUnchanged(roster: SharedStartRoster, managedAccountId: string) {
+    const generation = roster.generations.get(managedAccountId)
+    if (!deps.readSwapRoster || generation === undefined || deps.now() < roster.readAt) return false
+    const held = await readRoster().then(text => rosterHoldsSetupToken(text, managedAccountId, generation), () => false)
+    return held && roster.revision === rosterRevision
+  }
+  /** Starts share a refresh, and its credential reads cannot overlap group sync or launch preparation. */
+  function refreshSharedStartRoster() {
+    const revision = rosterRevision
+    return sharedStartRosterRefresh ??= serialize(async () => {
+      const held = await sharedMachineCandidates()
+      const candidates = held ? (await held.read()).candidates : []
+      return sharedStartRoster = { readAt: deps.now(), revision, companyId: held?.companyId ?? null,
+        generations: new Map(candidates.map(candidate => [candidate.managedAccountId, candidate.credentialGeneration])) }
+    }).finally(() => { sharedStartRosterRefresh = null })
+  }
   async function sharedMachineStartProof(managedAccountId: string): Promise<{ companyId: string; credentialGeneration: number } | null> {
     let roster = sharedStartRoster
     if (!roster || deps.now() - roster.readAt > SHARED_START_ROSTER_MS) {
-      // Starts share a refresh, and its credential reads cannot overlap group sync or launch preparation.
-      sharedStartRosterRefresh ??= serialize(async () => {
-        const held = await sharedMachineCandidates()
-        const candidates = held ? (await held.read()).candidates : []
-        return sharedStartRoster = { readAt: deps.now(), companyId: held?.companyId ?? null,
-          generations: new Map(candidates.map(candidate => [candidate.managedAccountId, candidate.credentialGeneration])) }
-      }).finally(() => { sharedStartRosterRefresh = null })
-      roster = await sharedStartRosterRefresh
+      if (!roster || !await sharedAccountUnchanged(roster, managedAccountId)) roster = await refreshSharedStartRoster()
+      else if (deps.now() - roster.readAt >= ROSTER_RECHECK_MS) {
+        const known = roster
+        // Unconfirmed: the next turn waits for the roster and reports its failure.
+        void refreshSharedStartRoster().catch(() => { if (known === sharedStartRoster) sharedStartRoster = null })
+      }
     }
     const credentialGeneration = roster.generations.get(managedAccountId)
     return roster.companyId && credentialGeneration !== undefined && Number.isSafeInteger(credentialGeneration)
@@ -3287,55 +3304,59 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     if (entries.length !== 1 || entries[0].pending) throw new AiCredentialRuntimeError('CLAUDE_SETUP_TOKEN_ASSIGNMENT_UNRESOLVED')
     return entries[0].scope
   })
-  // Share overlapping Windows reads only. A queued mutation changes the tail
-  // synchronously, even before its operation runs and invalidates the roster.
-  let readingRoster: { tail: Promise<void>; revision: number; result: ReturnType<typeof readSetupTokenAccounts> } | undefined
+  /** Overlapping checks share one read of the slot file. */
+  let readingRoster: Promise<string> | undefined
+  const readRoster = () => readingRoster ??= deps.readSwapRoster!().finally(() => { readingRoster = undefined })
+  /** The slot file still shows the list the CLI last answered. */
+  async function rosterVouches(cached: NonNullable<typeof setupTokenListCache>) {
+    if (!deps.readSwapRoster || deps.now() < cached.at) return false
+    const started = deps.now()
+    const matches = await readRoster().then(text => matchesSetupTokenRoster(text, cached.accounts), () => false)
+    if (!matches || cached !== setupTokenListCache) return false
+    logger.debug(`[timing] setup-token roster matched ${deps.now() - started}ms`)
+    return true
+  }
+  let confirmingList: Promise<unknown> | undefined
+  /**
+   * Checked outside the credential queue: a mutation empties the cache when it is asked for, before it queues, so no
+   * pending mutation can change a cached list. A turn must not wait there for a launch, a sync or a confirmation.
+   */
   async function setupTokenAccounts() {
-    if (!deps.readSwapRoster) return readSetupTokenAccounts()
-    if (readingRoster && readingRoster.tail === operationTail && readingRoster.revision === rosterRevision) {
-      return readingRoster.result
+    const cached = setupTokenListCache
+    if (!cached || !deps.readSwapRoster) return readSetupTokenAccounts()
+    const forget = () => { if (cached === setupTokenListCache) setupTokenListCache = null }
+    if (!await rosterVouches(cached)) {
+      // A changed or unreadable roster must be confirmed by the CLI.
+      forget()
+      return readSetupTokenAccounts()
     }
-    const result = readSetupTokenAccounts()
-    readingRoster = { tail: operationTail, revision: rosterRevision, result }
-    try { return await result } finally {
-      if (readingRoster?.result === result) readingRoster = undefined
+    if (deps.now() - cached.at >= ROSTER_RECHECK_MS) {
+      const revision = rosterRevision
+      // Unconfirmed: the next turn waits for the CLI and reports its failure.
+      confirmingList ??= serialize(() => listSetupTokenAccounts(revision)).catch(forget).finally(() => { confirmingList = undefined })
     }
+    return cached.accounts
+  }
+
+  async function listSetupTokenAccounts(revision: number) {
+    const result = await deps.execFile('cswap', ['list', '--json'], {
+      maxOutputBytes: MAX_PAYLOAD_BYTES,
+      timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
+    })
+    return cacheClaudeSetupTokenList(parseClaudeList(result.stdout), revision)
   }
 
   function readSetupTokenAccounts(): Promise<Array<{ managedAccountId: string; disabled: boolean }>> {
-    // A status RPC can spend tens of seconds in cswap on Windows. A verified
-    // projection may be checked against disk during that read. Never overtake
-    // a writer or start a second CLI read on a miss while status is running.
-    const observation = deps.readSwapRoster && setupTokenListCache ? observing : undefined
     // Taken at queue time: a mutation invalidates before it queues, so a read it overtakes in
     // revision must not cache the list it reads before that mutation runs.
     const revision = rosterRevision
     return serialize(async () => {
       const cached = setupTokenListCache
       const age = cached ? deps.now() - cached.at : Number.POSITIVE_INFINITY
-      if (cached && age >= 0) {
-        if (!deps.readSwapRoster && age < SETUP_TOKEN_LIST_CACHE_MS) return cached.accounts
-        if (deps.readSwapRoster && age < ROSTER_RECHECK_MS) {
-          const started = deps.now()
-          const matches = await deps.readSwapRoster()
-            .then(text => matchesSetupTokenRoster(text, cached.accounts), () => false)
-          const elapsed = deps.now() - started
-          if (matches && cached === setupTokenListCache && revision === rosterRevision
-            && elapsed >= 0 && age + elapsed < ROSTER_RECHECK_MS) {
-            logger.debug(`[timing] setup-token roster matched ${elapsed}ms`)
-            return cached.accounts
-          }
-        }
-        // A changed or unreadable roster must be confirmed by the CLI.
-        if (cached === setupTokenListCache) setupTokenListCache = null
-      }
-      if (observation) await observation.catch(() => undefined)
-      const result = await deps.execFile('cswap', ['list', '--json'], {
-        maxOutputBytes: MAX_PAYLOAD_BYTES,
-        timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
-      })
-      return cacheClaudeSetupTokenList(parseClaudeList(result.stdout), revision)
-    }, !!observation)
+      // With a slot file only a read that finished while this one waited leaves a list here.
+      if (cached && age >= 0 && (deps.readSwapRoster || age < SETUP_TOKEN_LIST_CACHE_MS)) return cached.accounts
+      return listSetupTokenAccounts(revision)
+    })
   }
   return { warmWindowsCapabilities, orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined), true), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
     // Never reuse binding or collector decisions across RPCs.
@@ -3891,13 +3912,12 @@ export function createNodeAiCredentialRuntime(
   homeDir: string = homedir(),
   options: Pick<AiCredentialRuntimeDependencies, 'setupTokenBinding'|'machineId'|'setupTokenAccountsInUse'|'machineSetupTokenAuthority'|'machineSetupTokenStart'|'sharedChoose'> = {},
 ) {
+  const rosterPath = homeDir === homedir() ? swapRosterPath(homeDir, env) : null
   return createAiCredentialRuntime({
     ...options,
     homeDir,
-    ...(process.platform === 'win32' && homeDir === homedir() ? {
-      windowsSwapIdentity: async () => windowsSwapRuntimeIdentity(await claudeSwapPython.get()),
-      readSwapRoster: () => readFile(join(homeDir, '.claude-swap-backup', 'sequence.json'), 'utf8'),
-    } : {}),
+    ...(rosterPath ? { readSwapRoster: () => readFile(rosterPath, 'utf8') } : {}),
+    ...(process.platform === 'win32' && homeDir === homedir() ? { windowsSwapIdentity: async () => windowsSwapRuntimeIdentity(await claudeSwapPython.get()) } : {}),
     now: Date.now,
     env,
     execFile: timeAiCredentialCommand(routeClaudeSwapThroughPython((command, args, options) => runAiCredentialCommand(command, args, options), claudeSwapPython)),

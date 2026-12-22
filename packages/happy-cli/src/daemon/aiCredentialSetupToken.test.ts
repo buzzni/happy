@@ -477,6 +477,81 @@ describe('managed Claude setup-token runtime', () => {
     expect(exports() - before).toBe(2)
   })
 
+  /** The slot file cswap writes for these slots: no secrets in it, `disabled` only when set. */
+  const slotFile = (slots: Slot[]) => JSON.stringify({ sequence: slots.map(slot => slot.number),
+    accounts: Object.fromEntries(slots.map(({ number, credentials: _c, config: _f, usageStatus: _u, ...row }) => [number, row])) })
+  const sharedAssignment = (generation: number, credentialGeneration: number) => ({ version: 1 as const, scope: 'company-1', principalType: 'machine' as const, machineId: 'machine-1',
+    provider: 'claude' as const, generation, fingerprint: String(generation).padStart(64, '0'), payload: payload(managed(A, credentialGeneration, fakeToken(`a${credentialGeneration}`))) })
+
+  it('proves a shared account without running cswap while the slot file shows it unchanged, and rereads the roster behind a turn', async () => {
+    const clock = { now: NOW }
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { machineId: 'machine-1', clock, readSwapRoster: async () => slotFile(machine.state.slots) })
+    const { runtime, calls } = machine
+    await runtime.groupSync(sharedAssignment(1, 1))
+    const cswap = (subcommand?: string) => calls.filter(call => call.command === 'cswap' && (!subcommand || call.args[0] === subcommand)).length
+    const held = { companyId: 'company-1', credentialGeneration: 1 }
+    const accounts = [{ managedAccountId: A, disabled: false }]
+    expect(await runtime.sharedMachineStartProof(A)).toEqual(held)
+    const before = cswap()
+    clock.now += 240_000
+    expect(await runtime.sharedMachineStartProof(A)).toEqual(held)
+    expect(await runtime.setupTokenAccounts()).toEqual(accounts)
+    expect(cswap()).toBe(before)
+
+    clock.now += 60_000
+    const exports = cswap('export')
+    let release!: () => void
+    machine.execFile.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ stdout: MARKER, stderr: '' }) }))
+    // The refresh now holds the credential queue, and neither of this turn's two reads waits for it.
+    expect(await runtime.sharedMachineStartProof(A)).toEqual(held)
+    expect(await runtime.setupTokenAccounts()).toEqual(accounts)
+    expect(cswap('export')).toBe(exports)
+    release()
+    await vi.waitFor(() => expect(cswap('export')).toBe(exports + 1))
+  })
+
+  it.each([
+    ['another generation', (slot: Slot) => { slot.credentialGeneration = 2 }, { companyId: 'company-1', credentialGeneration: 2 }],
+    ['a disabled account', (slot: Slot) => { slot.disabled = true }, null],
+    ['an unmanaged account', (slot: Slot) => { delete slot.managedAccountId }, null],
+  ] as const)('reads the shared roster before a start when the slot file shows %s', async (_change, change, expected) => {
+    const clock = { now: NOW }
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { machineId: 'machine-1', clock, readSwapRoster: async () => slotFile(machine.state.slots) })
+    await machine.runtime.groupSync(sharedAssignment(1, 1))
+    await machine.runtime.sharedMachineStartProof(A)
+    change(machine.state.slots[0]!)
+    clock.now += 60_001
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual(expected)
+  })
+
+  it('reads the shared roster before a start after this daemon changed the accounts, whatever the slot file shows', async () => {
+    const clock = { now: NOW }
+    let frozen = ''
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { machineId: 'machine-1', clock, readSwapRoster: async () => frozen })
+    await machine.runtime.groupSync(sharedAssignment(1, 1))
+    frozen = slotFile(machine.state.slots)
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+    await machine.runtime.groupSync(sharedAssignment(2, 2))
+    clock.now += 60_001
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 2 })
+  })
+
+  it('waits for the roster again once a refresh behind a turn failed', async () => {
+    const clock = { now: NOW }
+    const options = { machineId: 'machine-1', clock, listFails: false, readSwapRoster: async () => slotFile(machine.state.slots) }
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, options)
+    await machine.runtime.groupSync(sharedAssignment(1, 1))
+    await machine.runtime.sharedMachineStartProof(A)
+    clock.now += 300_000
+    options.listFails = true
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+    await vi.waitFor(() => expect(machine.calls.at(-1)).toEqual({ command: 'cswap', args: ['export', '-'] }))
+    await new Promise(resolve => setImmediate(resolve))
+    await expect(machine.runtime.sharedMachineStartProof(A)).rejects.toThrow()
+    options.listFails = false
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+  })
+
   it.each(['cold', 'expired'] as const)('shares one roster refresh across simultaneous starts with a %s cache', async (cache) => {
     const clock = { now: NOW }
     const { runtime, calls } = fakeMachine([], null, { machineId: 'machine-1', clock })
