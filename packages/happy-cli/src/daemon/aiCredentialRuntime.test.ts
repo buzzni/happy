@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { delimiter, join } from 'node:path'
 import { homedir } from 'node:os'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   AiCredentialRuntimeError,
   CLAUDE_SWAP_VERSION,
@@ -3657,6 +3657,34 @@ describe('AI credential machine runtime', () => {
     expect(child.kill).toHaveBeenCalledWith('SIGKILL')
   })
 
+  describe('on Windows, where a command that has exited still has a pid', () => {
+    // A missing command runs as `cmd.exe /c cswap`: cross-spawn reports ENOENT only after that shell has exited with 1.
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    beforeEach(() => { Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }) })
+    afterEach(() => { Object.defineProperty(process, 'platform', platform) })
+    const exitedCommand = (onStart: (child: EventEmitter) => void = () => {}) => ((command: string) => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn(), pid: 4321, exitCode: 1, signalCode: null,
+      })
+      queueMicrotask(() => { if (command === 'taskkill') child.emit('close', 128); else onStart(child) })
+      return child
+    }) as unknown as typeof spawn
+
+    it('tells Desktop that a cswap which is not installed is missing', async () => {
+      const spawnCommand = exitedCommand(child => child.emit('error', Object.assign(new Error('spawn cswap ENOENT'), { code: 'ENOENT' })))
+      const { runtime } = setup({ execFile: (command, args, options) => runAiCredentialCommand(command, args, options, spawnCommand) })
+
+      await expect(runtime.capabilities()).resolves.toMatchObject({
+        newSessionProfileBinding: false, newSessionProfileBindingReason: 'TOKEN_RUNTIME_MISSING',
+      })
+    })
+
+    it('still reports an unconfirmed stop when a timed-out command may have left children running', async () => {
+      await expect(runAiCredentialCommand('cswap', ['list'], { timeoutMs: 5 }, exitedCommand()))
+        .rejects.toMatchObject({ kind: 'COMMAND_TREE_TERMINATION_FAILED' })
+    })
+  })
+
   it('terminates commands that exceed their timeout without returning process output', async () => {
     await expect(runAiCredentialCommand(
       process.execPath,
@@ -4121,6 +4149,10 @@ it.skipIf(process.platform !== 'win32')('runs npm credential-manager shims with 
   }
 })
 
+
+it.skipIf(process.platform !== 'win32')('names a command that is not installed on Windows', async () => {
+  await expect(runAiCredentialCommand('happy-test-not-installed', ['--version'])).rejects.toMatchObject({ kind: 'COMMAND_NOT_AVAILABLE' })
+})
 
 it.skipIf(process.platform !== 'win32')('terminates a timed-out npm shim child on Windows', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'happy npm timeout '))

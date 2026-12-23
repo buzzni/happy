@@ -3340,6 +3340,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   return { warmWindowsCapabilities, orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined), true), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
     // Never reuse binding or collector decisions across RPCs.
     let stdout = ''
+    // Desktop prepares the tool only for the reasons it lists (toolRefusal in its organizationApplyRefusal.ts): add a new one there first.
     let probeFailure: 'TOKEN_RUNTIME_MISSING' | 'TOKEN_RUNTIME_PROBE_FAILED' | undefined
     try {
       const result = await probeCapabilities()
@@ -3954,8 +3955,9 @@ export function runAiCredentialCommand(
       settled = true
       options.signal?.removeEventListener('abort', abort)
       if (timeout) clearTimeout(timeout)
-      // A Windows npm shim owns a shell wrapper as well as the actual CLI process.
-      if ((options.terminateProcessTree || process.platform === 'win32') && child.pid) {
+      // A Windows npm shim owns a shell wrapper as well as the actual CLI process. A missing command started nothing
+      // else: its wrapper has already exited, and the taskkill failure would hide that the command is missing.
+      if (kind !== 'COMMAND_NOT_AVAILABLE' && (options.terminateProcessTree || process.platform === 'win32') && child.pid) {
         if (process.platform === 'win32') {
           const killer = spawnCommand('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true })
           const killTimeout = setTimeout(() => { killer.kill('SIGKILL'); child.kill('SIGKILL'); reject(new AiCredentialRuntimeError('COMMAND_TREE_TERMINATION_FAILED')) }, 5_000)
