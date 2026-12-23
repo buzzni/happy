@@ -1109,7 +1109,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         ...(orgGate?.restrictsModels() ? { orgModel: mode.orgModel } : {}),
     }), null, {
         // Keep per-message capacity proofs and account refusals separate without hashing them into the provider launch mode.
-        canCoalesce: mode => !mode.setupTokenCapacityActor && !mode.personalClaudeBlocked,
+        canCoalesce: mode => !mode.setupTokenCapacityActor && mode.personalClaude !== 'blocked',
     });
     session.configureInputQueue(messageQueue, options.startingMode === 'remote' ? 'remote' : 'local', inputEvidenceEnabled);
     if (launchControl || workspaceControl || automationExecution) {
@@ -1496,9 +1496,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     let inputEpoch = 0;
     const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ inputEpoch: admittedAt, message, attachmentsPromise }) => {
         const capacityActor = readSetupTokenCapacityActor(message.meta?.setupTokenCapacityActor, message.content.text);
-        const accountUse: Pick<EnhancedMode, 'setupTokenCapacityActor' | 'personalClaudeBlocked'> = {
+        const accountUse: Pick<EnhancedMode, 'setupTokenCapacityActor' | 'personalClaude'> = {
             ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
-            ...(mayLoseOrganizationAccount && message.meta?.personalClaudeBlocked ? { personalClaudeBlocked: true } : {}),
+            ...(mayLoseOrganizationAccount ? { personalClaude: message.meta?.personalClaudeBlocked ? 'blocked' : 'allowed' } : {}),
         };
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe

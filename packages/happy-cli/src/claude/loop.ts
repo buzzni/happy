@@ -34,8 +34,11 @@ export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export interface EnhancedMode {
     setupTokenCapacityActor?: import('./setupTokenUserCapacity').SetupTokenCapacityActor;
     setupTokenCapacityRetry?: true;
-    /** This turn must not run on this PC's own Claude login (MessageMeta.personalClaudeBlocked); not part of the mode hash. */
-    personalClaudeBlocked?: true;
+    /**
+     * Whether this PC's own Claude login may run this message once the organization's account is gone (MessageMeta.personalClaudeBlocked).
+     * Only on a message the member sent: a messenger request or a run of its own cannot decide that. Not part of the mode hash.
+     */
+    personalClaude?: 'allowed' | 'blocked';
     permissionMode: PermissionMode;
     model?: string;
     fallbackModel?: string;

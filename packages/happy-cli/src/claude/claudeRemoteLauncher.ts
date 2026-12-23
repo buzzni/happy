@@ -113,8 +113,10 @@ const usageLimitsQueries = new WeakMap<object, number>();
  * Saycode specs/org-revoked-personal-continuation — session clients whose conversation left the organization, across launcher
  * entries (local↔remote): a message that may not run on this PC's own login stays refused in them. In a conversation that never
  * ran on the organization the app decides that.
+ * `consented`: the member had agreed to personal Claude in it, which outlives the organization's account.
+ * `untold`: it was reopened like that and nothing ran since, so the conversation does not say so yet.
  */
-const organizationReleased = new WeakSet<object>();
+const organizationLeft = new WeakMap<object, { consented: boolean; untold: boolean }>();
 
 export async function claudeRemoteLauncher(session: Session): Promise<'switch' | 'exit'> {
     logger.debug('[claudeRemoteLauncher] Starting remote launcher');
@@ -553,8 +555,12 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     /** The account this launcher started on: personal use takes it out of the environment. */
     const startingAuthority = runningAuthority();
     await personalFallback?.initialize();
-    /** The latest message may not run on this PC's own Claude login (MessageMeta.personalClaudeBlocked). */
-    let personalBlocked = false;
+    /** What the member's latest message said about this PC's own Claude login. */
+    let personalClaude: EnhancedMode['personalClaude'];
+    /** The latest input is a message of the member's own: only that takes the conversation from the organization to this PC's own login. */
+    let ownMessage = false;
+    /** The account the conversation left: what ran on it still reports there how it ended. */
+    let leftAuthority: string | undefined;
     let leaving: Promise<'left' | 'blocked' | null> | null = null;
     /**
      * Saycode specs/org-revoked-personal-continuation — no organization account is left for this PC, so the conversation goes on
@@ -562,10 +568,11 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
      * between turns, and by callers that then end this provider (`leftOrganization`).
      */
     const leaveOrganization = (): Promise<'left' | 'blocked' | null> => leaving ??= (async () => {
-        if (organizationReleased.has(session.client)) return 'left' as const;
+        if (organizationLeft.has(session.client)) return 'left' as const;
         const authority = runningAuthority() ?? startingAuthority;
-        if (!authority || session.managedRun) return null;
-        const released = await requestSetupTokenRelease(session.client.sessionId, authority, personalBlocked)
+        if (!authority || session.managedRun || !ownMessage) return null;
+        const consented = !!personalFallback?.identity();
+        const released = await requestSetupTokenRelease(session.client.sessionId, authority, personalClaude === 'blocked' && !consented)
             .catch(() => ({ ok: false as const, reason: 'REQUEST_FAILED' }));
         if (!released.ok) {
             logger.debug(`[remote]: conversation keeps its organization account: ${released.reason}`);
@@ -579,7 +586,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         setupTokenSwitching = personalFallback = null;
         for (const key of [...AUTH_KEYS, 'HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED', SETUP_TOKEN_SHARED_ACCOUNT_ENV]) delete process.env[key];
         Object.assign(process.env, released.environment);
-        organizationReleased.add(session.client);
+        leftAuthority = authority;
+        organizationLeft.set(session.client, { consented, untold: false });
         session.client.setClaudeRuntimeAccount(undefined);
         session.client.updateMetadata(metadata => ({ ...metadata, setupTokenRotation: undefined }));
         tellUnassigned();
@@ -589,7 +597,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     const tellUnassigned = () => session.client.sendSessionEvent({ type: 'message', message: UNASSIGNED_NOTICE, setupTokenRotation: { version: 1, state: 'unassigned' } });
     const recheckPersonalInput = async (message: { channelRequestId?: string; mode: EnhancedMode } | null) => {
         if (!message) return;
-        personalBlocked = message.mode.personalClaudeBlocked === true;
+        ownMessage = message.channelRequestId === undefined && message.mode.personalClaude !== undefined;
+        if (ownMessage) personalClaude = message.mode.personalClaude;
         try {
             await personalFallback?.beforeUserTurn();
             if (message.channelRequestId && personalFallback?.identity()) throw new PersonalClaudeRecheckRequired();
@@ -631,7 +640,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             const continueRefusal = !lastResultSucceeded && !lastTurnChannel;
             const result = await setupTokenSwitching!.switchNow();
             // No organization account was left to take, and the conversation went on without one.
-            if (organizationReleased.has(session.client)) return { version: 1, supported: true, switched: true };
+            if (organizationLeft.has(session.client)) return { version: 1, supported: true, switched: true };
             if (!result.switched) return { version: 1, supported: true, switched: false, reason: result.reason };
             if (continueRefusal) continuation = lastTurnMode;
             clearAuthenticationFailure();
@@ -723,7 +732,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     if (process.env[SETUP_TOKEN_RESUME_REBOUND_ENV] === '1') {
         session.client.sendSessionEvent({ type: 'message', message: RESUME_REBOUND_NOTICE, setupTokenRotation: { version: 1, state: 'resume-rebound' } });
     }
-    if (process.env[SETUP_TOKEN_RESUME_REBOUND_ENV] === 'unassigned') { organizationReleased.add(session.client); tellUnassigned(); }
+    if (process.env[SETUP_TOKEN_RESUME_REBOUND_ENV] === 'unassigned') organizationLeft.set(session.client, { consented: false, untold: true });
     delete process.env[SETUP_TOKEN_RESUME_REBOUND_ENV];
     /** Whether this generation's provider process has started (its `system/init` arrived). */
     let providerRunning = false;
@@ -784,7 +793,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     const capacity = createSetupTokenCapacityRuntime({
         directory: join(configuration.happyHomeDir, 'setup-token-capacity', session.client.sessionId),
         request: (operation, actor, runtimeId, extra, signal) => {
-            const binding = runningAuthority();
+            const binding = runningAuthority() ?? leftAuthority;
             if (!binding) throw new Error('CAPACITY_BINDING_MISSING');
             return requestSetupTokenCapacity(session.client.sessionId, binding, operation, actor, runtimeId, extra, signal);
         },
@@ -1201,7 +1210,13 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             capacityHeartbeat.unref();
             const admitTurn = async (message: { channelRequestId?: string; mode?: EnhancedMode } | null) => {
                 const binding = personalFallback?.identity() ? undefined : providerActivityBinding ?? providerSharedStartAuthority;
-                if (!binding && !(personalBlocked && organizationReleased.has(session.client))) return true;
+                const departed = organizationLeft.get(session.client);
+                // Consent covers what the member does here, not what a messenger asks.
+                const blocked = departed && personalClaude === 'blocked' && !(departed.consented && message?.channelRequestId === undefined);
+                if (!binding && !blocked) {
+                    if (departed?.untold) { departed.untold = false; tellUnassigned(); }
+                    return true;
+                }
                 const shared = binding !== providerActivityBinding;
                 const actor = message?.mode?.setupTokenCapacityActor;
                 try {

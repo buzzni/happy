@@ -892,8 +892,16 @@ deleted with a durable ACK before the environment is returned, and machine-v2 bi
 never released. A session asks when a start is blocked, never for input an earlier provider
 may have run, or when its account refused an answer (authentication or usage limit) and no
 other account could take over; that answer is continued, not repeated. An older daemon's
-refusal leaves it as before. A message that carries `personalClaudeBlocked` is refused
-instead of running on this PC's own login.
+refusal leaves it as before.
+
+Only a message the member sent takes the conversation off the organization. A messenger
+request or a run without such a message (an edited goal) is refused as before, and runs on
+this PC's own login only once the conversation left. A message that carries
+`personalClaudeBlocked` is refused instead of running on that login, unless the member had
+already agreed to personal Claude in this conversation; a resume that requires the
+organization then fails with `CLAUDE_SETUP_TOKEN_RESUME_PERSONAL_BLOCKED`. After the
+conversation left, the daemon still passes `delivery`, `finish` and `lost` capacity reports
+to Studio, which frees a run's seat only on those.
 [Policy](https://github.com/buzzni/aplus-dev-studio-desktop/blob/main/docs/processes/setup-token-execution.md).
 
 ## Shared-machine setup-token rotation v2

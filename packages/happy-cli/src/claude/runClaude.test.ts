@@ -687,10 +687,10 @@ describe('runClaude remote JSONL scanner', () => {
             await userMessageHandler({ content: { text: 'allowed again' }, meta: {} });
             const batches = [];
             while (harness.loopOptions.messageQueue.size() > 0) batches.push(await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString());
-            expect(batches.map(({ message, mode }) => [message, mode.personalClaudeBlocked])).toEqual([
-                [expect.stringContaining('allowed'), undefined],
-                [expect.stringContaining('refused'), true],
-                [expect.stringContaining('allowed again'), undefined],
+            expect(batches.map(({ message, mode }) => [message, mode.personalClaude])).toEqual([
+                [expect.stringContaining('allowed'), 'allowed'],
+                [expect.stringContaining('refused'), 'blocked'],
+                [expect.stringContaining('allowed again'), 'allowed'],
             ]);
             // It says who may pay for the turn, not how the provider starts: it never restarts one.
             expect(new Set(batches.map(batch => batch.hash)).size).toBe(1);
@@ -706,7 +706,7 @@ describe('runClaude remote JSONL scanner', () => {
             for (const text of ['one', 'two']) await userMessageHandler({ content: { text }, meta: { personalClaudeBlocked: true } });
             const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
             expect(batch.items).toHaveLength(2);
-            expect(batch.mode).not.toHaveProperty('personalClaudeBlocked');
+            expect(batch.mode).not.toHaveProperty('personalClaude');
         } finally {
             await harness.finish();
         }
@@ -719,7 +719,24 @@ describe('runClaude remote JSONL scanner', () => {
             const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
             await userMessageHandler({ content: { text: '/compact' }, meta: { personalClaudeBlocked: true } });
             const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
-            expect(batch).toMatchObject({ message: '/compact', mode: { personalClaudeBlocked: true } });
+            expect(batch).toMatchObject({ message: '/compact', mode: { personalClaude: 'blocked' } });
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it('leaves open whether this PC\'s own Claude may run what the member did not send as a message', async () => {
+        // The launcher never moves the conversation to that login for these (Saycode specs/org-revoked-personal-continuation).
+        process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = ORGANIZATION_BINDING;
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            emitClaudeGoalStatus(harness.scannerOptions, { uuid: 'goal-active', met: false, condition: 'ship it' });
+            const cleared = harness.goalActionHandler?.({ action: 'clear' });
+            const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(batch.message).toBe('/goal clear');
+            expect(batch.mode).not.toHaveProperty('personalClaude');
+            emitClaudeGoalStatus(harness.scannerOptions, { uuid: 'goal-cleared', met: true, condition: 'ship it' });
+            await cleared;
         } finally {
             await harness.finish();
         }
