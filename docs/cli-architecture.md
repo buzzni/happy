@@ -190,6 +190,11 @@ the session report inside its 60-second session-start wait. The retry never
 starts or replaces a daemon and keeps every ownership check; an owner that stays
 unverified still blocks the launch.
 
+A restarted container hands out the same PIDs again, so the recorded one often
+belongs to the CLI that is starting the new daemon, or to one of its threads. On
+Linux a number that only a thread holds therefore counts as absent, and the start
+ticks recorded with the daemon tell a reused PID apart within the same boot.
+
 ```mermaid
 graph TB
     subgraph "Happy CLI"

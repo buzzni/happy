@@ -18,7 +18,7 @@ import { type SaycodeAgentEnvironment, readSetupTokenResumeSelection, isMachineS
 import { logger } from '@/ui/logger';
 import { parseMachineIdentity, type MachineIdentity } from '@/machineIdentity';
 import { getProcessStartedAt, getWindowsProcessStartedAt } from '@/utils/processStartTime';
-import { verifyDaemonIdentity, type DaemonIdentity } from '@/daemon/daemonIdentity';
+import { probeProcess, verifyDaemonIdentity, type DaemonIdentity } from '@/daemon/daemonIdentity';
 import { parseRootClaudeMode, type RootClaudeMode } from '@/claude/utils/rootClaudeMode';
 
 export const SandboxConfigSchema = z.object({
@@ -882,7 +882,7 @@ function readLockSnapshot(): LockSnapshot | null {
 
 async function lockHolderIsGone(lock: LockSnapshot, deps: DaemonLockDeps): Promise<boolean> {
   try {
-    process.kill(lock.pid, 0);
+    probeProcess(lock.pid);
   } catch (error: any) {
     // Only ESRCH proves absence; EPERM is a live process of another account.
     if (error?.code === 'ESRCH') return true;

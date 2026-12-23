@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -7,7 +7,9 @@ import {
     checkExecutableReplaced,
     createBundleRemovalWatcher,
     createBundleReplacementWatcher,
+    probeProcess,
     readExecutableDigest,
+    readOwnDaemonIdentity,
     verifyDaemonIdentity,
     type DaemonIdentity,
 } from './daemonIdentity'
@@ -69,14 +71,14 @@ describe('buildDaemonIdentity', () => {
     it('reads its own start time once and includes the boot id when known', () => {
         const startedAt = vi.fn(() => 1_000)
         expect(buildDaemonIdentity({
-            pid: 42, readStartedAt: startedAt, readBootId: () => 'boot-a', executable: undefined,
-        })).toEqual({ pid: 42, startedAt: 1_000, bootId: 'boot-a' })
+            pid: 42, readStartedAt: startedAt, readBootId: () => 'boot-a', readStartTicks: () => 7_000, executable: undefined,
+        })).toEqual({ pid: 42, startedAt: 1_000, bootId: 'boot-a', startTicks: 7_000 })
         expect(startedAt).toHaveBeenCalledWith(42)
     })
 
     it('omits fields it could not read instead of inventing them', () => {
         expect(buildDaemonIdentity({
-            pid: 42, readStartedAt: () => undefined, readBootId: () => undefined, executable: undefined,
+            pid: 42, readStartedAt: () => undefined, readBootId: () => undefined, readStartTicks: () => undefined, executable: undefined,
         })).toEqual({ pid: 42 })
     })
 })
@@ -111,6 +113,29 @@ describe('verifyDaemonIdentity (R19)', () => {
         await expect(verifyDaemonIdentity(recorded, deps({ readBootId: () => 'boot-b' }))).resolves.toBe('mismatch')
     })
 
+    // A restarted container runs the same steps again, so the new daemon often gets the old one's pid: seconds later
+    // the start times are too close to call, and a slim image has no `ps` to read them at all.
+    it('tells a reused pid apart by its start ticks within one boot', async () => {
+        const ticks: DaemonIdentity = { ...recorded, startTicks: 500 }
+        for (const readStartedAt of [() => undefined, () => 10_400, () => 10_000 + 60_000]) {
+            await expect(verifyDaemonIdentity(ticks, deps({ readStartedAt, readStartTicks: () => 501 }))).resolves.toBe('mismatch')
+            await expect(verifyDaemonIdentity(ticks, deps({ readStartedAt, readStartTicks: () => 500 }))).resolves.toBe('match')
+        }
+    })
+
+    it('goes by the start time when the ticks are missing or from an unknown boot', async () => {
+        await expect(verifyDaemonIdentity(recorded, deps({ readStartTicks: () => 501 }))).resolves.toBe('match')
+        await expect(verifyDaemonIdentity({ ...recorded, startTicks: 500 }, deps({ readStartTicks: () => undefined }))).resolves.toBe('match')
+        await expect(verifyDaemonIdentity({ ...recorded, startTicks: 500 }, deps({ readStartTicks: () => 501, readBootId: () => undefined }))).resolves.toBe('match')
+    })
+
+    it.runIf(process.platform === 'linux')('recognises its own process from the record without ps', async () => {
+        const own = await readOwnDaemonIdentity('/nonexistent/dist/index.mjs')
+        expect(own.startTicks).toBeGreaterThan(0)
+        await expect(verifyDaemonIdentity(own, { readStartedAt: () => undefined })).resolves.toBe('match')
+        await expect(verifyDaemonIdentity({ ...own, startTicks: own.startTicks! - 1 }, { readStartedAt: () => undefined })).resolves.toBe('mismatch')
+    })
+
     it('requires an exact start time on Windows', async () => {
         await expect(verifyDaemonIdentity({ pid: 7, startedAt: 10_000 }, deps({ platform: 'win32', readStartedAt: () => 10_001 })))
             .resolves.toBe('mismatch')
@@ -121,6 +146,21 @@ describe('verifyDaemonIdentity (R19)', () => {
     it('cannot verify when the live start time is unreadable or the record has none', async () => {
         await expect(verifyDaemonIdentity(recorded, deps({ readStartedAt: () => undefined }))).resolves.toBe('unknown')
         await expect(verifyDaemonIdentity({ pid: 7 }, deps())).resolves.toBe('unknown')
+    })
+})
+
+describe('probeProcess', () => {
+    it('answers for a running process and reports a missing one', () => {
+        expect(() => probeProcess(process.pid)).not.toThrow()
+        expect(() => probeProcess(3058947)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+    })
+
+    // A restarted container hands out the same small numbers again, and the CLI starting the new daemon has ten threads.
+    it.runIf(process.platform === 'linux')('reports a number only a thread holds as missing, although signal 0 reaches it', async () => {
+        const thread = readdirSync('/proc/self/task').map(Number).find((id) => id !== process.pid)!
+        expect(() => process.kill(thread, 0)).not.toThrow()
+        expect(() => probeProcess(thread)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+        await expect(verifyDaemonIdentity({ pid: thread, startedAt: 1 })).resolves.toBe('dead')
     })
 })
 
