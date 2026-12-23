@@ -3,7 +3,7 @@
  *
  * The official tools already state it for their own `/usage` and `/status` screens. Both are asked without sending a
  * message, so no plan usage is spent and no conversation is left behind. The limits are shared with the chat apps:
- * they move even for a member who only chats.
+ * they move even for a member who only chats, except for ChatGPT text chats on Instant, which OpenAI does not count.
  *
  * Only the login stored on this PC counts. Keys and tokens in the daemon's environment are not passed on, so an
  * organization account or an API key is never read in its place.
