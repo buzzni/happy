@@ -74,7 +74,7 @@ docker exec -w /work/packages/happy-cli <c> sh -c 'NODE_OPTIONS=--max-old-space-
    ls "$(npm root -g)/@buzzni/happy-cli/dist/vendor/seccomp"
    ```
 2. **데몬 재시작**: 기존 운영 방식(서비스 등)으로 다시 띄운다. 데몬과 같은 Happy 홈에서 `happy daemon status`를 보고, `daemon.state.json`의 `startedWithCliVersion`이 업데이트한 버전인지 확인한다. 기본 홈은 `~/.happy`이고, `HAPPY_HOME_DIR`를 쓰면 그 홈을 본다.
-3. **상주 경로 확인**: Saycode에서 이 머신의 프로젝트에 Claude·Codex 새 대화를 연다. 대화 프로세스 PID로 `ps -o command= -p <pid>`를 확인한다. `bin/happy-resident-session.mjs`이면 상주 경로이고, `dist/index.mjs`이면 기존 경로다. Happy 홈의 `logs/daemon-session-startup.log`에 `[timing] resident Happy modules ready`가 있는지도 본다. 데몬이 막 켜진 직후의 첫 대화는 기존 경로일 수 있다.
+3. **상주 경로 확인**: Saycode에서 이 머신의 프로젝트에 Claude·Codex 새 대화를 연다. 대화 프로세스 PID로 `ps -o command= -p <pid>`를 확인한다. `bin/happy-resident-session.mjs`이면 상주 경로이고, `dist/index.mjs`이면 기존 경로다. Happy 홈의 `logs/daemon-session-startup-*.log`(대화마다 하나)에 `[timing] resident Happy modules ready`가 있는지도 본다. 데몬이 막 켜진 직후의 첫 대화는 기존 경로일 수 있다.
 4. **대화**: 각 대화에 `2+3의 답을 숫자만 적어줘` → `5`, 이어서 `방금 답에 1을 더한 값도 숫자만 적어줘` → `6`이 나오고, 응답이 끝나면 작업 표시가 해제돼야 한다.
 5. **샌드박스**: 샌드박스가 켜진 프로젝트 대화에서 Bash로 실행시킨다.
    - `echo inside > inside.txt`: 성공해야 한다.

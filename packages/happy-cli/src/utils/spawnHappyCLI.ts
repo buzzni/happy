@@ -51,6 +51,7 @@
 
 import { SpawnOptions, type ChildProcess } from 'child_process';
 import { spawn as crossSpawn } from 'cross-spawn';
+import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { projectPath } from '@/projectPath';
@@ -211,6 +212,14 @@ export function captureSpawnOutputStdio(logFileName: string, marker: string): Sp
     logger.debug(`[SPAWN HAPPY CLI] Could not open ${logFileName}; spawning without captured output: ${error}`)
     return 'ignore'
   }
+}
+
+/**
+ * A log file name for one spawn only. A session writes to its captured stderr for as long as it runs, so sessions
+ * that share a file mix their output, and a failed start would report another session's error and folder path.
+ */
+export function ownSpawnLogFileName(prefix: string): string {
+  return `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}.log`
 }
 
 /** Release the parent copies of descriptors returned by captureSpawnOutputStdio after spawn. */

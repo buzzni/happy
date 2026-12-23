@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { readFileSync, rmSync, writeSync } from 'node:fs';
 import { spawn as crossSpawn } from 'cross-spawn';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
-import { preflightInstalledHappyCLI, resolveHappyCliSpawnCommand, spawnHappyCLI, spawnDetachedHappyCLI, startDetachedHappyCLI } from './spawnHappyCLI';
+import { configuration } from '@/configuration';
+import { captureSpawnOutputStdio, closeCapturedSpawnOutputStdio, ownSpawnLogFileName, preflightInstalledHappyCLI, readCapturedSpawnOutputTail, resolveHappyCliSpawnCommand, spawnHappyCLI, spawnDetachedHappyCLI, startDetachedHappyCLI } from './spawnHappyCLI';
 
 vi.mock('cross-spawn', () => ({ spawn: vi.fn(() => ({})) }));
 
@@ -328,3 +330,35 @@ describe('spawnDetachedHappyCLI', () => {
     expect(spawn).toHaveBeenCalledWith(['daemon', 'start'], expect.objectContaining({ detached: true }))
   })
 })
+
+describe('ownSpawnLogFileName', () => {
+  it('keeps a failed start apart from sessions that are still writing', () => {
+    const open = (cwd: string) => {
+      const logFileName = ownSpawnLogFileName('daemon-session-startup');
+      return { logFileName, stdio: captureSpawnOutputStdio(logFileName, `session new from ${cwd}`) as number[] };
+    };
+    const running = open('/home/other-person/project');
+    const failed = open('/home/me/project');
+    try {
+      writeSync(running.stdio[2]!, 'Error: other session\n');
+      writeSync(failed.stdio[2]!, 'Error: this start failed\n');
+      writeSync(running.stdio[2]!, 'Error: other session again\n');
+
+      const detail = readCapturedSpawnOutputTail(failed.logFileName);
+      expect(detail).toContain('session new from /home/me/project');
+      expect(detail).toContain('Error: this start failed');
+      expect(detail).not.toContain('other');
+    } finally {
+      for (const { logFileName, stdio } of [running, failed]) {
+        closeCapturedSpawnOutputStdio(stdio);
+        rmSync(join(configuration.logsDir, logFileName), { force: true });
+      }
+    }
+  });
+
+  // The launch lives inside startDaemon, which no unit test can run.
+  it('names the startup log of every daemon-spawned session', () => {
+    const daemon = readFileSync(join(__dirname, '../daemon/run.ts'), 'utf8');
+    expect(daemon).toContain("const startupLogFileName = ownSpawnLogFileName('daemon-session-startup');");
+  });
+});

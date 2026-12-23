@@ -81,7 +81,7 @@ import { startCaffeinate, stopCaffeinate } from '@/utils/caffeinate';
 import { normalizeSessionSource, type SessionSource } from '@/utils/sessionSource';
 import packageJson from '../../package.json';
 import { getEnvironmentInfo } from '@/ui/doctor';
-import { captureSpawnOutputStdio, closeCapturedSpawnOutputStdio, preflightInstalledHappyCLI, readCapturedSpawnOutputTail, resolveHappyCliSpawnCommand, spawnHappyCLI, startDetachedHappyCLI } from '@/utils/spawnHappyCLI';
+import { captureSpawnOutputStdio, closeCapturedSpawnOutputStdio, ownSpawnLogFileName, preflightInstalledHappyCLI, readCapturedSpawnOutputTail, resolveHappyCliSpawnCommand, spawnHappyCLI, startDetachedHappyCLI } from '@/utils/spawnHappyCLI';
 import {
   writeDaemonState,
   writeDaemonStateDebounced,
@@ -3088,7 +3088,7 @@ export async function startDaemon(): Promise<void> {
       };
       // The caller grant goes on its own pipe: any same-user process can read a start environment.
       const grantLaunch = prepared ? null : prepareMcpCallerGrantPipe(env);
-      const startupLogFileName = 'daemon-session-startup.log';
+      const startupLogFileName = ownSpawnLogFileName('daemon-session-startup');
       const happyProcess = prepared?.childProcess ?? await launchManagedAiCredentialSession(launchAuthorityEnvironment,
         () => {
           const { stdio: launchStdio, environment: launchEnvironment } = withLaunchPipes(scopeReports ? ['ignore', 'ignore', 'ignore', 'pipe']
