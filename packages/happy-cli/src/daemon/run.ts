@@ -3752,7 +3752,7 @@ export async function startDaemon(): Promise<void> {
             manualChoice: restoreManualToOrganization ? undefined : tracked.agentEnvironment?.[MANUAL_PERSONAL_ENV],
             resolve: () => resolveManagedAiCredentialEnvironment(resumeAgent, resumeBinding?.selection ?? freshSelection, resumeBinding?.binding),
             rebind: (sessionId, running) => setupTokenAccountSwitch?.rebind(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
-            release: options?.aiAuthRequirement ? undefined : (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
+            release: (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running, !!options?.aiAuthRequirement) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
           });
         } finally {
           resumingSetupTokenSessions.delete(happySessionId);

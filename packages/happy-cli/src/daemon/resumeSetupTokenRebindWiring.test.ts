@@ -36,10 +36,10 @@ describe('resume of a session whose organization account left this PC', () => {
     expect(resume).toContain("[SETUP_TOKEN_RESUME_REBOUND_ENV]: resumedCredentials.unassigned ? 'unassigned' : resumedCredentials.rebound ? '1' : '',")
   })
 
-  // Saycode specs/org-revoked-personal-continuation: a resume that may only run on the organization is refused instead.
+  // Saycode specs/org-revoked-personal-continuation: a resume that may only run on the organization does not leave it.
   it('goes on without a revoked account only when the caller did not require the organization, and starts from the record without it', async () => {
     const resume = resumeBody(await runSource())
-    const release = resume.indexOf("release: options?.aiAuthRequirement ? undefined : (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),")
+    const release = resume.indexOf("release: (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running, !!options?.aiAuthRequirement) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),")
     expect(release).toBeGreaterThan(resume.indexOf('await resumeSetupTokenEnvironment('))
     expect(resume.indexOf('agentEnvironment: tracked.agentEnvironment,')).toBeGreaterThan(release)
   })

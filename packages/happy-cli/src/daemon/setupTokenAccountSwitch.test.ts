@@ -1104,6 +1104,51 @@ describe('a conversation whose organization account was revoked (Saycode specs/o
     }
   })
 
+  it('keeps the member account when this PC is assigned one again while Studio is asked', async () => {
+    const { switcher, deps, unassigned: { environment } } = revoked()
+    environment.mockResolvedValueOnce(personal).mockResolvedValueOnce(null)
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: false, reason: 'ASSIGNED' })
+    environment.mockResolvedValueOnce(personal).mockRejectedValueOnce(new Error('journal unreadable'))
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+    expect(deps.fetch).toHaveBeenCalledTimes(2)
+    expect(deps.recordAgentEnvironment).not.toHaveBeenCalled()
+    // Otherwise it goes on with what a new conversation gets once Studio answered, not when it was asked.
+    environment.mockResolvedValueOnce({ CLAUDE_CODE_OAUTH_TOKEN: 'earlier' })
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: true, environment: personal })
+  })
+
+  // Studio frees the seat of a run only on this report, so one it never gets counts against the organization's other members.
+  it('passes on how the runs of a conversation that left ended, and nothing that would start one', async () => {
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    const bound = revoked()
+    vi.mocked(bound.deps.recordAgentEnvironment).mockImplementation(session => { session.agentEnvironment = {}; return { status: 'committed' } })
+    for (const [context, running] of [[bound, RUNNING_A], [revokedShared(), sharedRunning]] as const) {
+      const { switcher, deps } = context
+      expect(await switcher.release('session-a', running)).toMatchObject({ ok: true })
+      const studio = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => Response.json({ version: 1, state: 'finished' }))
+      deps.fetch = studio as unknown as typeof fetch
+      for (const operation of ['reserve', 'claim', 'observe', 'turn', 'heartbeat'] as const) {
+        expect(await switcher.capacity('session-a', running, operation, actor, 'runtime', { seq: 1 })).toEqual({ ok: false, reason: 'CAPACITY_STALE_BINDING' })
+      }
+      expect(studio).not.toHaveBeenCalled()
+      for (const operation of ['delivery', 'finish', 'lost'] as const) {
+        expect(await switcher.capacity('session-a', running, operation, actor, 'runtime', { seq: 2 })).toEqual({ ok: true, admission: { version: 1, state: 'finished' } })
+      }
+      expect(studio.mock.calls.map(([url]) => String(url))).toEqual(['delivery', 'finish', 'lost'].map(operation => `https://studio.test/api/claude-setup-token/capacity/${operation}`))
+      expect(JSON.parse(String(studio.mock.calls[1][1]?.body))).toMatchObject({ companyId: 'org-a', sessionId: 'session-a', requestId: 'input-r', actorProof: 'signed.proof', runtimeId: 'runtime', seq: 2 })
+      // Only for an account of the organization it could have left.
+      expect(await switcher.capacity('session-a', 'not an account', 'finish', actor, 'runtime', { seq: 3 })).toEqual({ ok: false, reason: 'CAPACITY_STALE_BINDING' })
+    }
+  })
+
+  it('still refuses the report of an account a conversation moved from to another of the organization', async () => {
+    const { switcher, session, deps } = revoked()
+    session.agentEnvironment = { [SETUP_TOKEN_BINDING_ENV]: formatSetupTokenBinding(binding(B)) }
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    expect(await switcher.capacity('session-a', RUNNING_A, 'finish', actor, 'runtime', { seq: 1 })).toEqual({ ok: false, reason: 'CAPACITY_STALE_BINDING' })
+    expect(deps.fetch).not.toHaveBeenCalled()
+  })
+
   it.each([
     ['PERSISTENCE_FAILED', async () => ({ status: 'failed' as const })],
     ['PERSISTENCE_INDETERMINATE', async () => ({ status: 'indeterminate' as const })],
