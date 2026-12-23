@@ -65,7 +65,7 @@ export interface BrokerClientDeps {
     desktopWaitMs?: number
     pollMs?: number
     /** Asks this PC's daemon whether it is there at all; the same failure shape as `daemonRequest`. */
-    pingDaemon?(signal: AbortSignal): Promise<unknown>
+    pingDaemon(signal: AbortSignal): Promise<unknown>
     /** `POST /scode/desktop-request` on this PC's daemon; the daemon's JSON answer, or its `{ error, status, code }`. */
     daemonRequest?(body: object, signal: AbortSignal): Promise<unknown>
     /** The folder as the Desktop's folder check reads it (`inspectExternalMcpFolder` there), taken on this PC. */
@@ -105,7 +105,7 @@ export function readDaemonAnswer(reply: unknown): ScodeOutcome {
 
 async function requestThroughDaemon(request: ScodeRequest, deps: BrokerClientDeps & Required<Pick<BrokerClientDeps, 'daemonRequest'>>, signal: AbortSignal): Promise<ScodeOutcome> {
     // Before "waiting for your approval": with the daemon off (a reboot) no Desktop is ever asked.
-    if (deps.pingDaemon && readDaemonAnswer(await deps.pingDaemon(signal)).kind === 'daemon-unavailable') return { kind: 'daemon-unavailable' }
+    if (readDaemonAnswer(await deps.pingDaemon(signal)).kind === 'daemon-unavailable') return { kind: 'daemon-unavailable' }
     const inspection = request.type === 'open' && deps.inspectFolder ? await deps.inspectFolder(request.cwd) : null
     if (signal.aborted) return { kind: 'cancelled' }
     deps.onProgress('waiting-desktop')

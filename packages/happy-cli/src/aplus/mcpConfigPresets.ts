@@ -16,3 +16,9 @@ const DAEMON_PRESETS: Record<string, DaemonPreset> = {
 export function resolveDaemonPreset(preset: string): DaemonPreset | undefined {
     return DAEMON_PRESETS[preset]
 }
+
+/** The command that starts this PC's daemon. The preset saves the cloud's MCP address, so a PC of another server goes without. */
+export function daemonStartCommand(serverUrl: string): string {
+    const cloud = serverUrl.replace(/\/+$/, '') === DAEMON_PRESETS.saycode.studioOrigin
+    return `happy daemon start${cloud ? ' saycode' : ''}`
+}
