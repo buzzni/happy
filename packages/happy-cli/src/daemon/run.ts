@@ -2772,13 +2772,16 @@ export async function startDaemon(): Promise<void> {
         Object.assign(extraEnv, browserTaskSeed.environment);
         // Desktop extension MCP servers (launchMcpServers.ts): a seed after expansion like the others, so a `${...}`
         // in a value is content. The organization's server names are looked up while the child starts.
+        const requestedLaunchMcp = options.launchMcpServers;
         launchMcp = prepareLaunchMcpServers({
-          request: chatAttachmentLaunches.apply(options.launchMcpServers,
-            options.personalChatId && !mcpConfigProjectId
-              ? { targetKind: 'personal', targetId: options.personalChatId, agent: options.agent ?? 'claude' }
-              : mcpConfigProjectId && !options.personalChatId
-                ? { targetKind: 'project', targetId: mcpConfigProjectId, agent: options.agent ?? 'claude' }
-                : null, binding => { chatAttachmentLaunch = binding; }),
+          request: requestedLaunchMcp?.servers[CHAT_ATTACHMENT_MCP_NAME]
+            ? chatAttachmentLaunches.apply(requestedLaunchMcp,
+                options.personalChatId && !mcpConfigProjectId
+                  ? { targetKind: 'personal', targetId: options.personalChatId, agent: options.agent ?? 'claude' }
+                  : mcpConfigProjectId && !options.personalChatId
+                    ? { targetKind: 'project', targetId: mcpConfigProjectId, agent: options.agent ?? 'claude' }
+                    : null, binding => { chatAttachmentLaunch = binding; })
+            : requestedLaunchMcp,
           agent: options.agent ?? 'claude',
           lookupServerNames: async () => [
             ...await fetchAplusMcpServerNames(extraEnv, options.happyToken ?? credentials.token, machineId) ?? [],
