@@ -2288,6 +2288,7 @@ describe('going on after the organization took the account of this conversation 
             const generation = { token: process.env.CLAUDE_CODE_OAUTH_TOKEN, source: process.env.HAPPY_AI_AUTH_SOURCE, resume: launch?.resume, inputs: [] as string[] };
             generations.push(generation);
             const nth = generations.length;
+            let lastError: string | undefined;
             return Object.assign((async function* () {
                 for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
                     // Like the real CLI, a provider reports `init` only once its first message arrived.
@@ -2297,6 +2298,8 @@ describe('going on after the organization took the account of this conversation 
                     received++;
                     for (const event of options.reply?.(text, nth) ?? answered(`msg-${received}`)) {
                         if (event instanceof Error) throw event;
+                        const { type, is_error, result, errors } = event as { type?: string; is_error?: boolean; result?: string; errors?: string[] };
+                        if (type === 'result') lastError = is_error ? result ?? errors?.join('; ') : undefined;
                         yield event;
                     }
                     if (received === inputs) { end(); return; }
@@ -2306,6 +2309,8 @@ describe('going on after the organization took the account of this conversation 
                     const closed = launch!.abortController!.signal;
                     await Promise.race([options.lingers, new Promise(resolve => closed.addEventListener('abort', resolve, { once: true }))]);
                 }
+                // Claude Code 2.1.337 leaves with an error once its input ends when its last answer was one, and SDK 0.3.346 throws it (not for a stop).
+                if (lastError !== undefined && !launch?.abortController?.signal.aborted) throw new Error(`Claude Code returned an error result: ${lastError}`);
             })(), { ...pinnedSdkControls(), mcpServerStatus: async () => [], setPermissionMode: async () => {}, ...(options.stopTask ? { stopTask: options.stopTask } : {}) }) as unknown as ReturnType<typeof query>;
         });
         const session = { lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 }, cancelLessonReview: vi.fn(),
@@ -2370,6 +2375,15 @@ describe('going on after the organization took the account of this conversation 
         c.queue.push('hello', MODE);
         await c.run();
         expect(c.generations).toEqual([{ token: 'owner-bearer', source: 'org-bundle', resume: 'claude-1', inputs: ['hello'] }]);
+    });
+
+    it('still reports a provider that cannot run on the PC\'s own login', async () => {
+        startRefused();
+        const c = conversation('shared', 1, { reply: () => [new Error('spawn claude ENOENT')], onFailure: () => c.end() });
+        c.queue.push('hello', MODE);
+        await c.run();
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: undefined, inputs: ['hello'] }]);
+        expect(c.failures()).toEqual([describeClaudeLaunchFailure(new Error('spawn claude ENOENT'))]);
     });
 
     it.each(['ASSIGNED', 'REQUEST_FAILED'])('changes nothing while the daemon does not confirm that the account is gone (%s)', async reason => {
@@ -2466,6 +2480,7 @@ describe('going on after the organization took the account of this conversation 
         await c.run();
         expect(c.generations.map(generation => generation.inputs)).toEqual([['long work'], ['something else']]);
         expect(c.generations[1].token).toBeUndefined();
+        expect(c.failures()).toEqual([]);
     });
 
     it.each([['bound', 'waits', false], ['shared', 'waits', false], ['bound', 'has left', true]] as const)('continues a refused turn once the account proves to be gone in the background (%s, its provider %s)', async (account, _provider, exits) => {
@@ -2484,6 +2499,7 @@ describe('going on after the organization took the account of this conversation 
             expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([
                 { token: 'sk-ant-oat01-first', inputs: ['long work'] }, { token: undefined, inputs: [CONTINUE_PROMPT] }]);
             expect(c.states()).toEqual(['retrying', 'unassigned']);
+            expect(c.failures()).toEqual([]);
         } finally { vi.useRealTimers(); }
     });
 
@@ -2517,6 +2533,7 @@ describe('going on after the organization took the account of this conversation 
         await c.run();
         expect(answer).toEqual({ version: 1, supported: true, switched: true });
         expect(c.generations.map(generation => generation.inputs)).toEqual([['long work'], [CONTINUE_PROMPT]]);
+        expect(c.failures()).toEqual([]);
     });
 
     it('goes on from personal use the member approved while the organization still had accounts', async () => {

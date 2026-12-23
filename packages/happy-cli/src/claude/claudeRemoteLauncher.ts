@@ -2113,7 +2113,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         const checkpointFailure = moved ? null : describeCheckpointFailure(e);
                         launchFailure = moved ? null : checkpointFailure ?? (dispatchedTurnAnswered ? null : refusalNotice);
                         if (!moved && !checkpointFailure && !dispatchedTurnAnswered) launchFailureReason = refusalReason;
-                    } else {
+                    // Once the conversation left the organization this provider only had to end, which it does with its last refused answer.
+                    } else if (!leftOrganization()) {
                         const checkpointFailure = describeCheckpointFailure(e);
                         launchFailure = checkpointFailure ?? describeClaudeLaunchFailure(e);
                         if (!checkpointFailure) launchFailureReason = claudeLaunchFailureReason(e);
