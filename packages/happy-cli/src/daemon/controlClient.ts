@@ -12,7 +12,7 @@ import type { SetupTokenUsageObservation } from './setupTokenAccountSwitch';
 import { configuration } from '@/configuration';
 import { SCODE_RELAY_TIMEOUT_MS } from './scodeDesktopRelay';
 import { randomUUID } from 'node:crypto';
-import { verifyDaemonIdentity } from './daemonIdentity';
+import { probeProcess, verifyDaemonIdentity } from './daemonIdentity';
 import { CALLER_LOST_ON_RESTART, callerBindingCurrentAnswer } from './agentCallerLaunches';
 import {
     DaemonStopRefusedError,
@@ -33,6 +33,8 @@ import {
 
 /** How long one report's capability is good for. Minted per report. */
 const MANAGED_REPORT_CAPABILITY_TTL_MS = 60_000;
+/** The control server answers `/list` from memory; a slower daemon is busy, not absent. */
+const DAEMON_PING_TIMEOUT_MS = 2_000;
 
 /**
  * This launch's report signer, resolved once.
@@ -211,7 +213,11 @@ async function daemonPost(
     
     return await response.json();
   } catch (error) {
-    const errorMessage = `Request failed: ${path}, ${error instanceof Error ? error.message : 'Unknown error'}`;
+    // A reboot can hand the old daemon's pid to another process: the pid is alive, but nothing listens on the port.
+    const refused = ((error as Error)?.cause as NodeJS.ErrnoException | undefined)?.code === 'ECONNREFUSED';
+    const errorMessage = refused
+      ? 'Daemon is not running, its port refused the connection'
+      : `Request failed: ${path}, ${error instanceof Error ? error.message : 'Unknown error'}`;
     logger.debug(`[CONTROL CLIENT] ${errorMessage}`);
     return {
       error: errorMessage
@@ -231,6 +237,11 @@ export async function requestDaemonCallerBinding(report: { sessionId: string; ru
 export async function isDaemonCallerBindingCurrent(binding: { sessionId: string; callerBindingId: string }): Promise<boolean | typeof CALLER_LOST_ON_RESTART> {
   const result = await daemonPost('/caller-binding/current', { sessionId: binding.sessionId, callerBindingId: binding.callerBindingId });
   return callerBindingCurrentAnswer(result);
+}
+
+/** A short question to this PC's daemon before a long one: its answer, or the failure shape. */
+export async function pingDaemon(signal?: AbortSignal): Promise<unknown> {
+  return daemonPost('/list', undefined, undefined, DAEMON_PING_TIMEOUT_MS, signal);
 }
 
 /**
@@ -422,15 +433,18 @@ export async function checkIfDaemonRunningAndCleanupStaleState(): Promise<boolea
 
   // Check if the PID is alive
   try {
-    process.kill(state.pid, 0);
+    probeProcess(state.pid);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    const { code } = error as NodeJS.ErrnoException;
+    // R19: another account's process holds the number; the recorded identity can still tell it is not the daemon.
+    const reused = code === 'EPERM' && state.identity && await verifyDaemonIdentity(state.identity) === 'mismatch';
+    if (code !== 'ESRCH' && !reused) throw error;
     logger.debug('[DAEMON RUN] Daemon PID not running, marking state as crashed');
     // Guarded write: `ensureDaemonRunning()` calls us every 100ms while a daemon is
     // coming up, so the daemon may have claimed the file between our read and here.
     // An unguarded write would resurrect the dead pid over its state, and its next
     // heartbeat would read a foreign pid and shut it down.
-    const marked = writeDaemonStateIfUnchanged(raw, { ...state, state: 'crashed', stateReason: 'Daemon PID not running' });
+    const marked = writeDaemonStateIfUnchanged(raw, { ...state, state: 'crashed', stateReason: reused ? 'Daemon PID reused by another process' : 'Daemon PID not running' });
     if (!marked) {
       logger.debug('[DAEMON RUN] Daemon state file changed while we were checking it, leaving it to its owner');
     }
@@ -457,7 +471,7 @@ export async function checkIfDaemonRunningAndCleanupStaleState(): Promise<boolea
     } catch {
       // Recheck after the await: a daemon that actually exited may use the existing
       // compare-and-swap cleanup, never an unguarded clear of a newer owner's lock.
-      try { process.kill(state.pid, 0); } catch (error) {
+      try { probeProcess(state.pid); } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
           writeDaemonStateIfUnchanged(raw, { ...state, state: 'crashed', stateReason: 'Daemon PID not running' });
           return false;

@@ -13,6 +13,7 @@ function deps(outcome: ScodeOutcome, overrides: Partial<ScodeCommandDeps> = {}) 
         codexVersion: vi.fn(async () => 'codex-cli 0.172.0'),
         write: (text) => { out.push(text) },
         version: '1.1.10-aplus.459',
+        daemonStartCommand: 'happy daemon start',
         signal: new AbortController().signal,
         ...overrides,
     }
@@ -128,13 +129,19 @@ describe('runScodeCommand (specs/terminal-native-agent T8·T13)', () => {
     // Desktop specs/terminal-remote-work-pc: `happy scode` on a work PC whose own Desktop did not install it.
     it.each([
         ['no-desktop', 'Saycode를 열고'],
-        ['daemon-unavailable', 'happy daemon start saycode'],
-        ['daemon-outdated', 'npm i -g @buzzni/happy-cli'],
+        ['daemon-unavailable', 'happy daemon start 로 켠 뒤'],
+        ['daemon-outdated', 'npm i -g @buzzni/happy-cli 로 업데이트하고 happy daemon start 로'],
         ['relay-unavailable', '이 PC의 Saycode 앱'],
     ] as const)('saysWhatToDoWhenThisPcsDaemonCouldNotAskTheDesktop (%s)', async (kind, message) => {
         const { d, out } = deps({ kind }, { env: { LANG: 'ko_KR.UTF-8' } })
         expect(await runScodeCommand([], d)).toBe(1)
         expect(out.join('')).toContain(message)
+    })
+
+    it.each(['daemon-unavailable', 'daemon-outdated'] as const)('namesTheStartCommandOfTheServerThisPcUsesInEnglishToo (%s)', async (kind) => {
+        const { d, out } = deps({ kind }, { env: { LANG: 'en_US.UTF-8' }, daemonStartCommand: 'happy daemon start saycode' })
+        expect(await runScodeCommand([], d)).toBe(1)
+        expect(out.join('')).toContain('with happy daemon start saycode')
     })
 
     it('tellsThePersonToLookAtTheirDesktopWhileTheDaemonWaits', async () => {

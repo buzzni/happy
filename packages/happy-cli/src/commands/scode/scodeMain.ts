@@ -7,7 +7,9 @@ import { realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
 import packageJson from '../../../package.json'
-import { requestScodeThroughDesktop } from '@/daemon/controlClient'
+import { daemonStartCommand } from '@/aplus/mcpConfigPresets'
+import { configuration } from '@/configuration'
+import { pingDaemon, requestScodeThroughDesktop } from '@/daemon/controlClient'
 import { launchDesktop, requestFromDesktop, type ScodeFolderInspection } from './brokerClient'
 import { attachNativeScreen } from './attachNativeScreen'
 import { runScodeCommand } from './scodeCommand'
@@ -47,6 +49,7 @@ export async function scodeMain(args: string[]): Promise<number> {
             platform: process.platform,
             request: (request, onProgress) => requestFromDesktop(request, {
                 env: process.env, platform: process.platform, launchDesktop, onProgress,
+                pingDaemon,
                 daemonRequest: (body, signal) => requestScodeThroughDesktop(body, signal), inspectFolder,
             }, controller.signal),
             // The native screen owns Ctrl+C from here on; scode only waits for it to exit.
@@ -54,6 +57,7 @@ export async function scodeMain(args: string[]): Promise<number> {
             codexVersion,
             write: (text) => { process.stdout.write(text) },
             version: packageJson.version,
+            daemonStartCommand: daemonStartCommand(configuration.serverUrl),
             signal: controller.signal,
         })
     } finally {

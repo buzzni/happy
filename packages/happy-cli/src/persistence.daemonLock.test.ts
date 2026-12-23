@@ -2,7 +2,7 @@
  * `configuration` freezes HAPPY_HOME_DIR at import time, so the env is fixed
  * before the dynamic import (same pattern as persistence.provision.test.ts).
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -119,6 +119,13 @@ describe('acquireDaemonLock reclaim safety', () => {
     const handle = await acquireDaemonLock(2, 0, { getProcessStartedAt: () => writtenAt - 5_000 })
     expect(handle).toBeNull()
     rmSync(lockFile, { force: true })
+  })
+
+  it.runIf(process.platform === 'linux')('takes over a lock whose number only a thread holds now', async () => {
+    staleLock(readdirSync('/proc/self/task').map(Number).find((id) => id !== process.pid)!, Date.now() - 60_000)
+    const handle = await acquireDaemonLock(2, 0)
+    expect(handle).not.toBeNull()
+    await releaseDaemonLock(handle!)
   })
 
   it('releases only the lock it still owns', async () => {

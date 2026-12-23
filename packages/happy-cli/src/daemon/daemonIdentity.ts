@@ -28,13 +28,39 @@ export interface DaemonIdentity {
     startedAt?: number
     /** darwin/linux boot identity; never recorded on Windows. */
     bootId?: string
+    /** Linux: start time in clock ticks since that boot. Exact where `startedAt` is not: no `ps`, no clock steps. */
+    startTicks?: number
     executable?: ExecutableDigest
+}
+
+/**
+ * `process.kill(pid, 0)` that only a process answers. Linux numbers threads from the same range and signal 0 reaches
+ * them too: in a restarted container the old daemon's pid is often a thread of the very CLI starting the new one.
+ */
+export function probeProcess(pid: number): void {
+    let threadGroup: string | undefined
+    try {
+        threadGroup = /^Tgid:\s*(\d+)$/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1]
+    } catch { /* Not Linux, or no such process: signal 0 decides. */ }
+    if (threadGroup && Number(threadGroup) !== pid) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' })
+    process.kill(pid, 0)
+}
+
+function readLinuxStartTicks(pid: number): number | undefined {
+    try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+        // Field 22, counted from the third: the command name before it can hold spaces and parentheses.
+        const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19])
+        return Number.isSafeInteger(ticks) ? ticks : undefined
+    } catch {
+        return undefined
+    }
 }
 
 /** Own copy (not persistence's): persistence imports this module for lock reclaim. EPERM is alive. */
 function defaultIsPidAlive(pid: number): boolean {
     try {
-        process.kill(pid, 0)
+        probeProcess(pid)
         return true
     } catch (error) {
         return (error as NodeJS.ErrnoException)?.code === 'EPERM'
@@ -118,14 +144,17 @@ export function buildDaemonIdentity(input: {
     pid: number
     readStartedAt: (pid: number) => number | undefined
     readBootId: () => string | undefined
+    readStartTicks: (pid: number) => number | undefined
     executable: ExecutableDigest | undefined
 }): DaemonIdentity {
     const startedAt = input.readStartedAt(input.pid)
     const bootId = input.readBootId()
+    const startTicks = input.readStartTicks(input.pid)
     return {
         pid: input.pid,
         ...(startedAt !== undefined ? { startedAt } : {}),
         ...(bootId ? { bootId } : {}),
+        ...(startTicks !== undefined ? { startTicks } : {}),
         ...(input.executable ? { executable: input.executable } : {}),
     }
 }
@@ -139,6 +168,7 @@ export async function readOwnDaemonIdentity(executablePath: string): Promise<Dae
         pid: process.pid,
         readStartedAt: () => startedAt,
         readBootId: () => readCurrentBootIdSync(),
+        readStartTicks: readLinuxStartTicks,
         executable: readExecutableDigest(executablePath),
     })
 }
@@ -158,6 +188,7 @@ export async function verifyDaemonIdentity(
         isPidAlive?: (pid: number) => boolean
         readStartedAt?: (pid: number) => number | undefined | Promise<number | undefined>
         readBootId?: () => string | undefined
+        readStartTicks?: (pid: number) => number | undefined
         platform?: NodeJS.Platform
     } = {},
 ): Promise<DaemonIdentityVerdict> {
@@ -165,6 +196,9 @@ export async function verifyDaemonIdentity(
     if (!(deps.isPidAlive ?? defaultIsPidAlive)(recorded.pid)) return 'dead'
     const currentBootId = (deps.readBootId ?? readCurrentBootIdSync)()
     if (recorded.bootId && currentBootId && recorded.bootId !== currentBootId) return 'mismatch'
+    const liveTicks = recorded.bootId && currentBootId && recorded.startTicks !== undefined
+        ? (deps.readStartTicks ?? readLinuxStartTicks)(recorded.pid) : undefined
+    if (liveTicks !== undefined) return liveTicks === recorded.startTicks ? 'match' : 'mismatch'
     if (recorded.startedAt === undefined) return 'unknown'
     const readStartedAt = deps.readStartedAt
         ?? (platform === 'win32' ? getWindowsProcessStartedAt : getProcessStartedAt)

@@ -103,12 +103,15 @@ jobs:
         src/claude/aiAuthObservation.test.ts
         src/utils/MessageQueue2.test.ts
 
-    - name: Verify terminals survive a daemon restart (terminal workers)
+    # The pid tests need Linux: a restarted container gives the old daemon's pid to a thread of the CLI starting the new one.
+    - name: Verify terminals survive a daemon restart (terminal workers, reused pids)
       timeout-minutes: 5
       run: >-
         pnpm --filter @buzzni/happy-cli exec vitest run
         --project integration-terminal-worker --project unit
         src/daemon/terminalWorker src/daemon/doctor.terminalWorker.test.ts
+        src/daemon/daemonIdentity.test.ts src/daemon/controlClient.test.ts
+        src/persistence.daemonLock.test.ts src/commands/scode
 
     - name: Verify personal Claude authentication with the real SDK
       if: matrix.node-version == 24

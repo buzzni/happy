@@ -52,6 +52,7 @@ function deps(userData: string, overrides: Partial<BrokerClientDeps> = {}): Brok
         platform: 'darwin',
         launchDesktop: vi.fn(),
         onProgress: vi.fn(),
+        pingDaemon: vi.fn(async () => ({ children: [] })),
         desktopWaitMs: 2_000,
         pollMs: 20,
         ...overrides,
@@ -163,6 +164,7 @@ describe('requestFromDesktop through this PC\'s daemon (Desktop specs/terminal-r
         platform: 'linux',
         launchDesktop: vi.fn(),
         onProgress: vi.fn(),
+        pingDaemon: vi.fn(async (): Promise<unknown> => ({ children: [] })),
         daemonRequest: vi.fn(async () => reply),
         inspectFolder: vi.fn(async () => inspection),
         ...overrides,
@@ -196,6 +198,26 @@ describe('requestFromDesktop through this PC\'s daemon (Desktop specs/terminal-r
         [null, { kind: 'desktop-unavailable' }],
     ] as const)('readsTheDaemonsAnswer %j', async (reply, expected) => {
         expect(await requestFromDesktop(openRequest, daemonDeps(reply), new AbortController().signal)).toEqual(expected)
+    })
+
+    // After a reboot the daemon is off: saying "waiting for your approval" first sent people to an app that shows nothing.
+    it.each([
+        { error: 'No daemon running, no state file found' },
+        { error: 'Daemon is not running, file is stale' },
+    ])('saysTheDaemonIsOffWithoutSayingItWaitsForApproval %j', async (ping) => {
+        const d = daemonDeps({ kind: 'no-desktop' }, { pingDaemon: vi.fn(async () => ping) })
+        expect(await requestFromDesktop(openRequest, d, new AbortController().signal)).toEqual({ kind: 'daemon-unavailable' })
+        expect(d.onProgress).not.toHaveBeenCalled()
+        expect(d.daemonRequest).not.toHaveBeenCalled()
+    })
+
+    it.each([
+        { children: [] },
+        { error: 'Request failed: /list, The operation was aborted due to timeout' },
+    ])('stillAsksADaemonThatAnswersOrIsOnlySlow %j', async (ping) => {
+        const d = daemonDeps({ kind: 'no-desktop' }, { pingDaemon: vi.fn(async () => ping) })
+        expect(await requestFromDesktop(openRequest, d, new AbortController().signal)).toEqual({ kind: 'no-desktop' })
+        expect(d.onProgress).toHaveBeenCalledWith('waiting-desktop')
     })
 
     it('staysWithTheInstalledDesktopWhenThereIsOne', async () => {
