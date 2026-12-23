@@ -889,9 +889,11 @@ desired Claude account for this PC, and for a member's own binding Studio must a
 `SETUP_TOKEN_DAEMON_NO_ASSIGNMENT` or `SETUP_TOKEN_DAEMON_MACHINE_FORBIDDEN`. An account
 that is used up, refused or could not be checked is not revoked. The recorded binding is
 deleted with a durable ACK before the environment is returned, and machine-v2 bindings are
-never released. A session asks only when a start is blocked, never for input an earlier
-provider may have run, and an older daemon's refusal leaves it as before. A message that
-carries `personalClaudeBlocked` is refused instead of running on this PC's own login.
+never released. A session asks when a start is blocked, never for input an earlier provider
+may have run, or when its account refused an answer (authentication or usage limit) and no
+other account could take over; that answer is continued, not repeated. An older daemon's
+refusal leaves it as before. A message that carries `personalClaudeBlocked` is refused
+instead of running on this PC's own login.
 [Policy](https://github.com/buzzni/aplus-dev-studio-desktop/blob/main/docs/processes/setup-token-execution.md).
 
 ## Shared-machine setup-token rotation v2

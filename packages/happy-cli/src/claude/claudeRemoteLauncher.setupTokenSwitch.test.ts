@@ -2242,6 +2242,10 @@ describe('going on after the organization took the account of this conversation 
     const REVOKED = 'Failed to authenticate. API Error: 401 OAuth access token has been revoked.';
     const unauthorized = [{ ...assistant('unauthorized'), error: 'authentication_failed', message: { ...assistant('unauthorized').message, content: [{ type: 'text', text: REVOKED }] } },
         { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [REVOKED], uuid: 'result-unauthorized' }];
+    // As Claude Code 2.1.337 reports a usage limit.
+    const LIMIT = "You've hit your 5-hour limit · resets 4:20pm (Asia/Seoul)";
+    const usedUp = [refused, { ...assistant('used-up'), error: 'rate_limit', message: { ...assistant('used-up').message, content: [{ type: 'text', text: LIMIT }] } },
+        { type: 'result', subtype: 'success', is_error: true, result: LIMIT, api_error_status: 429, uuid: 'result-used-up' }];
     const actorOf = (text: string) => ({ companyId: 'org-a', machineId: 'pc-a', sessionId: 'happy-session-1',
         requestId: randomUUID(), contentHash: createHash('sha256').update(text).digest('hex'), proof: 'signed.proof' });
     /** The start checks of an account that is gone: a shared PC refuses, Studio lets a member's own binding wait. */
@@ -2425,6 +2429,8 @@ describe('going on after the organization took the account of this conversation 
         ['shared', 'answers with the refusal', unauthorized],
         ['bound', 'answers with the refusal', unauthorized],
         ['bound', 'ends on the refusal', [new Error(REVOKED)]],
+        ['shared', 'answers with its usage limit', usedUp],
+        ['bound', 'answers with its usage limit', usedUp],
     ] as const)('continues the turn a revoked account refused (%s, the provider %s)', async (account, _how, refusal) => {
         const c = conversation(account, 2, { reply: (_input, generation) => generation === 1 ? refusal : answered('continued') });
         c.queue.push('long work', MODE);
