@@ -3022,6 +3022,7 @@ export async function runCodex(opts: {
 
                 let routingApplied = false;
                 let preparedContinuation: ReturnType<typeof deferredContinuation.prepare> = null;
+                let mcpReadiness: Promise<void> | null = null;
                 try {
                     if (clearRecoveryError) throw clearRecoveryError;
                     // Only a blocked session waits here; an extra await would let a kill land mid-preparation.
@@ -3098,33 +3099,42 @@ export async function runCodex(opts: {
                             grantId: agentPlanLaunch.descriptor.grantId,
                         }).catch((error) => logger.warn('[codex] Agent plan thread marker not written', error));
                     }
-                    const runtimeRecovery = await measure('mcp-recovery', () => mcpRuntimeRecovery.recoverBeforeTurn({
-                        threadId: activeThreadId,
-                        mcpServers: mcpSync.mcpServers,
-                        expectedServerNames: listConfiguredExternalServices(mcpSync.mcpServers),
-                        developerInstructions: currentDeveloperInstructions,
-                        includeRuntimeStatuses: true,
-                        measure: latency ? measure : undefined,
-                    }));
-                    await measure('mcp-status', () => reportMcpStatuses(runtimeRecovery.runtimeStatuses));
-                    if (runtimeRecovery.status !== 'ready') {
-                        const metadataStatuses = buildCodexMcpRecoveryMetadataStatuses({
-                            recovery: runtimeRecovery,
-                            connectorNames: readExpectedConnectors(),
-                            checkedAt: Date.now(),
-                        });
-                        for (const metadataStatus of metadataStatuses) {
-                            session.updateMetadata((currentMetadata) => ({
-                                ...currentMetadata,
-                                mcpServers: [
-                                    ...(currentMetadata.mcpServers ?? []).filter(
-                                        (server) => server.name !== metadataStatus.name,
-                                    ),
-                                    metadataStatus,
-                                ],
-                            }));
+                    /*
+                     * A new thread spends seconds here while its MCP servers start. Event memory needs nothing from
+                     * it, so an ordinary turn recalls it meanwhile and joins below, before any further Codex request
+                     * (aplus-dev-studio-desktop specs/saycode-end-to-end-speed-architecture).
+                     */
+                    mcpReadiness = (async () => {
+                        const runtimeRecovery = await measure('mcp-recovery', () => mcpRuntimeRecovery.recoverBeforeTurn({
+                            threadId: activeThreadId,
+                            mcpServers: mcpSync.mcpServers,
+                            expectedServerNames: listConfiguredExternalServices(mcpSync.mcpServers),
+                            developerInstructions: currentDeveloperInstructions,
+                            includeRuntimeStatuses: true,
+                            measure: latency ? measure : undefined,
+                        }));
+                        await measure('mcp-status', () => reportMcpStatuses(runtimeRecovery.runtimeStatuses));
+                        if (runtimeRecovery.status !== 'ready') {
+                            const metadataStatuses = buildCodexMcpRecoveryMetadataStatuses({
+                                recovery: runtimeRecovery,
+                                connectorNames: readExpectedConnectors(),
+                                checkedAt: Date.now(),
+                            });
+                            for (const metadataStatus of metadataStatuses) {
+                                session.updateMetadata((currentMetadata) => ({
+                                    ...currentMetadata,
+                                    mcpServers: [
+                                        ...(currentMetadata.mcpServers ?? []).filter(
+                                            (server) => server.name !== metadataStatus.name,
+                                        ),
+                                        metadataStatus,
+                                    ],
+                                }));
+                            }
                         }
-                    }
+                    })();
+                    // Reported where the turn joins it; an exit in between only waits for it in `finally`.
+                    mcpReadiness.catch(() => undefined);
 
                     const literalTurnText = !!message.mode.skill || message.channelRequestId !== undefined;
                     if (canApplyContinuation && !literalTurnText) {
@@ -3158,6 +3168,7 @@ export async function runCodex(opts: {
                         return !owningForegroundSignal.aborted && !inputWasStopped();
                     };
                     if (goalCommand) {
+                        await mcpReadiness;
                         const cancelled = () => owningForegroundSignal.aborted || inputWasStopped() || messageQueue.revalidateBatch(message) !== message;
                         if (cancelled()) continue;
                         const activates = goalCommand.type === 'set' && !managedStartup;
@@ -3201,8 +3212,23 @@ export async function runCodex(opts: {
                         });
                         continue;
                     }
+                    const recallMemory = () => recallHost
+                        ? recallHost.recall({
+                            threadId: activeThreadId,
+                            prompt: message.message,
+                            resumed: recallResumedThread,
+                            signal: owningForegroundSignal,
+                        })
+                        : null;
+                    // Only a channel turn can still be refused; it recalls below, once its permit is granted.
+                    let memoryRecall = message.channelRequestId === undefined ? await recallMemory() : null;
+                    await mcpReadiness;
+                    mcpReadiness = null;
+                    if (owningForegroundSignal.aborted) continue;
                     /*
-                     * Lessons are recalled here, immediately before the input is
+                     * Lessons stay after the join: their host usually becomes ready during the MCP wait, once
+                     * Desktop has bound the session to its project, and a refusal before that backs off for seconds.
+                     * They are recalled here, immediately before the input is
                      * assembled, and on a bounded budget: a slow or unreachable
                      * memory service costs this turn nothing. The review signal
                      * stops memory work when a new message arrives without
@@ -3242,14 +3268,7 @@ export async function runCodex(opts: {
                     // Approval awaited: foreground cancellation must be checked again before
                     // running the host worker.
                     if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
-                    const memoryRecall = recallHost
-                        ? await recallHost.recall({
-                            threadId: activeThreadId,
-                            prompt: message.message,
-                            resumed: recallResumedThread,
-                            signal: owningForegroundSignal,
-                        })
-                        : null;
+                    if (message.channelRequestId !== undefined) memoryRecall = await recallMemory();
                     // A dispatched host worker can still be aborted. Do not send the provider
                     // a cancelled turn or consume its pending startup context in that case.
                     if (owningForegroundSignal.aborted) { lessonProposalTurn.cancel(); continue; }
@@ -3598,6 +3617,8 @@ export async function runCodex(opts: {
                     activeLessonTurn?.detail.abort();
                     activeLessonTurn = null;
                     lessonProposalTurn.cancel();
+                    // A reconnect still running would touch the next turn's thread.
+                    if (mcpReadiness) await mcpReadiness.catch(() => undefined);
                     // specs/linux-checkpoint-enforcement-backend R4 — the checkpoint turn is opened before
                     // codex is spawned, so a message that never reached completeTurn (refused turn, resume
                     // failure, thrown dispatch) would otherwise leave the turn open and block the next gate.

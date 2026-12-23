@@ -144,6 +144,27 @@ describe('Codex event-memory host', () => {
         expect(await host!.recall(turn())).toEqual({ reason: 'empty', context: '' });
     });
 
+    // CML counts a recalled prompt as checked, so the reworded message after a stop finds nothing by itself.
+    it('hands a recall that never reached the provider to the next message only', async () => {
+        const { options } = fixture(`const start = input.hook_event_name === 'SessionStart';
+            const context = start ? 'startup' : /^새 질문/.test(input.prompt) ? 'found: ' + input.prompt : '';
+            process.stderr.write('[cml-recall] '+JSON.stringify({version:1,event:input.hook_event_name,stage:'complete',outcome:context ? 'selected' : 'empty'})+'\\n');
+            process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:input.hook_event_name,additionalContext:context}}));`);
+        const host = (await prepareCodexRecallHost(options))!;
+        const ask = (prompt: string, threadId = 'native-thread') => host.recall(turn({ prompt, threadId }));
+        expect(await ask('새 질문 하나')).toMatchObject({ context: 'startup\n\nfound: 새 질문 하나' });
+        // Stopped before submission: the similar message still gets what was found, as pending startup context does.
+        expect(await ask('비슷한 질문')).toEqual({ reason: 'context_returned', context: 'startup\n\nfound: 새 질문 하나', startupIncluded: true });
+        expect(await ask('더 비슷한 질문')).toMatchObject({ context: 'startup' });
+        // A message with its own result replaces the held one, and submission ends the hold.
+        await ask('새 질문 둘');
+        expect(await ask('새 질문 셋')).toMatchObject({ context: 'startup\n\nfound: 새 질문 셋' });
+        host.markSubmitted('native-thread', true);
+        expect(await ask('비슷한 질문')).toEqual({ reason: 'empty', context: '' });
+        await ask('새 질문 넷');
+        expect(await ask('비슷한 질문', 'another-thread')).toMatchObject({ context: 'startup' });
+    });
+
     it('does not hide failed startup behind an empty prompt query', async () => {
         const { options } = fixture(`const warm = input.hook_event_name === 'SessionStart';
             process.stderr.write('[cml-recall] '+JSON.stringify({version:1,event:input.hook_event_name,stage:warm?'service':'complete',outcome:warm?'error':'empty'})+'\\n');

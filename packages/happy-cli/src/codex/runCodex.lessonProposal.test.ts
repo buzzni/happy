@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PendingAttachment } from '@/utils/MessageQueue2';
 
 const fixture = vi.hoisted(() => ({
     readProjectLesson: undefined as undefined | ((id: string) => Promise<unknown>),
@@ -13,6 +14,8 @@ const fixture = vi.hoisted(() => ({
     closeQueue: null as null | (() => void),
     onSend: null as null | (() => Promise<void>),
     onSteer: null as null | (() => Promise<void>),
+    onMcpRecovery: null as null | (() => Promise<void>),
+    nextBatch: null as null | { message: string; attachments: PendingAttachment[] },
     proposal: { name: 'Verified recovery' },
     statusProbeFails: false,
     authBlocked: null as null | 'limit-reached' | 'recovers',
@@ -45,7 +48,9 @@ vi.mock('@/utils/MessageQueue2', async (original) => {
         constructor(hash: (mode: T) => string) { super(hash); fixture.closeQueue = () => this.close(); }
         async waitForMessagesAndGetAsString(signal?: AbortSignal) {
             const batch = await super.waitForMessagesAndGetAsString(signal);
-            return batch ? { ...batch,
+            const nextBatch = fixture.nextBatch;
+            fixture.nextBatch = null;
+            return batch ? { ...batch, ...nextBatch,
                 ...(fixture.requestIds ? { requestIds: fixture.requestIds } : {}),
                 ...(fixture.channelRequestId ? { channelRequestId: fixture.channelRequestId } : {}),
             } : batch;
@@ -74,7 +79,7 @@ vi.mock('@/codex/codexSkills', () => ({ discoverCodexSkillCommands: vi.fn(async 
 vi.mock('@/aplus/fetchAplusMcpServers', async (original) => ({ ...await original<typeof import('@/aplus/fetchAplusMcpServers')>(), fetchAplusMcpConfigSnapshot: vi.fn(async () => null) }));
 vi.mock('@/codex/codexMcpConfigSynchronizer', () => ({ CodexMcpConfigSynchronizer: class { mcpServers = {}; aplusServers = {}; sync = async () => ({ mcpServers: this.mcpServers }); } }));
 vi.mock('@/codex/codexMcpRuntimeRecovery', () => ({ CodexMcpRuntimeRecovery: class {
-    recoverBeforeTurn = async () => ({ status: 'ready' });
+    recoverBeforeTurn = async () => { await fixture.onMcpRecovery?.(); return { status: 'ready' }; };
     readStatuses = async () => {
         if (fixture.statusProbeFails) throw new Error('app-server status probe failed');
         return [];
@@ -135,7 +140,7 @@ afterEach(() => {
     }
     fixture.readThread.mockReset().mockResolvedValue({ thread: { id: 'thread', path: '/tmp/native-rollout.jsonl' } });
     fixture.completedTurnId = 'native-completed-turn';
-    fixture.requestIds = undefined; fixture.channelRequestId = undefined; vi.unstubAllEnvs(); vi.restoreAllMocks(); vi.clearAllMocks(); fixture.submit = null; fixture.onSend = null; fixture.onSteer = null; fixture.steerText = ''; fixture.statusProbeFails = false; fixture.authBlocked = null; fixture.completedThread = null; fixture.session.sendTurnLatency.mockReset(); });
+    fixture.requestIds = undefined; fixture.channelRequestId = undefined; vi.unstubAllEnvs(); vi.restoreAllMocks(); vi.clearAllMocks(); fixture.submit = null; fixture.onSend = null; fixture.onSteer = null; fixture.onMcpRecovery = null; fixture.nextBatch = null; fixture.steerText = ''; fixture.statusProbeFails = false; fixture.authBlocked = null; fixture.completedThread = null; fixture.session.sendTurnLatency.mockReset(); });
 
 // specs/checkpoint-local-history — Codex keeps its process across turns and records the folder
 // before dispatch and after the turn, including a turn the provider failed.
@@ -367,6 +372,84 @@ describe('Codex foreground lesson proposal wiring', () => {
             expect(close).toHaveBeenCalledOnce();
         },
     );
+
+    // aplus-dev-studio-desktop specs/saycode-end-to-end-speed-architecture — a new conversation spent the
+    // MCP startup wait and the memory hooks one after the other, though neither needs the other's result.
+    it.each(['turn', 'channel', 'goal', 'abort', 'image_refused', 'mcp_failed'] as const)('recalls memory while MCP servers start and continues only once they settled (%s)', async (scenario) => {
+        for (const key of Object.keys(process.env)) {
+            if (/^(HAPPY_RECONNECT_|HAPPY_INITIAL_|HAPPY_FORK|HAPPY_MANAGED_|SAYCODE_PROVIDER_|HAPPY_AUTOMATION_)/.test(key)) vi.stubEnv(key, undefined);
+        }
+        fixture.aborted = false;
+        vi.stubEnv('HAPPY_INITIAL_PROMPT', scenario === 'goal' ? '/goal 보고서 작성' : '첫 질문');
+        if (scenario === 'image_refused') fixture.nextBatch = { message: '', attachments: [{ data: new Uint8Array([1]), mimeType: 'text/plain', name: '메모.txt' }] };
+        fixture.onSend = async () => { fixture.closeQueue?.(); };
+        const queueNextMessage = () => fixture.session.onUserMessage.mock.calls[0][0]({ role: 'user', content: { type: 'text', text: '다음 질문' } });
+        let recoveries = 0;
+        let settled = false;
+        let release!: () => void;
+        const startup = new Promise<void>(resolve => { release = resolve; });
+        fixture.onMcpRecovery = async () => {
+            recoveries += 1;
+            if (scenario === 'image_refused' && recoveries === 1) await queueNextMessage();
+            await startup;
+            settled = true;
+            if (scenario === 'mcp_failed') throw new Error('recovery failed');
+        };
+        const permit = vi.fn(async () => { expect(settled).toBe(true); return true; });
+        if (scenario === 'channel') {
+            fixture.channelRequestId = 'channel-request';
+            const { ChannelPromptAcceptance } = await import('@/channel/channelPromptAcceptance');
+            vi.spyOn(ChannelPromptAcceptance.prototype, 'prepareExecution').mockImplementation(permit);
+            vi.spyOn(ChannelPromptAcceptance.prototype, 'beginExecution').mockReturnValue(true);
+        }
+        const memory = await import('@/memory/codexRecallHost');
+        const recall = vi.fn(async () => {
+            if (scenario === 'abort' && recall.mock.calls.length === 1) {
+                await queueNextMessage();
+                const abort = fixture.session.rpcHandlerManager.registerHandler.mock.calls.find(([name]) => name === 'abort')![1] as () => Promise<unknown>;
+                await abort();
+                return { reason: 'cancelled' as const, context: '' };
+            }
+            return { reason: 'context_returned' as const, context: 'Historical memory reference', startupIncluded: true as const };
+        });
+        vi.spyOn(memory, 'prepareCodexRecallHost').mockResolvedValue({ recall, markSubmitted: vi.fn() });
+        const turn = { supportsLessonLookup: false, recall: vi.fn(async () => ({ outcome: 'no_match' as const })), acknowledge: vi.fn() };
+        const review = { prepareReviewTurn: vi.fn(async () => ({ revision: 9 })), reviewFinishedTurn: vi.fn(async () => 'reviewed' as const) };
+        const { runCodex } = await import('./runCodex');
+        const running = runCodex({ principal: { kind: 'account', credentials: { token: 'test-token' } as never },
+            noSandbox: true, lessons: { turn, review, sessionKind: 'foreground' } });
+        const overlaps = scenario === 'turn' || scenario === 'abort' || scenario === 'mcp_failed';
+        try {
+            await vi.waitFor(() => expect(recoveries).toBe(1), { timeout: 10_000 });
+            if (overlaps) await vi.waitFor(() => expect(recall).toHaveBeenCalledOnce());
+            await new Promise(resolve => setTimeout(resolve, 50));
+            // A stopped or refused message must not let the next one start on a thread still reconnecting.
+            expect(recoveries).toBe(1);
+            expect(recall).toHaveBeenCalledTimes(overlaps ? 1 : 0);
+            // The lesson host becomes ready during this wait; asking it earlier drops the first turn's lessons.
+            expect(turn.recall).not.toHaveBeenCalled();
+            expect(review.prepareReviewTurn).not.toHaveBeenCalled();
+            expect(permit).not.toHaveBeenCalled();
+            expect(fixture.send).not.toHaveBeenCalled();
+        } finally {
+            if (scenario === 'mcp_failed') fixture.closeQueue?.();
+            release();
+            await running;
+        }
+        if (scenario === 'mcp_failed') {
+            expect(fixture.send).not.toHaveBeenCalled();
+            expect(fixture.session.sendSessionEvent.mock.calls.map(([event]) => event))
+                .toContainEqual({ type: 'message', message: 'Process exited unexpectedly' });
+            return;
+        }
+        expect(fixture.send).toHaveBeenCalledOnce();
+        expect(turn.recall).toHaveBeenCalledOnce();
+        expect(recall).toHaveBeenCalledTimes(scenario === 'abort' ? 2 : 1);
+        expect(fixture.send.mock.calls[0][0]).toContain('Historical memory reference');
+        const sent = scenario === 'goal' ? '보고서 작성' : scenario === 'abort' || scenario === 'image_refused' ? '다음 질문' : '첫 질문';
+        expect(fixture.send.mock.calls[0][0]).toContain(sent);
+        expect(permit).toHaveBeenCalledTimes(scenario === 'channel' ? 1 : 0);
+    });
 
     it.each(['context_returned', 'hook_diagnostic'] as const)('assembles only successful host memory and commits it at provider acceptance (%s)', async (reason) => {
         for (const key of Object.keys(process.env)) {
@@ -731,7 +814,8 @@ describe('Codex foreground lesson proposal wiring', () => {
         expect(discard).toHaveBeenCalledWith(['cancelled-request', 'merged-request'], 'cancelled');
         expect(review.prepareReviewTurn).toHaveBeenCalledOnce();
         expect(fixture.send).not.toHaveBeenCalled();
-        expect(recall).not.toHaveBeenCalled();
+        // The memory hooks ran during the MCP wait, before the stop; the undelivered startup context stays pending.
+        expect(recall).toHaveBeenCalledOnce();
         expect(markSubmitted).not.toHaveBeenCalled();
         expect(review.reviewFinishedTurn).not.toHaveBeenCalled();
     });
