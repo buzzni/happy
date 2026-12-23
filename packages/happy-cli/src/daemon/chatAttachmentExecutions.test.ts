@@ -29,6 +29,18 @@ function fixture() {
 }
 
 describe('chat attachment execution evidence', () => {
+    it('only attests a registered document digest during the same live execution', () => {
+        const { authority, changeCredential } = fixture()
+        const digest = 'A'.repeat(64)
+        authority.record('session-1', 'claude', 'personal-subscription')
+        const execution = authority.read('session-1')!
+        expect(authority.readForApproval('session-1', execution.executionId, digest)).toBeNull()
+        expect(authority.rememberUpload('session-1', 'another-execution', digest)).toBe(false)
+        expect(authority.rememberUpload('session-1', execution.executionId, digest)).toBe(true)
+        expect(authority.readForApproval('session-1', execution.executionId, digest)).toEqual(execution)
+        changeCredential('new-credential')
+        expect(authority.readForApproval('session-1', execution.executionId, digest)).toBeNull()
+    })
     it('reports the working directory and launch source of the live process without its credential identifier', () => {
         const { authority } = fixture()
         authority.record('session-1', 'claude', 'personal-subscription')

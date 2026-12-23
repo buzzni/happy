@@ -18,7 +18,7 @@ export function createChatAttachmentExecutions(deps: {
     isAlive: (session: TrackedSession) => boolean
     credentialRevision: (session: TrackedSession) => string
 }) {
-    const records = new WeakMap<TrackedSession, { evidence: ChatAttachmentExecution; revision: string } | null>()
+    const records = new WeakMap<TrackedSession, { evidence: ChatAttachmentExecution; revision: string; uploadedWords: Set<string> } | null>()
     const revoke = (session: TrackedSession) => { records.set(session, null) }
 
     function liveChild(sessionId: string): TrackedSession | null {
@@ -27,6 +27,19 @@ export function createChatAttachmentExecutions(deps: {
         if (children.length === 1 && child.startedBy === 'daemon' && deps.isAlive(child)) return child
         for (const session of children) revoke(session)
         return null
+    }
+
+    function currentRecord(sessionId: string) {
+        const session = liveChild(sessionId)
+        if (!session) return null
+        const record = records.get(session)
+        if (!record) return null
+        if (record.evidence.sessionId !== sessionId || record.evidence.workspaceRoot !== session.directory
+            || record.revision !== deps.credentialRevision(session)) {
+            revoke(session)
+            return null
+        }
+        return record
     }
 
     return {
@@ -42,19 +55,24 @@ export function createChatAttachmentExecutions(deps: {
             records.set(session, {
                 evidence: { version: 2, sessionId, executionId: randomUUID(), agent, appliedAiAuthSource, workspaceRoot },
                 revision: deps.credentialRevision(session),
+                uploadedWords: new Set(),
             })
         },
         read(sessionId: string): ChatAttachmentExecution | null {
-            const session = liveChild(sessionId)
-            if (!session) return null
-            const record = records.get(session)
-            if (!record) return null
-            if (record.evidence.sessionId !== sessionId || record.evidence.workspaceRoot !== session.directory
-                || record.revision !== deps.credentialRevision(session)) {
-                revoke(session)
-                return null
-            }
-            return { ...record.evidence }
+            const record = currentRecord(sessionId)
+            return record ? { ...record.evidence } : null
+        },
+        rememberUpload(sessionId: string, executionId: string, documentSha256: string): boolean {
+            const record = currentRecord(sessionId)
+            if (!record || record.evidence.executionId !== executionId) return false
+            if (!record.uploadedWords.has(documentSha256) && record.uploadedWords.size >= 512) return false
+            record.uploadedWords.add(documentSha256)
+            return true
+        },
+        readForApproval(sessionId: string, executionId: string, documentSha256: string): ChatAttachmentExecution | null {
+            const record = currentRecord(sessionId)
+            return record?.evidence.executionId === executionId && record.uploadedWords.has(documentSha256)
+                ? { ...record.evidence } : null
         },
         revoke,
     }

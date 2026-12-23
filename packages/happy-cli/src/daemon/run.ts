@@ -59,6 +59,7 @@ import { runManagedScript } from './automations/managedScriptRunner';
 import { ApiClient } from '@/api/api';
 import { TrackedSession, SessionEncryptionData } from './types';
 import { createChatAttachmentExecutions } from './chatAttachmentExecutions';
+import { createFasooAttachmentApproval } from './fasooAttachmentApproval';
 import { MachineMetadata, DaemonState, Metadata, Machine, Session, SPAWN_SESSION_KEY_CAPABILITY } from '@/api/types';
 import {
   type RecoverSessionOptions,
@@ -2067,6 +2068,7 @@ export async function startDaemon(): Promise<void> {
     /** Set once the machine sync client exists; an activation before that is published with the first metadata check. */
     let publishAgentBrowserCapability: (() => void) | undefined;
     let browserNativeDeviceSigner: BrowserNativeDeviceSigner | undefined;
+    let approveChatAttachmentRead: ReturnType<typeof createFasooAttachmentApproval> | undefined;
     let personalDesktopLogin: DesktopBrowserLoginDescriptor | undefined;
     const personalBrowserWatch = browserTaskBroker || process.env.HAPPY_BROWSER_TASK_RUNTIME_URL ? undefined : watchPersonalBrowserRuntime({
       desktopLogin: () => personalDesktopLogin,
@@ -4917,6 +4919,8 @@ export async function startDaemon(): Promise<void> {
       ...(admitSubprocess ? { admitSubprocess, reserveLegacyDispatch } : {}),
       getSetupTokenAccountSwitch: () => setupTokenAccountSwitch,
       readChatAttachmentExecution: chatAttachmentExecutions.read,
+      rememberChatAttachmentUpload: chatAttachmentExecutions.rememberUpload,
+      approveChatAttachmentRead: input => approveChatAttachmentRead?.(input) ?? Promise.resolve(null),
       getChildren: getCurrentChildren,
       stopSession,
       spawnSession: requestEnvironments.rememberSpawn(spawnSessionAdmitted),
@@ -5151,6 +5155,13 @@ export async function startDaemon(): Promise<void> {
     if (deviceKeys && deviceEnrollment) {
       const enrollment = deviceEnrollment;
       browserNativeDeviceSigner = createBrowserNativeDeviceProof({ keys: deviceKeys, pin: companyId => enrollment.orgPin(companyId) });
+      if (process.platform === 'win32' && autoConfirmOrigin) {
+        approveChatAttachmentRead = createFasooAttachmentApproval({
+          machineId, studioOrigin: autoConfirmOrigin, bearer: () => credentials.token,
+          proof: createBrowserNativeDeviceProof({ keys: deviceKeys, pin: companyId => enrollment.orgPin(companyId), proofKind: 'fasoo-native-device-proof' }),
+          readExecution: input => chatAttachmentExecutions.readForApproval(input.sessionId, input.executionId, input.documentSha256),
+        });
+      }
     }
     const apiMachine = contextWorkspace
       ? api.machineSyncClient(machine, deviceKeys, deviceEnrollment ?? undefined, initialDaemonState,
