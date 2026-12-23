@@ -2920,14 +2920,14 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   let sharedStartRoster: SharedStartRoster | null = null
   let sharedStartRosterRefresh: Promise<SharedStartRoster> | null = null
   /** No account change was asked of this daemon since that read, and the slot file still shows the account as read. */
-  async function sharedAccountUnchanged(roster: SharedStartRoster, managedAccountId: string) {
+  async function sharedAccountUnchanged(roster: SharedStartRoster, managedAccountId: string): Promise<boolean> {
     const generation = roster.generations.get(managedAccountId)
     if (!deps.readSwapRoster || generation === undefined || deps.now() < roster.readAt) return false
     const held = await readRoster().then(text => rosterHoldsSetupToken(text, managedAccountId, generation), () => false)
     return held && roster.revision === rosterRevision
   }
   /** Starts share a refresh, and its credential reads cannot overlap group sync or launch preparation. */
-  function refreshSharedStartRoster() {
+  function refreshSharedStartRoster(): Promise<SharedStartRoster> {
     const revision = rosterRevision
     return sharedStartRosterRefresh ??= serialize(async () => {
       const held = await sharedMachineCandidates()
@@ -3307,38 +3307,40 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   /** Overlapping checks share one read of the slot file. */
   let readingRoster: Promise<string> | undefined
   const readRoster = () => readingRoster ??= deps.readSwapRoster!().finally(() => { readingRoster = undefined })
-  /** The slot file still shows the list the CLI last answered. */
-  async function rosterVouches(cached: NonNullable<typeof setupTokenListCache>) {
-    if (!deps.readSwapRoster || deps.now() < cached.at) return false
+  /**
+   * The list the CLI last answered still holds: the slot file shows the same accounts. A PC without such a file, or with
+   * one that cannot tell, keeps the short TTL; a file that shows other accounts must be confirmed by the CLI.
+   */
+  async function listStillHolds(cached: NonNullable<typeof setupTokenListCache>): Promise<boolean> {
+    if (deps.now() < cached.at) return false
     const started = deps.now()
-    const matches = await readRoster().then(text => matchesSetupTokenRoster(text, cached.accounts), () => false)
-    if (!matches || cached !== setupTokenListCache) return false
-    logger.debug(`[timing] setup-token roster matched ${deps.now() - started}ms`)
-    return true
+    const matches = deps.readSwapRoster ? await readRoster().then(text => matchesSetupTokenRoster(text, cached.accounts), () => null) : null
+    if (matches === false || cached !== setupTokenListCache) return false
+    if (matches) logger.debug(`[timing] setup-token roster matched ${deps.now() - started}ms`)
+    return matches ?? deps.now() - cached.at < SETUP_TOKEN_LIST_CACHE_MS
   }
   let confirmingList: Promise<unknown> | undefined
   /**
    * Checked outside the credential queue: a mutation empties the cache when it is asked for, before it queues, so no
    * pending mutation can change a cached list. A turn must not wait there for a launch, a sync or a confirmation.
    */
-  async function setupTokenAccounts() {
+  async function setupTokenAccounts(): Promise<Array<{ managedAccountId: string; disabled: boolean }>> {
     const cached = setupTokenListCache
-    if (!cached || !deps.readSwapRoster) return readSetupTokenAccounts()
     const forget = () => { if (cached === setupTokenListCache) setupTokenListCache = null }
-    if (!await rosterVouches(cached)) {
-      // A changed or unreadable roster must be confirmed by the CLI.
+    if (!cached || !await listStillHolds(cached)) {
       forget()
       return readSetupTokenAccounts()
     }
     if (deps.now() - cached.at >= ROSTER_RECHECK_MS) {
       const revision = rosterRevision
-      // Unconfirmed: the next turn waits for the CLI and reports its failure.
-      confirmingList ??= serialize(() => listSetupTokenAccounts(revision)).catch(forget).finally(() => { confirmingList = undefined })
+      // Another read that ran first has confirmed it already. Unconfirmed: the next turn waits for the CLI and reports its failure.
+      confirmingList ??= serialize(async () => { if (cached === setupTokenListCache) await listSetupTokenAccounts(revision) })
+        .catch(forget).finally(() => { confirmingList = undefined })
     }
     return cached.accounts
   }
 
-  async function listSetupTokenAccounts(revision: number) {
+  async function listSetupTokenAccounts(revision: number): Promise<Array<{ managedAccountId: string; disabled: boolean }>> {
     const result = await deps.execFile('cswap', ['list', '--json'], {
       maxOutputBytes: MAX_PAYLOAD_BYTES,
       timeoutMs: CLAUDE_STATUS_TIMEOUT_MS,
@@ -3351,11 +3353,9 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     // revision must not cache the list it reads before that mutation runs.
     const revision = rosterRevision
     return serialize(async () => {
+      // A launch or another read may have left a list while this one waited, and a mutation may have run since.
       const cached = setupTokenListCache
-      const age = cached ? deps.now() - cached.at : Number.POSITIVE_INFINITY
-      // With a slot file only a read that finished while this one waited leaves a list here.
-      if (cached && age >= 0 && (deps.readSwapRoster || age < SETUP_TOKEN_LIST_CACHE_MS)) return cached.accounts
-      return listSetupTokenAccounts(revision)
+      return cached && await listStillHolds(cached) ? cached.accounts : listSetupTokenAccounts(revision)
     })
   }
   return { warmWindowsCapabilities, orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined), true), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {

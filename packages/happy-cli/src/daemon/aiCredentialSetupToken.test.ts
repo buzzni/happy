@@ -499,7 +499,7 @@ describe('managed Claude setup-token runtime', () => {
     expect(cswap()).toBe(before)
 
     clock.now += 60_000
-    const exports = cswap('export')
+    const exports = cswap('export'), lists = cswap('list')
     let release!: () => void
     machine.execFile.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ stdout: MARKER, stderr: '' }) }))
     // The refresh now holds the credential queue, and neither of this turn's two reads waits for it.
@@ -508,6 +508,20 @@ describe('managed Claude setup-token runtime', () => {
     expect(cswap('export')).toBe(exports)
     release()
     await vi.waitFor(() => expect(cswap('export')).toBe(exports + 1))
+    await new Promise(resolve => setImmediate(resolve))
+    expect(cswap('list')).toBe(lists + 1)
+  })
+
+  it('does not answer a turn with the list a launch read before the account change the turn waited for', async () => {
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { readSwapRoster: async () => slotFile(machine.state.slots) })
+    const { runtime } = machine
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    const launch = runtime.sessionEnvironment('claude', { kind: 'claude-setup-token', managedAccountId: A,
+      groupScope: 'company-1', credentialGeneration: 1, bindingGrant: bindingGrant() })
+    const change = runtime.groupSync(sync(2, payload(managed(B, 1, fakeToken('b')))))
+    const turn = runtime.setupTokenAccounts()
+    await Promise.all([launch, change])
+    expect(await turn).toEqual([{ managedAccountId: B, disabled: false }])
   })
 
   it.each([

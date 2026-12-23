@@ -1,3 +1,7 @@
+/**
+ * Reads cswap's own slot file to tell whether the accounts it last listed are still there, so that a turn does not
+ * have to start cswap. The file never adds an account or a right: what it cannot confirm, the CLI answers.
+ */
 import { isAbsolute, join } from 'node:path'
 import { managedSetupTokenId } from './claudeSetupToken'
 
@@ -47,12 +51,14 @@ function rosterAccounts(text: string): Array<Account & { credentialGeneration: u
 }
 
 /**
- * Compares only the two fields used by turn admission with a successful CLI observation.
+ * Compares only the two fields used by turn admission with a successful CLI observation; null when the file cannot
+ * tell: not in the known shape, or the CLI named no account it could confirm.
  * Never introduce a new account, issue a credential or authorize a launch from the file.
  */
-export function matchesSetupTokenRoster(text: string, expected: readonly Account[]): boolean {
+export function matchesSetupTokenRoster(text: string, expected: readonly Account[]): boolean | null {
   const accounts = rosterAccounts(text)
-  return !!accounts && expected.length > 0 && accounts.length === expected.length
+  if (!accounts || (expected.length === 0 && accounts.length === 0)) return null
+  return accounts.length === expected.length
     && accounts.every((account, index) => account.managedAccountId === expected[index]!.managedAccountId && account.disabled === expected[index]!.disabled)
 }
 

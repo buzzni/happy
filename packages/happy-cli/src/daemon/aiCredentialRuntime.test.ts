@@ -4966,19 +4966,40 @@ describe('Windows turn admission', () => {
     expect(swapRosterPath('/home/작업', { XDG_DATA_HOME: '~/data' }, 'linux')).toBeNull()
   })
 
-  it('does not accept a missing, malformed, duplicated or replaced local roster', async () => {
-    let text = ''
+  it('asks the CLI at once when the local roster shows other accounts, and after ten seconds when it cannot tell', async () => {
+    let text = '', now = 0, asked = 1
     const execFile = vi.fn(async () => listed())
-    const { runtime } = setup({ execFile, readSwapRoster: async () => {
+    const { runtime } = setup({ execFile, now: () => now, readSwapRoster: async () => {
       if (!text) throw new Error('locked')
       return text
     } })
     await runtime.setupTokenAccounts()
-    for (text of ['', '{', '{"sequence":[],"accounts":{}}', roster().replace('[1]', '[1,1]'),
-      roster().replace('false', '"false"'), roster().replace(id, '22222222-2222-4222-8222-222222222222')]) {
+    for (text of ['{"sequence":[],"accounts":{}}', roster().replaceAll(id, '22222222-2222-4222-8222-222222222222')]) {
       await runtime.setupTokenAccounts()
+      expect(execFile).toHaveBeenCalledTimes(++asked)
     }
-    expect(execFile).toHaveBeenCalledTimes(7)
+    // Missing, malformed, duplicated or half replaced: the CLI's last answer stands as briefly as it does without a roster.
+    for (text of ['', '{', roster().replace('[1]', '[1,1]'), roster().replace('false', '"false"'), roster().replace(id, '22222222-2222-4222-8222-222222222222')]) {
+      now += 9_999
+      await runtime.setupTokenAccounts()
+      expect(execFile).toHaveBeenCalledTimes(asked)
+      now += 1
+      await runtime.setupTokenAccounts()
+      expect(execFile).toHaveBeenCalledTimes(++asked)
+    }
+  })
+
+  it('does not list the accounts again for every turn on a PC that holds none', async () => {
+    let now = 0
+    const execFile = vi.fn(async () => ({ stdout: JSON.stringify({ schemaVersion: 1, activeAccountNumber: null, accounts: [] }), stderr: '' }))
+    const { runtime } = setup({ execFile, now: () => now, readSwapRoster: async () => '{"sequence":[],"accounts":{}}' })
+    expect(await runtime.setupTokenAccounts()).toEqual([])
+    now += 9_999
+    expect(await runtime.setupTokenAccounts()).toEqual([])
+    expect(execFile).toHaveBeenCalledTimes(1)
+    now += 1
+    await runtime.setupTokenAccounts()
+    expect(execFile).toHaveBeenCalledTimes(2)
   })
 
   it('shares only overlapping capability commands and retries after failure', async () => {
