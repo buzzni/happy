@@ -183,6 +183,8 @@ import { createOrgEndpointStartReporter } from './orgLlmEndpointStartReport';
 import { isOrgEndpointBoundMetadata, orgEndpointParentRefusal } from './orgEndpointSessionMarker';
 import { createSetupTokenCapacityFence, proveCapacityProcessesStopped } from './setupTokenCapacityFence';
 import { createCollectorSchedule } from './collectorSchedule';
+import { createMemberAiQuotaSchedule } from './memberAiQuotaSchedule';
+import { readClaudeQuota, readCodexQuota } from '@/usage/localAiQuota';
 import { freshResumeSelection, organizationResumeRefusal, resumeSetupTokenEnvironment, shareResumeInFlight, type ResumeAuthRequirement, type ResumedCredentials } from './resumeSetupTokenRebind';
 import type { AiAuthSource } from '@/usage/aiAuthSource';
 import { detectCLIAvailability } from '@/utils/detectCLI';
@@ -5667,7 +5669,14 @@ export async function startDaemon(): Promise<void> {
       if (apiMachine.getConnectionHealth().connected) void collectorSchedule.tick();
     }, 60_000);
     collectorScheduleTimer.unref();
-    const stopPersonalProbes = () => { clearInterval(personalProbeTimer); clearInterval(collectorScheduleTimer); aiCredentialRuntime.stopPersonalScheduler(); };
+    // aplus specs/member-ai-quota — what is left of the member's own subscriptions, while their organization asks for it.
+    const memberAiQuotaSchedule = createMemberAiQuotaSchedule({ studioOrigin: trustedStudioOrigin, machineId, bearer: () => credentials.token, fetch,
+      readers: [() => readClaudeQuota(), () => readCodexQuota()] });
+    const memberAiQuotaTimer = setInterval(() => {
+      if (apiMachine.getConnectionHealth().connected) void memberAiQuotaSchedule.tick();
+    }, 60_000);
+    memberAiQuotaTimer.unref();
+    const stopPersonalProbes = () => { clearInterval(personalProbeTimer); clearInterval(collectorScheduleTimer); clearInterval(memberAiQuotaTimer); aiCredentialRuntime.stopPersonalScheduler(); };
     stopClaudeSwapSupervisor = () => { stopPersonalProbes(); claudeSwapSupervisor.shutdown(); };
 
     resolveManagedAiCredentialEnvironment = (agent, selection, recorded) => selection?.kind === 'personal-endpoint' ? Promise.reject(Error('PERSONAL_ENDPOINT_WORKSPACE_REQUIRED')) : aiCredentialRuntime.sessionEnvironment(agent, selection, recorded);
