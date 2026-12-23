@@ -54,7 +54,7 @@ type Slot = { number: number; email: string; organizationUuid?: string; usageSta
 
 // A stateful stand-in for cswap. `marked` keeps managed metadata like the token runtime; an
 // unmarked build drops it, as upstream does.
-function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { windowsSwapIdentity?: () => Promise<string | null>; readWindowsSwapRoster?: () => Promise<string>; runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
+function fakeMachine(initial: Slot[], activeAccountNumber: number | null, options: { windowsSwapIdentity?: () => Promise<string | null>; readSwapRoster?: () => Promise<string>; runtime?: 'marked' | 'unmarked' | 'missing'; ignoreForce?: boolean; tokenRuntimeStatus?: string; files?: Map<string, string>; binding?: false | 'key-unavailable'; env?: Record<string, string | undefined>; capabilities?: Record<string, unknown>; listFails?: boolean; captureFails?: boolean; clock?: { now: number }; advanceOnExport?: number; advanceOnNonceWrite?: number; durability?: 'missing' | 'file-fails' | 'directory-fails'; machineId?: string; machineAuthority?: () => Promise<void>; machineStart?: () => Promise<void>; cswapVersion?: string; noUv?: boolean; noUvPython?: boolean; platform?: NodeJS.Platform; readError?: string; keychain?: Record<string, number>; overlap?: { exportStarted: boolean; listSawExport: boolean[] }; hangingExport?: { cancelled: boolean }; inUse?: () => string[]; sharedChoose?: AiCredentialRuntimeDependencies['sharedChoose'] } = {}) {
   const kind = options.runtime ?? 'marked'
   const state = { slots: [...initial], active: activeAccountNumber }
   const calls: Array<{ command: string; args: string[] }> = []
@@ -132,7 +132,7 @@ function fakeMachine(initial: Slot[], activeAccountNumber: number | null, option
   })
   const runtime = createAiCredentialRuntime({
     windowsSwapIdentity: options.windowsSwapIdentity,
-    readWindowsSwapRoster: options.readWindowsSwapRoster,
+    readSwapRoster: options.readSwapRoster,
     machineSetupTokenStart: options.machineStart ?? (async () => {}),
     machineSetupTokenAuthority: options.machineAuthority ?? (async () => {}),
     lockCredentialFile: (_path, work) => work(),
@@ -477,6 +477,119 @@ describe('managed Claude setup-token runtime', () => {
     expect(exports() - before).toBe(2)
   })
 
+  /** The slot file cswap writes for these slots: no secrets in it, `disabled` only when set. */
+  const slotFile = (slots: Slot[]) => JSON.stringify({ sequence: slots.map(slot => slot.number),
+    accounts: Object.fromEntries(slots.map(({ number, credentials: _c, config: _f, usageStatus: _u, ...row }) => [number, row])) })
+  const sharedAssignment = (generation: number, credentialGeneration: number) => ({ version: 1 as const, scope: 'company-1', principalType: 'machine' as const, machineId: 'machine-1',
+    provider: 'claude' as const, generation, fingerprint: String(generation).padStart(64, '0'), payload: payload(managed(A, credentialGeneration, fakeToken(`a${credentialGeneration}`))) })
+
+  it('proves a shared account without running cswap while the slot file shows it unchanged, and rereads the roster behind a turn', async () => {
+    const clock = { now: NOW }
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { machineId: 'machine-1', clock, readSwapRoster: async () => slotFile(machine.state.slots) })
+    const { runtime, calls } = machine
+    await runtime.groupSync(sharedAssignment(1, 1))
+    const cswap = (subcommand?: string) => calls.filter(call => call.command === 'cswap' && (!subcommand || call.args[0] === subcommand)).length
+    const held = { companyId: 'company-1', credentialGeneration: 1 }
+    const accounts = [{ managedAccountId: A, disabled: false }]
+    expect(await runtime.sharedMachineStartProof(A)).toEqual(held)
+    const before = cswap()
+    clock.now += 240_000
+    expect(await runtime.sharedMachineStartProof(A)).toEqual(held)
+    expect(await runtime.setupTokenAccounts()).toEqual(accounts)
+    expect(cswap()).toBe(before)
+
+    clock.now += 60_000
+    const exports = cswap('export'), lists = cswap('list')
+    let release!: () => void
+    machine.execFile.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ stdout: MARKER, stderr: '' }) }))
+    // The refresh now holds the credential queue, and neither of this turn's two reads waits for it.
+    expect(await runtime.sharedMachineStartProof(A)).toEqual(held)
+    expect(await runtime.setupTokenAccounts()).toEqual(accounts)
+    expect(cswap('export')).toBe(exports)
+    release()
+    await vi.waitFor(() => expect(cswap('export')).toBe(exports + 1))
+    await new Promise(resolve => setImmediate(resolve))
+    expect(cswap('list')).toBe(lists + 1)
+  })
+
+  it('does not answer a turn with the list a launch read before the account change the turn waited for', async () => {
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { readSwapRoster: async () => slotFile(machine.state.slots) })
+    const { runtime } = machine
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    const launch = runtime.sessionEnvironment('claude', { kind: 'claude-setup-token', managedAccountId: A,
+      groupScope: 'company-1', credentialGeneration: 1, bindingGrant: bindingGrant() })
+    const change = runtime.groupSync(sync(2, payload(managed(B, 1, fakeToken('b')))))
+    const turn = runtime.setupTokenAccounts()
+    await Promise.all([launch, change])
+    expect(await turn).toEqual([{ managedAccountId: B, disabled: false }])
+  })
+
+  it('does not answer a turn with the list a launch read while an account change queued behind it is still pending', async () => {
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { readSwapRoster: async () => slotFile(machine.state.slots) })
+    const { runtime } = machine
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    const cswap = machine.execFile.getMockImplementation()!
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    // The change has been accepted but has not yet written the slots when the turn arrives.
+    machine.execFile.mockImplementation(async (command, args, options) => {
+      if (command === 'cswap' && args[0] === 'import') await held
+      return cswap(command, args, options)
+    })
+    const launch = runtime.sessionEnvironment('claude', { kind: 'claude-setup-token', managedAccountId: A,
+      groupScope: 'company-1', credentialGeneration: 1, bindingGrant: bindingGrant() })
+    const change = runtime.groupSync(sync(2, payload(managed(B, 1, fakeToken('b')))))
+    await launch
+    const turn = runtime.setupTokenAccounts()
+    const first = await Promise.race([turn, new Promise(resolve => setTimeout(() => resolve('waited-for-change'), 50))])
+    release()
+    await change
+    expect(first).toBe('waited-for-change')
+    expect(await turn).toEqual([{ managedAccountId: B, disabled: false }])
+  })
+
+  it.each([
+    ['another generation', (slot: Slot) => { slot.credentialGeneration = 2 }, { companyId: 'company-1', credentialGeneration: 2 }],
+    ['a disabled account', (slot: Slot) => { slot.disabled = true }, null],
+    ['an unmanaged account', (slot: Slot) => { delete slot.managedAccountId }, null],
+  ] as const)('reads the shared roster before a start when the slot file shows %s', async (_change, change, expected) => {
+    const clock = { now: NOW }
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { machineId: 'machine-1', clock, readSwapRoster: async () => slotFile(machine.state.slots) })
+    await machine.runtime.groupSync(sharedAssignment(1, 1))
+    await machine.runtime.sharedMachineStartProof(A)
+    change(machine.state.slots[0]!)
+    clock.now += 60_001
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual(expected)
+  })
+
+  it('reads the shared roster before a start after this daemon changed the accounts, whatever the slot file shows', async () => {
+    const clock = { now: NOW }
+    let frozen = ''
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { machineId: 'machine-1', clock, readSwapRoster: async () => frozen })
+    await machine.runtime.groupSync(sharedAssignment(1, 1))
+    frozen = slotFile(machine.state.slots)
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+    await machine.runtime.groupSync(sharedAssignment(2, 2))
+    clock.now += 60_001
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 2 })
+  })
+
+  it('waits for the roster again once a refresh behind a turn failed', async () => {
+    const clock = { now: NOW }
+    const options = { machineId: 'machine-1', clock, listFails: false, readSwapRoster: async () => slotFile(machine.state.slots) }
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, options)
+    await machine.runtime.groupSync(sharedAssignment(1, 1))
+    await machine.runtime.sharedMachineStartProof(A)
+    clock.now += 300_000
+    options.listFails = true
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+    await vi.waitFor(() => expect(machine.calls.at(-1)).toEqual({ command: 'cswap', args: ['export', '-'] }))
+    await new Promise(resolve => setImmediate(resolve))
+    await expect(machine.runtime.sharedMachineStartProof(A)).rejects.toThrow()
+    options.listFails = false
+    expect(await machine.runtime.sharedMachineStartProof(A)).toEqual({ companyId: 'company-1', credentialGeneration: 1 })
+  })
+
   it.each(['cold', 'expired'] as const)('shares one roster refresh across simultaneous starts with a %s cache', async (cache) => {
     const clock = { now: NOW }
     const { runtime, calls } = fakeMachine([], null, { machineId: 'machine-1', clock })
@@ -702,10 +815,10 @@ describe('managed Claude setup-token runtime', () => {
 
   it('reads the slot roster and token export together for a launch, each helper start being expensive on Windows', async () => {
     const overlap = { exportStarted: false, listSawExport: [] as boolean[] }
-    const readWindowsSwapRoster = async () => JSON.stringify({ sequence: [1], accounts: {
+    const readSwapRoster = async () => JSON.stringify({ sequence: [1], accounts: {
       1: { email: managedSetupTokenEmail(A), managedAccountId: A, credentialType: 'setup_token' },
     } })
-    const { runtime } = fakeMachine([], null, { overlap, readWindowsSwapRoster })
+    const { runtime } = fakeMachine([], null, { overlap, readSwapRoster })
     await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
     overlap.exportStarted = false
     overlap.listSawExport.length = 0

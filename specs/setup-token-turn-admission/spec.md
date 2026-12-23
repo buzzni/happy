@@ -40,12 +40,41 @@ machine-v2 바인딩(계약 범위 밖), capacity fence 가 걸린 공용 PC 계
   성공 답 하나가 기억을 지운다.
 - CLI: daemon 이 `unsupported` 를 답하거나 `turn` 을 모르는 daemon(HTTP 400)이면 그 실행기에서 10분 동안 묻지 않는다.
 
+## 턴마다 확인하는 계정 목록
+
+daemon 은 `turn` 을 보내기 전에 이 PC 의 계정과 사용 중지 상태를 확인한다. macOS·Linux 에서는 10초가 지난 뒤의 메시지마다
+`cswap list --json`(Python 프로세스)을 새로 띄웠다. 개발자 Mac 의 daemon 로그 307건에서 중앙값 0.70초, p90 1.56초였고, 허가
+시간(중앙값 0.96초)의 대부분이었다. Windows 는 이미 cswap 의 슬롯 파일을 읽어 이 실행을 건너뛰고 있었다.
+
+- 모든 OS 에서 슬롯 파일(`sequence.json`)을 읽어 CLI 가 마지막으로 답한 목록과 같은지 비교한다. 같으면 그 목록을 쓰고, 다르면
+  캐시를 버리고 CLI 를 실행한다. 파일 내용만으로 목록을 만들지 않는다.
+- 파일로 판단할 수 없으면(읽기 실패, 모르는 형식, 관리 계정이 없는 PC) CLI 의 답을 10초 동안 쓴다. 파일을 읽지 않던 때와 같은
+  시간이라 이런 PC 가 전보다 느려지지 않는다. Windows 는 지금까지 이때마다 CLI 를 실행했다.
+- 줄을 서서 기다린 뒤에 남아 있는 목록도 쓰기 전에 파일과 비교한다. 실행 준비가 먼저 읽은 목록을 그 뒤의 계정 동기화가 바꿀 수 있다.
+- 파일 위치는 cswap 의 `get_backup_root` 와 같다: macOS·Windows `~/.claude-swap-backup`, Linux·WSL
+  `$XDG_DATA_HOME/claude-swap`(기본 `~/.local/share/claude-swap`). `XDG_DATA_HOME` 이 절대 경로가 아니면 추측하지 않고 CLI 를 쓴다.
+- CLI 답이 5분을 넘겼어도 파일이 그대로면 그 턴은 기다리지 않는다. CLI 확인은 뒤에서 하고, 실패하면 캐시를 버려 다음 턴이 CLI 를
+  기다린 뒤 그 오류를 보고한다.
+- 비교는 credential 작업 줄 밖에서 한다. 계정을 바꾸는 작업은 요청받는 즉시, 줄을 서기 전에 캐시를 비운다. 그보다 먼저 줄 선 실행
+  준비가 읽은 목록은 캐시하지 않으므로, 남아 있는 캐시를 바꿀 대기 작업은 없다. 실행 준비·동기화·뒤에서 하는 확인이 줄을 잡고
+  있어도 턴은 기다리지 않는다. 계정을 바꾸는 작업이 대기 중이면 캐시가 없으니 그 뒤에 줄을 서서 바뀐 목록을 받는다.
+- 공용 PC 의 시작 증명(`sharedMachineStartProof`)도 1분이 지나면 같은 파일에서 계정·세대·사용 중지 상태를 확인하고, 그대로면 읽어 둔
+  값을 쓴다. 5분이 지나면 뒤에서 새로 읽는다. 세대는 Studio 가 시작 때 다시 확인한다.
+- 재검토 조건: cswap 이 계정 순서·사용 중지·세대를 `sequence.json` 밖에 두게 되면 이 비교를 없앤다.
+
+허가를 다른 준비(커넥터 설정, 교훈 조회)와 동시에 진행하지는 않는다. 로컬 로그 188턴에서 그 준비는 합쳐 중앙값 0.2초였고, 커넥터
+설정 요청은 허가 뒤에 정해지는 턴 정보를 쓴다.
+
 ## 시간 기록
 
 세션 로그 `step=turn result=<attempting|start_wait retryAfterMs=N|required|unsupported|inapplicable|error code=X>`,
-daemon 로그 `step=roster`(턴마다 한 번) + `step=http-turn result=<status>`.
+daemon 로그 `step=roster`(턴마다 한 번) + `step=http-turn result=<status>`. 슬롯 파일로 확인했으면
+`setup-token roster matched <ms>`, CLI 를 실행했으면 그 명령의 시간이 남는다.
 
 ## 검증
 
 `src/claude/setupTokenUserCapacity.turn.test.ts`, `src/daemon/setupTokenAccountSwitch.turn.test.ts`,
-`src/daemon/studioMachineRoutes.test.ts`, `src/claude/claudeRemoteLauncher.setupTokenSwitch.test.ts`.
+`src/daemon/studioMachineRoutes.test.ts`, `src/claude/claudeRemoteLauncher.setupTokenSwitch.test.ts`,
+`src/daemon/aiCredentialRuntime.test.ts`, `src/daemon/aiCredentialSetupToken.test.ts`(계정 목록). 실제 cswap 으로는 macOS 의
+격리한 홈(`가짜 홈`)에서 파일 확인(6–16ms)과 사용 중지 반영을, Linux 컨테이너(기본 폴더, `XDG_DATA_HOME=/data`)에서 파일 위치를
+확인했다.
