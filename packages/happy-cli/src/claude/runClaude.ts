@@ -1496,9 +1496,15 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     let inputEpoch = 0;
     const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ inputEpoch: admittedAt, message, attachmentsPromise }) => {
         const capacityActor = readSetupTokenCapacityActor(message.meta?.setupTokenCapacityActor, message.content.text);
+        // Only a message the member sent says whether this PC's own login may run: a prompt an automation, another agent or the
+        // daemon posted leaves the member's last choice in place, so it never takes the conversation off the organization.
+        // BYOS offline delivery re-seals a message the member typed elsewhere (review #1560).
+        const memberSent = inputAttendanceFromMeta(message.meta, session.getMetadata()?.source) === 'human'
+            && message.meta?.sentFrom !== 'agent-delegation'
+            && (message.meta?.sentFrom !== 'daemon' || message.meta.source === 'byos-offline');
         const accountUse: Pick<EnhancedMode, 'setupTokenCapacityActor' | 'personalClaude'> = {
             ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
-            ...(mayLoseOrganizationAccount ? { personalClaude: message.meta?.personalClaudeBlocked ? 'blocked' : 'allowed' } : {}),
+            ...(mayLoseOrganizationAccount && memberSent ? { personalClaude: message.meta?.personalClaudeBlocked ? 'blocked' : 'allowed' } : {}),
         };
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe

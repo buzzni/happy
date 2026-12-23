@@ -742,6 +742,40 @@ describe('runClaude remote JSONL scanner', () => {
         }
     });
 
+    it.each([
+        ['an automation', { sentFrom: 'automation' }],
+        ['a follow-up of another session\'s agent', { sentFrom: 'happy-agent' }],
+        ['a delegated request from another PC', { sentFrom: 'agent-delegation' }],
+        ['a daemon continuation', { sentFrom: 'daemon', source: 'session-write-scope' }],
+        ['the browser attention prompt', { sentFrom: 'daemon', source: 'agent-browser' }],
+    ])('leaves open whether this PC\'s own Claude may run a prompt the daemon posted (%s)', async (_sender, meta) => {
+        // Not a message of the member's own, so it never takes the conversation off a revoked organization account (review #1560).
+        process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = ORGANIZATION_BINDING;
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: 'scheduled report' }, meta });
+            const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(batch.message).toContain('scheduled report');
+            expect(batch.mode).not.toHaveProperty('personalClaude');
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it('still takes a message the member sent from another device as their own', async () => {
+        process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = ORGANIZATION_BINDING;
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: 'typed offline' }, meta: { sentFrom: 'daemon', source: 'byos-offline' } });
+            const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(batch.mode).toMatchObject({ personalClaude: 'allowed' });
+        } finally {
+            await harness.finish();
+        }
+    });
+
     it('still forwards a delivered prompt the app never sent', async () => {
         // A continuation the launcher queues itself (an account switch, an authentication retry) reaches the transcript
         // through the scanner; its delivery must not mark it as the app's own.

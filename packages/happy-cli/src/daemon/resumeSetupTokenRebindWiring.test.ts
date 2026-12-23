@@ -39,9 +39,18 @@ describe('resume of a session whose organization account left this PC', () => {
   // Saycode specs/org-revoked-personal-continuation: a resume that may only run on the organization does not leave it.
   it('goes on without a revoked account only when the caller did not require the organization, and starts from the record without it', async () => {
     const resume = resumeBody(await runSource())
-    const release = resume.indexOf("release: (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running, !!options?.aiAuthRequirement) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),")
+    const release = resume.indexOf("release: (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running, !!(options?.aiAuthRequirement || options?.automation || options?.writeScopeEnvironment || options?.daemonStarted)) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),")
     expect(release).toBeGreaterThan(resume.indexOf('await resumeSetupTokenEnvironment('))
     expect(resume.indexOf('agentEnvironment: tracked.agentEnvironment,')).toBeGreaterThan(release)
+  })
+
+  // Review #1560: only the member takes a conversation off a revoked organization account, never a resume the daemon starts.
+  it('lets no automation, follow-up or delegated request resume a session onto this PC\'s own login', async () => {
+    const source = await runSource()
+    expect(source).toMatch(/ensureRunning: async \(sessionId, mcpSpawnContext\) => \(await resumeSession\(\s*sessionId,\s*\{ daemonStarted: true, \.\.\.\(mcpSpawnContext \? \{ trustedMcpContext: mcpSpawnContext \} : \{\}\) \},/)
+    // The follow-up runner and the agent-delegation relay share the same resume.
+    expect(source.match(/ensureSessionRunning: async \(\{ sessionId \}\) => \{[\s\S]{0,400}?await resumeSession\(sessionId, \{ daemonStarted: true \}\);/g)).toHaveLength(2)
+    expect(source).not.toMatch(/await resumeSession\(sessionId\);/)
   })
 
   // Saycode specs/claude-org-personal-coexistence I: before a live child is reused or a new one spawned.
