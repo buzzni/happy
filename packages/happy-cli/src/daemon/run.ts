@@ -58,6 +58,7 @@ import { runManagedScript } from './automations/managedScriptRunner';
 
 import { ApiClient } from '@/api/api';
 import { TrackedSession, SessionEncryptionData } from './types';
+import { createChatAttachmentExecutions } from './chatAttachmentExecutions';
 import { MachineMetadata, DaemonState, Metadata, Machine, Session, SPAWN_SESSION_KEY_CAPABILITY } from '@/api/types';
 import {
   type RecoverSessionOptions,
@@ -168,6 +169,7 @@ import {
   readAppliedOrgLlmEndpoint,
   isMachineSetupTokenBinding,
   sharedMachineSetupTokenAccount,
+  ORG_ENDPOINT_BINDING_ENV,
   SETUP_TOKEN_BINDING_ENV,
   SETUP_TOKEN_RESUME_REBOUND_ENV,
 } from './sessionEnv';
@@ -1322,6 +1324,24 @@ export async function startDaemon(): Promise<void> {
 
     // Setup state - key by PID
     const pidToTrackedSession = new Map<number, TrackedSession>();
+    const attachmentReaderMcp = 'saycode-chat-attachment';
+    const chatAttachmentExecutions = createChatAttachmentExecutions({
+      children: () => pidToTrackedSession.values(),
+      isAlive: (session) => session.childProcess?.exitCode === null && session.childProcess.signalCode === null && isPidAlive(session.pid),
+      credentialRevision: (session) => JSON.stringify([
+        session.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV], session.agentEnvironment?.[MANUAL_PERSONAL_ENV],
+        session.agentEnvironment?.[ORG_ENDPOINT_BINDING_ENV], session.agentEnvironment?.[PERSONAL_ENDPOINT_BINDING_ENV],
+        session.sharedSetupTokenAccount,
+      ]),
+    });
+    const persistAttachmentCredentialBinding: typeof persistSetupTokenBinding = (session, binding, manualRef) => {
+      chatAttachmentExecutions.revoke(session);
+      return persistSetupTokenBinding(session, binding, manualRef);
+    };
+    const recoverAttachmentCredentialBinding: typeof recoverSetupTokenBindingPersistence = (session, binding) => {
+      chatAttachmentExecutions.revoke(session);
+      return recoverSetupTokenBindingPersistence(session, binding);
+    };
     // T1c-b2 H2 owner-contact launch bindings; assigned with the owned-spawn runtime below. Until then a
     // launch gets no capability pipe and its host no binding.
     let callerLaunches: ReturnType<typeof createAgentCallerLaunches> | null = null;
@@ -2332,6 +2352,10 @@ export async function startDaemon(): Promise<void> {
             personalLeaseEnvironment = undefined; // The confirmed child now owns release.
             if (appWarmLaunch) appWarmTurnGrants.register(result.sessionId, appWarmLaunch);
             const launchMcpDropped = await launchMcp?.report();
+            if (launchMcp && options.launchMcpServers?.servers[attachmentReaderMcp] &&
+                !launchMcpDropped?.some(entry => entry.name === attachmentReaderMcp)) {
+              chatAttachmentExecutions.record(result.sessionId, options.agent ?? 'claude', appliedAiAuthSource);
+            }
             const withAuthSource: SpawnSessionResult = appliedAiAuthSource === undefined
               ? result
               : { ...result, appliedAiAuthSource, ...(appliedPersonalEndpoint ? { personalLlmEndpoint: appliedPersonalEndpoint } : {}) };
@@ -3765,7 +3789,7 @@ export async function startDaemon(): Promise<void> {
         }
         const managedAiCredentialEnvironment = resumedCredentials.environment;
         if (resumePersonal) personalResumeLease = managedAiCredentialEnvironment;
-        if (restoreManualToOrganization && (!managedAiCredentialEnvironment[SETUP_TOKEN_BINDING_ENV] || persistSetupTokenBinding(tracked, managedAiCredentialEnvironment[SETUP_TOKEN_BINDING_ENV], null).status !== 'committed')) throw new Error('CLAUDE_PERSONAL_SELECTION_PERSISTENCE_REQUIRED');
+        if (restoreManualToOrganization && (!managedAiCredentialEnvironment[SETUP_TOKEN_BINDING_ENV] || persistAttachmentCredentialBinding(tracked, managedAiCredentialEnvironment[SETUP_TOKEN_BINDING_ENV], null).status !== 'committed')) throw new Error('CLAUDE_PERSONAL_SELECTION_PERSISTENCE_REQUIRED');
         const mcpEnvironment = prepareMcpChildEnvironment({
           environmentVariables: overlayManagedCredentialEnvironment(buildResumedSessionSpawnEnvironment({
             inherited: inheritedResumeEnvironment,
@@ -4531,6 +4555,7 @@ export async function startDaemon(): Promise<void> {
       const scopeSessionId = pidToTrackedSession.get(pid)?.happySessionId;
       if (scopeSessionId) writeScopeRuntime?.sessionEnded(scopeSessionId);
       const tracked = pidToTrackedSession.get(pid);
+      if (tracked) chatAttachmentExecutions.revoke(tracked);
       if (tracked?.agentEnvironment?.[PERSONAL_ENDPOINT_BINDING_ENV]) void releasePersonalEndpointEnvironment(tracked.agentEnvironment).catch(() => logger.warn('[personal-llm] relay cleanup failed'));
       // A managed attempt's child is gone: its receipt records the exit (L1b).
       // An exit that cannot be recorded yet is the handlers' own obligation
@@ -4891,6 +4916,7 @@ export async function startDaemon(): Promise<void> {
       getCallerLaunches: () => callerLaunches,
       ...(admitSubprocess ? { admitSubprocess, reserveLegacyDispatch } : {}),
       getSetupTokenAccountSwitch: () => setupTokenAccountSwitch,
+      readChatAttachmentExecution: chatAttachmentExecutions.read,
       getChildren: getCurrentChildren,
       stopSession,
       spawnSession: requestEnvironments.rememberSpawn(spawnSessionAdmitted),
@@ -5640,7 +5666,7 @@ export async function startDaemon(): Promise<void> {
           if (!ownerCredentials) throw new MachineRotationError('FORBIDDEN');
           return discoverMachineSetupTokenSession({ happyOrigin: config.happyOrigin, state, executionProof, ownerBearer: ownerCredentials.token, machineBearer: credentials.token });
         },
-        sessionEnvironment: aiCredentialRuntime.sessionEnvironment, persist: persistSetupTokenBinding, recoverPersistence: recoverSetupTokenBindingPersistence,
+        sessionEnvironment: aiCredentialRuntime.sessionEnvironment, persist: persistAttachmentCredentialBinding, recoverPersistence: recoverAttachmentCredentialBinding,
         findSession: id => getCurrentChildren().find(session => session.happySessionId === id),
       }),
     });
@@ -5667,14 +5693,15 @@ export async function startDaemon(): Promise<void> {
       // Saycode specs/usage-org-account-current-chat — a move to the member's choice excludes every other account held here.
       setupTokenAccountIds: async () => (await aiCredentialRuntime.setupTokenAccounts())
         .map(account => account.managedAccountId),
-      recordAgentEnvironment: persistSetupTokenBinding,
+      recordAgentEnvironment: persistAttachmentCredentialBinding,
       // Saycode specs/setup-token-switch-usage-check — check a candidate nobody measured recently before moving onto it.
       measure: aiCredentialRuntime.measureWithPermit,
       machineRuntime: (companyId) => machineRotation?.runtime(companyId) ?? null,
       // Saycode specs/shared-pc-session-account-continuation — an unbound shared-PC session moves within this PC's assignment.
       sharedMachine: {
         reportUsage: aiCredentialRuntime.sharedMachineUsage, rebind: aiCredentialRuntime.sharedMachineRebind,
-        environment: aiCredentialRuntime.sharedMachineAccountEnvironment, moved: () => persistTrackedSessions(),
+        environment: aiCredentialRuntime.sharedMachineAccountEnvironment,
+        moved: (session) => { chatAttachmentExecutions.revoke(session); persistTrackedSessions(); },
         startProof: aiCredentialRuntime.sharedMachineStartProof,
         startBudgetMove: aiCredentialRuntime.sharedMachineStartBudgetMove,
       },

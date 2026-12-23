@@ -38,6 +38,7 @@ import type { AutomationTurnResult } from '@/api/automationTurnTracker';
 import type { SessionRetention } from './sessionRetention';
 import { STUDIO_CAPACITY_OPERATIONS } from './studioMachineRoutes';
 import type { AppWarmTurnTake } from './appWarmTurnGrants';
+import type { ChatAttachmentExecution } from './chatAttachmentExecutions';
 
 /**
  * The only control-server paths a managed runtime may serve, and even these
@@ -151,6 +152,7 @@ export function startDaemonControlServer({
   reserveLegacyDispatch,
   terminalWorkers,
   takeAppWarmTurnGrant,
+  readChatAttachmentExecution,
 }: {
   admitSubprocess?: (roots: readonly string[]) => Promise<void>;
   /**
@@ -158,6 +160,7 @@ export function startDaemonControlServer({
    * Absent means no warm session can take one, and the route is not served.
    */
   takeAppWarmTurnGrant?: (sessionId: string, launchToken: string) => AppWarmTurnTake;
+  readChatAttachmentExecution?: (sessionId: string) => ChatAttachmentExecution | null;
   /** aplus terminal-survive-runner-restart — terminal workers for the direct terminal route. */
   terminalWorkers?: TerminalWorkerHost;
   reserveLegacyDispatch?: TerminalOpenAdmissionInput['reserveLegacyDispatch'];
@@ -671,6 +674,16 @@ export function startDaemonControlServer({
           const message = error instanceof Error ? error.message : '';
           return { error: /^RETENTION_[A-Z_]+$/.test(message) ? message : 'RETENTION_INVALID' };
         }
+      });
+    }
+
+    if (!managedRuntime && readChatAttachmentExecution) {
+      typed.post('/chat-attachment/execution', {
+        schema: { body: z.object({ sessionId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/) }).strict() },
+      }, (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        const execution = readChatAttachmentExecution(request.body.sessionId);
+        return execution ?? reply.code(404).send({ code: 'CHAT_ATTACHMENT_EXECUTION_UNAVAILABLE' });
       });
     }
 

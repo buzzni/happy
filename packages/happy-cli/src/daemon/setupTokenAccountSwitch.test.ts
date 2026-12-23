@@ -1036,7 +1036,7 @@ describe('a conversation whose organization account was revoked (Saycode specs/o
     const { switcher, session, deps, unassigned } = revokedShared()
     expect(await switcher.release('session-a', sharedRunning)).toEqual({ ok: true, environment: personal })
     expect(session.sharedSetupTokenAccount).toBeUndefined()
-    expect(deps.sharedMachine!.moved).toHaveBeenCalledTimes(1)
+    expect(deps.sharedMachine!.moved).toHaveBeenCalledExactlyOnceWith(session)
     // The account is the PC's, not this member's: Studio has nothing to add and there is no binding record to end.
     expect(deps.fetch).not.toHaveBeenCalled()
     expect(deps.recordAgentEnvironment).not.toHaveBeenCalled()

@@ -9,6 +9,7 @@ import { WebSocket } from 'ws'
 import { AddressInfo } from 'node:net'
 import { createPortRegistry } from './portRegistry'
 import { startDaemonControlServer, type ManagedReportClaim } from './controlServer'
+import type { ChatAttachmentExecution } from './chatAttachmentExecutions'
 import { createManagedLaunchRegistry } from './launch/managedLaunchRegistry'
 import {
   MANAGED_REPORT_CAPABILITY_HEADER,
@@ -43,10 +44,12 @@ describe('controlServer port allocation endpoints', () => {
   let stopServer: () => Promise<void>
   let controlSecret = ''
   let canRefreshCodexRunner: boolean | null
+  let attachmentExecution: ChatAttachmentExecution | null
   const fetch = makeAuthedFetch(() => controlSecret)
 
   beforeEach(async () => {
     canRefreshCodexRunner = null
+    attachmentExecution = null
     dir = mkdtempSync(path.join(tmpdir(), 'control-server-'))
     const registry = createPortRegistry({
       filePath: path.join(dir, 'port-registry.json'),
@@ -62,6 +65,7 @@ describe('controlServer port allocation endpoints', () => {
       onHappySessionWebhook: () => {},
       portRegistry: registry,
       canRefreshCodexRunner: () => canRefreshCodexRunner,
+      readChatAttachmentExecution: sessionId => attachmentExecution?.sessionId === sessionId ? attachmentExecution : null,
     })
     baseUrl = `http://127.0.0.1:${port}`
     stopServer = stop
@@ -95,6 +99,23 @@ describe('controlServer port allocation endpoints', () => {
     const res = await fetch(`${baseUrl}/port-registry`)
     return { status: res.status, body: (await res.json()) as { entries: Array<{ projectId: string; port: number; allocatedAt: number }> } }
   }
+
+  it('returns only this local session execution to the authenticated attachment host', async () => {
+    attachmentExecution = {
+      version: 1, sessionId: 'session-1', executionId: 'c8dbe319-efe4-480b-b84e-3776091bff6b',
+      agent: 'codex', appliedAiAuthSource: 'personal-subscription',
+    }
+    const url = baseUrl + '/chat-attachment/execution'
+    const request = (sessionId: string) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId }) })
+    expect((await realFetch(url, request('session-1'))).status).toBe(401)
+    expect((await fetch(url, request('other-session'))).status).toBe(404)
+    const reply = await fetch(url, request('session-1'))
+    expect(reply.status).toBe(200)
+    expect(reply.headers.get('cache-control')).toBe('no-store')
+    expect(await reply.json()).toEqual(attachmentExecution)
+    attachmentExecution = null
+    expect((await fetch(url, request('session-1'))).status).toBe(404)
+  })
 
   it('requires loopback authentication before checking Codex startup', async () => {
     expect((await realFetch(`${baseUrl}/codex-startup-health`, { method: 'POST' })).status).toBe(401)
