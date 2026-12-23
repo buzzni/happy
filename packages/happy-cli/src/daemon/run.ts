@@ -185,6 +185,7 @@ import { createSetupTokenCapacityFence, proveCapacityProcessesStopped } from './
 import { createCollectorSchedule } from './collectorSchedule';
 import { createMemberAiQuotaSchedule } from './memberAiQuotaSchedule';
 import { readClaudeQuota, readCodexQuota } from '@/usage/localAiQuota';
+import { createLocalAiUsageCollector } from '@/usage/localAiUsage';
 import { freshResumeSelection, organizationResumeRefusal, resumeSetupTokenEnvironment, shareResumeInFlight, type ResumeAuthRequirement, type ResumedCredentials } from './resumeSetupTokenRebind';
 import type { AiAuthSource } from '@/usage/aiAuthSource';
 import { detectCLIAvailability } from '@/utils/detectCLI';
@@ -5669,9 +5670,12 @@ export async function startDaemon(): Promise<void> {
       if (apiMachine.getConnectionHealth().connected) void collectorSchedule.tick();
     }, 60_000);
     collectorScheduleTimer.unref();
-    // aplus specs/member-ai-quota — what is left of the member's own subscriptions, while their organization asks for it.
+    // aplus specs/member-ai-quota, specs/member-direct-usage — what is left of the member's own subscriptions and the
+    // tokens they use outside Saycode, while their organization asks for it.
+    const localAiUsage = createLocalAiUsageCollector({ claudeDir: process.env.CLAUDE_CONFIG_DIR || join(os.homedir(), '.claude'),
+      codexDir: process.env.CODEX_HOME || join(os.homedir(), '.codex'), statePath: join(configuration.happyHomeDir, 'member-ai-usage.json') });
     const memberAiQuotaSchedule = createMemberAiQuotaSchedule({ studioOrigin: trustedStudioOrigin, machineId, bearer: () => credentials.token, fetch,
-      readers: [() => readClaudeQuota(), () => readCodexQuota()] });
+      readers: [() => readClaudeQuota(), () => readCodexQuota()], collectUsage: input => localAiUsage.collect(input) });
     const memberAiQuotaTimer = setInterval(() => {
       if (apiMachine.getConnectionHealth().connected) void memberAiQuotaSchedule.tick();
     }, 60_000);

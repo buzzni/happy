@@ -1,10 +1,13 @@
 /**
  * Reports what is left of this member's own Claude and ChatGPT subscriptions to their organization, while the
  * organization has that turned on (aplus specs/member-ai-quota). Studio answers first whether to read at all, so
- * nothing starts on a PC whose organization has it off, and it names the wait until the next question.
+ * nothing starts on a PC whose organization has it off, and it names the wait until the next question. An organization
+ * that also asked for direct usage names the time it did (`usageSince`); older conversations are never sent
+ * (aplus specs/member-direct-usage).
  */
 import { logger } from '@/ui/logger'
 import type { LocalAiQuota } from '@/usage/localAiQuota'
+import type { LocalAiUsageEvent } from '@/usage/localAiUsage'
 
 const REQUEST_TIMEOUT_MS = 15_000
 const MINUTE_MS = 60_000
@@ -20,12 +23,13 @@ export type MemberAiQuotaScheduleDeps = {
   bearer(): string
   fetch: typeof fetch
   readers: Array<() => Promise<LocalAiQuota | null>>
+  collectUsage(input: { since: number; send: (events: LocalAiUsageEvent[]) => Promise<boolean> }): Promise<void>
   now?: () => number
 }
 
 export function createMemberAiQuotaSchedule(deps: MemberAiQuotaScheduleDeps) {
   const now = deps.now ?? Date.now
-  const post = (route: 'due' | 'report', body: object) => deps.fetch(`${deps.studioOrigin}/api/member-ai-quota/daemon/${route}`, {
+  const post = (route: 'due' | 'report' | 'usage', body: object) => deps.fetch(`${deps.studioOrigin}/api/member-ai-quota/daemon/${route}`, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     headers: { Authorization: `Bearer ${deps.bearer()}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   })
@@ -38,9 +42,20 @@ export function createMemberAiQuotaSchedule(deps: MemberAiQuotaScheduleDeps) {
       if (response.status < 500) nextAt = now() + REFUSED_WAIT_MS
       return
     }
-    const due = await response.json() as { enabled?: unknown; nextCheckMs?: unknown }
+    const due = await response.json() as { enabled?: unknown; nextCheckMs?: unknown; usageSince?: unknown }
     if (typeof due.nextCheckMs === 'number' && due.nextCheckMs >= MINUTE_MS) nextAt = now() + due.nextCheckMs
     if (due.enabled !== true) return
+    // Limits first: Studio names the account of direct usage from them.
+    await reportLimits()
+    if (typeof due.usageSince !== 'number') return
+    await deps.collectUsage({ since: due.usageSince, send: async events => {
+      const sent = await post('usage', { machineId: deps.machineId, events })
+      logger.debug(`[member-ai-quota] ${events.length} direct response(s), ${sent.ok ? 'sent' : `refused ${sent.status}`}`)
+      return sent.ok
+    } })
+  }
+
+  async function reportLimits() {
     const results = await Promise.allSettled(deps.readers.map(read => read()))
     for (const result of results) if (result.status === 'rejected') logger.debug(`[member-ai-quota] read failed: ${(result.reason as Error)?.message}`)
     const readings = results.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : [])
