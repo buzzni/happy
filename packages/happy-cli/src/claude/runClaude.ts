@@ -5,7 +5,7 @@ import { AgentPlanLaunchError, agentPlanAgent } from '@/launcher/agentPlanLaunch
 import { agentPlanThreadsDir, hasClaudeAgentPlanThread, readAgentPlanThread, recordAgentPlanThreadSync } from '@/launcher/agentPlanThreads';
 import { configureClaudePlanEnvironment, claudePlanResumeThread } from './agentPlanClaude';
 import { readClaudeHostServers } from '@/toolPolicy/hostToolCatalog';
-import { readSetupTokenResumeSelection, isMachineSetupTokenBinding, SETUP_TOKEN_BINDING_ENV } from '@/daemon/sessionEnv';
+import { readSetupTokenResumeSelection, isMachineSetupTokenBinding, sharedMachineSetupTokenAuthority, SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_RESUME_REBOUND_ENV } from '@/daemon/sessionEnv';
 import { initializeScopeReportSigner, takeScopeLaunchBootstrap } from '@/daemon/sessionWriteScopeReports';
 import { takeScopeConfirmation } from '@/daemon/sessionWriteScopeConfirmation';
 import { prepareSessionWriteScopeClaude } from '@/daemon/sessionWriteScopeClaude';
@@ -1087,6 +1087,11 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         controlledByUser: options.startingMode !== 'remote'
     }));
 
+    // Only a conversation that started on an organization account, or had just lost one, can fall to this PC's own login
+    // (MessageMeta.personalClaudeBlocked). The app decides that for every other one, and marks their messages too.
+    const mayLoseOrganizationAccount = Boolean(process.env[SETUP_TOKEN_BINDING_ENV] || sharedMachineSetupTokenAuthority(process.env))
+        || process.env[SETUP_TOKEN_RESUME_REBOUND_ENV] === 'unassigned';
+
     // Import MessageQueue2 and create message queue
     const messageQueue = new MessageQueue2<EnhancedMode>(mode => hashObject({
         isPlan: mode.permissionMode === 'plan',
@@ -1493,7 +1498,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         const capacityActor = readSetupTokenCapacityActor(message.meta?.setupTokenCapacityActor, message.content.text);
         const accountUse: Pick<EnhancedMode, 'setupTokenCapacityActor' | 'personalClaudeBlocked'> = {
             ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
-            ...(message.meta?.personalClaudeBlocked ? { personalClaudeBlocked: true } : {}),
+            ...(mayLoseOrganizationAccount && message.meta?.personalClaudeBlocked ? { personalClaudeBlocked: true } : {}),
         };
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe

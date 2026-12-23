@@ -130,6 +130,7 @@ vi.mock('@/claude/claudeLocal', () => ({
 
 import { runClaude } from './runClaude';
 import { logger } from '@/ui/logger';
+import { formatSetupTokenBinding } from '@/daemon/sessionEnv';
 
 function createDeferred<T>() {
     let resolve!: (value: T | PromiseLike<T>) => void;
@@ -357,6 +358,10 @@ function emitClaudeGoalStatus(
         },
     });
 }
+
+/** The member's own organization account, as the daemon hands it to the session it starts. */
+const ORGANIZATION_BINDING = formatSetupTokenBinding({ companyId: 'org', groupScope: 'org', userId: 'member', machineId: 'pc', managedAccountId: '11111111-1111-4111-8111-111111111111',
+    credentialGeneration: 1, keyId: 'f'.repeat(64), nonce: '22222222-2222-4222-8222-222222222222', issuedAt: 1 });
 
 describe('runClaude remote JSONL scanner', () => {
     const processEvents = ['SIGTERM', 'SIGINT', 'uncaughtException', 'unhandledRejection'] as const;
@@ -667,8 +672,13 @@ describe('runClaude remote JSONL scanner', () => {
         }
     });
 
-    it('runs a message that may not use this PC\'s own Claude apart from the messages around it', async () => {
+    it.each([
+        ['the PC\'s shared organization account', { HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED: '1', HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT: '11111111-1111-4111-8111-111111111111' }],
+        ['the member\'s own organization account', { HAPPY_AI_AUTH_SETUP_TOKEN_BINDING: ORGANIZATION_BINDING }],
+        ['an organization account it lost before it resumed', { HAPPY_SETUP_TOKEN_RESUME_REBOUND: 'unassigned' }],
+    ])('runs a message that may not use this PC\'s own Claude apart from the messages around it (started on %s)', async (_account, environment) => {
         // A joined batch keeps its first message's mode: the refused message would run as an allowed one.
+        Object.assign(process.env, environment);
         const harness = await startRemoteRunClaudeHarness();
         try {
             const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
@@ -689,7 +699,21 @@ describe('runClaude remote JSONL scanner', () => {
         }
     });
 
+    it('joins messages as before in a conversation that has no organization account to lose', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            for (const text of ['one', 'two']) await userMessageHandler({ content: { text }, meta: { personalClaudeBlocked: true } });
+            const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(batch.items).toHaveLength(2);
+            expect(batch.mode).not.toHaveProperty('personalClaudeBlocked');
+        } finally {
+            await harness.finish();
+        }
+    });
+
     it('keeps the refusal on a queued command', async () => {
+        process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = ORGANIZATION_BINDING;
         const harness = await startRemoteRunClaudeHarness();
         try {
             const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
