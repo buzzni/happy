@@ -38,6 +38,7 @@ import type { AutomationTurnResult } from '@/api/automationTurnTracker';
 import type { SessionRetention } from './sessionRetention';
 import { STUDIO_CAPACITY_OPERATIONS } from './studioMachineRoutes';
 import type { AppWarmTurnTake } from './appWarmTurnGrants';
+import { chatAttachmentLaunchSchema, type ChatAttachmentLaunch } from './chatAttachmentLaunch';
 import type { ChatAttachmentExecution } from './chatAttachmentExecutions';
 import { chatAttachmentUploads } from '@/modules/common/chatAttachmentUploads';
 import { fasooApprovalRequest, type FasooApprovalRequest } from './fasooAttachmentApproval';
@@ -154,6 +155,7 @@ export function startDaemonControlServer({
   reserveLegacyDispatch,
   terminalWorkers,
   takeAppWarmTurnGrant,
+  stageChatAttachmentLaunch,
   readChatAttachmentExecution,
   rememberChatAttachmentUpload,
   approveChatAttachmentRead,
@@ -164,6 +166,7 @@ export function startDaemonControlServer({
    * Absent means no warm session can take one, and the route is not served.
    */
   takeAppWarmTurnGrant?: (sessionId: string, launchToken: string) => AppWarmTurnTake;
+  stageChatAttachmentLaunch?: (input: ChatAttachmentLaunch) => Promise<string | null>;
   readChatAttachmentExecution?: (sessionId: string) => ChatAttachmentExecution | null;
   rememberChatAttachmentUpload?: (sessionId: string, executionId: string, documentSha256: string) => boolean;
   approveChatAttachmentRead?: (input: FasooApprovalRequest) => Promise<{ payload: string; signature: string } | null>;
@@ -680,6 +683,15 @@ export function startDaemonControlServer({
           const message = error instanceof Error ? error.message : '';
           return { error: /^RETENTION_[A-Z_]+$/.test(message) ? message : 'RETENTION_INVALID' };
         }
+      });
+    }
+
+    if (!managedRuntime && stageChatAttachmentLaunch) {
+      typed.post('/chat-attachment/launch', { bodyLimit: 8192, schema: { body: chatAttachmentLaunchSchema } }, async (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        if (request.headers.origin !== undefined) return reply.code(403).send();
+        const ref = await stageChatAttachmentLaunch(request.body);
+        return ref ? { version: 1, ref } : reply.code(403).send();
       });
     }
 

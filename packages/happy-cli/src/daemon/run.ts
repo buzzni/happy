@@ -58,6 +58,7 @@ import { runManagedScript } from './automations/managedScriptRunner';
 
 import { ApiClient } from '@/api/api';
 import { TrackedSession, SessionEncryptionData } from './types';
+import { CHAT_ATTACHMENT_MCP_NAME, createChatAttachmentLaunches, type ChatAttachmentLaunch, type ChatAttachmentLaunchBinding } from './chatAttachmentLaunch';
 import { createChatAttachmentExecutions } from './chatAttachmentExecutions';
 import { createFasooAttachmentApproval } from './fasooAttachmentApproval';
 import { MachineMetadata, DaemonState, Metadata, Machine, Session, SPAWN_SESSION_KEY_CAPABILITY } from '@/api/types';
@@ -1325,7 +1326,7 @@ export async function startDaemon(): Promise<void> {
 
     // Setup state - key by PID
     const pidToTrackedSession = new Map<number, TrackedSession>();
-    const attachmentReaderMcp = 'saycode-chat-attachment';
+    const chatAttachmentLaunches = createChatAttachmentLaunches();
     const chatAttachmentExecutions = createChatAttachmentExecutions({
       children: () => pidToTrackedSession.values(),
       isAlive: (session) => session.childProcess?.exitCode === null && session.childProcess.signalCode === null && isPidAlive(session.pid),
@@ -2068,6 +2069,7 @@ export async function startDaemon(): Promise<void> {
     /** Set once the machine sync client exists; an activation before that is published with the first metadata check. */
     let publishAgentBrowserCapability: (() => void) | undefined;
     let browserNativeDeviceSigner: BrowserNativeDeviceSigner | undefined;
+    let stageChatAttachmentLaunch: ((input: ChatAttachmentLaunch) => Promise<string | null>) | undefined;
     let approveChatAttachmentRead: ReturnType<typeof createFasooAttachmentApproval> | undefined;
     let personalDesktopLogin: DesktopBrowserLoginDescriptor | undefined;
     const personalBrowserWatch = browserTaskBroker || process.env.HAPPY_BROWSER_TASK_RUNTIME_URL ? undefined : watchPersonalBrowserRuntime({
@@ -2327,6 +2329,7 @@ export async function startDaemon(): Promise<void> {
           approvedRoots: resolveDaemonApprovedRoots(process.env, configuration.happyHomeDir)?.(),
         });
         let launchMcp: PreparedLaunchMcpServers | undefined;
+        let chatAttachmentLaunch: ChatAttachmentLaunchBinding | undefined;
         let appliedPersonalEndpoint: ReturnType<typeof personalEndpointMarker>;
         // Set once the managed environment is resolved; stays undefined for every selection but `org-endpoint`.
         let appliedOrgLlmEndpoint: { bindingId: string; targetId: string } | undefined;
@@ -2354,9 +2357,9 @@ export async function startDaemon(): Promise<void> {
             personalLeaseEnvironment = undefined; // The confirmed child now owns release.
             if (appWarmLaunch) appWarmTurnGrants.register(result.sessionId, appWarmLaunch);
             const launchMcpDropped = await launchMcp?.report();
-            if (launchMcp && options.launchMcpServers?.servers[attachmentReaderMcp] &&
-                !launchMcpDropped?.some(entry => entry.name === attachmentReaderMcp)) {
-              chatAttachmentExecutions.record(result.sessionId, options.agent ?? 'claude', appliedAiAuthSource);
+            if (chatAttachmentLaunch &&
+                !launchMcpDropped?.some(entry => entry.name === CHAT_ATTACHMENT_MCP_NAME)) {
+              chatAttachmentExecutions.record(result.sessionId, options.agent ?? 'claude', appliedAiAuthSource, chatAttachmentLaunch);
             }
             const withAuthSource: SpawnSessionResult = appliedAiAuthSource === undefined
               ? result
@@ -2770,7 +2773,12 @@ export async function startDaemon(): Promise<void> {
         // Desktop extension MCP servers (launchMcpServers.ts): a seed after expansion like the others, so a `${...}`
         // in a value is content. The organization's server names are looked up while the child starts.
         launchMcp = prepareLaunchMcpServers({
-          request: options.launchMcpServers,
+          request: chatAttachmentLaunches.apply(options.launchMcpServers,
+            options.personalChatId && !mcpConfigProjectId
+              ? { targetKind: 'personal', targetId: options.personalChatId, agent: options.agent ?? 'claude' }
+              : mcpConfigProjectId && !options.personalChatId
+                ? { targetKind: 'project', targetId: mcpConfigProjectId, agent: options.agent ?? 'claude' }
+                : null, binding => { chatAttachmentLaunch = binding; }),
           agent: options.agent ?? 'claude',
           lookupServerNames: async () => [
             ...await fetchAplusMcpServerNames(extraEnv, options.happyToken ?? credentials.token, machineId) ?? [],
@@ -4918,6 +4926,7 @@ export async function startDaemon(): Promise<void> {
       getCallerLaunches: () => callerLaunches,
       ...(admitSubprocess ? { admitSubprocess, reserveLegacyDispatch } : {}),
       getSetupTokenAccountSwitch: () => setupTokenAccountSwitch,
+      stageChatAttachmentLaunch: input => stageChatAttachmentLaunch?.(input) ?? Promise.resolve(null),
       readChatAttachmentExecution: chatAttachmentExecutions.read,
       rememberChatAttachmentUpload: chatAttachmentExecutions.rememberUpload,
       approveChatAttachmentRead: input => approveChatAttachmentRead?.(input) ?? Promise.resolve(null),
@@ -5156,10 +5165,14 @@ export async function startDaemon(): Promise<void> {
       const enrollment = deviceEnrollment;
       browserNativeDeviceSigner = createBrowserNativeDeviceProof({ keys: deviceKeys, pin: companyId => enrollment.orgPin(companyId) });
       if (process.platform === 'win32' && autoConfirmOrigin) {
+        stageChatAttachmentLaunch = async input => {
+          const eligible = await machineTypeMarker.read() === 'dedicated' && !!await enrollment.orgPin(input.companyId);
+          return eligible ? chatAttachmentLaunches.stage(input) : null;
+        };
         approveChatAttachmentRead = createFasooAttachmentApproval({
           machineId, studioOrigin: autoConfirmOrigin, bearer: () => credentials.token,
           proof: createBrowserNativeDeviceProof({ keys: deviceKeys, pin: companyId => enrollment.orgPin(companyId), proofKind: 'fasoo-native-device-proof' }),
-          readExecution: input => chatAttachmentExecutions.readForApproval(input.sessionId, input.executionId, input.documentSha256),
+          readExecution: input => chatAttachmentExecutions.readForApproval(input.sessionId, input.executionId, input.documentSha256, input),
         });
       }
     }

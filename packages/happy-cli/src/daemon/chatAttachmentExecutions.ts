@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import type { AiAuthSource } from '@/usage/aiAuthSource'
+import type { ChatAttachmentLaunchBinding } from './chatAttachmentLaunch'
 import type { TrackedSession } from './types'
 
 export type ChatAttachmentExecution = Readonly<{
@@ -10,6 +11,7 @@ export type ChatAttachmentExecution = Readonly<{
     agent: 'claude' | 'codex'
     appliedAiAuthSource: Exclude<AiAuthSource, 'unknown'>
     workspaceRoot: string
+    launchRef?: string
 }>
 
 /** In-memory evidence for this daemon's child, never reconstructed from a saved session. */
@@ -18,7 +20,7 @@ export function createChatAttachmentExecutions(deps: {
     isAlive: (session: TrackedSession) => boolean
     credentialRevision: (session: TrackedSession) => string
 }) {
-    const records = new WeakMap<TrackedSession, { evidence: ChatAttachmentExecution; revision: string; uploadedWords: Set<string> } | null>()
+    const records = new WeakMap<TrackedSession, { evidence: ChatAttachmentExecution; revision: string; uploadedWords: Set<string>; launch?: ChatAttachmentLaunchBinding } | null>()
     const revoke = (session: TrackedSession) => { records.set(session, null) }
 
     function liveChild(sessionId: string): TrackedSession | null {
@@ -43,7 +45,7 @@ export function createChatAttachmentExecutions(deps: {
     }
 
     return {
-        record(sessionId: string, agent: string, appliedAiAuthSource: AiAuthSource | undefined) {
+        record(sessionId: string, agent: string, appliedAiAuthSource: AiAuthSource | undefined, launch?: ChatAttachmentLaunchBinding) {
             if ((agent !== 'claude' && agent !== 'codex') || !appliedAiAuthSource || appliedAiAuthSource === 'unknown') return
             const session = liveChild(sessionId)
             if (!session || records.has(session)) return
@@ -53,7 +55,8 @@ export function createChatAttachmentExecutions(deps: {
                 return
             }
             records.set(session, {
-                evidence: { version: 2, sessionId, executionId: randomUUID(), agent, appliedAiAuthSource, workspaceRoot },
+                evidence: { version: 2, sessionId, executionId: randomUUID(), agent, appliedAiAuthSource, workspaceRoot, ...(launch && { launchRef: launch.ref }) },
+                launch,
                 revision: deps.credentialRevision(session),
                 uploadedWords: new Set(),
             })
@@ -69,8 +72,11 @@ export function createChatAttachmentExecutions(deps: {
             record.uploadedWords.add(documentSha256)
             return true
         },
-        readForApproval(sessionId: string, executionId: string, documentSha256: string): ChatAttachmentExecution | null {
+        readForApproval(sessionId: string, executionId: string, documentSha256: string,
+            scope?: Omit<ChatAttachmentLaunchBinding, 'ref'>): ChatAttachmentExecution | null {
             const record = currentRecord(sessionId)
+            if (scope && (scope.companyId !== record?.launch?.companyId || scope.targetKind !== record.launch?.targetKind
+                || scope.targetId !== record.launch?.targetId)) return null
             return record?.evidence.executionId === executionId && record.uploadedWords.has(documentSha256)
                 ? { ...record.evidence } : null
         },

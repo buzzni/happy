@@ -46,11 +46,13 @@ describe('controlServer port allocation endpoints', () => {
   let controlSecret = ''
   let canRefreshCodexRunner: boolean | null
   let attachmentExecution: ChatAttachmentExecution | null
+  const stageAttachmentLaunch = vi.fn<() => Promise<string | null>>()
   const fetch = makeAuthedFetch(() => controlSecret)
 
   beforeEach(async () => {
     canRefreshCodexRunner = null
     attachmentExecution = null
+    stageAttachmentLaunch.mockReset().mockResolvedValue('fa28e7bc-b9af-4c15-93f8-3225a0a28d3f')
     dir = mkdtempSync(path.join(tmpdir(), 'control-server-'))
     const registry = createPortRegistry({
       filePath: path.join(dir, 'port-registry.json'),
@@ -66,6 +68,7 @@ describe('controlServer port allocation endpoints', () => {
       onHappySessionWebhook: () => {},
       portRegistry: registry,
       canRefreshCodexRunner: () => canRefreshCodexRunner,
+      stageChatAttachmentLaunch: stageAttachmentLaunch,
       readChatAttachmentExecution: sessionId => attachmentExecution?.sessionId === sessionId ? attachmentExecution : null,
     })
     baseUrl = `http://127.0.0.1:${port}`
@@ -100,6 +103,22 @@ describe('controlServer port allocation endpoints', () => {
     const res = await fetch(`${baseUrl}/port-registry`)
     return { status: res.status, body: (await res.json()) as { entries: Array<{ projectId: string; port: number; allocatedAt: number }> } }
   }
+
+  it('stages a chat attachment launch only over the authenticated non-browser control channel', async () => {
+    const url = baseUrl + '/chat-attachment/launch'
+    const body = { companyId: 'org-1', targetKind: 'project', targetId: 'project-1', agent: 'codex',
+      url: 'http://127.0.0.1:32123/mcp', authorization: 'Bearer ' + 'a'.repeat(43) }
+    const request = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    expect((await realFetch(url, request)).status).toBe(401)
+    expect((await fetch(url, { ...request, headers: { ...request.headers, Origin: 'https://studio.example.invalid' } })).status).toBe(403)
+    expect(stageAttachmentLaunch).not.toHaveBeenCalled()
+    stageAttachmentLaunch.mockResolvedValueOnce(null)
+    expect((await fetch(url, request)).status).toBe(403)
+    const response = await fetch(url, request)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(await response.json()).toEqual({ version: 1, ref: 'fa28e7bc-b9af-4c15-93f8-3225a0a28d3f' })
+    expect(stageAttachmentLaunch).toHaveBeenLastCalledWith(body)
+  })
 
   it('returns only this local session execution to the authenticated attachment host', async () => {
     attachmentExecution = {

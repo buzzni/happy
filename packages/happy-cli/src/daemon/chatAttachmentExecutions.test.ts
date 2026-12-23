@@ -41,6 +41,19 @@ describe('chat attachment execution evidence', () => {
         changeCredential('new-credential')
         expect(authority.readForApproval('session-1', execution.executionId, digest)).toBeNull()
     })
+    it('attests a staged upload only for its actual launch and approved organization conversation', () => {
+        const { authority } = fixture()
+        const digest = 'A'.repeat(64)
+        const launch = { ref: 'b8170ed2-3f75-4b27-9d64-ca9eb9b15021', companyId: 'org-1', targetKind: 'project', targetId: 'project-1' } as const
+        authority.record('session-1', 'codex', 'personal-subscription', launch)
+        const execution = authority.read('session-1')!
+        expect(execution.launchRef).toBe(launch.ref)
+        expect(execution).not.toHaveProperty('companyId')
+        expect(authority.rememberUpload('session-1', execution.executionId, digest)).toBe(true)
+        expect(authority.readForApproval('session-1', execution.executionId, digest, launch)).toEqual(execution)
+        expect(authority.readForApproval('session-1', execution.executionId, digest, { ...launch, companyId: 'org-2' })).toBeNull()
+        expect(authority.readForApproval('session-1', execution.executionId, digest, { ...launch, targetId: 'project-2' })).toBeNull()
+    })
     it('reports the working directory and launch source of the live process without its credential identifier', () => {
         const { authority } = fixture()
         authority.record('session-1', 'claude', 'personal-subscription')
