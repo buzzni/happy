@@ -3180,6 +3180,17 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
     })
   }
 
+  /**
+   * Saycode specs/org-revoked-personal-continuation — what an open conversation goes on with once its organization account
+   * was revoked: what a new conversation on this PC gets. Null while an organization account is assigned here, or while
+   * new conversations run on another organization credential.
+   */
+  async function unassignedSessionEnvironment(): Promise<Record<string, string> | null> {
+    if (await groups.hasManagedDesired('claude')) return null
+    const environment = await sessionEnvironment('claude')
+    return defaultSessionLaunches.has(environment) ? environment : null
+  }
+
   // The caller invokes this around the actual child creation, after preparation.
   async function launchSession<T>(environment: Record<string, string>, start: () => T | Promise<T>): Promise<T> {
     const launch = sessionLaunches.get(environment)
@@ -3363,7 +3374,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
       return cached && await listStillHolds(cached) ? cached.accounts : listSetupTokenAccounts(revision)
     })
   }
-  return { warmWindowsCapabilities, orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined), true), purge, status, verify, rotation, sessionEnvironment, capabilities: async (machineId?: string) => {
+  return { warmWindowsCapabilities, orgLlmModelBindingSync, orgLlmEndpointSync, sharedMachineSetupTokenScope, sharedMachineUsage, sharedMachineRebind, sharedMachineAccountEnvironment, sharedMachineStartProof, sharedMachineStartBudgetMove, measureWithPermit, launchSession, personalSchedulerTick, stopPersonalScheduler, tokenProbe, collectorProbe, capture, refreshCodexOwner, refreshClaudeOwner, repairCodex, apply, groupSync, setupTokenGroupSync, releaseSetupTokenAccounts, setupTokenAccounts, groupReceipt: (scope: string, selected: 'claude' | 'codex', principal?: { principalType: 'machine'; machineId: string }) => serialize(() => groups.receipt(scope, selected, principal ? { ...principal, userId: principal.machineId } : undefined), true), purge, status, verify, rotation, sessionEnvironment, unassignedSessionEnvironment, capabilities: async (machineId?: string) => {
     // Never reuse binding or collector decisions across RPCs.
     let stdout = ''
     // Desktop prepares the tool only for the reasons it lists (toolRefusal in its organizationApplyRefusal.ts): add a new one there first.

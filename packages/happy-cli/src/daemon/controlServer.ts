@@ -167,7 +167,7 @@ export function startDaemonControlServer({
   getCallerLaunches?: () => { issue(raw: unknown): Promise<unknown>; current(raw: unknown): Promise<{ current: boolean; reason?: string }> } | null;
   getDeviceEnrollment?: () => ReturnType<typeof createDeviceEnrollment> | null;
   /** Saycode specs/claude-setup-token-account-selection — null until the AI credential runtime exists. */
-  getSetupTokenAccountSwitch?: () => (Pick<SetupTokenAccountSwitch, 'availability' | 'returnFromPersonal' | 'reportUsage' | 'reportActivity' | 'rebind'> & Partial<Pick<SetupTokenAccountSwitch, 'requestStart' | 'capacity'>>) | null;
+  getSetupTokenAccountSwitch?: () => (Pick<SetupTokenAccountSwitch, 'availability' | 'returnFromPersonal' | 'reportUsage' | 'reportActivity' | 'rebind'> & Partial<Pick<SetupTokenAccountSwitch, 'requestStart' | 'capacity' | 'release'>>) | null;
   writeScopeRuntime?: SessionWriteScopeRuntime | null;
   standaloneDrain?: StandaloneDrain;
   /** aplus codexcli-daemon-restart-drain — absent on preflight and in tests that do not drain. */
@@ -653,6 +653,15 @@ export function startDaemonControlServer({
       const { sessionId, binding, observation, startBudget, startExhausted, managedAccountId, excludeManagedAccountIds } = request.body;
       if (managedAccountId) return switcher.rebind(sessionId, binding, undefined, signal, { managedAccountId, ...(excludeManagedAccountIds ? { excludeManagedAccountIds } : {}) });
       return startExhausted ? switcher.rebind(sessionId, binding, observation, signal, { startExhausted }) : startBudget ? switcher.rebind(sessionId, binding, observation, signal, { startBudget }) : switcher.rebind(sessionId, binding, observation, signal);
+    });
+
+    // Saycode specs/org-revoked-personal-continuation — a revoked organization account ends here; an older session never asks.
+    typed.post('/setup-token/release', {
+      bodyLimit: 16384,
+      schema: { body: z.object({ sessionId: z.string().min(1).max(128), binding: z.string().min(1).max(8192), personalBlocked: z.literal(true).optional() }).strict() },
+    }, async (request) => {
+      const switcher = getSetupTokenAccountSwitch();
+      return switcher?.release ? switcher.release(request.body.sessionId, request.body.binding, !!request.body.personalBlocked) : { ok: false as const, reason: 'UNSUPPORTED' as const };
     });
 
     if (sessionRetention) for (const action of ['get', 'set'] as const) {

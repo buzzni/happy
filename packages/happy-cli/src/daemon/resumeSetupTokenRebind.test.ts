@@ -29,6 +29,29 @@ describe('resume of a setup-token session whose account left this PC (Saycode sp
       .rejects.toThrow('CLAUDE_SETUP_TOKEN_RESUME_NO_ACCOUNT')
   })
 
+  // Saycode specs/org-revoked-personal-continuation
+  it('goes on with what a new conversation gets once no organization account is assigned any more', async () => {
+    const rebind = vi.fn(async () => ({ ok: false as const, reason: 'FORBIDDEN' as const }))
+    const own = { HAPPY_CLAUDE_OWNER_IDENTITY: 'me' }
+    const release = vi.fn(async () => ({ ok: true as const, environment: own }))
+    const resumed = await resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED, resolve: async () => { throw refused('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE') }, rebind, release })
+    expect(resumed).toEqual({ environment: own, rebound: false, unassigned: true })
+    // The launch queue recognizes the prepared environment by identity, so it is never copied.
+    expect(resumed.environment).toBe(own)
+    expect(release).toHaveBeenCalledExactlyOnceWith('s', RECORDED)
+  })
+
+  it('is refused as before when the account was not revoked, and never asks while an account can still take over', async () => {
+    const resolve = async () => { throw refused('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE') }
+    const release = vi.fn(async () => ({ ok: false as const, reason: 'ASSIGNED' as const }))
+    await expect(resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED, resolve, rebind: async () => ({ ok: false, reason: 'NO_ACCOUNT' }), release }))
+      .rejects.toThrow('CLAUDE_SETUP_TOKEN_RESUME_NO_ACCOUNT')
+    release.mockClear()
+    expect(await resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED, resolve, rebind: async () => ({ ok: true, environment: NEXT }), release })).toEqual({ environment: NEXT, rebound: true })
+    expect(await resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED, resolve: async () => ({ token: 'same' }), rebind: vi.fn(), release })).toEqual({ environment: { token: 'same' }, rebound: false })
+    expect(release).not.toHaveBeenCalled()
+  })
+
   it('keeps the account for an unexpected failure, a different refusal, or a session with no recorded binding', async () => {
     const rebind = vi.fn()
     const cases = [

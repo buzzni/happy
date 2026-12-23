@@ -27,7 +27,7 @@ vi.mock('@/ui/logger', () => ({
 
 import { readdirSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { notifyDaemonSessionRuntime, pingDaemon, checkIfDaemonRunningAndCleanupStaleState, requestSetupTokenCapacity, requestSetupTokenRebind, requestSetupTokenStart, stopDaemon, takeDaemonAppWarmTurnGrant } from './controlClient'
+import { notifyDaemonSessionRuntime, pingDaemon, checkIfDaemonRunningAndCleanupStaleState, requestSetupTokenCapacity, requestSetupTokenRebind, requestSetupTokenRelease, requestSetupTokenStart, stopDaemon, takeDaemonAppWarmTurnGrant } from './controlClient'
 
 const DEAD_PID = 3058947
 const HTTP_PORT = 33417
@@ -370,6 +370,28 @@ it('asks the daemon for the account the member chose', async () => {
   try {
     expect(await requestSetupTokenRebind('s', 'binding', undefined, undefined, { managedAccountId: 'chosen', excludeManagedAccountIds: ['other'] })).toEqual({ ok: true, environment: { TOKEN: 'synthetic' } })
     expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))).toEqual({ sessionId: 's', binding: 'binding', managedAccountId: 'chosen', excludeManagedAccountIds: ['other'] })
+  } finally { fetchSpy.mockRestore() }
+})
+
+it('asks the daemon to end a revoked organization account, and takes anything but its yes as not revoked', async () => {
+  // Saycode specs/org-revoked-personal-continuation
+  mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state: null, raw: null })
+  expect(await requestSetupTokenRelease('s', 'binding', false)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+  const state = stateWithPid(process.pid); mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state, raw: JSON.stringify(state) })
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    // This PC's own login needs no environment of its own.
+    .mockResolvedValueOnce(Response.json({ ok: true, environment: {} }))
+    .mockResolvedValueOnce(Response.json({ ok: false, reason: 'PERSONAL_BLOCKED' }))
+    // A daemon from before this request answers 404.
+    .mockResolvedValueOnce(Response.json({ message: 'Route POST:/setup-token/release not found' }, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ ok: true, environment: { TOKEN: 1 } }))
+  try {
+    expect(await requestSetupTokenRelease('s', 'binding', false)).toEqual({ ok: true, environment: {} })
+    expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))).toEqual({ sessionId: 's', binding: 'binding' })
+    expect(await requestSetupTokenRelease('s', 'binding', true)).toEqual({ ok: false, reason: 'PERSONAL_BLOCKED' })
+    expect(JSON.parse(String(fetchSpy.mock.calls[1][1]?.body))).toEqual({ sessionId: 's', binding: 'binding', personalBlocked: true })
+    expect(await requestSetupTokenRelease('s', 'binding', false)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+    expect(await requestSetupTokenRelease('s', 'binding', false)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
   } finally { fetchSpy.mockRestore() }
 })
 

@@ -626,6 +626,18 @@ export async function requestSetupTokenRebind(sessionId: string, binding: string
   return { ok: false, reason: typeof result?.reason === 'string' ? result.reason : 'REQUEST_FAILED', ...(Number.isSafeInteger(result?.retryAfterMs) && result.retryAfterMs > 0 ? { retryAfterMs: Math.min(result.retryAfterMs, 1800000) } : {}) };
 }
 
+/**
+ * Saycode specs/org-revoked-personal-continuation — goes on without the organization account once it was revoked, which only
+ * the daemon decides. An older daemon, no answer or any other refusal means it was not. `personalBlocked`: the person does not
+ * let this PC's own Claude login run; the daemon then only tells whether the account is gone (`PERSONAL_BLOCKED`).
+ */
+export async function requestSetupTokenRelease(sessionId: string, binding: string, personalBlocked: boolean): Promise<{ ok: true; environment: Record<string, string> } | { ok: false; reason: string }> {
+  const result = await daemonPost('/setup-token/release', { sessionId, binding, ...(personalBlocked ? { personalBlocked: true } : {}) }, undefined, SETUP_TOKEN_REBIND_TIMEOUT_MS);
+  if (result?.ok === true && result.environment && typeof result.environment === 'object'
+    && Object.values(result.environment).every((value) => typeof value === 'string')) return { ok: true, environment: result.environment };
+  return { ok: false, reason: typeof result?.reason === 'string' ? result.reason : 'REQUEST_FAILED' };
+}
+
 /** Secret-free, authenticated quota evidence. An unanswered/old server never authorizes personal spending. */
 export async function requestSetupTokenAvailability(sessionId: string, binding: string, personalConsent?: { proof: string; accountRef: string; nonce: string; purpose?: 'manual'; commit?: true }, organizationFailure?: { kind: 'authentication'; observedAt: number }): Promise<{ allLimited: boolean; availableAccountIds: string[]; consentApproved: boolean; fallbackReason?: 'quota-exhausted' | 'organization-authentication' | 'organization-lookup' }> {
     const result = await daemonPost('/setup-token/availability', { sessionId, binding, ...(personalConsent ? { personalConsent } : {}), ...(organizationFailure ? { organizationFailure } : {}) }, undefined, 30_000)

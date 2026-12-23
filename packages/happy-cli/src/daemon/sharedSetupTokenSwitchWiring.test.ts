@@ -26,6 +26,11 @@ describe('shared-PC account switch wiring', () => {
     expect(source).toContain('environment: aiCredentialRuntime.sharedMachineAccountEnvironment, moved: () => persistTrackedSessions(),')
   })
 
+  it('ends a revoked account only with this PC\'s own answer of what is assigned, and lets its slot go (Saycode specs/org-revoked-personal-continuation)', async () => {
+    const source = await runSource()
+    expect(source).toContain('unassigned: { environment: aiCredentialRuntime.unassignedSessionEnvironment, left: managedAccountId => aiCredentialRuntime.releaseSetupTokenAccounts([managedAccountId]) },')
+  })
+
   it('keeps the handed and left accounts across a daemon restart through the tracked-session state file', async () => {
     const source = await runSource()
     const serialize = source.slice(source.indexOf('const serializeTrackedSessions = ('), source.indexOf('let persistTrackedSessions'))

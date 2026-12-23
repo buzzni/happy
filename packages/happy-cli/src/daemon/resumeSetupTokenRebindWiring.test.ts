@@ -33,7 +33,15 @@ describe('resume of a session whose organization account left this PC', () => {
 
   it('tells only the resumed process about a move the daemon made', async () => {
     const resume = resumeBody(await runSource())
-    expect(resume).toContain("[SETUP_TOKEN_RESUME_REBOUND_ENV]: resumedCredentials.rebound ? '1' : '',")
+    expect(resume).toContain("[SETUP_TOKEN_RESUME_REBOUND_ENV]: resumedCredentials.unassigned ? 'unassigned' : resumedCredentials.rebound ? '1' : '',")
+  })
+
+  // Saycode specs/org-revoked-personal-continuation: a resume that may only run on the organization is refused instead.
+  it('goes on without a revoked account only when the caller did not require the organization, and starts from the record without it', async () => {
+    const resume = resumeBody(await runSource())
+    const release = resume.indexOf("release: options?.aiAuthRequirement ? undefined : (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),")
+    expect(release).toBeGreaterThan(resume.indexOf('await resumeSetupTokenEnvironment('))
+    expect(resume.indexOf('agentEnvironment: tracked.agentEnvironment,')).toBeGreaterThan(release)
   })
 
   // Saycode specs/claude-org-personal-coexistence I: before a live child is reused or a new one spawned.

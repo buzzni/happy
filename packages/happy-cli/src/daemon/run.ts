@@ -179,7 +179,7 @@ import { createOrgEndpointStartReporter } from './orgLlmEndpointStartReport';
 import { isOrgEndpointBoundMetadata, orgEndpointParentRefusal } from './orgEndpointSessionMarker';
 import { createSetupTokenCapacityFence, proveCapacityProcessesStopped } from './setupTokenCapacityFence';
 import { createCollectorSchedule } from './collectorSchedule';
-import { freshResumeSelection, organizationResumeRefusal, resumeSetupTokenEnvironment, shareResumeInFlight, type ResumeAuthRequirement } from './resumeSetupTokenRebind';
+import { freshResumeSelection, organizationResumeRefusal, resumeSetupTokenEnvironment, shareResumeInFlight, type ResumeAuthRequirement, type ResumedCredentials } from './resumeSetupTokenRebind';
 import type { AiAuthSource } from '@/usage/aiAuthSource';
 import { detectCLIAvailability } from '@/utils/detectCLI';
 import { buildResumeLaunch, resumeLaunchAgent } from '@/resume/handleResumeCommand';
@@ -3741,7 +3741,7 @@ export async function startDaemon(): Promise<void> {
         if (resumePersonal) assertPersonalEndpointWorkspace(resumePersonal.workspace, personalResumeWorkspace);
         resumingSetupTokenSessions.set(happySessionId, tracked);
         const credentialStartedAt = Date.now();
-        let resumedCredentials: { environment: Record<string, string>; rebound: boolean };
+        let resumedCredentials: ResumedCredentials;
         try {
           resumedCredentials = resumePersonal && pickedPersonal ? { environment: await personalEndpointEnvironment('claude', pickedPersonal, machineId, 'resume', personalResumeWorkspace), rebound: false } : tracked.agentEnvironment?.[AGENT_PLAN_DESCRIPTOR_ENV] ? { environment: {}, rebound: false } : recoveredMachineEnvironment ? { environment: recoveredMachineEnvironment, rebound: false } : resumeOrgEndpoint
 
@@ -3752,6 +3752,7 @@ export async function startDaemon(): Promise<void> {
             manualChoice: restoreManualToOrganization ? undefined : tracked.agentEnvironment?.[MANUAL_PERSONAL_ENV],
             resolve: () => resolveManagedAiCredentialEnvironment(resumeAgent, resumeBinding?.selection ?? freshSelection, resumeBinding?.binding),
             rebind: (sessionId, running) => setupTokenAccountSwitch?.rebind(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
+            release: options?.aiAuthRequirement ? undefined : (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
           });
         } finally {
           resumingSetupTokenSessions.delete(happySessionId);
@@ -3785,7 +3786,7 @@ export async function startDaemon(): Promise<void> {
                 HAPPY_AUTOMATION_RUN_ONCE: '1',
               } : {}),
               // Always written: a resume request cannot announce a move the daemon did not make.
-              [SETUP_TOKEN_RESUME_REBOUND_ENV]: resumedCredentials.rebound ? '1' : '',
+              [SETUP_TOKEN_RESUME_REBOUND_ENV]: resumedCredentials.unassigned ? 'unassigned' : resumedCredentials.rebound ? '1' : '',
               ...orgScopeHintEnvironment(resumeMcpConfigProjectId),
             },
             agentEnvironment: tracked.agentEnvironment,
@@ -5671,6 +5672,8 @@ export async function startDaemon(): Promise<void> {
         startProof: aiCredentialRuntime.sharedMachineStartProof,
         startBudgetMove: aiCredentialRuntime.sharedMachineStartBudgetMove,
       },
+      // Saycode specs/org-revoked-personal-continuation — a revoked account's session goes on as a new conversation here would.
+      unassigned: { environment: aiCredentialRuntime.unassignedSessionEnvironment, left: managedAccountId => aiCredentialRuntime.releaseSetupTokenAccounts([managedAccountId]) },
     });
     launchManagedAiCredentialSession = aiCredentialRuntime.launchSession;
     releaseSetupTokenAccounts = (managedAccountIds) => {
