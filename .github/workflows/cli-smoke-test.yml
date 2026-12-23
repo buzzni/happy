@@ -263,12 +263,13 @@ jobs:
         src/codex/runCodex.terminalAttach.test.ts
         --maxWorkers=1 --minWorkers=1 --testTimeout=60000
 
-    - name: Verify extension launch paths and hidden console defaults
+    - name: Verify extension launch paths, hidden console defaults and missing commands
       run: >-
         pnpm --filter @buzzni/happy-cli exec vitest run --project unit
         src/aplus/launchMcpServers.test.ts
         src/utils/windowsHiddenConsole.test.ts
-        -t "Chrome Tools|withWindowsHideDefault"
+        src/daemon/aiCredentialRuntime.test.ts
+        -t "Chrome Tools|withWindowsHideDefault|not installed on Windows"
 
     # Windows-only cases the filtered step above leaves out (reviews of #1333, #1334 and #1446). The console or
     # GUI probe and cmd.exe window hiding from a detached process run TypeScript directly with
