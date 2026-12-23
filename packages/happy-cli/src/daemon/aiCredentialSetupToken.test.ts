@@ -524,6 +524,30 @@ describe('managed Claude setup-token runtime', () => {
     expect(await turn).toEqual([{ managedAccountId: B, disabled: false }])
   })
 
+  it('does not answer a turn with the list a launch read while an account change queued behind it is still pending', async () => {
+    const machine: ReturnType<typeof fakeMachine> = fakeMachine([], null, { readSwapRoster: async () => slotFile(machine.state.slots) })
+    const { runtime } = machine
+    await runtime.groupSync(sync(1, payload(managed(A, 1, fakeToken('a')))))
+    const cswap = machine.execFile.getMockImplementation()!
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    // The change has been accepted but has not yet written the slots when the turn arrives.
+    machine.execFile.mockImplementation(async (command, args, options) => {
+      if (command === 'cswap' && args[0] === 'import') await held
+      return cswap(command, args, options)
+    })
+    const launch = runtime.sessionEnvironment('claude', { kind: 'claude-setup-token', managedAccountId: A,
+      groupScope: 'company-1', credentialGeneration: 1, bindingGrant: bindingGrant() })
+    const change = runtime.groupSync(sync(2, payload(managed(B, 1, fakeToken('b')))))
+    await launch
+    const turn = runtime.setupTokenAccounts()
+    const first = await Promise.race([turn, new Promise(resolve => setTimeout(() => resolve('waited-for-change'), 50))])
+    release()
+    await change
+    expect(first).toBe('waited-for-change')
+    expect(await turn).toEqual([{ managedAccountId: B, disabled: false }])
+  })
+
   it.each([
     ['another generation', (slot: Slot) => { slot.credentialGeneration = 2 }, { companyId: 'company-1', credentialGeneration: 2 }],
     ['a disabled account', (slot: Slot) => { slot.disabled = true }, null],

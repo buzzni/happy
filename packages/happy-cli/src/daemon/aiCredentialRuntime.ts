@@ -460,12 +460,16 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   // Only a read-only Claude status probe may overlap bound session checks. Writes
   // synchronously join both tails before later probes or launches can be queued.
   let observing: ReturnType<typeof readStatus> | undefined
+  // The roster revision when the running operation was queued. A mutation empties the list cache when it is asked
+  // for, before it queues, so an operation queued ahead of it must not cache what it reads before that mutation runs.
+  let queuedRevision = 0
   function serialize<T>(operation: () => Promise<T>, overlapStatus = false): Promise<T> {
     if (observing && !overlapStatus) {
       operationTail = Promise.all([operationTail, observing.catch(() => undefined)]).then(() => undefined)
       observing = undefined
     }
-    const result = operationTail.then(operation)
+    const revision = rosterRevision
+    const result = operationTail.then(() => { queuedRevision = revision; return operation() })
     operationTail = result.then(() => undefined, () => undefined)
     return result
   }
@@ -2674,7 +2678,7 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
    * The first failure refuses the launch and cancels the other read, so no export is left running.
    */
   async function readSlotRosterAndExport() {
-    const revision = rosterRevision
+    const revision = queuedRevision
     const pair = new AbortController()
     const cancelSiblingOnFailure = <T>(read: Promise<T>) => read.catch((error: unknown) => { pair.abort(); throw error })
     const [listed, exported] = await Promise.all([
