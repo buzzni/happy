@@ -882,6 +882,18 @@ before submission; explicit machine-personal, non-Claude and prepared ZAI enviro
 retain their bypass. A bound child restarting the daemon loses both its binding marker
 and bearer at the daemon spawn boundary.
 
+A Claude conversation whose organization account was revoked goes on with what a new
+conversation on this PC gets, in the open session or when it resumes. The daemon decides
+(`setupTokenAccountSwitch.release`, `POST /setup-token/release`): the journal may hold no
+desired Claude account for this PC, and for a member's own binding Studio must also answer
+`SETUP_TOKEN_DAEMON_NO_ASSIGNMENT` or `SETUP_TOKEN_DAEMON_MACHINE_FORBIDDEN`. An account
+that is used up, refused or could not be checked is not revoked. The recorded binding is
+deleted with a durable ACK before the environment is returned, and machine-v2 bindings are
+never released. A session asks only when a start is blocked, never for input an earlier
+provider may have run, and an older daemon's refusal leaves it as before. A message that
+carries `personalClaudeBlocked` is refused instead of running on this PC's own login.
+[Policy](https://github.com/buzzni/aplus-dev-studio-desktop/blob/main/docs/processes/setup-token-execution.md).
+
 ## Shared-machine setup-token rotation v2
 
 Core owns this boundary because it controls credential custody and authoritative execution.
