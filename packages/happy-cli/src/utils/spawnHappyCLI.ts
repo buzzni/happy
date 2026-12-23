@@ -52,11 +52,12 @@
 import { SpawnOptions, type ChildProcess } from 'child_process';
 import { spawn as crossSpawn } from 'cross-spawn';
 import { randomUUID } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { projectPath } from '@/projectPath';
+import { SPAWN_STARTUP_LOG_DIR } from '@/ui/logHousekeeping';
 import { logger } from '@/ui/logger';
-import { closeSync, existsSync, openSync, readFileSync, statSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from 'node:fs';
 import { configuration } from '@/configuration';
 import { isBun } from './runtime';
 import { RESIDENT_MODULE_HOST_ENV, sanitizeChildEnv } from './childEnv';
@@ -203,7 +204,9 @@ export function spawnHappyCLI(args: string[], options: SpawnOptions = {}): Child
  */
 export function captureSpawnOutputStdio(logFileName: string, marker: string): SpawnOptions['stdio'] {
   try {
-    const fd = openSync(join(configuration.logsDir, logFileName), 'a')
+    const path = join(configuration.logsDir, logFileName)
+    mkdirSync(dirname(path), { recursive: true })
+    const fd = openSync(path, 'a')
     // One file accumulates every spawn on this machine. Without a marker the
     // reader cannot tell which spawn produced an orphaned stderr blob.
     writeSync(fd, `\n--- ${marker} at ${new Date().toISOString()} ---\n`)
@@ -217,9 +220,10 @@ export function captureSpawnOutputStdio(logFileName: string, marker: string): Sp
 /**
  * A log file name for one spawn only. A session writes to its captured stderr for as long as it runs, so sessions
  * that share a file mix their output, and a failed start would report another session's error and folder path.
+ * The files go to their own subdirectory, which log housekeeping caps separately from the shared file budget.
  */
 export function ownSpawnLogFileName(prefix: string): string {
-  return `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}.log`
+  return join(SPAWN_STARTUP_LOG_DIR, `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}.log`)
 }
 
 /** Release the parent copies of descriptors returned by captureSpawnOutputStdio after spawn. */

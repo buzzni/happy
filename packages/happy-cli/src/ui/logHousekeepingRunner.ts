@@ -11,6 +11,8 @@ import {
   isHappyLogFileName,
   planLogPruning,
   readLogHousekeepingPolicy,
+  SPAWN_STARTUP_LOG_DIR,
+  SPAWN_STARTUP_LOG_MAX_FILES,
   type LogFileCandidate,
   type LogHousekeepingPolicy,
 } from './logHousekeeping'
@@ -108,14 +110,22 @@ export async function runLogHousekeepingOnce(input: {
     lockHandle = await acquireHousekeepingLock(lockPath, now)
     if (!lockHandle) return { skipped: true, prunedFiles: 0, prunedBytes: 0, errors: 0 }
 
-    const result = await pruneLogDirectory(
-      input.logsDir,
-      input.currentLogPath,
-      now,
-      input.policy ?? readLogHousekeepingPolicy(process.env),
-    )
+    const policy = input.policy ?? readLogHousekeepingPolicy(process.env)
+    const shared = await pruneLogDirectory(input.logsDir, input.currentLogPath, now, policy)
+    let startup = { prunedFiles: 0, prunedBytes: 0, errors: 0 }
+    try {
+      startup = await pruneLogDirectory(join(input.logsDir, SPAWN_STARTUP_LOG_DIR), input.currentLogPath, now,
+        { ...policy, maxFiles: SPAWN_STARTUP_LOG_MAX_FILES })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') startup.errors += 1
+    }
     await writeFile(markerPath, String(now), { mode: 0o600 })
-    return { skipped: false, ...result }
+    return {
+      skipped: false,
+      prunedFiles: shared.prunedFiles + startup.prunedFiles,
+      prunedBytes: shared.prunedBytes + startup.prunedBytes,
+      errors: shared.errors + startup.errors,
+    }
   } catch {
     return { skipped: false, prunedFiles: 0, prunedBytes: 0, errors: 1 }
   } finally {
