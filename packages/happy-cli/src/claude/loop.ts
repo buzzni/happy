@@ -36,7 +36,7 @@ export interface EnhancedMode {
     setupTokenCapacityRetry?: true;
     /**
      * Whether this PC's own Claude login may run this message once the organization's account is gone (MessageMeta.personalClaudeBlocked).
-     * Only on a message the member sent: a messenger request or a run of its own cannot decide that. Not part of the mode hash.
+     * Only on a message the member sent: a messenger request, an automation or another agent cannot decide that. Not part of the mode hash.
      */
     personalClaude?: 'allowed' | 'blocked';
     permissionMode: PermissionMode;

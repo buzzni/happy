@@ -33,7 +33,7 @@ export async function resumeSetupTokenEnvironment(input: {
   resolve: () => Promise<Record<string, string>>
   manualChoice?: string
   rebind: (sessionId: string, running: string) => Promise<RebindResult>
-  /** Ends a revoked account; answers PERSONAL_BLOCKED instead when the caller requires the organization. */
+  /** Ends a revoked account; answers PERSONAL_BLOCKED instead when the caller requires the organization. Absent on a resume no app asked for. */
   release?: (sessionId: string, running: string) => Promise<RebindResult>
 }): Promise<ResumedCredentials> {
   if (input.manualChoice !== undefined && !/^[a-f0-9]{64}$/.test(input.manualChoice)) throw new Error('CLAUDE_PERSONAL_SELECTION_INVALID')

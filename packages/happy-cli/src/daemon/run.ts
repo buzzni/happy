@@ -3355,6 +3355,11 @@ export async function startDaemon(): Promise<void> {
       model?: string;
       /** Saycode specs/claude-org-personal-coexistence I: resume only on the recorded organization binding. */
       aiAuthRequirement?: ResumeAuthRequirement;
+      /**
+       * Saycode specs/org-revoked-personal-continuation: asked for from outside, where a missing aiAuthRequirement means this PC's
+       * own login may take over from a revoked account. Daemon-internal only: a resume of its own cannot tell, and is refused instead.
+       */
+      fromApp?: true;
       /** Saycode specs/unbound-session-org-resume: a fresh grant, taken only by a session that recorded no account. */
       aiAuthSelection?: AiAuthSelection;
       personalEndpoint?: PersonalEndpointSelection;
@@ -3371,12 +3376,6 @@ export async function startDaemon(): Promise<void> {
       /** Present = replace the roots granted at spawn (a live child is left untouched). */
       additionalDirectories?: string[];
       checkpointRestart?: true;
-      /**
-       * Daemon-internal only: an automation, follow-up or delegated request resumes the session, not the member. Like a scheduled
-       * run (`automation`) or a write-scope continuation, it does not take the conversation off a revoked organization account
-       * onto this PC's own login (review #1560).
-       */
-      daemonStarted?: true;
       /** Desktop extension MCP servers for the respawned process, checked at the RPC boundary. */
       launchMcpServers?: LaunchMcpRequest;
       /** Daemon-internal only; never deserialized from a machine RPC. */
@@ -3758,7 +3757,7 @@ export async function startDaemon(): Promise<void> {
             manualChoice: restoreManualToOrganization ? undefined : tracked.agentEnvironment?.[MANUAL_PERSONAL_ENV],
             resolve: () => resolveManagedAiCredentialEnvironment(resumeAgent, resumeBinding?.selection ?? freshSelection, resumeBinding?.binding),
             rebind: (sessionId, running) => setupTokenAccountSwitch?.rebind(sessionId, running) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
-            release: (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running, !!(options?.aiAuthRequirement || options?.automation || options?.writeScopeEnvironment || options?.daemonStarted)) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }),
+            release: options?.fromApp ? (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running, !!options.aiAuthRequirement) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }) : undefined,
           });
         } finally {
           resumingSetupTokenSessions.delete(happySessionId);
@@ -4139,6 +4138,7 @@ export async function startDaemon(): Promise<void> {
         });
 
         const result = await spawnResumedSession(serverSession.id, {
+          fromApp: true,
           model: options.model,
           permissionMode: options.permissionMode,
           // The new-session branch below passes it too; dropping it here started the child without it.
@@ -4226,7 +4226,7 @@ export async function startDaemon(): Promise<void> {
     const spawnSessionAdmitted = async (options: SpawnSessionOptions, trustedMcpContext?: AutomationMcpSpawnContext): Promise<SpawnSessionResult> =>
       restartRefusal('launch') ?? admittedLaunches.track(() => spawnSession(options, trustedMcpContext));
     const resumeSessionAdmitted = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> =>
-      restartRefusal('resume') ?? admittedLaunches.track(() => resumeSession(happySessionId, options));
+      restartRefusal('resume') ?? admittedLaunches.track(() => resumeSession(happySessionId, { ...options, fromApp: true }));
     const resumeRememberingEnvironment = requestEnvironments.rememberResume(
       resumeSessionAdmitted,
       sessionId => !resumeInFlight.has(sessionId)
@@ -6052,7 +6052,7 @@ export async function startDaemon(): Promise<void> {
           sameDirectory: async (left, right) => (await resolveAutomationDirectoryMatch(left, right)) === true,
           ensureRunning: async (sessionId, mcpSpawnContext) => (await resumeSession(
             sessionId,
-            { daemonStarted: true, ...(mcpSpawnContext ? { trustedMcpContext: mcpSpawnContext } : {}) },
+            mcpSpawnContext ? { trustedMcpContext: mcpSpawnContext } : undefined,
           )).type === 'success',
           readSeq: async (sessionId) => {
             const tracked = findTrackedSessionById(sessionId);
@@ -6202,7 +6202,7 @@ export async function startDaemon(): Promise<void> {
           // Share the same per-session resume fence as interactive and recovery
           // callers. Bypassing it can double-spawn when a user resume races the
           // follow-up daemon after an idle child exits.
-          const result = await resumeSession(sessionId, { daemonStarted: true });
+          const result = await resumeSession(sessionId);
           return result.type === 'success'
             ? { ok: true }
             : {
@@ -6249,7 +6249,7 @@ export async function startDaemon(): Promise<void> {
       // The same per-session resume the follow-up runner uses; `resumeSession`
       // is this scope's closure, not a free function.
       ensureSessionRunning: async ({ sessionId }) => {
-        const result = await resumeSession(sessionId, { daemonStarted: true });
+        const result = await resumeSession(sessionId, { fromApp: true });
         /*
          * The resume's own classifier, never its message. `errorMessage` is
          * free text assembled from whatever failed — a path, a spawn error, a

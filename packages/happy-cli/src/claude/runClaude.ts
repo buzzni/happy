@@ -241,6 +241,22 @@ function hasDifficultyRoutingSensitiveMeta(message: Pick<UserMessage, 'meta'>): 
         || Object.prototype.hasOwnProperty.call(message.meta, 'difficultyRoutingPrompt');
 }
 
+/** What the member's own apps call themselves; Desktop and the web app name no sender. */
+const MEMBER_APPS: ReadonlySet<string | undefined> = new Set([undefined, 'web', 'ios', 'android', 'mac']);
+
+/**
+ * What a message says about this PC's own Claude login (EnhancedMode.personalClaude). Only one the member's app sent can allow it,
+ * which includes what the member typed while the server was out of reach and this daemon handed over. Whatever else writes into the
+ * conversation (an automation, the daemon itself, another agent) leaves it open. An agent's prompt may name no sender either, but
+ * carries the check of its target (hubPrompt) or whether anyone attends its parent.
+ */
+function personalClaudeUse(meta: UserMessage['meta']): EnhancedMode['personalClaude'] {
+    if (meta?.personalClaudeBlocked) return 'blocked';
+    if (meta?.hubPrompt !== undefined || meta?.delegatedAttendance) return undefined;
+    const fromMember = meta?.sentFrom === 'daemon' ? meta.source === 'byos-offline' : MEMBER_APPS.has(meta?.sentFrom);
+    return fromMember ? 'allowed' : undefined;
+}
+
 /**
  * Who this run acts for.
  *
@@ -1108,8 +1124,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Two batches that run the same runtime model may still differ in what they asked for (Z.AI aliases).
         ...(orgGate?.restrictsModels() ? { orgModel: mode.orgModel } : {}),
     }), null, {
-        // Keep per-message capacity proofs and account refusals separate without hashing them into the provider launch mode.
-        canCoalesce: mode => !mode.setupTokenCapacityActor && mode.personalClaude !== 'blocked',
+        // Keep per-message capacity proofs separate without hashing them into the provider launch mode. A joined batch keeps only
+        // its first message's mode, so where an organization account can be lost just the messages that allow this PC's own login join.
+        canCoalesce: mode => !mode.setupTokenCapacityActor && (!mayLoseOrganizationAccount || mode.personalClaude === 'allowed'),
     });
     session.configureInputQueue(messageQueue, options.startingMode === 'remote' ? 'remote' : 'local', inputEvidenceEnabled);
     if (launchControl || workspaceControl || automationExecution) {
@@ -1496,15 +1513,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     let inputEpoch = 0;
     const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ inputEpoch: admittedAt, message, attachmentsPromise }) => {
         const capacityActor = readSetupTokenCapacityActor(message.meta?.setupTokenCapacityActor, message.content.text);
-        // Only a message the member sent says whether this PC's own login may run: a prompt an automation, another agent or the
-        // daemon posted leaves the member's last choice in place, so it never takes the conversation off the organization.
-        // BYOS offline delivery re-seals a message the member typed elsewhere (review #1560).
-        const memberSent = inputAttendanceFromMeta(message.meta, session.getMetadata()?.source) === 'human'
-            && message.meta?.sentFrom !== 'agent-delegation'
-            && (message.meta?.sentFrom !== 'daemon' || message.meta.source === 'byos-offline');
         const accountUse: Pick<EnhancedMode, 'setupTokenCapacityActor' | 'personalClaude'> = {
             ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
-            ...(mayLoseOrganizationAccount && memberSent ? { personalClaude: message.meta?.personalClaudeBlocked ? 'blocked' : 'allowed' } : {}),
+            ...(mayLoseOrganizationAccount ? { personalClaude: personalClaudeUse(message.meta) } : {}),
         };
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe
