@@ -3325,8 +3325,9 @@ export function createAiCredentialRuntime(deps: AiCredentialRuntimeDependencies)
   }
   let confirmingList: Promise<unknown> | undefined
   /**
-   * Checked outside the credential queue: a mutation empties the cache when it is asked for, before it queues, so no
-   * pending mutation can change a cached list. A turn must not wait there for a launch, a sync or a confirmation.
+   * Checked outside the credential queue: a mutation empties the cache when it is asked for, before it queues, and no read
+   * queued ahead of it fills the cache again, so no pending mutation can change a cached list. A turn must not wait there
+   * for a launch, a sync or a confirmation.
    */
   async function setupTokenAccounts(): Promise<Array<{ managedAccountId: string; disabled: boolean }>> {
     const cached = setupTokenListCache
