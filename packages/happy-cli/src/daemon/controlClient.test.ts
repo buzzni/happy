@@ -25,7 +25,8 @@ vi.mock('@/ui/logger', () => ({
   logger: { debug: mocks.mockLoggerDebug },
 }))
 
-import { notifyDaemonSessionRuntime, checkIfDaemonRunningAndCleanupStaleState, requestSetupTokenCapacity, requestSetupTokenRebind, requestSetupTokenStart, stopDaemon, takeDaemonAppWarmTurnGrant } from './controlClient'
+import { createServer } from 'node:net'
+import { notifyDaemonSessionRuntime, pingDaemon, checkIfDaemonRunningAndCleanupStaleState, requestSetupTokenCapacity, requestSetupTokenRebind, requestSetupTokenStart, stopDaemon, takeDaemonAppWarmTurnGrant } from './controlClient'
 
 const DEAD_PID = 3058947
 const HTTP_PORT = 33417
@@ -41,6 +42,32 @@ function stateWithPid(pid: number): DaemonLocallyPersistedState {
     trackedSessions: [],
   }
 }
+
+describe('pingDaemon', () => {
+  async function portOf(answer: boolean): Promise<{ port: number; close: () => void }> {
+    const server = createServer((socket) => socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\ncontent-length: 15\r\nconnection: close\r\n\r\n{"children":[]}')))
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    if (!answer) await new Promise((resolve) => server.close(resolve))
+    return { port, close: () => server.close() }
+  }
+
+  // A reboot (or container restart) hands the old daemon's pid to another process, so the pid is alive and the port is closed.
+  it('says the daemon is not running when its recorded pid is alive but nothing listens on its port', async () => {
+    const { port } = await portOf(false)
+    mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state: { ...stateWithPid(process.pid), httpPort: port }, raw: '' })
+
+    expect((await pingDaemon() as { error: string }).error).toMatch(/^Daemon is not running/)
+  })
+
+  it('returns the answer of a daemon that listens', async () => {
+    const { port, close } = await portOf(true)
+    mocks.mockReadDaemonStateSnapshot.mockResolvedValue({ state: { ...stateWithPid(process.pid), httpPort: port }, raw: '' })
+    try {
+      expect(await pingDaemon()).toEqual({ children: [] })
+    } finally { close() }
+  })
+})
 
 describe('checkIfDaemonRunningAndCleanupStaleState', () => {
   beforeEach(() => {

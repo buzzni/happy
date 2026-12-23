@@ -33,6 +33,8 @@ import {
 
 /** How long one report's capability is good for. Minted per report. */
 const MANAGED_REPORT_CAPABILITY_TTL_MS = 60_000;
+/** The control server answers `/list` from memory; a slower daemon is busy, not absent. */
+const DAEMON_PING_TIMEOUT_MS = 2_000;
 
 /**
  * This launch's report signer, resolved once.
@@ -211,7 +213,11 @@ async function daemonPost(
     
     return await response.json();
   } catch (error) {
-    const errorMessage = `Request failed: ${path}, ${error instanceof Error ? error.message : 'Unknown error'}`;
+    // A reboot can hand the old daemon's pid to another process: the pid is alive, but nothing listens on the port.
+    const refused = ((error as Error)?.cause as NodeJS.ErrnoException | undefined)?.code === 'ECONNREFUSED';
+    const errorMessage = refused
+      ? 'Daemon is not running, its port refused the connection'
+      : `Request failed: ${path}, ${error instanceof Error ? error.message : 'Unknown error'}`;
     logger.debug(`[CONTROL CLIENT] ${errorMessage}`);
     return {
       error: errorMessage
@@ -231,6 +237,11 @@ export async function requestDaemonCallerBinding(report: { sessionId: string; ru
 export async function isDaemonCallerBindingCurrent(binding: { sessionId: string; callerBindingId: string }): Promise<boolean | typeof CALLER_LOST_ON_RESTART> {
   const result = await daemonPost('/caller-binding/current', { sessionId: binding.sessionId, callerBindingId: binding.callerBindingId });
   return callerBindingCurrentAnswer(result);
+}
+
+/** A short question to this PC's daemon before a long one: its answer, or the failure shape. */
+export async function pingDaemon(signal?: AbortSignal): Promise<unknown> {
+  return daemonPost('/list', undefined, undefined, DAEMON_PING_TIMEOUT_MS, signal);
 }
 
 /**

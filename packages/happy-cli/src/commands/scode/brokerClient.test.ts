@@ -198,6 +198,26 @@ describe('requestFromDesktop through this PC\'s daemon (Desktop specs/terminal-r
         expect(await requestFromDesktop(openRequest, daemonDeps(reply), new AbortController().signal)).toEqual(expected)
     })
 
+    // After a reboot the daemon is off: saying "waiting for your approval" first sent people to an app that shows nothing.
+    it.each([
+        { error: 'No daemon running, no state file found' },
+        { error: 'Daemon is not running, file is stale' },
+    ])('saysTheDaemonIsOffWithoutSayingItWaitsForApproval %j', async (ping) => {
+        const d = daemonDeps({ kind: 'no-desktop' }, { pingDaemon: vi.fn(async () => ping) })
+        expect(await requestFromDesktop(openRequest, d, new AbortController().signal)).toEqual({ kind: 'daemon-unavailable' })
+        expect(d.onProgress).not.toHaveBeenCalled()
+        expect(d.daemonRequest).not.toHaveBeenCalled()
+    })
+
+    it.each([
+        { children: [] },
+        { error: 'Request failed: /list, The operation was aborted due to timeout' },
+    ])('stillAsksADaemonThatAnswersOrIsOnlySlow %j', async (ping) => {
+        const d = daemonDeps({ kind: 'no-desktop' }, { pingDaemon: vi.fn(async () => ping) })
+        expect(await requestFromDesktop(openRequest, d, new AbortController().signal)).toEqual({ kind: 'no-desktop' })
+        expect(d.onProgress).toHaveBeenCalledWith('waiting-desktop')
+    })
+
     it('staysWithTheInstalledDesktopWhenThereIsOne', async () => {
         const d = daemonDeps({ kind: 'no-desktop' }, { env: { SAYCODE_DESKTOP_USER_DATA: '/nonexistent-사용자' } })
         expect(await requestFromDesktop(openRequest, d, new AbortController().signal)).toEqual({ kind: 'not-installed' })
