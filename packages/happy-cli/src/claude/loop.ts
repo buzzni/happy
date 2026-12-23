@@ -34,6 +34,8 @@ export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export interface EnhancedMode {
     setupTokenCapacityActor?: import('./setupTokenUserCapacity').SetupTokenCapacityActor;
     setupTokenCapacityRetry?: true;
+    /** This turn must not run on this PC's own Claude login (MessageMeta.personalClaudeBlocked); not part of the mode hash. */
+    personalClaudeBlocked?: true;
     permissionMode: PermissionMode;
     model?: string;
     fallbackModel?: string;

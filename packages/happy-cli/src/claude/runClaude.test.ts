@@ -667,6 +667,40 @@ describe('runClaude remote JSONL scanner', () => {
         }
     });
 
+    it('runs a message that may not use this PC\'s own Claude apart from the messages around it', async () => {
+        // A joined batch keeps its first message's mode: the refused message would run as an allowed one.
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: 'allowed' }, meta: {} });
+            await userMessageHandler({ content: { text: 'refused' }, meta: { personalClaudeBlocked: true } });
+            await userMessageHandler({ content: { text: 'allowed again' }, meta: {} });
+            const batches = [];
+            while (harness.loopOptions.messageQueue.size() > 0) batches.push(await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString());
+            expect(batches.map(({ message, mode }) => [message, mode.personalClaudeBlocked])).toEqual([
+                [expect.stringContaining('allowed'), undefined],
+                [expect.stringContaining('refused'), true],
+                [expect.stringContaining('allowed again'), undefined],
+            ]);
+            // It says who may pay for the turn, not how the provider starts: it never restarts one.
+            expect(new Set(batches.map(batch => batch.hash)).size).toBe(1);
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it('keeps the refusal on a queued command', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: '/compact' }, meta: { personalClaudeBlocked: true } });
+            const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(batch).toMatchObject({ message: '/compact', mode: { personalClaudeBlocked: true } });
+        } finally {
+            await harness.finish();
+        }
+    });
+
     it('still forwards a delivered prompt the app never sent', async () => {
         // A continuation the launcher queues itself (an account switch, an authentication retry) reaches the transcript
         // through the scanner; its delivery must not mark it as the app's own.

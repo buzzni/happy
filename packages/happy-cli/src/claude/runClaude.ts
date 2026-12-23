@@ -1103,8 +1103,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Two batches that run the same runtime model may still differ in what they asked for (Z.AI aliases).
         ...(orgGate?.restrictsModels() ? { orgModel: mode.orgModel } : {}),
     }), null, {
-        // Keep per-message capacity proofs separate without hashing them into the provider launch mode.
-        canCoalesce: mode => !mode.setupTokenCapacityActor,
+        // Keep per-message capacity proofs and account refusals separate without hashing them into the provider launch mode.
+        canCoalesce: mode => !mode.setupTokenCapacityActor && !mode.personalClaudeBlocked,
     });
     session.configureInputQueue(messageQueue, options.startingMode === 'remote' ? 'remote' : 'local', inputEvidenceEnabled);
     if (launchControl || workspaceControl || automationExecution) {
@@ -1491,6 +1491,10 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     let inputEpoch = 0;
     const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ inputEpoch: admittedAt, message, attachmentsPromise }) => {
         const capacityActor = readSetupTokenCapacityActor(message.meta?.setupTokenCapacityActor, message.content.text);
+        const accountUse: Pick<EnhancedMode, 'setupTokenCapacityActor' | 'personalClaudeBlocked'> = {
+            ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
+            ...(message.meta?.personalClaudeBlocked ? { personalClaudeBlocked: true } : {}),
+        };
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe
         // it later — the SDK is about to write this same text to disk
@@ -1677,7 +1681,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             return {
                 ...currentEnhancedMode(),
                 ...(profile !== undefined ? { sessionPromptHash: hashObject(standing ?? ''), customSystemPrompt: messageCustomSystemPrompt, appendSystemPrompt: standing, saycodePromptBlocks: messagePromptBlocks.turn } : {}),
-                ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
+                ...accountUse,
             };
         };
 
@@ -1874,7 +1878,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         const sessionPromptHash = profile === undefined ? undefined
             : hashObject(splitTurnOnlyPromptBlocks(appendSystemPrompt, message.meta?.turnOnlyPromptTokens).provider ?? '');
         enhancedModeForThisMessage = {
-            ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
+            ...accountUse,
             permissionMode: messagePermissionMode || 'default',
             model: messageModel,
             fallbackModel: messageFallbackModel,

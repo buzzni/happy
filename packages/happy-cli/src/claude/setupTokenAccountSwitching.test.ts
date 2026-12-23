@@ -476,3 +476,85 @@ describe('switching to the account the member chose', () => {
     expect(deps.rebind).not.toHaveBeenCalled()
   })
 })
+
+describe('no organization account left for the conversation (Saycode specs/org-revoked-personal-continuation)', () => {
+  const none = () => vi.fn(async () => ({ ok: false as const, reason: 'NO_ACCOUNT' }))
+
+  it('says nothing about quota and stops asking once no organization account is left', async () => {
+    const organizationGone = vi.fn(async () => true), notifyState = vi.fn()
+    const { deps, switching } = setup({ rebind: none(), organizationGone, notifyState })
+    switching.onRateLimitEvent(refused)
+    expect(await switching.switchIfWanted()).toEqual({ switched: false, continueAfter: false })
+    expect(organizationGone).toHaveBeenCalledOnce()
+    expect(notifyState.mock.calls.map(([, state]) => state)).toEqual(['switching'])
+    expect(switching.backgroundSignal()).toBeNull()
+    // The app reads it: no other account is offered to the member.
+    expect(switching.lastFailure()).toBe('NO_ACCOUNT')
+    expect(switching.lastFailureMayPass()).toBe(false)
+    await switching.switchIfWanted()
+    expect(deps.rebind).toHaveBeenCalledOnce()
+  })
+
+  it('ends the wait of a refused turn once the account proves to be gone meanwhile', async () => {
+    vi.useFakeTimers({ now: NOW })
+    try {
+      const organizationGone = vi.fn(async () => true).mockResolvedValueOnce(false)
+      const { deps, switching } = setup({ rebind: none(), organizationGone, now: () => Date.now() })
+      switching.onRateLimitEvent(refused)
+      await switching.switchIfWanted()
+      expect(switching.backgroundSignal()).not.toBeNull()
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(organizationGone).toHaveBeenCalledTimes(2)
+      expect(deps.rebind).toHaveBeenCalledTimes(2)
+      expect(switching.backgroundSignal()).toBeNull()
+    } finally { vi.useRealTimers() }
+  })
+
+  it('keeps waiting as before while an organization account is still assigned', async () => {
+    const organizationGone = vi.fn(async () => false)
+    const { deps, switching } = setup({ rebind: none(), organizationGone })
+    switching.onRateLimitEvent(refused)
+    await switching.switchIfWanted()
+    expect(deps.notify).toHaveBeenCalledWith(NO_ACCOUNT_NOTICE)
+    expect(switching.backgroundSignal()).not.toBeNull()
+  })
+
+  it('does not send the member to a new conversation when a refused binding left no account at all', async () => {
+    const { deps, switching } = setup({ rebind: vi.fn(async () => ({ ok: false as const, reason: 'FORBIDDEN' })), organizationGone: async () => true })
+    switching.onRateLimitEvent(refused)
+    await switching.switchIfWanted()
+    expect(deps.notify).not.toHaveBeenCalled()
+  })
+
+  it('leaves a turn that is only being started to its own refusal', async () => {
+    const organizationGone = vi.fn(async () => true)
+    const { deps, switching } = setup({ rebind: none(), organizationGone })
+    expect(await switching.switchForExhaustedStart()).toBe(false)
+    expect(organizationGone).toHaveBeenCalledOnce()
+    expect(deps.notify).not.toHaveBeenCalled()
+  })
+
+  it.each(['REQUEST_FAILED', 'APPLY_REQUIRED', 'BINDING_REJECTED', 'STUDIO_BUDGET', 'STALE'])('does not read %s as a missing account', async reason => {
+    const organizationGone = vi.fn(async () => true)
+    const { switching } = setup({ rebind: vi.fn(async () => ({ ok: false as const, reason })), organizationGone })
+    switching.onRateLimitEvent(refused)
+    await switching.switchIfWanted()
+    expect(organizationGone).not.toHaveBeenCalled()
+  })
+
+  it('does not ask when an account only ran out of start budget', async () => {
+    const organizationGone = vi.fn(async () => true)
+    const { switching } = setup({ rebind: none(), organizationGone })
+    expect(await switching.switchForStartBudget()).toBe(false)
+    expect(organizationGone).not.toHaveBeenCalled()
+  })
+
+  it.each(['stop', 'dispose'] as const)('says nothing after the conversation was ended while asking (%s)', async how => {
+    const { deps, switching } = setup({ rebind: none(), organizationGone: async () => { if (how === 'stop') switching.cancelForStop(); else switching.dispose(); return false } })
+    switching.onRateLimitEvent(refused)
+    expect(await switching.switchIfWanted()).toEqual({ switched: false, continueAfter: false })
+    expect(deps.notify).not.toHaveBeenCalled()
+    expect(switching.backgroundSignal()).toBeNull()
+    expect(switching.lastFailure()).toBeNull()
+  })
+})

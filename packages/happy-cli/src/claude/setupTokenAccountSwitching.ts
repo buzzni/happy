@@ -25,6 +25,11 @@ export type SetupTokenAccountSwitchingDeps = {
   report(sessionId: string, binding: string, observation: SetupTokenUsageObservation, signal?: AbortSignal): Promise<Outcome>
   rebind(sessionId: string, binding: string, observation?: SetupTokenUsageObservation, signal?: AbortSignal, options?: { startBudget: true } | { startExhausted: true } | { managedAccountId: string; excludeManagedAccountIds?: string[] }): Promise<{ ok: true; environment: Record<string, string> } | { ok: false; reason: string; retryAfterMs?: number }>
   applyEnvironment(environment: Record<string, string>): void
+  /**
+   * Whether no organization account is left for this conversation at all (Saycode specs/org-revoked-personal-continuation).
+   * The caller then moves the conversation on, or tells the member why it cannot: nothing here says anything more about accounts.
+   */
+  organizationGone?(): Promise<boolean>
   notify(message: string): void
   notifyState?(message: string, state: SetupTokenRotationState): void
   now?: () => number
@@ -50,6 +55,8 @@ export const APPLY_REQUIRED_NOTICE = 'This organization Claude account reached i
 export const FORBIDDEN_NOTICE = 'Saycode can no longer manage this session\'s organization Claude account, so it will not switch accounts. Start a new conversation to use the organization accounts assigned to you now.'
 /** Saycode specs/managed-account-session-continuation — the account this conversation ran on left the PC; it resumed on another. */
 export const RESUME_REBOUND_NOTICE = 'The organization Claude account this conversation used is no longer assigned to this PC, so it continues on another organization account.'
+/** Saycode specs/org-revoked-personal-continuation — nothing of the organization is left for this PC: the conversation goes on as a new one here would. */
+export const UNASSIGNED_NOTICE = 'The organization Claude account this conversation used is no longer connected here, so it continues on the Claude account signed in on this PC.'
 export const START_BUDGET_SWITCHED_NOTICE = '계정의 작업 시작 한도에 도달해 여유가 있는 다른 조직 계정으로 옮겨 바로 실행합니다.'
 /** Closes a refused turn no switch rescued: why it stopped, whatever the switch attempt has told meanwhile. */
 export const USAGE_LIMIT_STOPPED_NOTICE = '조직 Claude 계정이 사용 한도에 도달해 이번 요청이 중단되었습니다. 이 PC의 문제가 아닙니다.'
@@ -114,6 +121,13 @@ export function createSetupTokenAccountSwitching(deps: SetupTokenAccountSwitchin
     }
     if (!result.ok) {
       logger.debug(`[setup-token-switch] session ${sessionId} could not switch accounts: ${result.reason}`)
+      const gone = (result.reason === 'NO_ACCOUNT' || result.reason === 'FORBIDDEN') && await deps.organizationGone?.()
+      if (disposed || paused || epoch !== cancelEpoch) return { switched: false, continueAfter: false }
+      if (gone) {
+        wanted = false; lastFailure = result.reason
+        endBackground()
+        return { switched: false, continueAfter: false, reason: result.reason }
+      }
       studioBudget = result.reason === 'STUDIO_BUDGET'
       retryAfterMs = 'retryAfterMs' in result && typeof result.retryAfterMs === 'number' ? result.retryAfterMs : 0
       if (result.reason === 'NO_ACCOUNT') {

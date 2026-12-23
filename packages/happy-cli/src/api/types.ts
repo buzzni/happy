@@ -1,4 +1,4 @@
-export type SetupTokenRotationState = 'switching' | 'switched' | 'exhausted' | 'apply-required' | 'forbidden' | 'unsupported' | 'retrying' | 'retry-expired' | 'failed' | 'resume-rebound';
+export type SetupTokenRotationState = 'switching' | 'switched' | 'exhausted' | 'apply-required' | 'forbidden' | 'unsupported' | 'retrying' | 'retry-expired' | 'failed' | 'resume-rebound' | 'unassigned';
 import type { RpcRequest, RpcResponseCallback } from './rpc/types';
 import { z } from 'zod'
 import type { OrgRequirementsAgentState, ProviderUsageEventV1, Update, UpdateMachineBody } from '@slopus/happy-wire';
@@ -527,6 +527,10 @@ export const MessageMetaSchema = z.object({
   codexSkillRef: z.unknown().optional(),
   codexSkillLocalPermit: z.unknown().optional(),
   setupTokenCapacityActor: z.unknown().optional(),
+  // This turn must not run on this PC's own Claude login when its organization account is gone (Saycode Desktop
+  // specs/org-revoked-personal-continuation R5): the person did not connect a personal Claude on that computer.
+  // .catch(): a sender that set it meant to refuse, so a value we cannot read refuses too.
+  personalClaudeBlocked: z.boolean().optional().catch(true),
   // Retain malformed/unknown versions for explicit rejection; never strip into ordinary input.
   hubPrompt: z.unknown().optional(),
   sentFrom: z.string().optional(), // Source identifier

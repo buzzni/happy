@@ -309,6 +309,16 @@ export function createSetupTokenCapacityRuntime(deps: {
         throw error
       }
     },
+    /**
+     * Whether this input certainly never reached a provider, so one without an organization account may run it (Saycode
+     * specs/org-revoked-personal-continuation): its record still waits, or it has none. A record that cannot be read proves nothing.
+     */
+    async undelivered(actor: SetupTokenCapacityActor): Promise<boolean> {
+      try {
+        const entry: Entry = JSON.parse(await readFile(path(actor), 'utf8'))
+        return entry.phase === 'waiting' && entry.actor.proof === actor.proof && entry.actor.contentHash === actor.contentHash
+      } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' }
+    },
     async observe(actor: SetupTokenCapacityActor, signal: AbortSignal) {
       const entry: Entry = JSON.parse(await readFile(path(actor), 'utf8'))
       if (entry.phase !== 'waiting' || entry.actor.proof !== actor.proof) throw new Error('CAPACITY_INPUT_CONFLICT')

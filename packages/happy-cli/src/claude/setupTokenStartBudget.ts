@@ -15,6 +15,8 @@ export async function waitForSetupTokenStart(deps: {
     /** Another account has start budget left: true when the session moved there, so this account's wait ends unadmitted. */
     moveToPreferred?(): Promise<boolean>;
     moveFromExhausted?(): Promise<boolean>;
+    /** No other account can take this start: true when none is assigned any more and the session moved off the organization (Saycode specs/org-revoked-personal-continuation). */
+    moveFromRevoked?(): Promise<boolean>;
     signal: AbortSignal;
 }): Promise<boolean> {
     const requestId = deps.requestId ?? randomUUID();
@@ -47,7 +49,7 @@ export async function waitForSetupTokenStart(deps: {
             }
             if (deps.signal.aborted) return false;
             if (decision.state === 'allowed') return true;
-            if (decision.preferredAccountIds.length && deps.moveToPreferred && await deps.moveToPreferred()) return false;
+            if (await (decision.preferredAccountIds.length ? deps.moveToPreferred : deps.moveFromRevoked)?.()) return false;
             if (deps.signal.aborted) return false;
             if (!Number.isFinite(decision.retryAfterMs) || decision.retryAfterMs <= 0) throw new Error('SETUP_TOKEN_START_INVALID_WAIT');
             // An unavailable account can also produce a fixed 30s wait. Only the

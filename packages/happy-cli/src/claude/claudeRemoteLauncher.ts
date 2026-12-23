@@ -67,7 +67,8 @@ import { createStreamDeltaRelay } from './streamDeltaRelay';
 import { contextUsageBreakdownRequestItem, contextUsageSignalItem, withContextUsageSignals, type ClaudeControlRequest } from './claudeContextUsage';
 import { describeCheckpointFailure } from '@/checkpoint/checkpointFailure';
 import { claudeLaunchFailureReason, claudeNotSignedInNotice, isClaudeAuthenticationFailure, isClaudeRevokedTokenFailure, isClaudeTokenRefreshFailure, describeClaudeLaunchFailure,
-    isHeldOrganizationRefusal, ORGANIZATION_CLAUDE_AUTH_RESTART_NOTICE, isProcessBoundCapacityRefusal, CAPACITY_RESTART_NOTICE } from './utils/launchFailureMessage';
+    isHeldOrganizationRefusal, ORGANIZATION_CLAUDE_AUTH_RESTART_NOTICE, isProcessBoundCapacityRefusal, CAPACITY_RESTART_NOTICE,
+    PERSONAL_CLAUDE_BLOCKED, PERSONAL_CLAUDE_BLOCKED_NOTICE } from './utils/launchFailureMessage';
 import { buildMandatoryRemoteDenyRules, resolveClaudeRemoteSandbox } from '@/sandbox/claudeSdkSandbox';
 
 interface PermissionsField {
@@ -77,18 +78,18 @@ interface PermissionsField {
     allowedTools?: string[];
 }
 
-import { createPersonalClaudeFallback, PersonalClaudeRecheckRequired, PERSONAL_RECHECK_NOTICE } from './personalClaudeFallback';
+import { AUTH_KEYS, createPersonalClaudeFallback, PersonalClaudeRecheckRequired, PERSONAL_RECHECK_NOTICE } from './personalClaudeFallback';
 import { readPersonalClaudeCredential } from './personalClaudeCredential';
 import { readSetupTokenResumeSelection, isMachineSetupTokenBinding } from '@/daemon/sessionEnv';
 import { createLessonTurnObservations } from '@/memory/lessonTurnObservations';
-import { createSetupTokenAccountSwitching, CONTINUE_PROMPT, RESUME_REBOUND_NOTICE } from './setupTokenAccountSwitching';
-import { reportSetupTokenActivity, reportSetupTokenUsage, requestSetupTokenRebind, requestSetupTokenAvailability, returnFromPersonalClaude } from '@/daemon/controlClient';
+import { createSetupTokenAccountSwitching, CONTINUE_PROMPT, RESUME_REBOUND_NOTICE, UNASSIGNED_NOTICE } from './setupTokenAccountSwitching';
+import { reportSetupTokenActivity, reportSetupTokenUsage, requestSetupTokenRebind, requestSetupTokenRelease, requestSetupTokenAvailability, returnFromPersonalClaude } from '@/daemon/controlClient';
 import {
     CLAUDE_TRANSIENT_CONTINUE_PROMPT,
     CLAUDE_TRANSIENT_RETRY_DELAYS_MS,
     createClaudeTransientRetry,
 } from './claudeTransientRetry';
-import { SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_RESUME_REBOUND_ENV, sharedMachineSetupTokenAuthority } from '@/daemon/sessionEnv';
+import { SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_RESUME_REBOUND_ENV, SETUP_TOKEN_SHARED_ACCOUNT_ENV, sharedMachineSetupTokenAuthority } from '@/daemon/sessionEnv';
 import { orgEndpointLocalModeRefusal } from './utils/orgEndpointLocalMode';
 import { isPromptCommand, clientTurnPromptChange, describeClientPromptChange, launchPromptBlocks, splitTurnOnlyPromptBlocks } from '@/prompt/promptProvenance';
 import { AppWarmTurnError } from './appWarm';
@@ -107,6 +108,13 @@ export const CREDENTIAL_RESTART_EXIT_BUDGET_MS = 15_000;
  * account, or the launcher it ran in) describes what it left.
  */
 const usageLimitsQueries = new WeakMap<object, number>();
+
+/**
+ * Saycode specs/org-revoked-personal-continuation — session clients whose conversation left the organization, across launcher
+ * entries (local↔remote): a message that may not run on this PC's own login stays refused in them. In a conversation that never
+ * ran on the organization the app decides that.
+ */
+const organizationReleased = new WeakSet<object>();
 
 export async function claudeRemoteLauncher(session: Session): Promise<'switch' | 'exit'> {
     logger.debug('[claudeRemoteLauncher] Starting remote launcher');
@@ -534,7 +542,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
      */
     const runningAuthority = () => process.env[SETUP_TOKEN_BINDING_ENV] ?? sharedMachineSetupTokenAuthority(process.env);
     const initialPersonalAuthority = (() => { try { return readSetupTokenResumeSelection({ [SETUP_TOKEN_BINDING_ENV]: process.env[SETUP_TOKEN_BINDING_ENV]! })?.binding } catch { return undefined } })();
-    const personalFallback = initialPersonalAuthority && !isMachineSetupTokenBinding(initialPersonalAuthority) && !session.managedRun && !session.exitAfterFirstTurn ? createPersonalClaudeFallback({
+    let personalFallback = initialPersonalAuthority && !isMachineSetupTokenBinding(initialPersonalAuthority) && !session.managedRun && !session.exitAfterFirstTurn ? createPersonalClaudeFallback({
         env: process.env, now: Date.now, binding: () => process.env[SETUP_TOKEN_BINDING_ENV], busy: () => session.thinking || lastTurnChannel,
         availability: (binding, consent, failure) => requestSetupTokenAvailability(session.client.sessionId, binding, consent, failure),
         commitManual: async (binding, consent) => { const result = await requestSetupTokenAvailability(session.client.sessionId, binding, consent); if (!result.consentApproved) throw new PersonalClaudeRecheckRequired(); },
@@ -542,20 +550,58 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         rebind: (binding, failure) => returnFromPersonalClaude(session.client.sessionId, binding, failure),
         notify: message => session.client.sendSessionEvent({ type: 'message', message }),
     }) : null;
+    /** The account this launcher started on: personal use takes it out of the environment. */
+    const startingAuthority = runningAuthority();
     await personalFallback?.initialize();
-    const recheckPersonalInput = async (message: { channelRequestId?: string } | null) => {
+    /** The latest message may not run on this PC's own Claude login (MessageMeta.personalClaudeBlocked). */
+    let personalBlocked = false;
+    let leaving: Promise<'left' | 'blocked' | null> | null = null;
+    /**
+     * Saycode specs/org-revoked-personal-continuation — no organization account is left for this PC, so the conversation goes on
+     * with what a new one here gets. The daemon decides and records it; until it does (null) nothing changes. Only ever asked
+     * between turns, and by callers that then end this provider (`leftOrganization`).
+     */
+    const leaveOrganization = (): Promise<'left' | 'blocked' | null> => leaving ??= (async () => {
+        if (organizationReleased.has(session.client)) return 'left' as const;
+        const authority = runningAuthority() ?? startingAuthority;
+        if (!authority || session.managedRun) return null;
+        const released = await requestSetupTokenRelease(session.client.sessionId, authority, personalBlocked)
+            .catch(() => ({ ok: false as const, reason: 'REQUEST_FAILED' }));
+        if (!released.ok) {
+            logger.debug(`[remote]: conversation keeps its organization account: ${released.reason}`);
+            return released.reason === 'PERSONAL_BLOCKED' ? 'blocked' as const : null;
+        }
+        if (setupTokenSwitching?.hasAccountRefusal() && !lastResultSucceeded && !lastTurnChannel) continuation = lastTurnMode;
+        setupTokenSwitching?.dispose();
+        // Puts back the environment it replaced, so it goes before the environment is changed.
+        personalFallback?.cancel();
+        if (personalFallback) session.client.setPersonalClaudeFallback(undefined);
+        setupTokenSwitching = personalFallback = null;
+        for (const key of [...AUTH_KEYS, 'HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED', SETUP_TOKEN_SHARED_ACCOUNT_ENV]) delete process.env[key];
+        Object.assign(process.env, released.environment);
+        organizationReleased.add(session.client);
+        session.client.setClaudeRuntimeAccount(undefined);
+        session.client.updateMetadata(metadata => ({ ...metadata, setupTokenRotation: undefined }));
+        tellUnassigned();
+        wakeOrganizationRecovery();
+        return 'left' as const;
+    })().finally(() => { leaving = null; });
+    const tellUnassigned = () => session.client.sendSessionEvent({ type: 'message', message: UNASSIGNED_NOTICE, setupTokenRotation: { version: 1, state: 'unassigned' } });
+    const recheckPersonalInput = async (message: { channelRequestId?: string; mode: EnhancedMode } | null) => {
         if (!message) return;
+        personalBlocked = message.mode.personalClaudeBlocked === true;
         try {
             await personalFallback?.beforeUserTurn();
             if (message.channelRequestId && personalFallback?.identity()) throw new PersonalClaudeRecheckRequired();
         } catch (error) {
-            if (error instanceof PersonalClaudeRecheckRequired) {
-                launchFailure = PERSONAL_RECHECK_NOTICE;
-                // Bind the refusal in order, after the previous turn's queued terminal.
-                messageQueue.enqueue(pendingRequestItem(message.channelRequestId ?? null));
-                if (message.channelRequestId) messageQueue.enqueue(finalAnswerItem(PERSONAL_RECHECK_NOTICE));
-            }
-            throw error;
+            if (!(error instanceof PersonalClaudeRecheckRequired)) throw error;
+            const left = await leaveOrganization();
+            if (left === 'left') return;
+            launchFailure = left === 'blocked' ? PERSONAL_CLAUDE_BLOCKED_NOTICE : PERSONAL_RECHECK_NOTICE;
+            // Bind the refusal in order, after the previous turn's queued terminal.
+            messageQueue.enqueue(pendingRequestItem(message.channelRequestId ?? null));
+            if (message.channelRequestId) messageQueue.enqueue(finalAnswerItem(launchFailure));
+            throw left === 'blocked' ? new Error(PERSONAL_CLAUDE_BLOCKED) : error;
         }
     };
     session.client.rpcHandlerManager.registerHandler('personal-claude-fallback', async (params: { action?: unknown; accountRef?: unknown; nonce?: unknown; consentProof?: unknown; personal?: unknown; managedAccountId?: unknown; excludeManagedAccountIds?: unknown }) => {
@@ -584,6 +630,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             if (!organizationSwitchOffered()) return { version: 1, supported: true, switched: false, reason: 'UNAVAILABLE' };
             const continueRefusal = !lastResultSucceeded && !lastTurnChannel;
             const result = await setupTokenSwitching!.switchNow();
+            // No organization account was left to take, and the conversation went on without one.
+            if (organizationReleased.has(session.client)) return { version: 1, supported: true, switched: true };
             if (!result.switched) return { version: 1, supported: true, switched: false, reason: result.reason };
             if (continueRefusal) continuation = lastTurnMode;
             clearAuthenticationFailure();
@@ -653,12 +701,18 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     };
     const wakeOrganizationRecovery = () => { organizationRecoveryWake.abort(); organizationRecoveryWake = new AbortController(); };
     let providerCredentialGeneration = 0;
-    const setupTokenSwitching = (runningAuthority() || initialPersonalAuthority) ? createSetupTokenAccountSwitching({
+    let setupTokenSwitching: ReturnType<typeof createSetupTokenAccountSwitching> | null = (runningAuthority() || initialPersonalAuthority) ? createSetupTokenAccountSwitching({
         sessionId: () => session.client.sessionId ?? null,
         binding: () => personalFallback?.identity() ? undefined : providerBinding ?? runningAuthority(),
         report: reportSetupTokenUsage,
         rebind: requestSetupTokenRebind,
         applyEnvironment: (environment) => { for (const [key, value] of Object.entries(environment)) process.env[key] = value; },
+        organizationGone: async () => {
+            const left = await leaveOrganization();
+            // A message that is only starting reports this as its own failure; a refused turn has nobody else to say it.
+            if (left === 'blocked' && setupTokenSwitching?.hasAccountRefusal()) session.client.sendSessionEvent({ type: 'message', message: PERSONAL_CLAUDE_BLOCKED_NOTICE, isError: true });
+            return left !== null;
+        },
         notify: (message) => session.client.sendSessionEvent({ type: 'message', message }),
         notifyState: (message, state) => {
             if (state === 'retry-expired') session.client.inputEvidence?.cancelContinuation('cancelled');
@@ -669,6 +723,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     if (process.env[SETUP_TOKEN_RESUME_REBOUND_ENV] === '1') {
         session.client.sendSessionEvent({ type: 'message', message: RESUME_REBOUND_NOTICE, setupTokenRotation: { version: 1, state: 'resume-rebound' } });
     }
+    if (process.env[SETUP_TOKEN_RESUME_REBOUND_ENV] === 'unassigned') { organizationReleased.add(session.client); tellUnassigned(); }
     delete process.env[SETUP_TOKEN_RESUME_REBOUND_ENV];
     /** Whether this generation's provider process has started (its `system/init` arrived). */
     let providerRunning = false;
@@ -1146,15 +1201,16 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             capacityHeartbeat.unref();
             const admitTurn = async (message: { channelRequestId?: string; mode?: EnhancedMode } | null) => {
                 const binding = personalFallback?.identity() ? undefined : providerActivityBinding ?? providerSharedStartAuthority;
-                if (!binding) return true;
+                if (!binding && !(personalBlocked && organizationReleased.has(session.client))) return true;
                 const shared = binding !== providerActivityBinding;
+                const actor = message?.mode?.setupTokenCapacityActor;
                 try {
+                    if (!binding) throw new Error(PERSONAL_CLAUDE_BLOCKED);
                     const sessionId = session.client.sessionId;
                     if (!sessionId) throw new Error('SETUP_TOKEN_START_SESSION_MISSING');
                     // Background reports go first. Their failures are logged, not held against this turn: admission
                     // below asks the server again, and a held failure blocked every later turn of the process.
                     await capacityWork;
-                    const actor = message?.mode?.setupTokenCapacityActor;
                     let legacyRequestId: string | undefined;
                     if (actor) {
                         if (message?.mode?.setupTokenCapacityRetry) await capacity.retry(actor);
@@ -1182,21 +1238,33 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         notify: showAdmission,
                         // Moved: this provider holds the old token, so the input stays pending for the next one. A due
                         // transient retry (no message) has nothing to keep pending, so it waits on this account.
-                        ...(message ? { moveToPreferred: async () => !!await setupTokenSwitching?.switchForStartBudget(), moveFromExhausted: async () => !!await setupTokenSwitching?.switchForExhaustedStart() } : {}),
+                        ...(message ? { moveToPreferred: async () => !!await setupTokenSwitching?.switchForStartBudget(), moveFromExhausted: async () => !!await setupTokenSwitching?.switchForExhaustedStart(),
+                            moveFromRevoked: async () => {
+                                const left = await leaveOrganization();
+                                if (left === 'blocked') throw new Error(PERSONAL_CLAUDE_BLOCKED);
+                                return left === 'left';
+                            } } : {}),
                     });
                     if (admitted && actor && legacyRequestId) await capacity.observe(actor, AbortSignal.any([controller.signal, generationEnded.signal]));
                     return admitted && !providerOptionsStale();
                 } catch (error) {
-                    if (controller.signal.aborted || generationEnded.signal.aborted) return false;
+                    const ended = () => controller.signal.aborted || generationEnded.signal.aborted;
+                    if (ended()) return false;
+                    // Refused, perhaps because no organization account is left. Asked only for an input that certainly never ran, and
+                    // not of a daemon that just did not answer.
+                    const left = binding && message && !(error instanceof Error && error.message.endsWith('DAEMON_UNREACHABLE'))
+                        && (!actor || await capacity.undelivered(actor)) ? await leaveOrganization() : null;
+                    if (left === 'left' || ended()) return false;
+                    const failure = left === 'blocked' ? new Error(PERSONAL_CLAUDE_BLOCKED) : error;
                     // A later turn's rejection never reaches the launch catch (claudeRemote ends the input), so report it here.
-                    launchFailure = describeClaudeLaunchFailure(error);
+                    launchFailure = describeClaudeLaunchFailure(failure);
                     // Decided when this generation ends, not here: input can still arrive while it tears down.
-                    if (isProcessBoundCapacityRefusal(error)) capacityRestartWanted = true;
+                    if (isProcessBoundCapacityRefusal(failure)) capacityRestartWanted = true;
                     if (message) {
                         messageQueue.enqueue(pendingRequestItem(message.channelRequestId ?? null));
                         if (message.channelRequestId) messageQueue.enqueue(finalAnswerItem(launchFailure));
                     }
-                    throw error;
+                    throw failure;
                 } finally {
                     if (admissionNoticeActive) {
                         admissionNoticeActive = false;
@@ -1228,7 +1296,10 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             providerActivityBinding = personalFallback?.identity() ? undefined : process.env[SETUP_TOKEN_BINDING_ENV];
             providerSharedStartAuthority = personalFallback?.identity() || providerActivityBinding ? undefined : sharedMachineSetupTokenAuthority(process.env);
             const optionsCredentialGeneration = personalFallback?.generation() ?? 0;
-            const providerOptionsStale = () => providerStale() || optionsCredentialGeneration !== (personalFallback?.generation() ?? 0);
+            const startedOnOrganization = setupTokenSwitching !== null;
+            /** The conversation left the organization's accounts since this provider was launched, started or not: only the next one may take input. */
+            const leftOrganization = () => startedOnOrganization && !setupTokenSwitching;
+            const providerOptionsStale = () => providerStale() || optionsCredentialGeneration !== (personalFallback?.generation() ?? 0) || leftOrganization();
             let credentialRestartClose: ReturnType<typeof setTimeout> | undefined;
             /** This generation was closed to restart on other credentials, not stopped by the member. */
             let closedForNewCredentials = false;
@@ -1512,8 +1583,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 if (providerEnded) return null;
                                 // The switch finished while nobody typed: continue the refused turn on the new account,
                                 // exactly like a switch made at the turn boundary.
-                                const accountSwitch = await setupTokenSwitching!.switchIfWanted();
-                                if (accountSwitch.switched && accountSwitch.continueAfter && !lastResultSucceeded && !lastTurnChannel) {
+                                const accountSwitch = await setupTokenSwitching?.switchIfWanted();
+                                if (accountSwitch?.switched && accountSwitch.continueAfter && !lastResultSucceeded && !lastTurnChannel) {
                                     continuation = mode ?? lastTurnMode;
                                 }
                                 if (providerOptionsStale()) return endForNewCredentials();
@@ -1571,7 +1642,12 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             const due = transientRetry.takeDue();
                             // Cancelled rather than due: keep waiting for the user.
                             if (!due) continue;
-                            if (!await admitTurn({ mode: { ...due.mode.mode, setupTokenCapacityRetry: true } })) return null;
+                            if (!await admitTurn({ mode: { ...due.mode.mode, setupTokenCapacityRetry: true } })) {
+                                if (!leftOrganization() || controller.signal.aborted) return null;
+                                // The retry was handed out: the next provider takes the failed turn up instead.
+                                continuation = due.mode.mode;
+                                return endForNewCredentials();
+                            }
                             session.client.noteTransientRetryDispatched();
                             if (drain && !drain.claimTurn()) { exitReason = 'exit'; return null; }
                             await messageQueue.flush();
@@ -1771,7 +1847,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             preparingBatch = msg;
                             const admissionStarted = Date.now();
                             const admitted = await admitTurn(msg).finally(() => logger.debug(`[timing] claude turn admission ${Date.now() - admissionStarted}ms`));
-                            if (!admitted) { preparingBatch = null; if (!controller.signal.aborted) pending = msg; drain?.releaseClaim(); return null; }
+                            if (!admitted) { preparingBatch = null; if (!controller.signal.aborted) pending = msg; drain?.releaseClaim(); return leftOrganization() ? endForNewCredentials() : null; }
                             session.turnAttendance?.startTurn({ allUnattended: msg.allUnattended, channel: msg.channelRequestId !== undefined });
                             lastTurnChannel = Boolean(msg.channelRequestId);
                             lastTurnCommand = isCommandText(msg.message);
@@ -2027,13 +2103,16 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         // Read before the switch: a stop meanwhile forgets why the account refused.
                         const refusalNotice = setupTokenSwitching.refusalNotice();
                         const refusalReason = setupTokenSwitching.refusalReason();
+                        // Leaving the organization continues the refused turn on it.
+                        if (mode) lastTurnMode = mode;
                         const switched = await setupTokenSwitching.switchIfWanted();
+                        const moved = switched.switched || leftOrganization();
                         if (!dispatchedTurnAnswered && switched.switched && switched.continueAfter && !lastTurnChannel && !controller.signal.aborted) continuation = mode ?? lastTurnMode;
                         // The provider exited because the account refused, not because Claude Code could not start here.
                         // An answered turn already closed; the switch's own notice says why later turns may fail.
-                        const checkpointFailure = switched.switched ? null : describeCheckpointFailure(e);
-                        launchFailure = switched.switched ? null : checkpointFailure ?? (dispatchedTurnAnswered ? null : refusalNotice);
-                        if (!switched.switched && !checkpointFailure && !dispatchedTurnAnswered) launchFailureReason = refusalReason;
+                        const checkpointFailure = moved ? null : describeCheckpointFailure(e);
+                        launchFailure = moved ? null : checkpointFailure ?? (dispatchedTurnAnswered ? null : refusalNotice);
+                        if (!moved && !checkpointFailure && !dispatchedTurnAnswered) launchFailureReason = refusalReason;
                     } else {
                         const checkpointFailure = describeCheckpointFailure(e);
                         launchFailure = checkpointFailure ?? describeClaudeLaunchFailure(e);
