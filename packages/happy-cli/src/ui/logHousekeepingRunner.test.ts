@@ -1,8 +1,10 @@
-import { existsSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
+import { ownSpawnLogFileName } from '@/utils/spawnHappyCLI'
+import { DEFAULT_LOG_HOUSEKEEPING_POLICY } from './logHousekeeping'
 import { runLogHousekeepingOnce, startLogHousekeeping } from './logHousekeepingRunner'
 
 const hour = 60 * 60 * 1000
@@ -10,6 +12,7 @@ const day = 24 * hour
 const now = new Date('2026-07-20T00:00:00.000Z').getTime()
 
 function writeAgedFile(path: string, ageMs: number, contents = 'log'): void {
+  mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, contents)
   const modifiedAt = new Date(now - ageMs)
   utimesSync(path, modifiedAt, modifiedAt)
@@ -33,6 +36,38 @@ describe('log housekeeping runner', () => {
     expect(existsSync(recentLogPath)).toBe(true)
     expect(existsSync(expiredLogPath)).toBe(false)
     expect(second).toEqual({ skipped: true, prunedFiles: 0, prunedBytes: 0, errors: 0 })
+  })
+
+  it('keeps per-spawn startup logs from pushing session logs out of the shared file budget', async () => {
+    const logsDir = mkdtempSync(join(tmpdir(), 'happy-log-housekeeping-spawn-'))
+    const sessionLogs = [1, 2, 3].map(index => join(logsDir, `session-${index}-pid-${index}.log`))
+    sessionLogs.forEach(path => writeAgedFile(path, 3 * day))
+    for (let index = 0; index < 5; index += 1) {
+      writeAgedFile(join(logsDir, ownSpawnLogFileName('daemon-session-startup')), day)
+    }
+
+    await runLogHousekeepingOnce({
+      logsDir,
+      currentLogPath: join(logsDir, 'daemon.log'),
+      now,
+      policy: { ...DEFAULT_LOG_HOUSEKEEPING_POLICY, maxFiles: 3 },
+    })
+
+    expect(sessionLogs.filter(path => existsSync(path))).toEqual(sessionLogs)
+  })
+
+  it('caps per-spawn startup logs on their own, oldest first', async () => {
+    const logsDir = mkdtempSync(join(tmpdir(), 'happy-log-housekeeping-spawn-cap-'))
+    const oldest = join(logsDir, ownSpawnLogFileName('daemon-session-startup'))
+    writeAgedFile(oldest, 2 * day)
+    for (let index = 0; index < 500; index += 1) {
+      writeAgedFile(join(logsDir, ownSpawnLogFileName('daemon-session-startup')), day)
+    }
+
+    await runLogHousekeepingOnce({ logsDir, currentLogPath: join(logsDir, 'daemon.log'), now })
+
+    expect(existsSync(oldest)).toBe(false)
+    expect(readdirSync(dirname(oldest))).toHaveLength(500)
   })
 
   it('fails open when the log directory cannot be scanned', async () => {

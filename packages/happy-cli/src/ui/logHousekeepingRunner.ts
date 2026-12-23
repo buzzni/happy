@@ -11,6 +11,8 @@ import {
   isHappyLogFileName,
   planLogPruning,
   readLogHousekeepingPolicy,
+  SPAWN_STARTUP_LOG_DIR,
+  SPAWN_STARTUP_LOG_MAX_FILES,
   type LogFileCandidate,
   type LogHousekeepingPolicy,
 } from './logHousekeeping'
@@ -51,6 +53,42 @@ async function acquireHousekeepingLock(lockPath: string, now: number) {
   }
 }
 
+async function pruneLogDirectory(
+  logsDir: string,
+  currentLogPath: string,
+  now: number,
+  policy: LogHousekeepingPolicy,
+): Promise<Omit<LogHousekeepingResult, 'skipped'>> {
+  const candidates: LogFileCandidate[] = []
+  const directory = await opendir(logsDir)
+  for await (const entry of directory) {
+    if (!entry.isFile() || !isHappyLogFileName(entry.name)) continue
+    const path = join(logsDir, entry.name)
+    const fileStat = await stat(path)
+    candidates.push({
+      path,
+      modifiedAt: fileStat.mtimeMs,
+      size: fileStat.size,
+      current: path === currentLogPath,
+    })
+  }
+
+  const byPath = new Map(candidates.map(candidate => [candidate.path, candidate]))
+  let prunedFiles = 0
+  let prunedBytes = 0
+  let errors = 0
+  for (const path of planLogPruning(candidates, now, policy)) {
+    try {
+      await unlink(path)
+      prunedFiles += 1
+      prunedBytes += byPath.get(path)?.size ?? 0
+    } catch {
+      errors += 1
+    }
+  }
+  return { prunedFiles, prunedBytes, errors }
+}
+
 export async function runLogHousekeepingOnce(input: {
   logsDir: string
   currentLogPath: string
@@ -72,40 +110,22 @@ export async function runLogHousekeepingOnce(input: {
     lockHandle = await acquireHousekeepingLock(lockPath, now)
     if (!lockHandle) return { skipped: true, prunedFiles: 0, prunedBytes: 0, errors: 0 }
 
-    const candidates: LogFileCandidate[] = []
-    const directory = await opendir(input.logsDir)
-    for await (const entry of directory) {
-      if (!entry.isFile() || !isHappyLogFileName(entry.name)) continue
-      const path = join(input.logsDir, entry.name)
-      const fileStat = await stat(path)
-      candidates.push({
-        path,
-        modifiedAt: fileStat.mtimeMs,
-        size: fileStat.size,
-        current: path === input.currentLogPath,
-      })
-    }
-
-    const byPath = new Map(candidates.map(candidate => [candidate.path, candidate]))
-    const deletions = planLogPruning(
-      candidates,
-      now,
-      input.policy ?? readLogHousekeepingPolicy(process.env),
-    )
-    let prunedFiles = 0
-    let prunedBytes = 0
-    let errors = 0
-    for (const path of deletions) {
-      try {
-        await unlink(path)
-        prunedFiles += 1
-        prunedBytes += byPath.get(path)?.size ?? 0
-      } catch {
-        errors += 1
-      }
+    const policy = input.policy ?? readLogHousekeepingPolicy(process.env)
+    const shared = await pruneLogDirectory(input.logsDir, input.currentLogPath, now, policy)
+    let startup = { prunedFiles: 0, prunedBytes: 0, errors: 0 }
+    try {
+      startup = await pruneLogDirectory(join(input.logsDir, SPAWN_STARTUP_LOG_DIR), input.currentLogPath, now,
+        { ...policy, maxFiles: SPAWN_STARTUP_LOG_MAX_FILES })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') startup.errors += 1
     }
     await writeFile(markerPath, String(now), { mode: 0o600 })
-    return { skipped: false, prunedFiles, prunedBytes, errors }
+    return {
+      skipped: false,
+      prunedFiles: shared.prunedFiles + startup.prunedFiles,
+      prunedBytes: shared.prunedBytes + startup.prunedBytes,
+      errors: shared.errors + startup.errors,
+    }
   } catch {
     return { skipped: false, prunedFiles: 0, prunedBytes: 0, errors: 1 }
   } finally {

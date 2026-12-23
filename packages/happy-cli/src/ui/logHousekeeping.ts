@@ -28,6 +28,13 @@ export const DEFAULT_LOG_HOUSEKEEPING_POLICY: LogHousekeepingPolicy = {
   protectRecentMs: HOUR_MS,
 }
 
+/**
+ * Per-spawn startup logs live in their own subdirectory under their own count cap. One file per session start would
+ * otherwise fill the shared file budget and push out session and daemon logs on busy machines.
+ */
+export const SPAWN_STARTUP_LOG_DIR = 'session-startup'
+export const SPAWN_STARTUP_LOG_MAX_FILES = 500
+
 function readPositiveInteger(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim() === '') return fallback
   const parsed = Number(value)
