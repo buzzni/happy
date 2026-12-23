@@ -33,7 +33,26 @@ describe('resume of a session whose organization account left this PC', () => {
 
   it('tells only the resumed process about a move the daemon made', async () => {
     const resume = resumeBody(await runSource())
-    expect(resume).toContain("[SETUP_TOKEN_RESUME_REBOUND_ENV]: resumedCredentials.rebound ? '1' : '',")
+    expect(resume).toContain("[SETUP_TOKEN_RESUME_REBOUND_ENV]: resumedCredentials.unassigned ? 'unassigned' : resumedCredentials.rebound ? '1' : '',")
+  })
+
+  // Saycode specs/org-revoked-personal-continuation: a resume that may only run on the organization does not leave it.
+  it('goes on without a revoked account only when the caller did not require the organization, and starts from the record without it', async () => {
+    const resume = resumeBody(await runSource())
+    const release = resume.indexOf("release: options?.fromApp ? (sessionId, running) => setupTokenAccountSwitch?.release(sessionId, running, !!options.aiAuthRequirement) ?? Promise.resolve({ ok: false, reason: 'STUDIO_UNAVAILABLE' }) : undefined,")
+    expect(release).toBeGreaterThan(resume.indexOf('await resumeSetupTokenEnvironment('))
+    expect(resume.indexOf('agentEnvironment: tracked.agentEnvironment,')).toBeGreaterThan(release)
+  })
+
+  // Only an app knows whether the person lets this PC's own login run. Automations, follow-ups and restarts end as they did before.
+  it('counts as asked by an app what comes in from one, and nothing the daemon resumes on its own', async () => {
+    const source = await runSource()
+    expect(source).toContain("restartRefusal('resume') ?? admittedLaunches.track(() => resumeSession(happySessionId, { ...options, fromApp: true }))")
+    const recovery = source.slice(source.indexOf('const spawnRecoveredSession = async'), source.indexOf('const recoveryInFlight = new Map'))
+    expect(recovery).toMatch(/spawnResumedSession\(serverSession\.id, \{\s*fromApp: true,/)
+    const offline = source.slice(source.indexOf('createByosOfflineReceiveWiring({'))
+    expect(offline.slice(0, offline.indexOf('onWakeFailed'))).toContain('resumeSession(sessionId, { fromApp: true })')
+    expect(source.match(/fromApp: true/g)).toHaveLength(3)
   })
 
   // Saycode specs/claude-org-personal-coexistence I: before a live child is reused or a new one spawned.

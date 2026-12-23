@@ -155,3 +155,29 @@ it('does not claim a frequency limit for an unavailable account or an ambiguous 
     expect(notify).toHaveBeenCalledWith('account')
   }
 })
+
+// Saycode specs/org-revoked-personal-continuation — with nothing assigned Studio answers a wait that never ends.
+it('ends the wait once no organization account is left, asking again on every recheck', async () => {
+  const request = vi.fn().mockResolvedValue({ state: 'wait', retryAfterMs: 30, preferredAccountIds: [] })
+  const notify = vi.fn(), moveFromRevoked = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true)
+  expect(await waitForSetupTokenStart({ request, notify, moveFromRevoked, signal: new AbortController().signal })).toBe(false)
+  expect(moveFromRevoked).toHaveBeenCalledTimes(2)
+  expect(request).toHaveBeenCalledTimes(2)
+  expect(notify).toHaveBeenCalledTimes(1)
+})
+it('announces no wait when the first answer already finds no organization account left', async () => {
+  const request = vi.fn().mockResolvedValue({ state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [] }), notify = vi.fn()
+  expect(await waitForSetupTokenStart({ request, notify, moveFromRevoked: async () => true, signal: new AbortController().signal })).toBe(false)
+  expect(notify).not.toHaveBeenCalled()
+})
+it('does not ask about a revoked account while another assigned one can take the start', async () => {
+  const request = vi.fn().mockResolvedValueOnce({ state: 'wait', retryAfterMs: 30, preferredAccountIds: ['b'] }).mockResolvedValue(allowed)
+  const moveFromRevoked = vi.fn(async () => true)
+  expect(await waitForSetupTokenStart({ request, notify: vi.fn(), moveToPreferred: async () => false, moveFromRevoked, signal: new AbortController().signal })).toBe(true)
+  expect(moveFromRevoked).not.toHaveBeenCalled()
+})
+it('ends the start with the reason the conversation may not go on without an organization account', async () => {
+  const request = vi.fn().mockResolvedValue({ state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [] })
+  await expect(waitForSetupTokenStart({ request, notify: vi.fn(), moveFromRevoked: async () => { throw new Error('PERSONAL_NOT_ALLOWED') }, signal: new AbortController().signal })).rejects.toThrow('PERSONAL_NOT_ALLOWED')
+  expect(request).toHaveBeenCalledTimes(1)
+})

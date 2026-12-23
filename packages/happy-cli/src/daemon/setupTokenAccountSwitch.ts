@@ -51,8 +51,8 @@ export type SetupTokenAccountSwitchDeps = {
    * Without it the daemon does not offer to check candidates and Studio answers as before.
    */
   measure?(input: { companyId: string; machineId: string; managedAccountId: string; credentialGeneration: number; permit: Record<string, unknown> }): Promise<Record<string, unknown> | null>
-  /** Durable ACK required; change committed memory only after publication succeeds. */
-  recordAgentEnvironment(session: TrackedSession, binding: string, manualRef?: string | null): SessionPersistenceResult | Promise<SessionPersistenceResult>
+  /** Durable ACK required; change committed memory only after publication succeeds. A null binding ends the session's account. */
+  recordAgentEnvironment(session: TrackedSession, binding: string | null, manualRef?: string | null): SessionPersistenceResult | Promise<SessionPersistenceResult>
   /**
    * An unbound shared-PC session moves within the accounts assigned to this PC, without Studio
    * (Saycode specs/shared-pc-session-account-continuation). `rebind` and `environment` answer null when none is usable;
@@ -68,17 +68,33 @@ export type SetupTokenAccountSwitchDeps = {
     /** A held, usable account among those Studio said have start budget left, other than `managedAccountId`; null when none. */
     startBudgetMove?(managedAccountId: string, preferred: string[]): Promise<Record<string, string> | null>
   }
+  /** What a session goes on with once its organization account was revoked (Saycode specs/org-revoked-personal-continuation). */
+  unassigned?: {
+    /** What a new conversation on this PC runs with; null while an organization account is still assigned to this PC. */
+    environment(): Promise<Record<string, string> | null>
+    /** The account's slot, kept on this PC while the session ran on it, may go now. */
+    left(managedAccountId: string): Promise<unknown>
+  }
 }
 /**
  * FORBIDDEN: Studio refuses this binding for good (PC reassigned, unknown binding); the session stops asking.
  * APPLY_REQUIRED: the account Studio would choose is not applied on this PC yet (specs/claude-setup-token-managed-sync R6).
+ * ASSIGNED: not revoked, an organization account is still assigned. PERSONAL_BLOCKED: revoked, but the person does not
+ * let this PC's own Claude login run (Saycode specs/org-revoked-personal-continuation).
  */
-export type SwitchFailure = 'NOT_BOUND' | 'STALE' | 'STUDIO_UNAVAILABLE' | 'NO_ACCOUNT' | 'APPLY_REQUIRED' | 'FORBIDDEN' | 'REQUEST_FAILED' | 'BINDING_REJECTED' | 'PERSISTENCE_FAILED' | 'PERSISTENCE_INDETERMINATE' | 'STUDIO_BUDGET' | 'UNSUPPORTED' | 'ROTATION_LIMIT' | 'START_ACCOUNT_EXHAUSTED' | 'CAPACITY_ACTOR_REQUIRED' | 'STUDIO_TIMEOUT' | 'STUDIO_UNREACHABLE' | 'STUDIO_FAILED' | 'START_EXPIRED'
+export type SwitchFailure = 'NOT_BOUND' | 'STALE' | 'STUDIO_UNAVAILABLE' | 'NO_ACCOUNT' | 'APPLY_REQUIRED' | 'FORBIDDEN' | 'REQUEST_FAILED' | 'BINDING_REJECTED' | 'PERSISTENCE_FAILED' | 'PERSISTENCE_INDETERMINATE' | 'STUDIO_BUDGET' | 'UNSUPPORTED' | 'ROTATION_LIMIT' | 'START_ACCOUNT_EXHAUSTED' | 'CAPACITY_ACTOR_REQUIRED' | 'STUDIO_TIMEOUT' | 'STUDIO_UNREACHABLE' | 'STUDIO_FAILED' | 'START_EXPIRED' | 'ASSIGNED' | 'PERSONAL_BLOCKED'
 
 const REQUEST_TIMEOUT_MS = 15_000
 /** Studio asks for at most this many checks per switch (its MAX_PROBES_PER_SWITCH); a further ask is not followed. */
 const MAX_CHECKS_PER_SWITCH = 3
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+/**
+ * Studio's only answers that prove the member has no organization account for this PC. Its plain FORBIDDEN does not: it also
+ * covers an assignment Studio could not resolve. BINDING_FORBIDDEN is what a re-registered PC gets, assigned or not.
+ */
+const REVOKED = ['SETUP_TOKEN_DAEMON_NO_ASSIGNMENT', 'SETUP_TOKEN_DAEMON_MACHINE_FORBIDDEN']
+/** How a run ended. Studio takes these without an assignment, and frees the run's seat only then. */
+const RUN_ENDED: StudioCapacityOperation[] = ['delivery', 'finish', 'lost']
 
 const parseBinding = (value: string | undefined) => {
   try { return readSetupTokenResumeSelection({ [SETUP_TOKEN_BINDING_ENV]: value }) } catch { return undefined }
@@ -492,7 +508,11 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
       const shared = sharedSession(sessionId, running);
       const session = deps.findSession(sessionId);
       const currentId = parsed?.binding.managedAccountId ?? (shared ? shared.recorded : undefined);
-      if (!session || !currentId || parsed && session.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV] !== running) return { ok: false as const, reason: 'CAPACITY_STALE_BINDING' };
+      const recorded = session?.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV];
+      const current = parsed ? recorded === running : !!shared;
+      // Work it left running when it went through `release` ends later, and Studio still waits to hear how.
+      const left = RUN_ENDED.includes(operation) && !recorded && !session?.sharedSetupTokenAccount && !!(parsed ?? parseSharedMachineSetupTokenAuthority(running));
+      if (!session || !current && !left) return { ok: false as const, reason: 'CAPACITY_STALE_BINDING' };
       if (operation === 'turn') return capacityTurn(sessionId, parsed?.binding, shared, actor, runtimeId, extra, signal);
       let stage: 'prepare' | 'request' | 'response' = 'prepare';
       try {
@@ -505,7 +525,7 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
           // Observe re-checks a start permit that expires 15 s after issue; the disabled list (cswap, behind the
           // credential queue) only matters to claim and reserve, and waiting for it there let the permit lapse.
           const disabled = operation === 'observe' ? [] : await timeAdmission('roster', () => disabledAccounts(operation === 'claim' ? { fresh: true } : undefined));
-          if (operation === 'claim' && (extra?.managedAccountId !== currentId || extra?.credentialGeneration !== generation || disabled.includes(currentId))) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' };
+          if (operation === 'claim' && (extra?.managedAccountId !== currentId || extra?.credentialGeneration !== generation || disabled.some(id => id === currentId))) return { ok: false as const, reason: 'CAPACITY_BINDING_FORBIDDEN' };
           if (operation === 'reserve') extra = { ...extra, excludeManagedAccountIds: disabled };
         }
         const body = JSON.stringify({ ...extra, companyId: actor.companyId, machineId: deps.machineId, sessionId, requestId: actor.requestId, contentHash: actor.contentHash, actorProof: actor.proof, runtimeId });
@@ -712,6 +732,63 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
         : () => shared.sharedMachine.rebind(shared.recorded, shared.behind ? undefined : observation)) : rebindOnce(sessionId, running, false, observation?.reason === 'authentication-failed' ? { kind: 'authentication', observedAt: observation.observedAt } : undefined, !!options.startBudget, !!options.startExhausted, options.managedAccountId, options.excludeManagedAccountIds)).finally(() => inFlight.delete(sessionId))
       inFlight.set(sessionId, started)
       return started
+    },
+    /**
+     * Saycode specs/org-revoked-personal-continuation — the session's organization account was revoked: end it and go on with
+     * what a new conversation on this PC gets. An account that is only used up or refused is not revoked, so nothing may
+     * still be assigned to this PC, and for a member's own account Studio must say so too. A repeat after a lost answer is
+     * answered again. `personalBlocked`: the person does not let this PC's own login run, so nothing changes.
+     */
+    async release(sessionId: string, running: string, personalBlocked = false): Promise<RebindResult> {
+      // The answer of a switch in progress is its own caller's: this only decides from what that switch leaves recorded.
+      await inFlight.get(sessionId)
+      const session = deps.findSession(sessionId)
+      const shared = parseSharedMachineSetupTokenAuthority(running)
+      const current = parseBinding(running)
+      const recordedShared = session?.sharedSetupTokenAccount
+      const sharedKnown = !recordedShared || recordedShared === shared || !!session?.sharedSetupTokenAccountsLeft?.includes(shared ?? '')
+      if (!session || !(shared ? sharedKnown : current)) return failure('NOT_BOUND', `release: session ${sessionId} runs no organization account known here`)
+      const committed = session.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV]
+      const bindings = [parseBinding(committed), current].flatMap(item => item ? [item.binding] : [])
+      if (!deps.unassigned || bindings.some(isMachineSetupTokenBinding)) return failure('UNSUPPORTED', 'release: this account is not decided by the assignments of this PC')
+      const binding = bindings[0], { unassigned } = deps
+      const replacement = async (): Promise<RebindResult> => {
+        try {
+          const environment = await unassigned.environment()
+          return environment ? { ok: true, environment } : failure('ASSIGNED', 'release: an organization account is still assigned to this PC')
+        } catch (error) { return failure('REQUEST_FAILED', `release: ${(error as Error)?.message}`) }
+      }
+      let next = await replacement()
+      if (!next.ok) return next
+      if (binding) {
+        if (!deps.studioOrigin) return failure('STUDIO_UNAVAILABLE', 'release: Studio origin is not configured')
+        try {
+          // The widest account list Studio knows, so an answer of none leaves none out.
+          const response = await post('availability', { machineId: deps.machineId, sessionId, companyId: binding.companyId, bindingNonce: binding.nonce, credentialProofVersion: 1 })
+          const code = String((await response.json() as { error?: unknown } | null)?.error ?? '')
+          if (response.status !== 403 || !REVOKED.includes(code)) return failure(response.ok ? 'ASSIGNED' : refusal(response.status), `release: ${response.status} ${code}`)
+        } catch (error) { return failure('REQUEST_FAILED', `release ${(error as Error)?.name ?? 'error'}`) }
+        // This PC may have been assigned one again while Studio answered.
+        next = await replacement()
+        if (!next.ok) return next
+      }
+      if (personalBlocked) return failure('PERSONAL_BLOCKED', `release: this PC's own login is not allowed for session ${sessionId}`)
+      if (deps.findSession(sessionId) !== session) return failure('NOT_BOUND', 'release: session ended while it was checked')
+      if (session.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV] !== committed || session.sharedSetupTokenAccount !== recordedShared) return failure('STALE', 'release: session moved while it was checked')
+      if (committed) {
+        // An unexpected throw does not prove that the record survived.
+        const saved = await Promise.resolve().then(() => deps.recordAgentEnvironment(session, null, null)).catch(() => undefined)
+        if (saved?.status !== 'committed') return failure(saved?.status === 'failed' ? 'PERSISTENCE_FAILED' : 'PERSISTENCE_INDETERMINATE', 'release: no durable ACK')
+        pendingSaves.delete(session)
+        // The slot was kept only for this session and may still be this PC's active login; the next group sync retries a failure.
+        if (binding) await unassigned.left(binding.managedAccountId).catch(() => logger.debug('[setup-token-switch] release: the account slot is still on this PC'))
+      }
+      if (recordedShared) {
+        delete session.sharedSetupTokenAccount
+        delete session.sharedSetupTokenAccountsLeft
+        deps.sharedMachine?.moved()
+      }
+      return next
     },
   }
 }

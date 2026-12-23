@@ -130,6 +130,7 @@ vi.mock('@/claude/claudeLocal', () => ({
 
 import { runClaude } from './runClaude';
 import { logger } from '@/ui/logger';
+import { formatSetupTokenBinding } from '@/daemon/sessionEnv';
 
 function createDeferred<T>() {
     let resolve!: (value: T | PromiseLike<T>) => void;
@@ -357,6 +358,10 @@ function emitClaudeGoalStatus(
         },
     });
 }
+
+/** The member's own organization account, as the daemon hands it to the session it starts. */
+const ORGANIZATION_BINDING = formatSetupTokenBinding({ companyId: 'org', groupScope: 'org', userId: 'member', machineId: 'pc', managedAccountId: '11111111-1111-4111-8111-111111111111',
+    credentialGeneration: 1, keyId: 'f'.repeat(64), nonce: '22222222-2222-4222-8222-222222222222', issuedAt: 1 });
 
 describe('runClaude remote JSONL scanner', () => {
     const processEvents = ['SIGTERM', 'SIGINT', 'uncaughtException', 'unhandledRejection'] as const;
@@ -662,6 +667,108 @@ describe('runClaude remote JSONL scanner', () => {
             const terminalPrompt = { type: 'user', message: { content: batch.items[0].message } };
             harness.scannerOptions.onMessage(terminalPrompt);
             expect(harness.sessionClient.sendClaudeSessionMessage).toHaveBeenCalledWith(terminalPrompt);
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it.each([
+        ['the PC\'s shared organization account', { HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED: '1', HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT: '11111111-1111-4111-8111-111111111111' }],
+        ['the member\'s own organization account', { HAPPY_AI_AUTH_SETUP_TOKEN_BINDING: ORGANIZATION_BINDING }],
+        ['an organization account it lost before it resumed', { HAPPY_SETUP_TOKEN_RESUME_REBOUND: 'unassigned' }],
+    ])('runs a message that may not use this PC\'s own Claude apart from the messages around it (started on %s)', async (_account, environment) => {
+        // A joined batch keeps its first message's mode: the refused message would run as an allowed one.
+        Object.assign(process.env, environment);
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: 'allowed' }, meta: {} });
+            await userMessageHandler({ content: { text: 'refused' }, meta: { personalClaudeBlocked: true } });
+            await userMessageHandler({ content: { text: 'allowed again' }, meta: {} });
+            const batches = [];
+            while (harness.loopOptions.messageQueue.size() > 0) batches.push(await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString());
+            expect(batches.map(({ message, mode }) => [message, mode.personalClaude])).toEqual([
+                [expect.stringContaining('allowed'), 'allowed'],
+                [expect.stringContaining('refused'), 'blocked'],
+                [expect.stringContaining('allowed again'), 'allowed'],
+            ]);
+            // It says who may pay for the turn, not how the provider starts: it never restarts one.
+            expect(new Set(batches.map(batch => batch.hash)).size).toBe(1);
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it.each([
+        ['an automation', { sentFrom: 'automation' }, undefined],
+        ['this machine itself', { sentFrom: 'daemon', source: 'autonomous-quality-gate' }, undefined],
+        ['this machine once a folder was allowed', { sentFrom: 'daemon', source: 'session-write-scope' }, undefined],
+        ['this machine when a page needs attention', { sentFrom: 'daemon', source: 'agent-browser' }, undefined],
+        ['another agent', { sentFrom: 'happy-agent' }, undefined],
+        ['a conversation on another machine', { sentFrom: 'agent-delegation' }, undefined],
+        ['the agent that started this conversation', { delegatedAttendance: 'attended' }, undefined],
+        ['the agent of a hub conversation', { turnTrigger: 'agent', hubPrompt: { v: 1 } }, undefined],
+        ['a writer this build does not know', { sentFrom: 'something-new' }, undefined],
+        ['a writer that passes a refusal on', { sentFrom: 'automation', personalClaudeBlocked: true }, 'blocked'],
+        ['the member on a phone', { sentFrom: 'ios' }, 'allowed'],
+        ['the member while the server was out of reach', { sentFrom: 'daemon', source: 'byos-offline' }, 'allowed'],
+        ['the member\'s app on a schedule', { turnTrigger: 'schedule' }, 'allowed'],
+    ])('lets only the member say whether this PC\'s own Claude may run (written by %s)', async (_writer, meta, expected) => {
+        // Saycode specs/org-revoked-personal-continuation R11: nothing else moves the conversation to that login or replaces the member's last word.
+        process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = ORGANIZATION_BINDING;
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            for (const text of ['written', 'written again']) await userMessageHandler({ content: { text }, meta });
+            await userMessageHandler({ content: { text: 'own' }, meta: {} });
+            const batches = [];
+            while (harness.loopOptions.messageQueue.size() > 0) batches.push(await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString());
+            // A joined batch keeps its first message's mode: only what says the same joins, as it does without an organization account.
+            const joined = expected === 'allowed';
+            expect(batches.map(({ inputCount, mode }) => [inputCount, mode.personalClaude])).toEqual(joined ? [[3, 'allowed']] : [[2, expected], [1, 'allowed']]);
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it('joins messages as before in a conversation that has no organization account to lose', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            for (const text of ['one', 'two']) await userMessageHandler({ content: { text }, meta: { personalClaudeBlocked: true } });
+            const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(batch.items).toHaveLength(2);
+            expect(batch.mode).not.toHaveProperty('personalClaude');
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it('keeps the refusal on a queued command', async () => {
+        process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = ORGANIZATION_BINDING;
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await userMessageHandler({ content: { text: '/compact' }, meta: { personalClaudeBlocked: true } });
+            const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(batch).toMatchObject({ message: '/compact', mode: { personalClaude: 'blocked' } });
+        } finally {
+            await harness.finish();
+        }
+    });
+
+    it('leaves open whether this PC\'s own Claude may run what the member did not send as a message', async () => {
+        // The launcher never moves the conversation to that login for these (Saycode specs/org-revoked-personal-continuation).
+        process.env.HAPPY_AI_AUTH_SETUP_TOKEN_BINDING = ORGANIZATION_BINDING;
+        const harness = await startRemoteRunClaudeHarness();
+        try {
+            emitClaudeGoalStatus(harness.scannerOptions, { uuid: 'goal-active', met: false, condition: 'ship it' });
+            const cleared = harness.goalActionHandler?.({ action: 'clear' });
+            const batch = await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString();
+            expect(batch.message).toBe('/goal clear');
+            expect(batch.mode).not.toHaveProperty('personalClaude');
+            emitClaudeGoalStatus(harness.scannerOptions, { uuid: 'goal-cleared', met: true, condition: 'ship it' });
+            await cleared;
         } finally {
             await harness.finish();
         }

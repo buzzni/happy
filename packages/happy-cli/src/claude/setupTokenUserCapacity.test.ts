@@ -315,3 +315,28 @@ it('distinguishes transition from full capacity and notifies only on a change', 
   await expect(runtime.admit(actor, new AbortController().signal)).resolves.toMatchObject({ state: 'off' })
   expect(notify.mock.calls).toEqual([['transition'], ['capacity']])
 })
+
+// Saycode specs/org-revoked-personal-continuation — another provider may take an input only when none can have received it.
+it('says that an input was never handed over only while its own record proves it', async () => {
+  const dir = await directory(), signal = new AbortController().signal
+  const request = vi.fn(async (operation: string) => {
+    if (operation === 'reserve') return { state: 'unavailable', reason: 'no_account' }
+    return { state: operation }
+  })
+  const deps = { directory: dir, request, notify: () => {}, move: async () => false }
+  const runtime = createSetupTokenCapacityRuntime(deps)
+  expect(await runtime.undelivered(actor)).toBe(true)
+  await expect(runtime.admit(actor, signal)).rejects.toThrow('CAPACITY_no_account')
+  expect(await runtime.undelivered(actor)).toBe(true)
+  // A record of another proof is not this input's.
+  expect(await runtime.undelivered({ ...actor, proof: 'other.proof' })).toBe(false)
+  expect(await runtime.undelivered({ ...actor, contentHash: 'b'.repeat(64) })).toBe(false)
+
+  const [name] = (await readdir(dir)).filter(name => name.endsWith('.json'))
+  for (const phase of ['claiming', 'attempting', 'result', 'finished']) {
+    await writeFile(join(dir, name), JSON.stringify({ ...JSON.parse(await readFile(join(dir, name), 'utf8')), phase }))
+    expect(await createSetupTokenCapacityRuntime(deps).undelivered(actor), phase).toBe(false)
+  }
+  await writeFile(join(dir, name), 'not a record')
+  expect(await runtime.undelivered(actor)).toBe(false)
+})

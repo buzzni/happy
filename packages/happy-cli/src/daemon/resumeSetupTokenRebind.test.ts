@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { AiCredentialRuntimeError } from './aiCredentialRuntime'
 import type { ResumeSessionResult } from '@/modules/common/registerCommonHandlers'
+import type { RebindResult } from './setupTokenAccountSwitch'
 import { freshResumeSelection, organizationResumeRefusal, parseResumeAuthRequirement, resumeSetupTokenEnvironment, shareResumeInFlight } from './resumeSetupTokenRebind'
 
 const RECORDED = '{"account":"removed"}'
@@ -27,6 +28,37 @@ describe('resume of a setup-token session whose account left this PC (Saycode sp
     const rebind = vi.fn(async () => ({ ok: false as const, reason: 'NO_ACCOUNT' as const }))
     await expect(resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED, resolve: async () => { throw refused('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE') }, rebind }))
       .rejects.toThrow('CLAUDE_SETUP_TOKEN_RESUME_NO_ACCOUNT')
+  })
+
+  // Saycode specs/org-revoked-personal-continuation
+  it('goes on with what a new conversation gets once no organization account is assigned any more', async () => {
+    const rebind = vi.fn(async () => ({ ok: false as const, reason: 'FORBIDDEN' as const }))
+    const own = { HAPPY_CLAUDE_OWNER_IDENTITY: 'me' }
+    const release = vi.fn(async () => ({ ok: true as const, environment: own }))
+    const resumed = await resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED, resolve: async () => { throw refused('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE') }, rebind, release })
+    expect(resumed).toEqual({ environment: own, rebound: false, unassigned: true })
+    // The launch queue recognizes the prepared environment by identity, so it is never copied.
+    expect(resumed.environment).toBe(own)
+    expect(release).toHaveBeenCalledExactlyOnceWith('s', RECORDED)
+  })
+
+  it('is refused as before when the account was not revoked, and never asks while an account can still take over', async () => {
+    const resolve = async () => { throw refused('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE') }
+    const release = vi.fn(async () => ({ ok: false as const, reason: 'ASSIGNED' as const }))
+    await expect(resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED, resolve, rebind: async () => ({ ok: false, reason: 'NO_ACCOUNT' }), release }))
+      .rejects.toThrow('CLAUDE_SETUP_TOKEN_RESUME_NO_ACCOUNT')
+    release.mockClear()
+    expect(await resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED, resolve, rebind: async () => ({ ok: true, environment: NEXT }), release })).toEqual({ environment: NEXT, rebound: true })
+    expect(await resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED, resolve: async () => ({ token: 'same' }), rebind: vi.fn(), release })).toEqual({ environment: { token: 'same' }, rebound: false })
+    expect(release).not.toHaveBeenCalled()
+  })
+
+  it('says that this PC\'s own login is not allowed, once that is all the revoked conversation has left', async () => {
+    const resume = (release: RebindResult) => resumeSetupTokenEnvironment({ sessionId: 's', recorded: RECORDED,
+      resolve: async () => { throw refused('CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE') }, rebind: async () => ({ ok: false, reason: 'FORBIDDEN' }), release: async () => release })
+    await expect(resume({ ok: false, reason: 'PERSONAL_BLOCKED' })).rejects.toThrow('CLAUDE_SETUP_TOKEN_RESUME_PERSONAL_BLOCKED')
+    // Any other refusal says nothing the member could act on: the reason stays why no organization account took over.
+    await expect(resume({ ok: false, reason: 'REQUEST_FAILED' })).rejects.toThrow('CLAUDE_SETUP_TOKEN_RESUME_FORBIDDEN')
   })
 
   it('keeps the account for an unexpected failure, a different refusal, or a session with no recorded binding', async () => {

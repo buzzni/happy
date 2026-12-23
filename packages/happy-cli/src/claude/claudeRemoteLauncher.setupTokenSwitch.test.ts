@@ -13,12 +13,15 @@ import type { Session } from './session';
 import type { EnhancedMode } from './loop';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
-import { requestSetupTokenCapacity, requestSetupTokenStart, requestSetupTokenRebind, reportSetupTokenActivity, reportSetupTokenUsage, requestSetupTokenAvailability, returnFromPersonalClaude } from '@/daemon/controlClient';
+import { requestSetupTokenCapacity, requestSetupTokenStart, requestSetupTokenRebind, requestSetupTokenRelease, reportSetupTokenActivity, reportSetupTokenUsage, requestSetupTokenAvailability, returnFromPersonalClaude } from '@/daemon/controlClient';
 import { wrapClientTurnPrompt } from '@slopus/happy-wire';
-import { APPLY_REQUIRED_NOTICE, CONTINUE_PROMPT, RESUME_REBOUND_NOTICE, START_BUDGET_SWITCHED_NOTICE, SWITCHED_NOTICE, USAGE_LIMIT_STOPPED_NOTICE } from './setupTokenAccountSwitching';
+import { APPLY_REQUIRED_NOTICE, CONTINUE_PROMPT, RESUME_REBOUND_NOTICE, START_BUDGET_SWITCHED_NOTICE, SWITCHED_NOTICE, UNASSIGNED_NOTICE, USAGE_LIMIT_STOPPED_NOTICE } from './setupTokenAccountSwitching';
 import { PERSONAL_RECHECK_NOTICE } from './personalClaudeFallback';
 import { claudeCheckSession } from './utils/claudeCheckSession';
-import { CAPACITY_RESTART_NOTICE, describeClaudeLaunchFailure } from './utils/launchFailureMessage';
+import { CAPACITY_RESTART_NOTICE, describeClaudeLaunchFailure, PERSONAL_CLAUDE_BLOCKED_NOTICE } from './utils/launchFailureMessage';
+import { configuration } from '@/configuration';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => ({
     ...await original<typeof import('@anthropic-ai/claude-agent-sdk')>(),
@@ -31,6 +34,7 @@ vi.mock('@/daemon/controlClient', async (original) => ({
     requestSetupTokenStart: vi.fn(async () => ({ state: 'allowed', validForMs: 15000 })),
     requestSetupTokenCapacity: vi.fn(),
     requestSetupTokenAvailability: vi.fn(), returnFromPersonalClaude: vi.fn(),
+    requestSetupTokenRelease: vi.fn(async () => ({ ok: false, reason: 'ASSIGNED' })),
     reportSetupTokenUsage: vi.fn(async () => {}),
     reportSetupTokenActivity: vi.fn(async () => ({ ok: true })),
     requestSetupTokenRebind: vi.fn(async () => ({ ok: true, environment: {
@@ -2223,5 +2227,571 @@ describe('moving the conversation to the organization account the member chose (
         await h.run();
         expect(h.outcome.error).toEqual(new Error('CLAUDE_ORGANIZATION_SELECTION_INVALID'));
         expect(requestSetupTokenRebind).not.toHaveBeenCalled();
+    });
+});
+
+// Saycode specs/org-revoked-personal-continuation — nothing of the organization is left for this PC: the same conversation goes
+// on with the PC's own Claude login, as a new one here would.
+describe('going on after the organization took the account of this conversation back', () => {
+    const SHARED = '00000000-0000-4000-8000-00000000000a';
+    /** As runClaude queues what the member did not send: a messenger request, or a run of its own such as an edited goal. */
+    const UNASKED: EnhancedMode = { permissionMode: 'default', model: 'claude-sonnet-5' };
+    /** The member's own message, and one from a computer that does not let this PC's own login run. */
+    const MODE: EnhancedMode = { ...UNASKED, personalClaude: 'allowed' };
+    const BLOCKED: EnhancedMode = { ...UNASKED, personalClaude: 'blocked' };
+    const binding = formatSetupTokenBinding({ companyId: 'org', groupScope: 'org', userId: 'owner', machineId: 'pc', managedAccountId: '11111111-1111-4111-8111-111111111111',
+        credentialGeneration: 1, keyId: 'f'.repeat(64), nonce: '22222222-2222-4222-8222-222222222222', issuedAt: 1 });
+    const answered = (id: string) => [assistant(id), { type: 'result', subtype: 'success', result: 'done', is_error: false, uuid: `result-${id}` }];
+    const REVOKED = 'Failed to authenticate. API Error: 401 OAuth access token has been revoked.';
+    const unauthorized = [{ ...assistant('unauthorized'), error: 'authentication_failed', message: { ...assistant('unauthorized').message, content: [{ type: 'text', text: REVOKED }] } },
+        { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [REVOKED], uuid: 'result-unauthorized' }];
+    // As Claude Code 2.1.337 reports a usage limit.
+    const LIMIT = "You've hit your 5-hour limit · resets 4:20pm (Asia/Seoul)";
+    const usedUp = [refused, { ...assistant('used-up'), error: 'rate_limit', message: { ...assistant('used-up').message, content: [{ type: 'text', text: LIMIT }] } },
+        { type: 'result', subtype: 'success', is_error: true, result: LIMIT, api_error_status: 429, uuid: 'result-used-up' }];
+    const actorOf = (text: string) => ({ companyId: 'org-a', machineId: 'pc-a', sessionId: 'happy-session-1',
+        requestId: randomUUID(), contentHash: createHash('sha256').update(text).digest('hex'), proof: 'signed.proof' });
+    /** The start checks of an account that is gone: a shared PC refuses, Studio lets a member's own binding wait. */
+    const startRefused = () => vi.mocked(requestSetupTokenStart).mockRejectedValue(new Error('SETUP_TOKEN_START_ACCOUNT_EXHAUSTED'));
+
+    type Options = {
+        /** What the provider answers; an `Error` ends its process. `done` for everything otherwise. */
+        reply?(input: string, generation: number): readonly unknown[];
+        /** The provider leaves after its first refused input instead of waiting for the next one. */
+        exits?: boolean;
+        onFailure?(): void;
+        stopTask?(taskId: string): Promise<void>;
+        /** Keeps the first provider's process running after its input ended, as background work does; what it still reports then. */
+        lingers?: Promise<readonly unknown[] | void>;
+        session?: Record<string, unknown>;
+    };
+    /** The real launcher over a scripted provider, ended once the providers received `inputs` inputs. */
+    function conversation(account: 'shared' | 'bound', inputs: number, options: Options = {}) {
+        const shared = account === 'shared';
+        for (const [key, value] of Object.entries({
+            HAPPY_AI_AUTH_SETUP_TOKEN_BINDING: shared ? undefined : binding,
+            HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED: shared ? '1' : undefined,
+            HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT: shared ? SHARED : undefined,
+            HAPPY_AI_AUTH_SOURCE: 'org-bundle', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-first', ANTHROPIC_API_KEY: '',
+        })) vi.stubEnv(key, value);
+        // As runClaude's hash: neither a capacity proof nor the refusal starts another provider.
+        const queue = new MessageQueue2<EnhancedMode>(({ setupTokenCapacityActor: _actor, personalClaude: _personal, ...mode }) => hashObject(mode));
+        const handlers = new Map<string, (params?: unknown) => Promise<any>>();
+        const end = () => { void handlers.get('switch')!(); };
+        let failed = 0;
+        const client = {
+            sessionId: 'happy-session-1', rpcHandlerManager: { registerHandler: (name: string, handler: (params?: unknown) => Promise<any>) => handlers.set(name, handler) },
+            updateAgentState: vi.fn(), updateMetadata: vi.fn(), getMetadata: () => ({}), setPersonalClaudeFallback: vi.fn(),
+            setClaudeRuntimeAccount: vi.fn(), sendClaudeSessionMessage: vi.fn(), sendStreamDelta: vi.fn(),
+            setPendingTurnRequestId: vi.fn(), sendFinalAnswerForChannelTurn: vi.fn(),
+            // A conversation that keeps failing ends instead of feeding itself forever.
+            failClaudeLaunchTurn: vi.fn(() => { if (++failed > 2) end(); else options.onFailure?.(); }),
+            applyClaudeTurnResult: vi.fn(), noteContextUsageSignal: vi.fn(), closeClaudeSessionTurn: vi.fn(), sendSessionEvent: vi.fn(),
+            setTransientRetryPending: vi.fn(), noteTransientRetryDispatched: vi.fn(),
+        };
+        const generations: Array<{ token?: string; source?: string; resume?: string; inputs: string[] }> = [];
+        let received = 0;
+        vi.mocked(query).mockImplementation(({ prompt, options: launch }) => {
+            const generation = { token: process.env.CLAUDE_CODE_OAUTH_TOKEN, source: process.env.HAPPY_AI_AUTH_SOURCE, resume: launch?.resume, inputs: [] as string[] };
+            generations.push(generation);
+            const nth = generations.length;
+            let lastError: string | undefined;
+            return Object.assign((async function* () {
+                for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
+                    // Like the real CLI, a provider reports `init` only once its first message arrived.
+                    if (!generation.inputs.length) yield { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [], apiKeySource: 'none' };
+                    const text = String(message.message.content);
+                    generation.inputs.push(text);
+                    received++;
+                    for (const event of options.reply?.(text, nth) ?? answered(`msg-${received}`)) {
+                        if (event instanceof Error) throw event;
+                        const { type, is_error, result, errors } = event as { type?: string; is_error?: boolean; result?: string; errors?: string[] };
+                        if (type === 'result') lastError = is_error ? result ?? errors?.join('; ') : undefined;
+                        yield event;
+                    }
+                    if (received === inputs) { end(); return; }
+                    if (nth === 1 && options.exits) return;
+                }
+                if (nth === 1 && options.lingers) {
+                    const closed = launch!.abortController!.signal;
+                    yield* await Promise.race([options.lingers, new Promise<void>(resolve => closed.addEventListener('abort', () => resolve(), { once: true }))]) ?? [];
+                }
+                // Claude Code 2.1.337 leaves with an error once its input ends when its last answer was one, and SDK 0.3.346 throws it (not for a stop).
+                if (lastError !== undefined && !launch?.abortController?.signal.aborted) throw new Error(`Claude Code returned an error result: ${lastError}`);
+            })(), { ...pinnedSdkControls(), mcpServerStatus: async () => [], setPermissionMode: async () => {}, ...(options.stopTask ? { stopTask: options.stopTask } : {}) }) as unknown as ReturnType<typeof query>;
+        });
+        const session = { lessonReviewLifecycle: { controller: new AbortController(), completedAssistantTurns: 0 }, cancelLessonReview: vi.fn(),
+            sessionId: 'claude-1', path: process.cwd(), queue, client, mcpServers: {}, api: { push: () => ({ sendSessionNotification: vi.fn() }) },
+            consumeOneTimeFlags: vi.fn(), onThinkingChange: vi.fn(), onAbort: vi.fn(), ...options.session };
+        const sent = () => client.sendSessionEvent.mock.calls.map(([event]) => event as { message: string; isError?: true; setupTokenRotation?: { state: string } });
+        return {
+            queue, client, generations, end,
+            stop: () => { void handlers.get('abort')!(); },
+            authority: shared ? `shared-machine:${SHARED}` : binding,
+            rpc: (params: Record<string, unknown>) => handlers.get('personal-claude-fallback')!(params),
+            run: () => claudeRemoteLauncher(session as unknown as Session),
+            /** Account states the member sees; the switch itself says nothing on screen. */
+            states: () => sent().flatMap(event => event.setupTokenRotation && event.setupTokenRotation.state !== 'switching' ? [event.setupTokenRotation.state] : []),
+            failures: () => sent().filter(event => event.isError).map(event => event.message),
+        };
+    }
+
+    beforeEach(() => {
+        vi.mocked(requestSetupTokenRelease).mockReset().mockResolvedValue({ ok: true, environment: {} });
+        vi.mocked(requestSetupTokenRebind).mockReset().mockResolvedValue({ ok: false, reason: 'NO_ACCOUNT' });
+        vi.mocked(requestSetupTokenStart).mockReset().mockResolvedValue({ state: 'allowed', validForMs: 15_000 });
+        vi.mocked(requestSetupTokenCapacity).mockReset();
+        vi.mocked(requestSetupTokenAvailability).mockReset().mockRejectedValue(new Error('CLAUDE_ORGANIZATION_AVAILABILITY_UNCONFIRMED'));
+        vi.mocked(readPersonalClaudeCredential).mockReset().mockResolvedValue(null);
+    });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    it.each([
+        // Found on a real PC (2026-12-23): every message of the open conversation ended with "could not start on this machine".
+        ['shared', 'a start refused for good', false, () => { startRefused(); }],
+        ['bound', 'a wait no account can end', false, () => { vi.mocked(requestSetupTokenStart).mockResolvedValue({ state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [] }); }],
+        ['bound', 'a PC that is no longer the member\'s', false, () => { vi.mocked(requestSetupTokenStart).mockRejectedValue(new Error('SETUP_TOKEN_START_UNAVAILABLE')); }],
+        ['shared', 'a refused capacity binding', true, () => { vi.mocked(requestSetupTokenCapacity).mockRejectedValue(new Error('CAPACITY_BINDING_FORBIDDEN')); }],
+        ['bound', 'no account to reserve', true, () => {
+            vi.mocked(requestSetupTokenCapacity).mockImplementation(async (_session, _binding, operation) => operation === 'turn' ? { state: 'required' }
+                : operation === 'reserve' ? { state: 'unavailable', reason: 'no_account' } : { state: operation });
+        }],
+    ] as const)('runs the held message once on the PC\'s own login after %s conversation meets %s', async (account, _what, proved, refuse) => {
+        refuse();
+        const c = conversation(account, 1);
+        c.queue.push('hello', proved ? { ...MODE, setupTokenCapacityActor: actorOf('hello') } : MODE);
+
+        await expect(c.run()).resolves.toBe('switch');
+
+        expect(c.generations).toEqual([{ token: undefined, source: undefined, resume: 'claude-1', inputs: ['hello'] }]);
+        expect(c.states()).toEqual(['unassigned']);
+        expect(c.failures()).toEqual([]);
+        expect(c.client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: UNASSIGNED_NOTICE, setupTokenRotation: { version: 1, state: 'unassigned' } });
+        expect(requestSetupTokenRelease).toHaveBeenCalledExactlyOnceWith('happy-session-1', c.authority, false);
+        // Nothing of the organization stays behind, not even the blanks that hid the PC's own keys.
+        for (const key of ['ANTHROPIC_API_KEY', 'HAPPY_AI_AUTH_SETUP_TOKEN_BINDING', 'HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED', 'HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT']) expect(process.env).not.toHaveProperty(key);
+        expect(c.client.setClaudeRuntimeAccount).toHaveBeenLastCalledWith(undefined);
+        const patched = c.client.updateMetadata.mock.calls.map(([update]) => update({ path: '/p', setupTokenRotation: { version: 1, principalType: 'machine', bindingVersion: 0 } }));
+        expect(patched).toContainEqual({ path: '/p', setupTokenRotation: undefined });
+    });
+
+    it('uses the login the PC was given by its owner where a new conversation would', async () => {
+        startRefused();
+        vi.mocked(requestSetupTokenRelease).mockResolvedValue({ ok: true, environment: { CLAUDE_CODE_OAUTH_TOKEN: 'owner-bearer', HAPPY_AI_AUTH_SOURCE: 'org-bundle' } });
+        const c = conversation('shared', 1);
+        c.queue.push('hello', MODE);
+        await c.run();
+        expect(c.generations).toEqual([{ token: 'owner-bearer', source: 'org-bundle', resume: 'claude-1', inputs: ['hello'] }]);
+    });
+
+    it('still reports a provider that cannot run on the PC\'s own login', async () => {
+        startRefused();
+        const c = conversation('shared', 1, { reply: () => [new Error('spawn claude ENOENT')], onFailure: () => c.end() });
+        c.queue.push('hello', MODE);
+        await c.run();
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: undefined, inputs: ['hello'] }]);
+        expect(c.failures()).toEqual([describeClaudeLaunchFailure(new Error('spawn claude ENOENT'))]);
+    });
+
+    it.each(['ASSIGNED', 'REQUEST_FAILED'])('changes nothing while the daemon does not confirm that the account is gone (%s)', async reason => {
+        startRefused();
+        vi.mocked(requestSetupTokenRelease).mockResolvedValue({ ok: false, reason });
+        const c = conversation('shared', 1, { onFailure: () => c.end() });
+        c.queue.push('hello', MODE);
+        await c.run();
+        expect(c.generations).toEqual([]);
+        expect(c.states()).toEqual(['exhausted']);
+        expect(c.failures()).toEqual([describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_ACCOUNT_EXHAUSTED'))]);
+        expect(process.env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-first', HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT: SHARED });
+    });
+
+    it('reports a daemon that does not answer at once instead of asking it about the account too', async () => {
+        vi.mocked(requestSetupTokenStart).mockRejectedValue(new Error('SETUP_TOKEN_START_DAEMON_UNREACHABLE'));
+        const c = conversation('bound', 1, { onFailure: () => c.end() });
+        c.queue.push('hello', MODE);
+        await c.run();
+        expect(requestSetupTokenRelease).not.toHaveBeenCalled();
+        expect(c.failures()).toEqual([describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_DAEMON_UNREACHABLE'))]);
+    });
+
+    it('never hands over an input that an earlier provider may already have run', async () => {
+        const actor = actorOf('hello'), directory = join(configuration.happyHomeDir, 'setup-token-capacity', 'happy-session-1');
+        await mkdir(directory, { recursive: true });
+        await writeFile(join(directory, `${createHash('sha256').update(JSON.stringify([actor.companyId, actor.requestId])).digest('hex')}.json`),
+            JSON.stringify({ actor, runtimeId: randomUUID(), seq: 2, started: true, phase: 'attempting' }));
+        vi.mocked(requestSetupTokenCapacity).mockRejectedValue(new Error('CAPACITY_BINDING_FORBIDDEN'));
+        const c = conversation('shared', 1, { onFailure: () => c.end() });
+        c.queue.push('hello', { ...MODE, setupTokenCapacityActor: actor });
+        await c.run();
+        expect(c.generations).toEqual([]);
+        expect(requestSetupTokenRelease).not.toHaveBeenCalled();
+        expect(c.failures()).toHaveLength(1);
+    });
+
+    it.each([
+        ['shared', 'answers with the refusal', unauthorized],
+        ['bound', 'answers with the refusal', unauthorized],
+        ['bound', 'ends on the refusal', [new Error(REVOKED)]],
+        ['shared', 'answers with its usage limit', usedUp],
+        ['bound', 'answers with its usage limit', usedUp],
+    ] as const)('continues the turn a revoked account refused (%s, the provider %s)', async (account, _how, refusal) => {
+        const c = conversation(account, 2, { reply: (_input, generation) => generation === 1 ? refusal : answered('continued') });
+        c.queue.push('long work', MODE);
+        await c.run();
+        expect(c.generations.map(({ token, resume, inputs }) => ({ token, resume, inputs }))).toEqual([
+            { token: 'sk-ant-oat01-first', resume: 'claude-1', inputs: ['long work'] },
+            { token: undefined, resume: 'claude-1', inputs: [CONTINUE_PROMPT] },
+        ]);
+        expect(c.states()).toEqual(['unassigned']);
+        expect(c.failures()).toEqual([]);
+    });
+
+    it('leaves a used-up account that is gone after an answered turn, and runs nothing again', async () => {
+        const nearlyUsedUp = { ...refused, rate_limit_info: { ...refused.rate_limit_info, status: 'allowed', utilization: 0.97 } };
+        const c = conversation('bound', 2, { reply: (input) => input === 'first' ? [nearlyUsedUp, ...answered(input)] : answered(input) });
+        c.queue.push('first', MODE);
+        const running = c.run();
+        await vi.waitFor(() => expect(c.states()).toEqual(['unassigned']));
+        // The conversation names its account right away, not only once the next message starts a provider.
+        expect(c.client.setClaudeRuntimeAccount).toHaveBeenLastCalledWith(undefined);
+        c.queue.push('second', MODE);
+        await running;
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: 'sk-ant-oat01-first', inputs: ['first'] }, { token: undefined, inputs: ['second'] }]);
+    });
+
+    /** The session admits messenger requests, as runClaude does. */
+    const MESSENGER = { prepareChannelExecution: async () => true, beginChannelExecution: () => true };
+    const fromMessenger = (c: ReturnType<typeof conversation>, text: string) => c.queue.pushIsolated(text, UNASKED, undefined, undefined, `request-${text}`);
+
+    it('stays on the organization for a messenger request the revoked account refused, and never repeats it', async () => {
+        const c = conversation('bound', 2, { session: MESSENGER, reply: (input) => input === 'from a messenger' ? unauthorized : answered(input) });
+        fromMessenger(c, 'from a messenger');
+        const running = c.run();
+        await vi.waitFor(() => expect(c.states()).toEqual(['exhausted']));
+        expect(requestSetupTokenRelease).not.toHaveBeenCalled();
+        // The member's own next message is what moves it.
+        startRefused();
+        c.queue.push('next', MODE);
+        await running;
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: 'sk-ant-oat01-first', inputs: ['from a messenger'] }, { token: undefined, inputs: ['next'] }]);
+        expect(c.states().at(-1)).toBe('unassigned');
+    });
+
+    // Only the member's message says whether this PC's own login may run: a request someone else sent, or a run of its own, cannot.
+    it.each(['a messenger request', 'a run of its own'] as const)('refuses %s the revoked account cannot start as before, and leaves with the member\'s next message', async what => {
+        startRefused();
+        const c = conversation('bound', 1, { session: MESSENGER, onFailure: () => c.queue.push('second', MODE) });
+        if (what === 'a messenger request') fromMessenger(c, 'first');
+        else c.queue.pushIsolated('/goal ship it', UNASKED);
+        await c.run();
+        expect(c.failures()).toEqual([describeClaudeLaunchFailure(new Error('SETUP_TOKEN_START_ACCOUNT_EXHAUSTED'))]);
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: undefined, inputs: ['second'] }]);
+        expect(requestSetupTokenRelease).toHaveBeenCalledExactlyOnceWith('happy-session-1', c.authority, false);
+    });
+
+    it('answers messenger requests after it left as any conversation on this PC\'s own login, while the member lets that login run', async () => {
+        startRefused();
+        const c = conversation('shared', 3, { session: MESSENGER, reply: (input) => {
+            if (input === 'first') fromMessenger(c, 'second');
+            if (input === 'second') c.queue.push('third', BLOCKED);
+            return answered(input);
+        }, onFailure: () => { if (c.failures().length === 1) fromMessenger(c, 'fourth'); else c.queue.push('fifth', MODE); } });
+        c.queue.push('first', MODE);
+        await c.run();
+        expect(c.generations.flatMap(generation => generation.inputs)).toEqual(['first', 'second', 'fifth']);
+        expect(c.failures()).toEqual([PERSONAL_CLAUDE_BLOCKED_NOTICE, PERSONAL_CLAUDE_BLOCKED_NOTICE]);
+        expect(c.states()).toEqual(['unassigned']);
+    });
+
+    it('says nothing an old account still answers after the conversation left it', async () => {
+        let answerReport!: (outcome: { ok: false; reason: string }) => void;
+        vi.mocked(reportSetupTokenUsage).mockImplementationOnce(() => new Promise(resolve => { answerReport = resolve; }));
+        const c = conversation('bound', 2, { reply: (_input, generation) => generation === 1
+            ? [refused, { type: 'result', subtype: 'success', result: 'Claude AI usage limit reached', is_error: true, uuid: 'result-refused' }] : answered('continued') });
+        c.client.sendSessionEvent.mockImplementation((event: { message?: string }) => { if (event.message === UNASSIGNED_NOTICE) answerReport({ ok: false, reason: 'FORBIDDEN' }); });
+        c.queue.push('long work', MODE);
+        await c.run();
+        expect(c.generations.map(generation => generation.inputs)).toEqual([['long work'], [CONTINUE_PROMPT]]);
+        expect(c.states()).toEqual(['unassigned']);
+    });
+
+    it('lets the member\'s own message replace the refused turn', async () => {
+        const c = conversation('bound', 2, { reply: (_input, generation) => { if (generation === 1) c.queue.push('something else', MODE); return generation === 1 ? unauthorized : answered('else'); } });
+        c.queue.push('long work', MODE);
+        await c.run();
+        expect(c.generations.map(generation => generation.inputs)).toEqual([['long work'], ['something else']]);
+        expect(c.generations[1].token).toBeUndefined();
+        expect(c.failures()).toEqual([]);
+    });
+
+    it.each([['bound', 'waits', false], ['shared', 'waits', false], ['bound', 'has left', true]] as const)('continues a refused turn once the account proves to be gone in the background (%s, its provider %s)', async (account, _provider, exits) => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+        try {
+            const passing = { ok: false as const, reason: 'REQUEST_FAILED' };
+            vi.mocked(requestSetupTokenRebind).mockResolvedValueOnce(passing);
+            if (exits) vi.mocked(requestSetupTokenRebind).mockResolvedValueOnce(passing);
+            const c = conversation(account, 2, { exits, reply: (_input, generation) => generation === 1 ? unauthorized : answered('continued') });
+            c.queue.push('long work', MODE);
+            const running = c.run();
+            await vi.waitFor(() => expect(c.states()).toEqual(['retrying']));
+            for (let tick = 0; tick < 50; tick++) await new Promise(resolve => setImmediate(resolve));
+            await vi.advanceTimersByTimeAsync(60_000);
+            await running;
+            expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([
+                { token: 'sk-ant-oat01-first', inputs: ['long work'] }, { token: undefined, inputs: [CONTINUE_PROMPT] }]);
+            expect(c.states()).toEqual(['retrying', 'unassigned']);
+            expect(c.failures()).toEqual([]);
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('gives the member\'s next message to a new provider when the account proves to be gone only then', async () => {
+        const passing = { ok: false as const, reason: 'REQUEST_FAILED' };
+        // At the turn's end, as the next provider waits, and then for the message itself.
+        vi.mocked(requestSetupTokenRebind).mockResolvedValueOnce(passing).mockResolvedValueOnce(passing);
+        const c = conversation('bound', 2, { exits: true, reply: (_input, generation) => generation === 1 ? unauthorized : answered('else') });
+        c.queue.push('long work', MODE);
+        const running = c.run();
+        await vi.waitFor(() => expect(requestSetupTokenRebind).toHaveBeenCalledTimes(2));
+        c.queue.push('something else', MODE);
+        await running;
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: 'sk-ant-oat01-first', inputs: ['long work'] }, { token: undefined, inputs: ['something else'] }]);
+        // The account that is gone is not asked to start it.
+        expect(requestSetupTokenStart).toHaveBeenCalledOnce();
+        expect(c.states()).toEqual(['retrying', 'unassigned']);
+    });
+
+    it('answers the member\'s own request for another account by going on without one', async () => {
+        vi.mocked(requestSetupTokenRebind).mockResolvedValueOnce({ ok: false, reason: 'REQUEST_FAILED' });
+        let answer: any;
+        const c = conversation('bound', 2, { reply: (_input, generation) => {
+            if (generation === 1) setTimeout(() => { void (async () => {
+                await vi.waitFor(async () => expect((await c.rpc({ action: 'status', personal: false })).offer?.state).toBe('organization-offer'));
+                answer = await c.rpc({ action: 'switch-organization' });
+            })(); }, 0);
+            return generation === 1 ? unauthorized : answered('continued');
+        } });
+        c.queue.push('long work', MODE);
+        await c.run();
+        expect(answer).toEqual({ version: 1, supported: true, switched: true });
+        expect(c.generations.map(generation => generation.inputs)).toEqual([['long work'], [CONTINUE_PROMPT]]);
+        expect(c.failures()).toEqual([]);
+    });
+
+    // The member agreed to personal Claude for this conversation, so a computer that never connected one does not take that back.
+    it.each([['connected', MODE], ['not connected', BLOCKED]] as const)('goes on from personal use the member approved while the organization still had accounts (personal Claude %s on that computer)', async (_record, own) => {
+        vi.stubEnv('HAPPY_AI_AUTH_MANUAL_PERSONAL', 'a'.repeat(64));
+        vi.mocked(readPersonalClaudeCredential).mockResolvedValue({ accountRef: 'a'.repeat(64), label: 'pe…@example.test', accessToken: 'fixture-personal', expiresAt: Date.now() + 600_000 });
+        const available = { allLimited: false, availableAccountIds: [], consentApproved: false };
+        // Asked at the start and before the first turn; the assignment is gone before the second.
+        vi.mocked(requestSetupTokenAvailability).mockResolvedValueOnce(available).mockResolvedValueOnce(available);
+        const next: Record<string, string> = { first: 'second', second: 'third' };
+        const c = conversation('bound', 3, { reply: (input) => { if (next[input]) c.queue.push(next[input], own); return answered(input); } });
+        c.queue.push('first', own);
+        await c.run();
+        expect(c.generations.map(({ token, source, inputs }) => ({ token, source, inputs }))).toEqual([
+            { token: 'fixture-personal', source: 'personal-subscription', inputs: ['first'] },
+            { token: undefined, source: undefined, inputs: ['second', 'third'] },
+        ]);
+        expect(requestSetupTokenRelease).toHaveBeenCalledExactlyOnceWith('happy-session-1', binding, false);
+        expect(c.failures()).toEqual([]);
+        expect(c.client.setPersonalClaudeFallback).toHaveBeenLastCalledWith(undefined);
+    });
+
+    it('keeps refusing messenger requests where only that approval lets this PC\'s own login run', async () => {
+        vi.stubEnv('HAPPY_AI_AUTH_MANUAL_PERSONAL', 'a'.repeat(64));
+        vi.mocked(readPersonalClaudeCredential).mockResolvedValue({ accountRef: 'a'.repeat(64), label: 'pe…@example.test', accessToken: 'fixture-personal', expiresAt: Date.now() + 600_000 });
+        const available = { allLimited: false, availableAccountIds: [], consentApproved: false };
+        // Asked at the start and before the messenger request; the assignment is gone after it.
+        vi.mocked(requestSetupTokenAvailability).mockResolvedValueOnce(available).mockResolvedValueOnce(available);
+        const c = conversation('bound', 2, { session: MESSENGER, reply: (input) => { if (input === 'second') fromMessenger(c, 'third'); return answered(input); },
+            onFailure: () => c.queue.push(c.failures().length === 1 ? 'second' : 'fourth', BLOCKED) });
+        fromMessenger(c, 'first');
+        await c.run();
+        expect(c.failures()).toEqual([PERSONAL_RECHECK_NOTICE, PERSONAL_CLAUDE_BLOCKED_NOTICE]);
+        expect(c.generations.flatMap(generation => generation.inputs)).toEqual(['second', 'fourth']);
+    });
+
+    it('drops another choice of personal use that is still being checked when the conversation leaves', async () => {
+        const accountRef = 'a'.repeat(64), available = { allLimited: false, availableAccountIds: [], consentApproved: false };
+        vi.stubEnv('HAPPY_AI_AUTH_MANUAL_PERSONAL', accountRef);
+        vi.mocked(readPersonalClaudeCredential).mockResolvedValue({ accountRef, label: 'pe…@example.test', accessToken: 'fixture-personal', expiresAt: Date.now() + 600_000 });
+        let approve!: () => void;
+        // Asked at the start, before the first turn and for the offer; the answer to the choice comes only once the conversation left.
+        vi.mocked(requestSetupTokenAvailability).mockResolvedValueOnce(available).mockResolvedValueOnce(available).mockResolvedValueOnce(available)
+            .mockImplementationOnce(() => new Promise(resolve => { approve = () => resolve({ ...available, consentApproved: true }); }))
+            .mockResolvedValue({ ...available, consentApproved: true });
+        const c = conversation('bound', 2);
+        c.client.sendSessionEvent.mockImplementation((event: { message?: string }) => { if (event.message === UNASSIGNED_NOTICE) approve(); });
+        c.queue.push('first', MODE);
+        const running = c.run();
+        await vi.waitFor(() => expect(c.client.applyClaudeTurnResult).toHaveBeenCalledOnce());
+        const { offer } = await c.rpc({ action: 'prepare-manual', accountRef });
+        const choice = c.rpc({ action: 'accept', accountRef, nonce: offer.nonce, consentProof: 'fixture-proof' }).then(() => 'taken', () => 'dropped');
+        c.queue.push('second', MODE);
+        await running;
+        expect(await choice).toBe('dropped');
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: 'fixture-personal', inputs: ['first'] }, { token: undefined, inputs: ['second'] }]);
+        expect(process.env).not.toHaveProperty('CLAUDE_CODE_OAUTH_TOKEN');
+    });
+
+    it('reports no failure for a message stopped while the daemon was asked', async () => {
+        vi.mocked(requestSetupTokenStart).mockRejectedValue(new Error('SETUP_TOKEN_START_UNAVAILABLE'));
+        const c = conversation('bound', 1);
+        vi.mocked(requestSetupTokenRelease).mockImplementation(async () => { c.stop(); return { ok: false, reason: 'ASSIGNED' }; });
+        c.queue.push('hello', MODE);
+        const running = c.run();
+        await vi.waitFor(() => expect(c.client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: 'Aborted by user' }));
+        c.end();
+        await running;
+        expect(c.failures()).toEqual([]);
+        expect(c.generations).toEqual([]);
+    });
+
+    it.each(['shared', 'bound'] as const)('does not run a message the PC\'s own login may not take, and runs the next one once it may (%s)', async account => {
+        if (account === 'shared') startRefused();
+        else vi.mocked(requestSetupTokenStart).mockResolvedValue({ state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [] });
+        vi.mocked(requestSetupTokenRelease).mockImplementation(async (_session, _authority, blocked) => blocked ? { ok: false, reason: 'PERSONAL_BLOCKED' } : { ok: true, environment: {} });
+        const c = conversation(account, 1, { onFailure: () => c.queue.push('second', MODE) });
+        c.queue.push('first', BLOCKED);
+        await expect(c.run()).resolves.toBe('switch');
+        expect(c.failures()).toEqual([PERSONAL_CLAUDE_BLOCKED_NOTICE]);
+        expect(c.generations).toEqual([{ token: undefined, source: undefined, resume: 'claude-1', inputs: ['second'] }]);
+        expect(c.states()).toEqual(['unassigned']);
+    });
+
+    it('tells why a refused turn does not go on where the PC\'s own login may not run', async () => {
+        vi.mocked(requestSetupTokenRelease).mockImplementation(async (_session, _authority, blocked) => blocked ? { ok: false, reason: 'PERSONAL_BLOCKED' } : { ok: true, environment: {} });
+        const c = conversation('bound', 2, { reply: (input) => input === 'long work' ? unauthorized : answered('second') });
+        c.client.sendSessionEvent.mockImplementation((event: { message?: string }) => {
+            if (event.message !== PERSONAL_CLAUDE_BLOCKED_NOTICE) return;
+            vi.mocked(requestSetupTokenStart).mockResolvedValue({ state: 'wait', retryAfterMs: 30_000, preferredAccountIds: [] });
+            c.queue.push('second', MODE);
+        });
+        c.queue.push('long work', BLOCKED);
+        await c.run();
+        expect(c.failures()).toEqual([PERSONAL_CLAUDE_BLOCKED_NOTICE]);
+        // The refused turn is not taken up again by itself: only what the member sent next runs.
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([
+            { token: 'sk-ant-oat01-first', inputs: ['long work'] }, { token: undefined, inputs: ['second'] }]);
+        expect(c.states()).toEqual(['unassigned']);
+    });
+
+    it('keeps refusing such a message after the conversation already went on without the organization', async () => {
+        startRefused();
+        const c = conversation('shared', 2, { reply: (input) => { if (input === 'first') c.queue.push('second', BLOCKED); return answered(input); }, onFailure: () => c.queue.push('third', MODE) });
+        c.queue.push('first', MODE);
+        await c.run();
+        expect(c.generations.flatMap(generation => generation.inputs)).toEqual(['first', 'third']);
+        expect(c.failures()).toEqual([PERSONAL_CLAUDE_BLOCKED_NOTICE]);
+    });
+
+    it('leaves such a message to the app in a conversation that never ran on the organization', async () => {
+        const c = conversation('shared', 1);
+        for (const key of ['HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED', 'HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT', 'HAPPY_AI_AUTH_SOURCE', 'CLAUDE_CODE_OAUTH_TOKEN']) vi.stubEnv(key, undefined);
+        c.queue.push('hello', BLOCKED);
+        await c.run();
+        expect(c.generations.map(generation => generation.inputs)).toEqual([['hello']]);
+        expect(requestSetupTokenRelease).not.toHaveBeenCalled();
+    });
+
+    it('stops background work that would keep the held message from the next provider', async () => {
+        let workStopped!: () => void;
+        const lingers = new Promise<void>(resolve => { workStopped = resolve; });
+        const stopTask = vi.fn(async () => { workStopped(); });
+        const c = conversation('shared', 2, { stopTask, lingers, reply: (input) => {
+            if (input !== 'first') return answered(input);
+            setTimeout(() => { startRefused(); c.queue.push('second', MODE); }, 10);
+            return [{ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'server-1', task_type: 'local_bash', description: 'dev server' }] }, ...answered(input)];
+        } });
+        c.client.updateMetadata.mockImplementation((update: (current: object) => object) => update({}));
+        c.queue.push('first', MODE);
+        await c.run();
+        expect(stopTask).toHaveBeenCalledExactlyOnceWith('server-1');
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: 'sk-ant-oat01-first', inputs: ['first'] }, { token: undefined, inputs: ['second'] }]);
+    });
+
+    // Studio frees a seat only on this report, never by itself: a seat kept would count against the organization's other members.
+    it.each(['bound', 'shared'] as const)('gives back the seat background work still held when the conversation left (%s)', async account => {
+        let workStopped!: (reports: readonly unknown[]) => void;
+        const lingers = new Promise<readonly unknown[]>(resolve => { workStopped = resolve; });
+        const tasks = (running: readonly unknown[]) => ({ type: 'system', subtype: 'background_tasks_changed', tasks: running });
+        const first = actorOf('first'), second = actorOf('second');
+        vi.mocked(requestSetupTokenCapacity).mockImplementation(async (_session, _binding, operation, actor, _runtime, extra) => {
+            if (operation === 'turn' && actor.requestId === second.requestId) throw new Error('CAPACITY_BINDING_FORBIDDEN');
+            return operation === 'turn' ? { state: 'attempting', validForMs: 15_000, seq: extra?.seq as number } : { state: operation === 'finish' ? 'finished' : 'result' };
+        });
+        const c = conversation(account, 2, { lingers, stopTask: async () => { workStopped([tasks([])]); }, reply: (input) => {
+            if (input !== 'first') return answered(input);
+            setTimeout(() => { c.queue.push('second', { ...MODE, setupTokenCapacityActor: second }); }, 10);
+            return [tasks([{ task_id: 'server-1', task_type: 'local_bash', description: 'dev server' }]), ...answered(input)];
+        } });
+        c.client.updateMetadata.mockImplementation((update: (current: object) => object) => update({}));
+        c.queue.push('first', { ...MODE, setupTokenCapacityActor: first });
+        await c.run();
+        expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: 'sk-ant-oat01-first', inputs: ['first'] }, { token: undefined, inputs: ['second'] }]);
+        const finished = vi.mocked(requestSetupTokenCapacity).mock.calls.filter(([, , operation]) => operation === 'finish');
+        expect(finished.map(([session, authority, , actor]) => [session, authority, actor.requestId])).toEqual([['happy-session-1', c.authority, first.requestId]]);
+    });
+
+    it.each([['takes up', false], ['does not take up', true]] as const)('%s a turn a temporary failure ended when the account is gone before its retry (stopped meanwhile: %s)', async (_what, stopped) => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+        try {
+            const overloaded = [{ ...assistant('overloaded'), error: 'server_error', is_api_error_message: true },
+                { type: 'result', subtype: 'success', is_error: true, api_error_status: 503, api_error: null, terminal_reason: 'api_error', result: 'API Error: 503 boom', uuid: 'result-overloaded' }];
+            const c = conversation('shared', 2, { reply: (_input, generation) => { if (generation === 1) startRefused(); return generation === 1 ? overloaded : answered('continued'); } });
+            if (stopped) vi.mocked(requestSetupTokenRelease).mockImplementation(async () => { c.stop(); return { ok: true, environment: {} }; });
+            c.queue.push('long work', MODE);
+            const running = c.run();
+            await vi.waitFor(() => expect(c.client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: expect.stringContaining('retrying automatically') }));
+            // The first wait of 15 s and its random share.
+            await vi.advanceTimersByTimeAsync(30_000);
+            if (stopped) {
+                await vi.waitFor(() => expect(c.client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: 'Aborted by user' }));
+                for (let tick = 0; tick < 50; tick++) await new Promise(resolve => setImmediate(resolve));
+                c.end();
+            }
+            await running;
+            expect(c.generations.map(({ token, inputs }) => ({ token, inputs }))).toEqual([{ token: 'sk-ant-oat01-first', inputs: ['long work'] },
+                ...(stopped ? [] : [{ token: undefined, inputs: [CONTINUE_PROMPT] }])]);
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('records once that a resumed conversation goes on without the organization, and keeps the PC\'s own login to messages that may use it', async () => {
+        vi.stubEnv('HAPPY_SETUP_TOKEN_RESUME_REBOUND', 'unassigned');
+        const c = conversation('shared', 1, { onFailure: () => c.queue.push('second', MODE) });
+        for (const key of ['HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED', 'HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT', 'HAPPY_AI_AUTH_SOURCE', 'CLAUDE_CODE_OAUTH_TOKEN']) vi.stubEnv(key, undefined);
+        const running = c.run();
+        // Typing alone reopens a resting conversation (specs/saycode-end-to-end-speed-architecture R8-1): that says nothing yet.
+        for (let tick = 0; tick < 50; tick++) await new Promise(resolve => setImmediate(resolve));
+        expect(process.env).not.toHaveProperty('HAPPY_SETUP_TOKEN_RESUME_REBOUND');
+        expect(c.client.sendSessionEvent).not.toHaveBeenCalled();
+        c.queue.push('first', BLOCKED);
+        await running;
+        expect(c.client.sendSessionEvent.mock.calls.map(([event]) => event.message)).toEqual([PERSONAL_CLAUDE_BLOCKED_NOTICE, UNASSIGNED_NOTICE]);
+        expect(c.generations.flatMap(generation => generation.inputs)).toEqual(['second']);
+    });
+
+    it('still says it after a detour through the terminal, once', async () => {
+        vi.stubEnv('HAPPY_SETUP_TOKEN_RESUME_REBOUND', 'unassigned');
+        const c = conversation('shared', 2, { reply: (input) => { if (input === 'first') c.queue.push('second', MODE); return answered(input); } });
+        for (const key of ['HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED', 'HAPPY_AI_AUTH_SETUP_TOKEN_SHARED_ACCOUNT', 'HAPPY_AI_AUTH_SOURCE', 'CLAUDE_CODE_OAUTH_TOKEN']) vi.stubEnv(key, undefined);
+        const opened = c.run();
+        for (let tick = 0; tick < 50; tick++) await new Promise(resolve => setImmediate(resolve));
+        c.end();
+        await opened;
+        expect(c.states()).toEqual([]);
+        c.queue.push('first', MODE);
+        await c.run();
+        expect(c.generations.flatMap(generation => generation.inputs)).toEqual(['first', 'second']);
+        expect(c.states()).toEqual(['unassigned']);
+    });
+
+    it('never moves a managed run, whose account its plan binds', async () => {
+        startRefused();
+        const c = conversation('shared', 1, { session: { managedRun: { } }, onFailure: () => c.end() });
+        c.queue.push('hello', MODE);
+        await c.run();
+        expect(requestSetupTokenRelease).not.toHaveBeenCalled();
+        expect(c.generations).toEqual([]);
     });
 });

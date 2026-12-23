@@ -62,9 +62,10 @@ const ACCOUNT_LINES: Record<SetupTokenRotationState, string | null> = {
     'forbidden': FAILED_LINE,
     'unsupported': FAILED_LINE,
     'retry-expired': FAILED_LINE,
-    // A move reopens the screen with its own notice; a resume rebound happens before any screen.
+    // A move reopens the screen with its own notice; a resume rebound and leaving the organization happen without a screen.
     'switched': null,
     'resume-rebound': null,
+    'unassigned': null,
 }
 
 /** What the lent terminal says for a state the switcher reports to the app, or null when it says nothing. */

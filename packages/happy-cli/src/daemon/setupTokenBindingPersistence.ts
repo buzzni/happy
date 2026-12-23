@@ -5,12 +5,15 @@ import { persistSessionDurably, recoverPersistedSessionDurably, type SessionPers
 import { SETUP_TOKEN_BINDING_ENV } from './sessionEnv'
 import type { TrackedSession } from './types'
 
-export function persistSetupTokenBinding(session: TrackedSession, binding: string, manualRef?: string | null): SessionPersistenceResult {
+/** A null binding ends the session's organization account (Saycode specs/org-revoked-personal-continuation). */
+export function persistSetupTokenBinding(session: TrackedSession, binding: string | null, manualRef?: string | null): SessionPersistenceResult {
   const sessionId = session.happySessionId
   const metadata = session.happySessionMetadataFromLocalWebhook
   const encryption = session.encryption
   if (!sessionId || !encryption || !metadata) return { status: 'failed' }
-  const agentEnvironment = { ...session.agentEnvironment, [SETUP_TOKEN_BINDING_ENV]: binding }
+  const agentEnvironment = { ...session.agentEnvironment }
+  if (binding === null) delete agentEnvironment[SETUP_TOKEN_BINDING_ENV]
+  else agentEnvironment[SETUP_TOKEN_BINDING_ENV] = binding
   if (manualRef === null) delete agentEnvironment[MANUAL_PERSONAL_ENV]
   else if (manualRef !== undefined) agentEnvironment[MANUAL_PERSONAL_ENV] = manualRef
   const result = persistSessionDurably(sessionId, {

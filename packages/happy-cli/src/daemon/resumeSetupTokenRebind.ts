@@ -5,7 +5,9 @@ import { MANUAL_PERSONAL_ENV } from './manualPersonalClaude'
  *
  * A group sync removes the slots of accounts no longer assigned to the member, including the one an idle
  * conversation was bound to. That conversation stays the same session: it moves onto an account Studio
- * still assigns, through the same rebind a used-up account takes mid-session, and resumes on it.
+ * still assigns, through the same rebind a used-up account takes mid-session, and resumes on it. When the member has
+ * no organization account left at all, it resumes as a new conversation on this PC would
+ * (Saycode specs/org-revoked-personal-continuation).
  */
 import type { ResumeSessionResult } from '@/modules/common/registerCommonHandlers'
 import { AiCredentialRuntimeError } from './aiCredentialRuntime'
@@ -21,6 +23,9 @@ import { AGENT_PLAN_DESCRIPTOR_ENV } from '@/launcher/agentPlanLaunch'
  */
 const ACCOUNT_LEFT = new Set(['CLAUDE_SETUP_TOKEN_BINDING_UNAVAILABLE', 'CLAUDE_SETUP_TOKEN_BINDING_STALE', 'CLAUDE_SETUP_TOKEN_BINDING_TOKEN_MISMATCH'])
 
+/** `rebound`: moved onto another organization account. `unassigned`: its account was revoked and it left the organization's. */
+export type ResumedCredentials = { environment: Record<string, string>; rebound: boolean; unassigned?: true }
+
 export async function resumeSetupTokenEnvironment(input: {
   sessionId: string
   /** The session's recorded binding; absent for a session that never ran on an organization account. */
@@ -28,15 +33,19 @@ export async function resumeSetupTokenEnvironment(input: {
   resolve: () => Promise<Record<string, string>>
   manualChoice?: string
   rebind: (sessionId: string, running: string) => Promise<RebindResult>
-}): Promise<{ environment: Record<string, string>; rebound: boolean }> {
+  /** Ends a revoked account; answers PERSONAL_BLOCKED instead when the caller requires the organization. Absent on a resume no app asked for. */
+  release?: (sessionId: string, running: string) => Promise<RebindResult>
+}): Promise<ResumedCredentials> {
   if (input.manualChoice !== undefined && !/^[a-f0-9]{64}$/.test(input.manualChoice)) throw new Error('CLAUDE_PERSONAL_SELECTION_INVALID')
   try {
     return { environment: await input.resolve(), rebound: false }
   } catch (error) {
     if (!input.recorded || !(error instanceof AiCredentialRuntimeError) || error.failureCause || !ACCOUNT_LEFT.has(error.kind)) throw error
     const result = await input.rebind(input.sessionId, input.recorded)
-    if (!result.ok) throw new AiCredentialRuntimeError(`CLAUDE_SETUP_TOKEN_RESUME_${result.reason}`)
-    return { environment: result.environment, rebound: true }
+    if (result.ok) return { environment: result.environment, rebound: true }
+    const released = await input.release?.(input.sessionId, input.recorded)
+    if (!released?.ok) throw new AiCredentialRuntimeError(`CLAUDE_SETUP_TOKEN_RESUME_${released?.reason === 'PERSONAL_BLOCKED' ? released.reason : result.reason}`)
+    return { environment: released.environment, rebound: false, unassigned: true }
   }
 }
 

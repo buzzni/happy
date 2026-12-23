@@ -222,3 +222,12 @@ describe('MessageMetaSchema carryOverPromptTokens', () => {
         expect(parsed.success && parsed.data.carryOverPromptTokens).toBeUndefined();
     });
 });
+
+describe('MessageMetaSchema personalClaudeBlocked (Saycode Desktop specs/org-revoked-personal-continuation R5)', () => {
+    it('keeps the refusal, and reads a value it cannot understand as one', () => {
+        expect(MessageMetaSchema.parse({ personalClaudeBlocked: true }).personalClaudeBlocked).toBe(true);
+        expect(MessageMetaSchema.parse({ permissionMode: 'default' })).toEqual({ permissionMode: 'default' });
+        const parsed = MessageMetaSchema.safeParse({ permissionMode: 'default', personalClaudeBlocked: 'yes' });
+        expect(parsed.success && parsed.data).toEqual({ permissionMode: 'default', personalClaudeBlocked: true });
+    });
+});

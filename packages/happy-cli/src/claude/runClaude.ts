@@ -5,7 +5,7 @@ import { AgentPlanLaunchError, agentPlanAgent } from '@/launcher/agentPlanLaunch
 import { agentPlanThreadsDir, hasClaudeAgentPlanThread, readAgentPlanThread, recordAgentPlanThreadSync } from '@/launcher/agentPlanThreads';
 import { configureClaudePlanEnvironment, claudePlanResumeThread } from './agentPlanClaude';
 import { readClaudeHostServers } from '@/toolPolicy/hostToolCatalog';
-import { readSetupTokenResumeSelection, isMachineSetupTokenBinding, SETUP_TOKEN_BINDING_ENV } from '@/daemon/sessionEnv';
+import { readSetupTokenResumeSelection, isMachineSetupTokenBinding, sharedMachineSetupTokenAuthority, SETUP_TOKEN_BINDING_ENV, SETUP_TOKEN_RESUME_REBOUND_ENV } from '@/daemon/sessionEnv';
 import { initializeScopeReportSigner, takeScopeLaunchBootstrap } from '@/daemon/sessionWriteScopeReports';
 import { takeScopeConfirmation } from '@/daemon/sessionWriteScopeConfirmation';
 import { prepareSessionWriteScopeClaude } from '@/daemon/sessionWriteScopeClaude';
@@ -239,6 +239,22 @@ function hasDifficultyRoutingSensitiveMeta(message: Pick<UserMessage, 'meta'>): 
     return Object.prototype.hasOwnProperty.call(message.meta, 'difficultyRoutingAuthorization')
         || Object.prototype.hasOwnProperty.call(message.meta, 'difficultyRoutingIntent')
         || Object.prototype.hasOwnProperty.call(message.meta, 'difficultyRoutingPrompt');
+}
+
+/** What the member's own apps call themselves; Desktop and the web app name no sender. */
+const MEMBER_APPS: ReadonlySet<string | undefined> = new Set([undefined, 'web', 'ios', 'android', 'mac']);
+
+/**
+ * What a message says about this PC's own Claude login (EnhancedMode.personalClaude). Only one the member's app sent can allow it,
+ * which includes what the member typed while the server was out of reach and this daemon handed over. Whatever else writes into the
+ * conversation (an automation, the daemon itself, another agent) leaves it open. An agent's prompt may name no sender either, but
+ * carries the check of its target (hubPrompt) or whether anyone attends its parent.
+ */
+function personalClaudeUse(meta: UserMessage['meta']): EnhancedMode['personalClaude'] {
+    if (meta?.personalClaudeBlocked) return 'blocked';
+    if (meta?.hubPrompt !== undefined || meta?.delegatedAttendance) return undefined;
+    const fromMember = meta?.sentFrom === 'daemon' ? meta.source === 'byos-offline' : MEMBER_APPS.has(meta?.sentFrom);
+    return fromMember ? 'allowed' : undefined;
 }
 
 /**
@@ -1087,6 +1103,11 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         controlledByUser: options.startingMode !== 'remote'
     }));
 
+    // Only a conversation that started on an organization account, or had just lost one, can fall to this PC's own login
+    // (MessageMeta.personalClaudeBlocked). The app decides that for every other one, and marks their messages too.
+    const mayLoseOrganizationAccount = Boolean(process.env[SETUP_TOKEN_BINDING_ENV] || sharedMachineSetupTokenAuthority(process.env))
+        || process.env[SETUP_TOKEN_RESUME_REBOUND_ENV] === 'unassigned';
+
     // Import MessageQueue2 and create message queue
     const messageQueue = new MessageQueue2<EnhancedMode>(mode => hashObject({
         isPlan: mode.permissionMode === 'plan',
@@ -1103,8 +1124,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Two batches that run the same runtime model may still differ in what they asked for (Z.AI aliases).
         ...(orgGate?.restrictsModels() ? { orgModel: mode.orgModel } : {}),
     }), null, {
-        // Keep per-message capacity proofs separate without hashing them into the provider launch mode.
-        canCoalesce: mode => !mode.setupTokenCapacityActor,
+        // Keep per-message capacity proofs, and what messages say about this PC's own login, separate without hashing them into the
+        // provider launch mode.
+        canCoalesce: (mode, _message, batchMode) => !mode.setupTokenCapacityActor && mode.personalClaude === batchMode.personalClaude,
     });
     session.configureInputQueue(messageQueue, options.startingMode === 'remote' ? 'remote' : 'local', inputEvidenceEnabled);
     if (launchControl || workspaceControl || automationExecution) {
@@ -1491,6 +1513,10 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     let inputEpoch = 0;
     const handleUserMessage = createSerialAsyncHandler<ClaimedUserMessage>(async ({ inputEpoch: admittedAt, message, attachmentsPromise }) => {
         const capacityActor = readSetupTokenCapacityActor(message.meta?.setupTokenCapacityActor, message.content.text);
+        const accountUse: Pick<EnhancedMode, 'setupTokenCapacityActor' | 'personalClaude'> = {
+            ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
+            ...(mayLoseOrganizationAccount ? { personalClaude: personalClaudeUse(message.meta) } : {}),
+        };
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe
         // it later — the SDK is about to write this same text to disk
@@ -1677,7 +1703,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             return {
                 ...currentEnhancedMode(),
                 ...(profile !== undefined ? { sessionPromptHash: hashObject(standing ?? ''), customSystemPrompt: messageCustomSystemPrompt, appendSystemPrompt: standing, saycodePromptBlocks: messagePromptBlocks.turn } : {}),
-                ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
+                ...accountUse,
             };
         };
 
@@ -1874,7 +1900,7 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         const sessionPromptHash = profile === undefined ? undefined
             : hashObject(splitTurnOnlyPromptBlocks(appendSystemPrompt, message.meta?.turnOnlyPromptTokens).provider ?? '');
         enhancedModeForThisMessage = {
-            ...(capacityActor ? { setupTokenCapacityActor: capacityActor } : {}),
+            ...accountUse,
             permissionMode: messagePermissionMode || 'default',
             model: messageModel,
             fallbackModel: messageFallbackModel,

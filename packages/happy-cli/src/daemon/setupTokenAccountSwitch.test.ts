@@ -446,7 +446,7 @@ describe('setup-token account switch (specs/claude-setup-token-account-selection
     })
     const { switcher, requests, session } = setup({
       sessionEnvironment,
-      recordAgentEnvironment: (tracked, value) => { tracked.agentEnvironment = { [SETUP_TOKEN_BINDING_ENV]: value }; return { status: 'committed' } },
+      recordAgentEnvironment: (tracked, value) => { tracked.agentEnvironment = { [SETUP_TOKEN_BINDING_ENV]: value! }; return { status: 'committed' } },
     })
     expect(await switcher.rebind('session-a', RUNNING_A)).toMatchObject({ ok: true })
     expect(session.agentEnvironment?.[SETUP_TOKEN_BINDING_ENV]).toBe(formatSetupTokenBinding(binding(B)))
@@ -789,7 +789,7 @@ it.each(['committed', 'failed'] as const)('keeps a manual choice atomic with ord
  const f=setup(), key='HAPPY_AI_AUTH_MANUAL_PERSONAL', ref='a'.repeat(64)
  f.session.agentEnvironment![key]=ref
  vi.mocked(f.deps.recordAgentEnvironment).mockImplementation((_session,next,manualRef)=>{
-  if(status==='committed') { f.session.agentEnvironment![SETUP_TOKEN_BINDING_ENV]=next; if(manualRef===null) delete f.session.agentEnvironment![key] }
+  if(status==='committed') { f.session.agentEnvironment![SETUP_TOKEN_BINDING_ENV]=next!; if(manualRef===null) delete f.session.agentEnvironment![key] }
   return {status}
  })
  await f.switcher.rebind('session-a',RUNNING_A)
@@ -811,7 +811,7 @@ it('reselects a confirmed organization account after an ordinary rebind save fai
  let writes=0
  vi.mocked(f.deps.recordAgentEnvironment).mockImplementation((session,next,manualRef)=>{
   if(++writes===1) return {status:'failed'}
-  session.agentEnvironment![SETUP_TOKEN_BINDING_ENV]=next
+  session.agentEnvironment![SETUP_TOKEN_BINDING_ENV]=next!
   if(manualRef===null) delete session.agentEnvironment![key]
   return {status:'committed'}
  })
@@ -1012,4 +1012,233 @@ it('records admission roster and Studio response times separately, including fai
     expect(lines.join(' ')).toContain('step=http-start result=error')
     expect(lines.join(' ')).not.toMatch(/org-a|session-a|signed.proof|input-r|connection failure/)
   } finally { debug.mockRestore() }
+})
+
+describe('a conversation whose organization account was revoked (Saycode specs/org-revoked-personal-continuation)', () => {
+  const sharedRunning = sharedMachineSetupTokenAuthority({ HAPPY_AI_AUTH_SETUP_TOKEN_LEGACY_SHARED: '1', [SETUP_TOKEN_SHARED_ACCOUNT_ENV]: A })!
+  /** What a new conversation on this PC runs with, once nothing from the organization is assigned to it. */
+  const personal = { HAPPY_CLAUDE_OWNER_IDENTITY: '["me@example.com",""]' }
+  const refused = (status: number, error?: string) => vi.fn(async () => Response.json(error ? { error } : { version: 1, allLimited: true, availableAccountIds: [], consentApproved: false }, { status })) as unknown as typeof fetch
+  const sharedMachine = () => ({ reportUsage: vi.fn(), rebind: vi.fn(async (): Promise<Record<string, string> | null> => null), environment: vi.fn(async (): Promise<Record<string, string> | null> => null), moved: vi.fn() })
+  function revoked(extra: Partial<SetupTokenAccountSwitchDeps> = {}) {
+    const unassigned = { environment: vi.fn(async (): Promise<Record<string, string> | null> => personal), left: vi.fn(async (_managedAccountId: string): Promise<unknown> => undefined) }
+    const context = setup({ unassigned, sharedMachine: sharedMachine(), fetch: refused(403, 'SETUP_TOKEN_DAEMON_NO_ASSIGNMENT'), ...extra })
+    return { ...context, unassigned }
+  }
+  function revokedShared(extra: Partial<SetupTokenAccountSwitchDeps> = {}) {
+    const context = revoked(extra)
+    context.session.agentEnvironment = {}
+    context.session.sharedSetupTokenAccount = A
+    return context
+  }
+
+  it('goes on with what a new conversation gets, off the shared account this PC no longer holds', async () => {
+    const { switcher, session, deps, unassigned } = revokedShared()
+    expect(await switcher.release('session-a', sharedRunning)).toEqual({ ok: true, environment: personal })
+    expect(session.sharedSetupTokenAccount).toBeUndefined()
+    expect(deps.sharedMachine!.moved).toHaveBeenCalledTimes(1)
+    // The account is the PC's, not this member's: Studio has nothing to add and there is no binding record to end.
+    expect(deps.fetch).not.toHaveBeenCalled()
+    expect(deps.recordAgentEnvironment).not.toHaveBeenCalled()
+    expect(unassigned.left).not.toHaveBeenCalled()
+    // It is an ordinary conversation from here on.
+    expect(await switcher.requestStart('session-a', sharedRunning, 'request-1')).toMatchObject({ ok: false })
+  })
+
+  it('ends the binding of a member account once Studio confirms the member has none', async () => {
+    const { switcher, session, deps, unassigned } = revoked()
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: true, environment: personal })
+    const [url, init] = vi.mocked(deps.fetch).mock.calls[0]
+    expect(String(url)).toBe('https://studio.test/api/claude-setup-token/daemon/availability')
+    // Always asks for the widest list of accounts, so "none" cannot come from one this binding could not use.
+    expect(JSON.parse(String(init?.body))).toEqual({ machineId: 'pc-a', sessionId: 'session-a', companyId: 'org-a', bindingNonce: NONCE_A, credentialProofVersion: 1 })
+    expect(deps.recordAgentEnvironment).toHaveBeenCalledExactlyOnceWith(session, null, null)
+    // The slot was kept on this PC only while this conversation ran on it.
+    expect(unassigned.left).toHaveBeenCalledExactlyOnceWith(A)
+  })
+
+  it('treats a PC that is no longer the member\'s own as one without a claim to the account', async () => {
+    const { switcher } = revoked({ fetch: refused(403, 'SETUP_TOKEN_DAEMON_MACHINE_FORBIDDEN') })
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: true, environment: personal })
+  })
+
+  it.each([
+    ['an account is still assigned, even with every one used up', refused(200)],
+    ['Happy could not confirm the session', refused(403, 'SETUP_TOKEN_DAEMON_SESSION_FORBIDDEN')],
+    ['the binding belongs to another PC registration', refused(403, 'SETUP_TOKEN_DAEMON_BINDING_FORBIDDEN')],
+    // Also what Studio answers for an assignment it could not resolve, so it does not prove there is none.
+    ['Studio answered the refusal a failed assignment lookup shares', refused(403, 'SETUP_TOKEN_DAEMON_FORBIDDEN')],
+    ['the machine token was refused', refused(401, 'Unauthorized')],
+    ['Studio failed', refused(503, 'SETUP_TOKEN_DAEMON_UNAVAILABLE')],
+    ['Studio did not answer', vi.fn(async () => { throw new TypeError('fetch failed') }) as unknown as typeof fetch],
+  ])('keeps the member account while %s', async (_label, fetch) => {
+    const { switcher, session, deps, unassigned } = revoked({ fetch })
+    const recorded = session.agentEnvironment
+    expect(await switcher.release('session-a', RUNNING_A)).toMatchObject({ ok: false })
+    expect(session.agentEnvironment).toBe(recorded)
+    expect(deps.recordAgentEnvironment).not.toHaveBeenCalled()
+    expect(unassigned.left).not.toHaveBeenCalled()
+  })
+
+  it('keeps the organization account while this PC is still assigned one, without asking Studio', async () => {
+    for (const [context, running] of [[revoked(), RUNNING_A], [revokedShared(), sharedRunning]] as const) {
+      context.unassigned.environment.mockResolvedValueOnce(null)
+      expect(await context.switcher.release('session-a', running)).toEqual({ ok: false, reason: 'ASSIGNED' })
+      context.unassigned.environment.mockRejectedValueOnce(new Error('journal unreadable'))
+      expect(await context.switcher.release('session-a', running)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+      expect(context.deps.fetch).not.toHaveBeenCalled()
+      expect(context.deps.recordAgentEnvironment).not.toHaveBeenCalled()
+      expect(context.deps.sharedMachine!.moved).not.toHaveBeenCalled()
+    }
+  })
+
+  it('changes nothing when the person does not allow this PC\'s own login, and says so only once the account is really gone', async () => {
+    for (const [context, running] of [[revoked(), RUNNING_A], [revokedShared(), sharedRunning]] as const) {
+      expect(await context.switcher.release('session-a', running, true)).toEqual({ ok: false, reason: 'PERSONAL_BLOCKED' })
+      expect(context.deps.recordAgentEnvironment).not.toHaveBeenCalled()
+      expect(context.deps.sharedMachine!.moved).not.toHaveBeenCalled()
+      context.unassigned.environment.mockResolvedValueOnce(null)
+      expect(await context.switcher.release('session-a', running, true)).toEqual({ ok: false, reason: 'ASSIGNED' })
+      // Allowed later: the same conversation goes on.
+      expect(await context.switcher.release('session-a', running)).toEqual({ ok: true, environment: personal })
+    }
+  })
+
+  it('keeps the member account when this PC is assigned one again while Studio is asked', async () => {
+    const { switcher, deps, unassigned: { environment } } = revoked()
+    environment.mockResolvedValueOnce(personal).mockResolvedValueOnce(null)
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: false, reason: 'ASSIGNED' })
+    environment.mockResolvedValueOnce(personal).mockRejectedValueOnce(new Error('journal unreadable'))
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: false, reason: 'REQUEST_FAILED' })
+    expect(deps.fetch).toHaveBeenCalledTimes(2)
+    expect(deps.recordAgentEnvironment).not.toHaveBeenCalled()
+    // Otherwise it goes on with what a new conversation gets once Studio answered, not when it was asked.
+    environment.mockResolvedValueOnce({ CLAUDE_CODE_OAUTH_TOKEN: 'earlier' })
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: true, environment: personal })
+  })
+
+  // Studio frees the seat of a run only on this report, so one it never gets counts against the organization's other members.
+  it('passes on how the runs of a conversation that left ended, and nothing that would start one', async () => {
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    const bound = revoked()
+    vi.mocked(bound.deps.recordAgentEnvironment).mockImplementation(session => { session.agentEnvironment = {}; return { status: 'committed' } })
+    for (const [context, running] of [[bound, RUNNING_A], [revokedShared(), sharedRunning]] as const) {
+      const { switcher, deps } = context
+      expect(await switcher.release('session-a', running)).toMatchObject({ ok: true })
+      const studio = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => Response.json({ version: 1, state: 'finished' }))
+      deps.fetch = studio as unknown as typeof fetch
+      for (const operation of ['reserve', 'claim', 'observe', 'turn', 'heartbeat'] as const) {
+        expect(await switcher.capacity('session-a', running, operation, actor, 'runtime', { seq: 1 })).toEqual({ ok: false, reason: 'CAPACITY_STALE_BINDING' })
+      }
+      expect(studio).not.toHaveBeenCalled()
+      for (const operation of ['delivery', 'finish', 'lost'] as const) {
+        expect(await switcher.capacity('session-a', running, operation, actor, 'runtime', { seq: 2 })).toEqual({ ok: true, admission: { version: 1, state: 'finished' } })
+      }
+      expect(studio.mock.calls.map(([url]) => String(url))).toEqual(['delivery', 'finish', 'lost'].map(operation => `https://studio.test/api/claude-setup-token/capacity/${operation}`))
+      expect(JSON.parse(String(studio.mock.calls[1][1]?.body))).toMatchObject({ companyId: 'org-a', sessionId: 'session-a', requestId: 'input-r', actorProof: 'signed.proof', runtimeId: 'runtime', seq: 2 })
+      // Only for an account of the organization it could have left.
+      expect(await switcher.capacity('session-a', 'not an account', 'finish', actor, 'runtime', { seq: 3 })).toEqual({ ok: false, reason: 'CAPACITY_STALE_BINDING' })
+    }
+  })
+
+  it('still refuses the report of an account a conversation moved from to another of the organization', async () => {
+    const { switcher, session, deps } = revoked()
+    session.agentEnvironment = { [SETUP_TOKEN_BINDING_ENV]: formatSetupTokenBinding(binding(B)) }
+    const actor = { companyId: 'org-a', machineId: 'pc-a', sessionId: 'session-a', requestId: 'input-r', contentHash: 'a'.repeat(64), proof: 'signed.proof' }
+    expect(await switcher.capacity('session-a', RUNNING_A, 'finish', actor, 'runtime', { seq: 1 })).toEqual({ ok: false, reason: 'CAPACITY_STALE_BINDING' })
+    expect(deps.fetch).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['PERSISTENCE_FAILED', async () => ({ status: 'failed' as const })],
+    ['PERSISTENCE_INDETERMINATE', async () => ({ status: 'indeterminate' as const })],
+    ['PERSISTENCE_INDETERMINATE', async () => { throw new Error('disk') }],
+  ])('hands out nothing until the ended binding is saved (%s)', async (reason, record) => {
+    const { switcher, deps, unassigned } = revoked()
+    vi.mocked(deps.recordAgentEnvironment).mockImplementationOnce(record)
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: false, reason })
+    expect(unassigned.left).not.toHaveBeenCalled()
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: true, environment: personal })
+  })
+
+  it('lets the account leave this PC before the conversation goes on, and goes on when that fails', async () => {
+    const { switcher, unassigned } = revoked()
+    let gone!: () => void
+    unassigned.left.mockImplementationOnce(() => new Promise<void>(resolve => { gone = resolve }))
+    const answered = vi.fn()
+    const released = switcher.release('session-a', RUNNING_A).then(result => { answered(); return result })
+    await vi.waitFor(() => expect(unassigned.left).toHaveBeenCalled())
+    // Until then the slot may still be this PC's active login.
+    expect(answered).not.toHaveBeenCalled()
+    gone()
+    expect(await released).toEqual({ ok: true, environment: personal })
+    // The next group sync tries the removal again.
+    const failing = revoked()
+    failing.unassigned.left.mockRejectedValueOnce(new Error('cswap busy'))
+    expect(await failing.switcher.release('session-a', RUNNING_A)).toEqual({ ok: true, environment: personal })
+  })
+
+  it('answers again when the conversation missed the first answer', async () => {
+    const bound = revoked()
+    vi.mocked(bound.deps.recordAgentEnvironment).mockImplementation(session => { session.agentEnvironment = {}; return { status: 'committed' } })
+    const shared = revokedShared()
+    for (const [context, running] of [[bound, RUNNING_A], [shared, sharedRunning]] as const) {
+      expect(await context.switcher.release('session-a', running)).toEqual({ ok: true, environment: personal })
+      expect(await context.switcher.release('session-a', running)).toEqual({ ok: true, environment: personal })
+    }
+    expect(bound.deps.recordAgentEnvironment).toHaveBeenCalledTimes(1)
+    expect(shared.deps.sharedMachine!.moved).toHaveBeenCalledTimes(1)
+  })
+
+  it('ends the binding this daemon recorded when the conversation missed a move', async () => {
+    const { switcher, session, unassigned, deps } = revoked()
+    session.agentEnvironment = { [SETUP_TOKEN_BINDING_ENV]: formatSetupTokenBinding(binding(B)) }
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: true, environment: personal })
+    expect(JSON.parse(String(vi.mocked(deps.fetch).mock.calls[0][1]?.body))).toMatchObject({ bindingNonce: NONCE_B })
+    expect(unassigned.left).toHaveBeenCalledExactlyOnceWith(B)
+  })
+
+  it('waits for a switch in progress instead of ending the account it is moving to', async () => {
+    let answer!: (response: Response) => void
+    const { switcher, unassigned, deps } = revoked({ fetch: vi.fn(() => new Promise<Response>(resolve => { answer = resolve })) as unknown as typeof fetch })
+    const moving = switcher.rebind('session-a', RUNNING_A)
+    unassigned.environment.mockResolvedValueOnce(null)
+    const released = switcher.release('session-a', RUNNING_A)
+    await vi.waitFor(() => expect(deps.fetch).toHaveBeenCalledTimes(1))
+    expect(unassigned.environment).not.toHaveBeenCalled()
+    answer(Response.json({ version: 1, bindingGrant: 'claims.signature', managedAccountId: B, credentialGeneration: 1 }))
+    expect(await moving).toMatchObject({ ok: true })
+    expect(await released).toEqual({ ok: false, reason: 'ASSIGNED' })
+  })
+
+  it('keeps an account the conversation moved to while Studio was asked about the earlier one', async () => {
+    const { switcher, session, deps, unassigned } = revoked()
+    vi.mocked(deps.fetch).mockImplementationOnce(async () => {
+      session.agentEnvironment = { [SETUP_TOKEN_BINDING_ENV]: formatSetupTokenBinding(binding(B)) }
+      return Response.json({ error: 'SETUP_TOKEN_DAEMON_NO_ASSIGNMENT' }, { status: 403 })
+    })
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: false, reason: 'STALE' })
+    expect(deps.recordAgentEnvironment).not.toHaveBeenCalled()
+    expect(unassigned.left).not.toHaveBeenCalled()
+  })
+
+  it('hands nothing to a conversation that ended while it was being checked', async () => {
+    const { switcher, deps } = revoked()
+    let current: TrackedSession | undefined = deps.findSession('session-a')
+    deps.findSession = () => current
+    vi.mocked(deps.fetch).mockImplementationOnce(async () => { current = undefined; return Response.json({ error: 'SETUP_TOKEN_DAEMON_NO_ASSIGNMENT' }, { status: 403 }) })
+    expect(await switcher.release('session-a', RUNNING_A)).toEqual({ ok: false, reason: 'NOT_BOUND' })
+    expect(deps.recordAgentEnvironment).not.toHaveBeenCalled()
+  })
+
+  it('serves only an organization account this daemon knows the conversation by', async () => {
+    const { switcher, session, unassigned } = revokedShared()
+    session.sharedSetupTokenAccount = B
+    expect(await switcher.release('session-a', sharedRunning)).toEqual({ ok: false, reason: 'NOT_BOUND' })
+    expect(await switcher.release('unknown-session', sharedRunning)).toEqual({ ok: false, reason: 'NOT_BOUND' })
+    expect(await switcher.release('session-a', 'not an account')).toEqual({ ok: false, reason: 'NOT_BOUND' })
+    expect(unassigned.environment).not.toHaveBeenCalled()
+    // A daemon without this PC's assignment journal cannot decide it.
+    expect(await setup().switcher.release('session-a', RUNNING_A)).toEqual({ ok: false, reason: 'UNSUPPORTED' })
+  })
 })

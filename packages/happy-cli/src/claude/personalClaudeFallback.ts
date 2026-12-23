@@ -3,7 +3,7 @@ import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from './utils/claudeAuthOverrideEnv'
 import type { PersonalClaudeCredential } from './personalClaudeCredential'
 
 const BINDING = 'HAPPY_AI_AUTH_SETUP_TOKEN_BINDING'
-const AUTH_KEYS = [...CLAUDE_AUTH_OVERRIDE_ENV_KEYS, BINDING, 'HAPPY_AI_AUTH_SOURCE', 'HAPPY_AI_AUTH_CONNECTION_VERSION', 'HAPPY_AI_AUTH_MANUAL_PERSONAL']
+export const AUTH_KEYS = [...CLAUDE_AUTH_OVERRIDE_ENV_KEYS, BINDING, 'HAPPY_AI_AUTH_SOURCE', 'HAPPY_AI_AUTH_CONNECTION_VERSION', 'HAPPY_AI_AUTH_MANUAL_PERSONAL']
 export const PERSONAL_RECHECK_NOTICE = 'The next request was not sent because Claude account availability could not be verified. Check the account and send again.'
 export class PersonalClaudeRecheckRequired extends Error { constructor() { super('CLAUDE_PERSONAL_FALLBACK_RECHECK_REQUIRED') } }
 type Reason = 'manual-selection' | 'quota-exhausted' | 'organization-authentication' | 'organization-lookup'

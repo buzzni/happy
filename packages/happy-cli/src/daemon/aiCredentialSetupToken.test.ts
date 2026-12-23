@@ -1763,6 +1763,45 @@ describe('managed Claude setup-token runtime', () => {
       expect(await runtime.sessionEnvironment('claude')).toEqual({})
       expect(calls.filter(call => call.command === 'cswap')).toEqual([])
     })
+
+    // Saycode specs/org-revoked-personal-continuation: an open conversation leaving a revoked organization account.
+    describe('for a conversation whose organization account was revoked', () => {
+      const machineSync = (generation: number, body: string | null) => ({ version: 1 as const, scope: 'company-1', principalType: 'machine' as const, machineId: 'machine-1',
+        provider: 'claude' as const, generation, fingerprint: String(generation).padStart(64, '0'), payload: body })
+
+      it.each([
+        ['assigned to the member', sync],
+        ['shared by the PC', machineSync],
+      ])('hands over what a new conversation gets only once no account %s is left', async (_label, assign) => {
+        const { runtime, calls } = fakeMachine([personalSlot], 1)
+        await runtime.groupSync(assign(1, payload(managed(A, 1, fakeToken('a')), managed(B, 1, fakeToken('b')))))
+        const before = calls.length
+        expect(await runtime.unassignedSessionEnvironment()).toBeNull()
+        // Still assigned is read from the journal alone, as for a new conversation.
+        expect(calls.slice(before)).toEqual([])
+        await runtime.groupSync(assign(2, payload(managed(B, 1, fakeToken('b')))))
+        expect(await runtime.unassignedSessionEnvironment()).toBeNull()
+        await runtime.groupSync(assign(3, null))
+        expect(await runtime.unassignedSessionEnvironment()).toEqual({})
+        expect(await runtime.sessionEnvironment('claude')).toEqual({})
+      })
+
+      it('refuses while an assignment recorded by an older daemon cannot be read', async () => {
+        const files = legacyJournal([legacyHash('shared@example.com')])
+        const { runtime } = fakeMachine([personalSlot], 1, { files, listFails: true })
+        await expect(runtime.unassignedSessionEnvironment()).rejects.toThrow('CLAUDE_SETUP_TOKEN_ASSIGNMENT_UNRESOLVED')
+      })
+
+      it('does not move a conversation onto another organization credential', async () => {
+        const { runtime, files } = fakeMachine([personalSlot], 1)
+        files.set(join('/home', 'operator', '.happy', 'trial-ai-credential-leases.json'), JSON.stringify({ version: 1,
+          leases: { zai: { leaseId: 'synthetic', contentHash: 'a'.repeat(64), bundleVersion: 1 } } }))
+        files.set(join('/home', 'operator', '.happy', 'zai-claude-env.json'), JSON.stringify({ ANTHROPIC_AUTH_TOKEN: 'synthetic-zai',
+          ANTHROPIC_BASE_URL: 'https://api.z.ai/api/anthropic', API_TIMEOUT_MS: '3000000',
+          ANTHROPIC_DEFAULT_OPUS_MODEL: 'glm-5.3', ANTHROPIC_DEFAULT_SONNET_MODEL: 'glm-4.7', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'glm-4.7' }))
+        expect(await runtime.unassignedSessionEnvironment()).toBeNull()
+      })
+    })
   })
 
   it('keeps ownership per group scope: another scope cannot replace or revoke a slot it did not install', async () => {

@@ -4,7 +4,7 @@ import type { SetupTokenAccountSwitch } from './setupTokenAccountSwitch'
 
 const observation = { observedAt: 10, reason: 'ok', retryAt: null, windows: [{ kind: 'unified5h', pct: 96, resetsAt: 20 }] }
 
-async function control(switcher: Pick<SetupTokenAccountSwitch, 'availability' | 'returnFromPersonal' | 'reportUsage' | 'reportActivity' | 'rebind'> & Partial<Pick<SetupTokenAccountSwitch, 'requestStart'>> | null) {
+async function control(switcher: Pick<SetupTokenAccountSwitch, 'availability' | 'returnFromPersonal' | 'reportUsage' | 'reportActivity' | 'rebind'> & Partial<Pick<SetupTokenAccountSwitch, 'requestStart' | 'release'>> | null) {
   return startDaemonControlServer({
     getSetupTokenAccountSwitch: () => switcher,
     getChildren: () => [], stopSession: () => ({ status: 'not-found' } as any),
@@ -97,6 +97,25 @@ describe('setup-token control routes (specs/claude-setup-token-account-selection
       await vi.waitFor(() => expect(cancelled).toBe(true));
     } finally { await server.stop() }
   });
+
+  it('ends a revoked organization account for the session that asks, authenticated by the control secret (Saycode specs/org-revoked-personal-continuation)', async () => {
+    const switcher = { availability: vi.fn(), returnFromPersonal: vi.fn(), reportActivity: vi.fn(), reportUsage: vi.fn(), rebind: vi.fn(),
+      release: vi.fn<SetupTokenAccountSwitch['release']>(async () => ({ ok: true, environment: { HAPPY_CLAUDE_OWNER_IDENTITY: 'me' } })) }
+    const server = await control(switcher)
+    const release = (body: unknown, authenticated = true) => fetch(`http://127.0.0.1:${server.port}/setup-token/release`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(authenticated ? { Authorization: `Bearer ${server.controlSecret}` } : {}) }, body: JSON.stringify(body) })
+    try {
+      const request = { sessionId: 'session-a', binding: '{}' }
+      expect((await release(request, false)).status).toBe(401)
+      expect((await release({ ...request, personalBlocked: false })).status).toBe(400)
+      expect((await release({ ...request, unknown: 1 })).status).toBe(400)
+      expect(switcher.release).not.toHaveBeenCalled()
+      expect(await (await release(request)).json()).toEqual({ ok: true, environment: { HAPPY_CLAUDE_OWNER_IDENTITY: 'me' } })
+      expect(switcher.release).toHaveBeenLastCalledWith('session-a', '{}', false)
+      await release({ ...request, personalBlocked: true })
+      expect(switcher.release).toHaveBeenLastCalledWith('session-a', '{}', true)
+    } finally { await server.stop() }
+  })
 
   it('answers unavailable when this daemon cannot switch accounts', async () => {
     const server = await control(null)
