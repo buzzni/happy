@@ -173,6 +173,9 @@ export async function prepareCodexRecallHost(input: {
     // Keep startup references pending across cancelled/unsubmitted turns; one active thread only.
     let warmState: { threadId: string; context: string; submitted: boolean } | null = null;
     let warmFailureState: { threadId: string; reason: RecallHostReason; retryAt: number } | null = null;
+    // CML counts a prompt as checked once its hook ran, so a similar message sent after a stop recalls nothing.
+    // Hold what the stopped message found and give it to the next one if that finds nothing itself.
+    let unsubmittedQuery: { threadId: string; context: string } | null = null;
     const now = input.now ?? Date.now;
     return {
         async recall({ threadId, prompt, resumed, signal }) {
@@ -193,22 +196,26 @@ export async function prepareCodexRecallHost(input: {
                 }
                 if (warm.reason === 'cancelled') return warm;
             }
+            const heldContext = unsubmittedQuery?.threadId === threadId ? unsubmittedQuery.context : '';
+            unsubmittedQuery = null;
             const queried = await runHook('UserPromptSubmit', {
                 session_id: threadId, cwd: projectPath, hook_event_name: 'UserPromptSubmit', prompt,
             }, signal);
             if (queried.reason !== 'empty' && queried.reason !== 'context_returned') return { reason: queried.reason, context: '' };
-            if (queried.reason === 'empty' && warmFailure) return { reason: warmFailure, context: '' };
+            if (queried.reason === 'context_returned') unsubmittedQuery = { threadId, context: queried.context };
+            const queryContext = queried.reason === 'context_returned' ? queried.context : heldContext;
+            if (!queryContext && warmFailure) return { reason: warmFailure, context: '' };
             const warmContext = warmState?.threadId === threadId && !warmState.submitted ? warmState.context : '';
             // Preserve startup context when prompt policy intentionally skips recall.
-            const context = [warmContext, queried.context].filter(Boolean).join('\n\n');
+            const context = [warmContext, queryContext].filter(Boolean).join('\n\n');
             // Each block is individually bounded. Prioritize prompt matches and retain startup
             // for a later turn rather than dropping every valid reference on aggregate overflow.
-            if (context.length > CONTEXT_LIMIT_CHARS) return queried;
+            if (context.length > CONTEXT_LIMIT_CHARS) return { reason: 'context_returned', context: queryContext };
             const included = warmContext ? { startupIncluded: true as const } : {};
-            if (queried.reason === 'empty' && warmContext) return { reason: 'context_returned', context, ...included };
-            return { reason: queried.reason, context, ...included };
+            return { reason: context ? 'context_returned' : 'empty', context, ...included };
         },
         markSubmitted(threadId, startupIncluded) {
+            if (unsubmittedQuery?.threadId === threadId) unsubmittedQuery = null;
             if (startupIncluded && warmState?.threadId === threadId) warmState.submitted = true;
         },
     };
