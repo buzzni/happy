@@ -894,14 +894,19 @@ may have run, or when its account refused an answer (authentication or usage lim
 other account could take over; that answer is continued, not repeated. An older daemon's
 refusal leaves it as before.
 
-Only a message the member sent takes the conversation off the organization. A messenger
-request or a run without such a message (an edited goal) is refused as before, and runs on
-this PC's own login only once the conversation left. A message that carries
-`personalClaudeBlocked` is refused instead of running on that login, unless the member had
-already agreed to personal Claude in this conversation; a resume that requires the
-organization then fails with `CLAUDE_SETUP_TOKEN_RESUME_PERSONAL_BLOCKED`. After the
-conversation left, the daemon still passes `delivery`, `finish` and `lost` capacity reports
-to Studio, which frees a run's seat only on those.
+Only the member's own app takes the conversation off the organization: with a message it
+sent, including one this daemon handed over while the server was out of reach, or with a
+resume it asked for (`fromApp`). A messenger request, an edited goal, an automation, another
+agent's prompt and whatever the daemon writes or resumes on its own do not say whether this
+PC's own login may run. They are refused as before, and run on that login only once the
+conversation left. `happy agent prompt` to a conversation it did not start names no sender,
+so it counts as the member's message.
+
+A message that carries `personalClaudeBlocked` is refused instead of running on that login,
+unless the member had already agreed to personal Claude in this conversation; a resume that
+requires the organization then fails with `CLAUDE_SETUP_TOKEN_RESUME_PERSONAL_BLOCKED`. After
+the conversation left, the daemon still passes `delivery`, `finish` and `lost` capacity
+reports to Studio, which frees a run's seat only on those.
 [Policy](https://github.com/buzzni/aplus-dev-studio-desktop/blob/main/docs/processes/setup-token-execution.md).
 
 ## Shared-machine setup-token rotation v2

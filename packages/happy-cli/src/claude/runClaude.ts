@@ -1124,9 +1124,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         // Two batches that run the same runtime model may still differ in what they asked for (Z.AI aliases).
         ...(orgGate?.restrictsModels() ? { orgModel: mode.orgModel } : {}),
     }), null, {
-        // Keep per-message capacity proofs separate without hashing them into the provider launch mode. A joined batch keeps only
-        // its first message's mode, so where an organization account can be lost just the messages that allow this PC's own login join.
-        canCoalesce: mode => !mode.setupTokenCapacityActor && (!mayLoseOrganizationAccount || mode.personalClaude === 'allowed'),
+        // Keep per-message capacity proofs, and what messages say about this PC's own login, separate without hashing them into the
+        // provider launch mode.
+        canCoalesce: (mode, _message, batchMode) => !mode.setupTokenCapacityActor && mode.personalClaude === batchMode.personalClaude,
     });
     session.configureInputQueue(messageQueue, options.startingMode === 'remote' ? 'remote' : 'local', inputEvidenceEnabled);
     if (launchControl || workspaceControl || automationExecution) {

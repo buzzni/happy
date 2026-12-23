@@ -719,13 +719,13 @@ describe('runClaude remote JSONL scanner', () => {
         const harness = await startRemoteRunClaudeHarness();
         try {
             const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
-            await userMessageHandler({ content: { text: 'written' }, meta });
+            for (const text of ['written', 'written again']) await userMessageHandler({ content: { text }, meta });
             await userMessageHandler({ content: { text: 'own' }, meta: {} });
             const batches = [];
             while (harness.loopOptions.messageQueue.size() > 0) batches.push(await harness.loopOptions.messageQueue.waitForMessagesAndGetAsString());
-            // Joined to a message that decides nothing, the member's own would decide nothing either.
+            // A joined batch keeps its first message's mode: only what says the same joins, as it does without an organization account.
             const joined = expected === 'allowed';
-            expect(batches.map(({ inputCount, mode }) => [inputCount, mode.personalClaude])).toEqual(joined ? [[2, 'allowed']] : [[1, expected], [1, 'allowed']]);
+            expect(batches.map(({ inputCount, mode }) => [inputCount, mode.personalClaude])).toEqual(joined ? [[3, 'allowed']] : [[2, expected], [1, 'allowed']]);
         } finally {
             await harness.finish();
         }

@@ -811,4 +811,15 @@ describe('MessageQueue2 input attendance (codexcli-approval-session-binding R10a
         expect(batch2?.inputCount).toBe(1);
         expect(batch2?.isolate).toBe(false);
     });
+
+    it('lets a message decide by the mode its batch keeps whether it joins', async () => {
+        const queue = new MessageQueue2<{ tag?: string }>(() => 'same-launch-mode', null, {
+            canCoalesce: (mode, _message, batch) => mode.tag === batch.tag,
+        });
+        for (const [text, tag] of [['a', undefined], ['b', undefined], ['c', 'one'], ['d', 'one'], ['e', undefined]] as const) queue.push(text, { tag });
+
+        const batches = [];
+        while (queue.size() > 0) batches.push(await queue.waitForMessagesAndGetAsString());
+        expect(batches.map(batch => [batch?.message, batch?.mode.tag])).toEqual([['a\nb', undefined], ['c\nd', 'one'], ['e', undefined]]);
+    });
 });
