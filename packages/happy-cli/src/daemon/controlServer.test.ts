@@ -102,8 +102,8 @@ describe('controlServer port allocation endpoints', () => {
 
   it('returns only this local session execution to the authenticated attachment host', async () => {
     attachmentExecution = {
-      version: 1, sessionId: 'session-1', executionId: 'c8dbe319-efe4-480b-b84e-3776091bff6b',
-      agent: 'codex', appliedAiAuthSource: 'personal-subscription',
+      version: 2, sessionId: 'session-1', executionId: 'c8dbe319-efe4-480b-b84e-3776091bff6b',
+      agent: 'codex', appliedAiAuthSource: 'personal-subscription', workspaceRoot: path.join(dir, '실행 & 폴더'),
     }
     const url = baseUrl + '/chat-attachment/execution'
     const request = (sessionId: string) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId }) })

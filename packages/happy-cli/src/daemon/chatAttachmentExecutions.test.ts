@@ -1,9 +1,13 @@
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createChatAttachmentExecutions } from './chatAttachmentExecutions'
 import type { TrackedSession } from './types'
 
+const workspaceRoot = join(tmpdir(), '한글 & QA', '실행 경로')
+
 function child(overrides: Partial<TrackedSession> = {}): TrackedSession {
-    return { pid: 101, happySessionId: 'session-1', startedBy: 'daemon', sharedSetupTokenAccount: 'fixture-account-1', ...overrides }
+    return { pid: 101, happySessionId: 'session-1', startedBy: 'daemon', directory: workspaceRoot, sharedSetupTokenAccount: 'fixture-account-1', ...overrides }
 }
 
 function fixture() {
@@ -25,17 +29,31 @@ function fixture() {
 }
 
 describe('chat attachment execution evidence', () => {
-    it('reports the actual launch source for one live process without exposing its account or path', () => {
-        const { authority, original } = fixture()
-        original.directory = 'C:/Users/한글 & QA/workspace'
+    it('reports the working directory and launch source of the live process without its credential identifier', () => {
+        const { authority } = fixture()
         authority.record('session-1', 'claude', 'personal-subscription')
         const evidence = authority.read('session-1')
         expect(evidence).toEqual({
-            version: 1, sessionId: 'session-1', executionId: expect.any(String),
-            agent: 'claude', appliedAiAuthSource: 'personal-subscription',
+            version: 2, sessionId: 'session-1', executionId: expect.any(String),
+            agent: 'claude', appliedAiAuthSource: 'personal-subscription', workspaceRoot,
         })
         expect(authority.read('session-1')).toEqual(evidence)
         expect(authority.read('other-session')).toBeNull()
+    })
+
+    it('refuses an unverified launch directory and retires an existing binding if the directory changes', () => {
+        const { authority, original, replace } = fixture()
+        replace([child({ directory: 'relative/workspace' })])
+        authority.record('session-1', 'codex', 'platform-gateway')
+        expect(authority.read('session-1')).toBeNull()
+
+        replace([original])
+        authority.record('session-1', 'codex', 'platform-gateway')
+        expect(authority.read('session-1')?.workspaceRoot).toBe(workspaceRoot)
+        original.directory = join(tmpdir(), '다른 폴더')
+        expect(authority.read('session-1')).toBeNull()
+        original.directory = workspaceRoot
+        expect(authority.read('session-1')).toBeNull()
     })
 
     it('retires evidence on a credential change even if the previous credential is restored', () => {
