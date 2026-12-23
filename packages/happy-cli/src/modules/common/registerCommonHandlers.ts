@@ -18,6 +18,7 @@ import { approvedAnchor, isWithin, validatePath } from './pathSecurity';
 import { isStrictlyGuardedPath } from './happyHomeGuard';
 import { ensureDirectory } from './ensureDirectory';
 import { createWriteFileAttemptStore, isValidWriteFileAttemptId } from './writeFileAttempts';
+import { chatAttachmentUploads } from './chatAttachmentUploads';
 import { createIgnoreMatcher } from './ignorePresets';
 import {
     createGitignoreContext,
@@ -116,6 +117,8 @@ interface WriteFileRequest {
     expectedHash?: string | null; // null for new files, hash for existing files
     /** Names this write so a resend is answered, not repeated. Sent only to daemons advertising `writeFileAttempt`. */
     attemptId?: string;
+    /** Record the stored bytes for local Word reading after a successful composer write. */
+    attachmentWorkspaceRoot?: string;
 }
 
 type WriteFileErrorCode = 'HASH_MISMATCH' | 'FILE_MISSING' | 'FILE_EXISTS' | 'ATTEMPT_CONFLICT' | 'INVALID_ATTEMPT_ID';
@@ -899,10 +902,18 @@ export function registerCommonHandlers(rpcHandlerManager: RpcHandlerManager, wor
             const buffer = Buffer.from(data.content, 'base64');
             const contentHash = sha256Hex(buffer);
             const expectedHash = data.expectedHash ?? null;
-            if (data.attemptId === undefined) return await withPathLock(path, () => withFilesystemMutation(() => writeFileWithHashGate(path, buffer, contentHash, expectedHash, false)));
+            const write = (acceptSameBytes: boolean) => withPathLock(path, () => withFilesystemMutation(async () => {
+                const result = await writeFileWithHashGate(path, buffer, contentHash, expectedHash, acceptSameBytes);
+                const root = data.attachmentWorkspaceRoot;
+                if (result.success && !result.replayed && typeof root === 'string') {
+                    await chatAttachmentUploads.record(workspaceAnchor(root), root, path);
+                }
+                return result;
+            }));
+            if (data.attemptId === undefined) return await write(false);
 
             const attempt = writeFileAttempts.run(data.attemptId, { path, expectedHash, contentHash },
-                () => withPathLock(path, () => withFilesystemMutation(() => writeFileWithHashGate(path, buffer, contentHash, expectedHash, true))));
+                () => write(true));
             if (attempt.kind === 'conflict') {
                 return { success: false, errorCode: 'ATTEMPT_CONFLICT', error: 'attemptId was already used for a different write' };
             }

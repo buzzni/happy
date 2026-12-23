@@ -39,6 +39,7 @@ import type { SessionRetention } from './sessionRetention';
 import { STUDIO_CAPACITY_OPERATIONS } from './studioMachineRoutes';
 import type { AppWarmTurnTake } from './appWarmTurnGrants';
 import type { ChatAttachmentExecution } from './chatAttachmentExecutions';
+import { chatAttachmentUploads } from '@/modules/common/chatAttachmentUploads';
 
 /**
  * The only control-server paths a managed runtime may serve, and even these
@@ -682,8 +683,26 @@ export function startDaemonControlServer({
         schema: { body: z.object({ sessionId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/) }).strict() },
       }, (request, reply) => {
         reply.header('Cache-Control', 'no-store');
+        if (request.headers.origin !== undefined) return reply.code(403).send();
         const execution = readChatAttachmentExecution(request.body.sessionId);
         return execution ?? reply.code(404).send({ code: 'CHAT_ATTACHMENT_EXECUTION_UNAVAILABLE' });
+      });
+      typed.post('/chat-attachment/upload', {
+        bodyLimit: 128 * 1024,
+        schema: { body: z.object({
+          sessionId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
+          executionId: z.string().uuid(),
+          relativePath: z.string().min(1).max(32_767),
+        }).strict() },
+      }, async (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        if (request.headers.origin !== undefined) return reply.code(403).send();
+        const { sessionId, executionId, relativePath } = request.body;
+        const execution = readChatAttachmentExecution(sessionId);
+        if (!execution || execution.executionId !== executionId) return reply.code(404).send();
+        const documentSha256 = await chatAttachmentUploads.read(execution.workspaceRoot, relativePath);
+        if (!documentSha256 || readChatAttachmentExecution(sessionId)?.executionId !== executionId) return reply.code(404).send();
+        return { version: 1, documentSha256 };
       });
     }
 

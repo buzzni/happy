@@ -7,6 +7,7 @@ import type { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager';
 import { configuration } from '@/configuration';
 import { createWorkspaceTurnAdmission, createFilesystemWriteAdmission } from '@/utils/workspaceTurnAdmission';
 import { registerCommonHandlers, type CommonHandlerOptions } from './registerCommonHandlers';
+import { chatAttachmentUploads } from './chatAttachmentUploads';
 import { createManagedProjectWriteScopePolicy, createTrustedMachineRunProfileResolver } from './machineRunProfile';
 import { managedMachineToolPlatform } from './managedMachineTool';
 import { drainBashRpcs } from './bashRpcScheduler';
@@ -347,6 +348,62 @@ describe('registerCommonHandlers readFileChunk', () => {
 });
 
 describe('registerCommonHandlers writeFile attempts', () => {
+    it('attests the stored bytes only after an opted-in Word upload succeeds', async () => {
+        const { handlers, workingDirectory } = await createHandlers();
+        const relativePath = '.aplus/uploads/한글 & 합성.docx';
+        const path = join(workingDirectory, relativePath);
+        const upload = { path, content: Buffer.from('synthetic Word').toString('base64'), expectedHash: null };
+        const write = handlers.get('writeFile')!;
+        const digest = createHash('sha256').update('synthetic Word').digest('hex').toUpperCase();
+        await expect(chatAttachmentUploads.read(workingDirectory, relativePath)).resolves.toBeNull();
+        await expect(write({ ...upload, attachmentWorkspaceRoot: workingDirectory })).resolves.toMatchObject({ success: true });
+        await expect(chatAttachmentUploads.read(workingDirectory, relativePath)).resolves.toBe(digest);
+        await expect(chatAttachmentUploads.read(workingDirectory, '.aplus/uploads/../outside.docx')).resolves.toBeNull();
+        await writeFile(path, 'replacement');
+        await expect(chatAttachmentUploads.read(workingDirectory, relativePath)).resolves.toBeNull();
+        await expect(write({ ...upload, attachmentWorkspaceRoot: workingDirectory })).resolves.toMatchObject({ success: false });
+        await expect(chatAttachmentUploads.read(workingDirectory, relativePath)).resolves.toBeNull();
+    });
+
+    it('does not treat a general file write or replay of an existing file as a new Word upload', async () => {
+        const { handlers, workingDirectory } = await createHandlers();
+        const relativePath = '.aplus/uploads/ordinary.docx';
+        const path = join(workingDirectory, relativePath);
+        const upload = { path, content: Buffer.from('other write').toString('base64'), expectedHash: null };
+        const write = handlers.get('writeFile')!;
+        await expect(write(upload)).resolves.toMatchObject({ success: true });
+        await expect(chatAttachmentUploads.read(workingDirectory, relativePath)).resolves.toBeNull();
+        await expect(write({ ...upload, attemptId: randomUUID(), attachmentWorkspaceRoot: workingDirectory }))
+            .resolves.toMatchObject({ success: true, replayed: true });
+        await expect(chatAttachmentUploads.read(workingDirectory, relativePath)).resolves.toBeNull();
+    });
+
+    it('records Word attachments written concurrently to one chat folder', async () => {
+        const { handlers, workingDirectory } = await createHandlers();
+        const relativePaths = ['가.docx', '나.docx', '다.docx'].map(name => '.aplus/uploads/묶음/' + name);
+        const write = handlers.get('writeFile')!;
+        const content = Buffer.alloc(4096, 'A');
+        const answers = await Promise.all(relativePaths.map(relativePath => write({
+            path: join(workingDirectory, relativePath), content: content.toString('base64'),
+            expectedHash: null, attachmentWorkspaceRoot: workingDirectory,
+        })));
+        expect(answers.map(answer => answer.success)).toEqual([true, true, true]);
+        const digest = createHash('sha256').update(content).digest('hex').toUpperCase();
+        await expect(Promise.all(relativePaths.map(path => chatAttachmentUploads.read(workingDirectory, path))))
+            .resolves.toEqual([digest, digest, digest]);
+    });
+
+    it('does not transfer an upload record to a nested workspace with the same file', async () => {
+        const { handlers, workingDirectory } = await createHandlers();
+        const nestedRoot = join(workingDirectory, '.aplus', 'uploads', '다른 대화');
+        const nestedRelative = '.aplus/uploads/중첩.docx';
+        await expect(handlers.get('writeFile')!({
+            path: join(nestedRoot, nestedRelative), content: Buffer.from('synthetic').toString('base64'),
+            expectedHash: null, attachmentWorkspaceRoot: workingDirectory,
+        })).resolves.toMatchObject({ success: true });
+        await expect(chatAttachmentUploads.read(nestedRoot, nestedRelative)).resolves.toBeNull();
+        expect(await chatAttachmentUploads.read(workingDirectory, '.aplus/uploads/다른 대화/' + nestedRelative)).toMatch(/^[0-9A-F]{64}$/);
+    });
     const b64 = (text: string) => Buffer.from(text).toString('base64');
     const sha = (text: string) => createHash('sha256').update(Buffer.from(text)).digest('hex');
     let attemptCounter = 0;
