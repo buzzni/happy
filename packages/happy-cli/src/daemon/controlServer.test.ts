@@ -1,7 +1,7 @@
 import { createLaunchReadinessGate } from './resumeGuards'
 import * as codexStartup from './codexStartupHealth'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import http, { IncomingMessage, ServerResponse } from 'node:http'
@@ -9,13 +9,15 @@ import { WebSocket } from 'ws'
 import { AddressInfo } from 'node:net'
 import { createPortRegistry } from './portRegistry'
 import { startDaemonControlServer, type ManagedReportClaim } from './controlServer'
+import type { ChatAttachmentExecution } from './chatAttachmentExecutions'
 import { createManagedLaunchRegistry } from './launch/managedLaunchRegistry'
 import {
   MANAGED_REPORT_CAPABILITY_HEADER,
   mintManagedReportCapability,
 } from './launch/managedReportCapability'
 import { createManagedReportVerifier } from './launch/verifyManagedReport'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
+import { chatAttachmentUploads } from '@/modules/common/chatAttachmentUploads'
 
 const LAUNCH_SECRET = randomBytes(32)
 import type { SpawnSessionOptions } from '@/modules/common/registerCommonHandlers'
@@ -43,10 +45,14 @@ describe('controlServer port allocation endpoints', () => {
   let stopServer: () => Promise<void>
   let controlSecret = ''
   let canRefreshCodexRunner: boolean | null
+  let attachmentExecution: ChatAttachmentExecution | null
+  const stageAttachmentLaunch = vi.fn<() => Promise<string | null>>()
   const fetch = makeAuthedFetch(() => controlSecret)
 
   beforeEach(async () => {
     canRefreshCodexRunner = null
+    attachmentExecution = null
+    stageAttachmentLaunch.mockReset().mockResolvedValue('fa28e7bc-b9af-4c15-93f8-3225a0a28d3f')
     dir = mkdtempSync(path.join(tmpdir(), 'control-server-'))
     const registry = createPortRegistry({
       filePath: path.join(dir, 'port-registry.json'),
@@ -62,6 +68,8 @@ describe('controlServer port allocation endpoints', () => {
       onHappySessionWebhook: () => {},
       portRegistry: registry,
       canRefreshCodexRunner: () => canRefreshCodexRunner,
+      stageChatAttachmentLaunch: stageAttachmentLaunch,
+      readChatAttachmentExecution: sessionId => attachmentExecution?.sessionId === sessionId ? attachmentExecution : null,
     })
     baseUrl = `http://127.0.0.1:${port}`
     stopServer = stop
@@ -95,6 +103,60 @@ describe('controlServer port allocation endpoints', () => {
     const res = await fetch(`${baseUrl}/port-registry`)
     return { status: res.status, body: (await res.json()) as { entries: Array<{ projectId: string; port: number; allocatedAt: number }> } }
   }
+
+  it('stages a chat attachment launch only over the authenticated non-browser control channel', async () => {
+    const url = baseUrl + '/chat-attachment/launch'
+    const body = { companyId: 'org-1', targetKind: 'project', targetId: 'project-1', agent: 'codex',
+      url: 'http://127.0.0.1:32123/mcp', authorization: 'Bearer ' + 'a'.repeat(43) }
+    const request = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    expect((await realFetch(url, request)).status).toBe(401)
+    expect((await fetch(url, { ...request, headers: { ...request.headers, Origin: 'https://studio.example.invalid' } })).status).toBe(403)
+    expect(stageAttachmentLaunch).not.toHaveBeenCalled()
+    stageAttachmentLaunch.mockResolvedValueOnce(null)
+    expect((await fetch(url, request)).status).toBe(403)
+    const response = await fetch(url, request)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(await response.json()).toEqual({ version: 1, ref: 'fa28e7bc-b9af-4c15-93f8-3225a0a28d3f' })
+    expect(stageAttachmentLaunch).toHaveBeenLastCalledWith(body)
+  })
+
+  it('returns only this local session execution to the authenticated attachment host', async () => {
+    attachmentExecution = {
+      version: 2, sessionId: 'session-1', executionId: 'c8dbe319-efe4-480b-b84e-3776091bff6b',
+      agent: 'codex', appliedAiAuthSource: 'personal-subscription', workspaceRoot: path.join(dir, '실행 & 폴더'),
+    }
+    const url = baseUrl + '/chat-attachment/execution'
+    const request = (sessionId: string) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId }) })
+    expect((await realFetch(url, request('session-1'))).status).toBe(401)
+    expect((await fetch(url, request('other-session'))).status).toBe(404)
+    const reply = await fetch(url, request('session-1'))
+    expect(reply.status).toBe(200)
+    expect(reply.headers.get('cache-control')).toBe('no-store')
+    expect(await reply.json()).toEqual(attachmentExecution)
+    attachmentExecution = null
+    expect((await fetch(url, request('session-1'))).status).toBe(404)
+  })
+
+  it('requires a current execution and successful attachment upload for a stored Word digest', async () => {
+    const relativePath = '.aplus/uploads/파수 & 확인.docx'
+    const file = path.join(dir, relativePath)
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, 'stored test Word')
+    const sessionId = 'session-1'
+    const executionId = 'c8dbe319-efe4-480b-b84e-3776091bff6b'
+    attachmentExecution = { version: 2, sessionId, executionId, agent: 'claude', appliedAiAuthSource: 'personal-subscription', workspaceRoot: dir }
+    const url = baseUrl + '/chat-attachment/upload'
+    const request = (id: string) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, executionId: id, relativePath }) })
+    expect((await realFetch(url, request(executionId))).status).toBe(401)
+    expect((await fetch(url, request(executionId))).status).toBe(404)
+    await chatAttachmentUploads.record(dir, dir, file)
+    expect((await fetch(url, request('e13db3f5-e13f-4e74-b823-f00616a84492'))).status).toBe(404)
+    const reply = await fetch(url, request(executionId))
+    expect(reply.status).toBe(200)
+    expect(reply.headers.get('cache-control')).toBe('no-store')
+    expect(await reply.json()).toEqual({ version: 1, documentSha256: createHash('sha256').update('stored test Word').digest('hex').toUpperCase() })
+  })
 
   it('requires loopback authentication before checking Codex startup', async () => {
     expect((await realFetch(`${baseUrl}/codex-startup-health`, { method: 'POST' })).status).toBe(401)

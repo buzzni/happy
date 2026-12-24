@@ -38,6 +38,10 @@ import type { AutomationTurnResult } from '@/api/automationTurnTracker';
 import type { SessionRetention } from './sessionRetention';
 import { STUDIO_CAPACITY_OPERATIONS } from './studioMachineRoutes';
 import type { AppWarmTurnTake } from './appWarmTurnGrants';
+import { chatAttachmentLaunchSchema, type ChatAttachmentLaunch } from './chatAttachmentLaunch';
+import type { ChatAttachmentExecution } from './chatAttachmentExecutions';
+import { chatAttachmentUploads } from '@/modules/common/chatAttachmentUploads';
+import { fasooApprovalRequest, type FasooApprovalRequest } from './fasooAttachmentApproval';
 
 /**
  * The only control-server paths a managed runtime may serve, and even these
@@ -151,6 +155,10 @@ export function startDaemonControlServer({
   reserveLegacyDispatch,
   terminalWorkers,
   takeAppWarmTurnGrant,
+  stageChatAttachmentLaunch,
+  readChatAttachmentExecution,
+  rememberChatAttachmentUpload,
+  approveChatAttachmentRead,
 }: {
   admitSubprocess?: (roots: readonly string[]) => Promise<void>;
   /**
@@ -158,6 +166,10 @@ export function startDaemonControlServer({
    * Absent means no warm session can take one, and the route is not served.
    */
   takeAppWarmTurnGrant?: (sessionId: string, launchToken: string) => AppWarmTurnTake;
+  stageChatAttachmentLaunch?: (input: ChatAttachmentLaunch) => Promise<string | null>;
+  readChatAttachmentExecution?: (sessionId: string) => ChatAttachmentExecution | null;
+  rememberChatAttachmentUpload?: (sessionId: string, executionId: string, documentSha256: string) => boolean;
+  approveChatAttachmentRead?: (input: FasooApprovalRequest) => Promise<{ payload: string; signature: string } | null>;
   /** aplus terminal-survive-runner-restart — terminal workers for the direct terminal route. */
   terminalWorkers?: TerminalWorkerHost;
   reserveLegacyDispatch?: TerminalOpenAdmissionInput['reserveLegacyDispatch'];
@@ -672,6 +684,52 @@ export function startDaemonControlServer({
           return { error: /^RETENTION_[A-Z_]+$/.test(message) ? message : 'RETENTION_INVALID' };
         }
       });
+    }
+
+    if (!managedRuntime && stageChatAttachmentLaunch) {
+      typed.post('/chat-attachment/launch', { bodyLimit: 8192, schema: { body: chatAttachmentLaunchSchema } }, async (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        if (request.headers.origin !== undefined) return reply.code(403).send();
+        const ref = await stageChatAttachmentLaunch(request.body);
+        return ref ? { version: 1, ref } : reply.code(403).send();
+      });
+    }
+
+    if (!managedRuntime && readChatAttachmentExecution) {
+      typed.post('/chat-attachment/execution', {
+        schema: { body: z.object({ sessionId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/) }).strict() },
+      }, (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        if (request.headers.origin !== undefined) return reply.code(403).send();
+        const execution = readChatAttachmentExecution(request.body.sessionId);
+        return execution ?? reply.code(404).send({ code: 'CHAT_ATTACHMENT_EXECUTION_UNAVAILABLE' });
+      });
+      typed.post('/chat-attachment/upload', {
+        bodyLimit: 128 * 1024,
+        schema: { body: z.object({
+          sessionId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
+          executionId: z.string().uuid(),
+          relativePath: z.string().min(1).max(32_767),
+        }).strict() },
+      }, async (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        if (request.headers.origin !== undefined) return reply.code(403).send();
+        const { sessionId, executionId, relativePath } = request.body;
+        const execution = readChatAttachmentExecution(sessionId);
+        if (!execution || execution.executionId !== executionId) return reply.code(404).send();
+        const documentSha256 = await chatAttachmentUploads.read(execution.workspaceRoot, relativePath);
+        if (!documentSha256 || readChatAttachmentExecution(sessionId)?.executionId !== executionId) return reply.code(404).send();
+        if (rememberChatAttachmentUpload && !rememberChatAttachmentUpload(sessionId, executionId, documentSha256)) return reply.code(404).send();
+        return { version: 1, documentSha256 };
+      });
+      if (approveChatAttachmentRead) {
+        typed.post('/chat-attachment/approve', { bodyLimit: 8192, schema: { body: fasooApprovalRequest } }, async (request, reply) => {
+          reply.header('Cache-Control', 'no-store');
+          if (request.headers.origin !== undefined) return reply.code(403).send();
+          const approval = await approveChatAttachmentRead(request.body);
+          return approval ? { version: 1, approval } : reply.code(403).send();
+        });
+      }
     }
 
     // List all tracked sessions

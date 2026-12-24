@@ -23,7 +23,8 @@ describe('shared-PC account switch wiring', () => {
   it('routes the switch of such a session to this PC\'s own assignment and saves each move', async () => {
     const source = await runSource()
     expect(source).toContain('reportUsage: aiCredentialRuntime.sharedMachineUsage, rebind: aiCredentialRuntime.sharedMachineRebind,')
-    expect(source).toContain('environment: aiCredentialRuntime.sharedMachineAccountEnvironment, moved: () => persistTrackedSessions(),')
+    expect(source).toContain('environment: aiCredentialRuntime.sharedMachineAccountEnvironment,')
+    expect(source).toContain('moved: (session) => { chatAttachmentExecutions.revoke(session); persistTrackedSessions(); },')
   })
 
   it('ends a revoked account only with this PC\'s own answer of what is assigned, and lets its slot go (Saycode specs/org-revoked-personal-continuation)', async () => {

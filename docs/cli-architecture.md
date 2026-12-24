@@ -166,6 +166,18 @@ server naming, or stops loading unconfigured placeholders itself.
 
 ## System overview
 
+### Evidence for local chat attachment reads
+
+The authenticated daemon control server can report which live Claude or Codex
+execution received the Desktop attachment reader at launch. The reply contains
+only the session ID, an execution ID and the applied authentication source.
+A child replacement, account change or exit retires the record. The daemon does
+not restore these records from disk. Desktop must check organization policy,
+attachment registration and the native reader's approval separately.
+
+Revisit this contract if an authentication route can change without a new child
+or a daemon-managed credential update.
+
 ### Readiness of daemon-owned children
 
 A child launched directly by the online daemon can reuse that parent without

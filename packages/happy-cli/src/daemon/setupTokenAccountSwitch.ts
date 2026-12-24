@@ -62,7 +62,7 @@ export type SetupTokenAccountSwitchDeps = {
     reportUsage(managedAccountId: string, observation: SetupTokenUsageObservation): Promise<void>
     rebind(managedAccountId: string, observation?: SetupTokenUsageObservation): Promise<Record<string, string> | null>
     environment(managedAccountId: string): Promise<Record<string, string> | null>
-    moved(): void
+    moved(session: TrackedSession): void
     /** The company and credential generation this PC holds the account at, for asking Studio to start a turn; null when not held. */
     startProof?(managedAccountId: string): Promise<{ companyId: string; credentialGeneration: number } | null>
     /** A held, usable account among those Studio said have start budget left, other than `managedAccountId`; null when none. */
@@ -359,7 +359,7 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
     if (next !== recorded) {
       session.sharedSetupTokenAccountsLeft = [...(session.sharedSetupTokenAccountsLeft ?? []).filter(id => id !== next), recorded]
       session.sharedSetupTokenAccount = next
-      shared.sharedMachine.moved()
+      shared.sharedMachine.moved(session)
     }
     return { ok: true, environment }
   }
@@ -786,7 +786,7 @@ export function createSetupTokenAccountSwitch(deps: SetupTokenAccountSwitchDeps)
       if (recordedShared) {
         delete session.sharedSetupTokenAccount
         delete session.sharedSetupTokenAccountsLeft
-        deps.sharedMachine?.moved()
+        deps.sharedMachine?.moved(session)
       }
       return next
     },
