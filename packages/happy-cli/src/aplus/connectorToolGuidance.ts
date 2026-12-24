@@ -37,6 +37,7 @@ function integrationPolicyGuidance(rule: IntegrationRule | null | undefined): st
         'This does not cover GitHub, GitLab, or any service whose tools are present in this session.',
         'Any other service connector is not allowed by the organization, even if it was expected or worked earlier in this conversation.',
         'When the user asks to use one, say that their organization has not allowed it and that they need to ask an organization administrator to allow it.',
+        'Where the Connectors screen in Saycode offers an "연동 요청" (Request) button next to that connector, they can send the request to the administrator there.',
         'It is not a connection problem: do not say it was disconnected, and do not tell the user to connect or reconnect it.',
     ].join(' ');
 }

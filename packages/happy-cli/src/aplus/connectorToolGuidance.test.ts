@@ -49,6 +49,7 @@ describe('buildConnectorToolGuidance', () => {
             expect(guidance).toContain('Connectors it allows: gmail, slack.');
             expect(guidance).not.toContain('aside');
             expect(guidance).toContain('organization administrator');
+            expect(guidance).toContain('"연동 요청" (Request)');
             expect(guidance).toMatch(/do not .*reconnect/i);
         });
 
