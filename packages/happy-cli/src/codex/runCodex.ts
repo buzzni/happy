@@ -232,7 +232,7 @@ import { toolPolicyAdapterEnv } from '@/toolPolicy/policyClient';
 import { createToolPolicyRuntime, type ToolPolicyRuntime } from '@/toolPolicy/runtime';
 import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttendance, inputAttendanceFromMeta, TurnAttendanceState } from '@/api/turnAttendance';
 import { isDelegatedDifficultyRoutingMessage } from '@/difficultyRouting';
-import { blockedLaunchMcpServers, hostMcpEntryAllowed } from '@/integrationPolicy/identity';
+import { blockedLaunchMcpServers, hostMcpEntryAllowed, launchMcpServerLabel } from '@/integrationPolicy/identity';
 import { currentIntegrationRule } from '@/integrationPolicy/rule';
 import { inputControlRefusal } from '@/inputControl/rule';
 
@@ -2451,7 +2451,7 @@ export async function runCodex(opts: {
         session.sendSessionEvent({ type: 'message', message: notice });
     };
     client.setIntegrationNoticeHandler(noticeIntegrationBlock);
-    if (launchBlocked.length > 0) noticeIntegrationBlock(launchBlocked.map((name) => `${name} 확장`));
+    if (launchBlocked.length > 0) noticeIntegrationBlock(launchBlocked.map((name) => launchMcpServerLabel(name, launchMcpServers[name])));
     const listExternalServices = (mcpServers: Record<string, unknown>) => listExpectedMcpServices({
         expectedConnectors: readExpectedConnectors(),
         expectedMcpServices: readExpectedMcpServices(),

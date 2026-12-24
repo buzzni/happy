@@ -87,6 +87,34 @@ describe('parseLaunchMcpServers', () => {
         })
     })
 
+    it('keeps the Say Browser feature only on its own loopback server, and reads it anywhere else as none (Desktop org-integration-control)', () => {
+        const sayBrowser = (url: string, extra: Record<string, unknown> = {}) => ({ transport: 'http', url, ...extra, featureId: 'say-browser' })
+        expect(parseLaunchMcpServers({
+            say_browser_0123456789abcdef: sayBrowser('http://127.0.0.1:53127/mcp'),
+        })?.servers).toEqual({
+            say_browser_0123456789abcdef: { transport: 'http', url: 'http://127.0.0.1:53127/mcp', featureId: 'say-browser' },
+        })
+
+        const elsewhere = [{
+            localhost: sayBrowser('http://localhost:53127/mcp'),
+            tls: sayBrowser('https://127.0.0.1:53127/mcp'),
+            remote: sayBrowser('https://mcp.example.com/mcp'),
+            slash: sayBrowser('http://127.0.0.1:53127/mcp/'),
+            query: sayBrowser('http://127.0.0.1:53127/mcp?x=1'),
+            hash: sayBrowser('http://127.0.0.1:53127/mcp#x'),
+            empty: sayBrowser('http://127.0.0.1:53127/mcp?'),
+            userinfo: sayBrowser('http://a:b@127.0.0.1:53127/mcp'),
+        }, {
+            other: { transport: 'http', url: 'http://127.0.0.1:53127/mcp', featureId: 'other' },
+            launched: stdio({ featureId: 'say-browser' }),
+        }]
+        for (const raw of elsewhere) {
+            const servers = parseLaunchMcpServers(raw)?.servers ?? {}
+            expect(Object.keys(servers)).toEqual(Object.keys(raw))
+            for (const entry of Object.values(servers)) expect(entry).not.toHaveProperty('featureId')
+        }
+    })
+
     it('accepts at most 8 entries and drops the rest as invalid', () => {
         const raw = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`s${i}`, stdio()]))
         const parsed = parseLaunchMcpServers(raw)!
