@@ -16,7 +16,7 @@ import { hashObject } from '@/utils/deterministicJson';
 import { requestSetupTokenCapacity, requestSetupTokenStart, requestSetupTokenRebind, requestSetupTokenRelease, reportSetupTokenActivity, reportSetupTokenUsage, requestSetupTokenAvailability, returnFromPersonalClaude } from '@/daemon/controlClient';
 import { wrapClientTurnPrompt } from '@slopus/happy-wire';
 import { APPLY_REQUIRED_NOTICE, CONTINUE_PROMPT, RESUME_REBOUND_NOTICE, START_BUDGET_SWITCHED_NOTICE, SWITCHED_NOTICE, UNASSIGNED_NOTICE, USAGE_LIMIT_STOPPED_NOTICE } from './setupTokenAccountSwitching';
-import { PERSONAL_RECHECK_NOTICE } from './personalClaudeFallback';
+import { PERSONAL_RECHECK_NOTICE, PERSONAL_RENEWED_CONTINUE_PROMPT } from './personalClaudeFallback';
 import { claudeCheckSession } from './utils/claudeCheckSession';
 import { CAPACITY_RESTART_NOTICE, describeClaudeLaunchFailure, PERSONAL_CLAUDE_BLOCKED_NOTICE } from './utils/launchFailureMessage';
 import { configuration } from '@/configuration';
@@ -2793,5 +2793,97 @@ describe('going on after the organization took the account of this conversation 
         await c.run();
         expect(requestSetupTokenRelease).not.toHaveBeenCalled();
         expect(c.generations).toEqual([]);
+    });
+
+    // The provider holds a copy of the PC's personal login. A login renewed elsewhere revokes that copy, and a question answered
+    // the next day, or long work, reaches Claude without passing the check a new message gets.
+    describe('when the personal login it runs on was renewed meanwhile', () => {
+        const accountRef = 'a'.repeat(64);
+        const login = (accessToken: string) => vi.mocked(readPersonalClaudeCredential).mockResolvedValue({ accountRef, label: 'pe…@example.test', accessToken, expiresAt: Date.now() + 600_000 });
+        const runs = (c: ReturnType<typeof conversation>) => c.generations.map(({ token, inputs }) => ({ token, inputs }));
+        /** Long enough for an automatic continuation that must not come. */
+        const settled = async () => { for (let tick = 0; tick < 50; tick++) await new Promise(resolve => setImmediate(resolve)); };
+        beforeEach(() => {
+            vi.stubEnv('HAPPY_AI_AUTH_MANUAL_PERSONAL', accountRef);
+            vi.mocked(requestSetupTokenAvailability).mockResolvedValue({ allLimited: false, availableAccountIds: [], consentApproved: false });
+            login('old-login');
+        });
+
+        it.each([
+            ['answers with the refusal', unauthorized],
+            ['ends on the refusal', [new Error(REVOKED)]],
+        ] as const)('continues the refused turn once on the renewed login when the provider %s', async (_how, reply) => {
+            const c = conversation('bound', 2, { reply: (input, nth) => { if (nth > 1) return answered(input); login('new-login'); return reply; } });
+            const { events } = attachInputEvidence(c.client);
+            c.queue.push('first', MODE, undefined, undefined, undefined, undefined, { ref: { kind: 'rest', serverMessageId: 'refused-input', serverSeq: 1 } });
+            await c.run();
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'new-login', inputs: [PERSONAL_RENEWED_CONTINUE_PROMPT] }]);
+            expect(c.generations[1]).toMatchObject({ source: 'personal-subscription', resume: 'claude-1' });
+            expect(c.failures()).toEqual([]);
+            if (reply === unauthorized) expect(events.filter(event => event.ev.t === 'turn-start').at(-1)!.ev).toMatchObject({ inputEvidence: {
+                inputs: [{ kind: 'rest', serverMessageId: 'refused-input', serverSeq: 1 }], continuation: { kind: 'claude-account-switch', state: 'running' } } });
+        });
+
+        it('leaves the turn refused while the login is still the same, and runs the next message on the renewed one', async () => {
+            const c = conversation('bound', 2, { reply: (input, nth) => nth > 1 ? answered(input) : unauthorized });
+            const { tracker } = attachInputEvidence(c.client);
+            c.queue.push('first', MODE);
+            const running = c.run();
+            await vi.waitFor(() => expect(c.client.closeClaudeSessionTurn).toHaveBeenCalled());
+            await settled();
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }]);
+            expect(tracker.snapshot()?.continuation.state).toBe('cancelled');
+            login('new-login');
+            c.queue.push('second', MODE);
+            await running;
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'new-login', inputs: ['second'] }]);
+            // The refused provider only had to leave: its exit is not a conversation that could not start.
+            expect(c.failures()).toEqual([]);
+        });
+
+        it('does not continue a second time when the renewed login is refused too, until an answer came through', async () => {
+            const c = conversation('bound', 5, { reply: (input, nth) => {
+                if (input === 'second') { c.queue.push('third', MODE); return answered(input); }
+                if (nth === 4 || input === PERSONAL_RENEWED_CONTINUE_PROMPT && nth > 2) return answered(input);
+                login(`login-${nth + 1}`);
+                return unauthorized;
+            } });
+            c.queue.push('first', MODE);
+            const running = c.run();
+            await vi.waitFor(() => expect(c.client.closeClaudeSessionTurn).toHaveBeenCalledTimes(2));
+            await settled();
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'login-2', inputs: [PERSONAL_RENEWED_CONTINUE_PROMPT] }]);
+            c.queue.push('second', MODE);
+            await running;
+            expect(runs(c).slice(2)).toEqual([{ token: 'login-3', inputs: ['second', 'third'] }, { token: 'login-4', inputs: [PERSONAL_RENEWED_CONTINUE_PROMPT] }]);
+        });
+
+        it('lets a message sent meanwhile replace the refused turn', async () => {
+            const c = conversation('bound', 2, { reply: (input, nth) => { if (nth > 1) return answered(input); login('new-login'); c.queue.push('second', MODE); return unauthorized; } });
+            c.queue.push('first', MODE);
+            await c.run();
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'new-login', inputs: ['second'] }]);
+        });
+
+        it('does not continue a turn stopped while the login was read', async () => {
+            let read!: () => void;
+            const c = conversation('bound', 2, { reply: (input, nth) => {
+                if (nth > 1) return answered(input);
+                vi.mocked(readPersonalClaudeCredential).mockImplementationOnce(() => new Promise(resolve => {
+                    read = () => resolve({ accountRef, label: 'pe…@example.test', accessToken: 'new-login', expiresAt: Date.now() + 600_000 }); }));
+                return unauthorized;
+            } });
+            c.queue.push('first', MODE);
+            const running = c.run();
+            await vi.waitFor(() => expect(read).toBeTypeOf('function'));
+            c.stop();
+            login('new-login');
+            read();
+            await settled();
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }]);
+            c.queue.push('second', MODE);
+            await running;
+            expect(runs(c).slice(1)).toEqual([{ token: 'new-login', inputs: ['second'] }]);
+        });
     });
 });
