@@ -1,5 +1,6 @@
 import * as moduleApi from 'node:module';
-import { TERMINAL_ATTACH_ENV } from './terminalAttachSpawn';
+import { settleLentScreen, TERMINAL_ATTACH_ENV } from './terminalAttachSpawn';
+import { terminalAttachRecordPath } from '@/utils/terminalAttachEndpoint';
 import { AGENT_PLAN_DESCRIPTOR_ENV } from '@/launcher/agentPlanLaunch';
 import { bundledSeccompFilterPresent, residentModulesEnabled, startResidentModuleHost } from './residentModuleHost';
 import { bindPersonalEndpointLease, assertPersonalEndpointWorkspace, personalEndpointEnvironment, releasePersonalEndpointEnvironment, personalEndpointMarker, PERSONAL_ENDPOINT_BINDING_ENV, type PersonalEndpointSelection } from './personalLlmEndpoint';
@@ -142,7 +143,7 @@ import type { RestartDrainControlPort } from './restartDrainRoutes';
 import { resolveDaemonStateOwnership } from './daemonStateOwnership';
 import { createPortRegistry } from './portRegistry';
 import { stageUserCredentials, unstageUserCredentials, sweepOrphanUserHomeDirs } from './stageUserCredentials';
-import { existsSync, statSync } from 'fs';
+import { existsSync, rmSync, statSync } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { projectPath } from '@/projectPath';
 import { getTmuxUtilities, isTmuxAvailable, parseTmuxSessionIdentifier, formatTmuxSessionIdentifier } from '@/utils/tmux';
@@ -3415,6 +3416,8 @@ export async function startDaemon(): Promise<void> {
       checkpointRestart?: true;
       /** Desktop extension MCP servers for the respawned process, checked at the RPC boundary. */
       launchMcpServers?: LaunchMcpRequest;
+      /** `scode resume`: the resumed runner lends its native screen (terminalAttachSpawn.ts). */
+      terminalAttach?: true;
       /** Daemon-internal only; never deserialized from a machine RPC. */
       writeScopeEnvironment?: Record<string, string>;
       writeScopeValidate?: () => Promise<void>;
@@ -3827,6 +3830,7 @@ export async function startDaemon(): Promise<void> {
                 HAPPY_AUTOMATION_RESUME_PROMPT: '1',
                 HAPPY_AUTOMATION_RUN_ONCE: '1',
               } : {}),
+              ...(options?.terminalAttach ? { [TERMINAL_ATTACH_ENV]: '1' } : {}),
               // Always written: a resume request cannot announce a move the daemon did not make.
               [SETUP_TOKEN_RESUME_REBOUND_ENV]: resumedCredentials.unassigned ? 'unassigned' : resumedCredentials.rebound ? '1' : '',
               ...orgScopeHintEnvironment(resumeMcpConfigProjectId),
@@ -4036,8 +4040,22 @@ export async function startDaemon(): Promise<void> {
       }
     };
 
-    const resumeSession = (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> =>
-      shareResumeInFlight(resumeInFlight, happySessionId, options?.aiAuthRequirement, () => spawnResumedSession(happySessionId, options));
+    const lentScreen = (sessionId: string) => ({
+      lending: () => hasLiveDaemonChild(sessionId, [...pidToTrackedSession.values()].filter((session) => session.terminalAttach), isPidAlive, ownsUnresolvedJob),
+      published: () => existsSync(terminalAttachRecordPath(configuration.happyHomeDir, sessionId)),
+    });
+    const resumeSession = async (happySessionId: string, options?: ResumeSessionOptions): Promise<ResumeSessionResult> => {
+      if (options?.terminalAttach) {
+        const screen = await settleLentScreen({ underway: () => resumeInFlight.get(happySessionId), ...lentScreen(happySessionId) });
+        if (screen === 'lent') return { type: 'success', sessionId: happySessionId };
+        if (screen === 'unsettled' || hasLiveDaemonChild(happySessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob)) {
+          return { type: 'error', code: 'SESSION_LIVE', errorMessage: `Session ${happySessionId} is running without a terminal screen to attach to.` };
+        }
+        // A runner that crashed leaves its record, and `scode` would attach to a socket nobody serves.
+        rmSync(terminalAttachRecordPath(configuration.happyHomeDir, happySessionId), { force: true });
+      }
+      return shareResumeInFlight(resumeInFlight, happySessionId, options?.aiAuthRequirement, () => spawnResumedSession(happySessionId, options));
+    };
 
     const queueCheckpointRestart = createCheckpointRestartQueue();
     const restartCheckpointSession = (authority: CheckpointRpcSessionAuthority, preserveProtection = false): Promise<void> =>
@@ -4266,8 +4284,10 @@ export async function startDaemon(): Promise<void> {
       restartRefusal('resume') ?? admittedLaunches.track(() => resumeSession(happySessionId, { ...options, fromApp: true }));
     const resumeRememberingEnvironment = requestEnvironments.rememberResume(
       resumeSessionAdmitted,
-      sessionId => !resumeInFlight.has(sessionId)
-        && !hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob),
+      // `scode resume` waits for the runner of the screen that just closed and then starts a new one.
+      (sessionId, options) => !resumeInFlight.has(sessionId)
+        && (!hasLiveDaemonChild(sessionId, pidToTrackedSession.values(), isPidAlive, ownsUnresolvedJob)
+          || (options?.terminalAttach === true && !lentScreen(sessionId).published())),
     );
 
     const recoverSession = (
@@ -6510,7 +6530,7 @@ export async function startDaemon(): Promise<void> {
         const persisted = readPersistedSessions()[sessionId];
         return persisted ? { encryptionKey: persisted.encryptionKey, encryptionVariant: persisted.encryptionVariant } : null;
       },
-      daemonSessionState: createDaemonSessionStateHandler(getCurrentChildren),
+      daemonSessionState: createDaemonSessionStateHandler(getCurrentChildren, (sessionId) => { const screen = lentScreen(sessionId); return screen.lending() && screen.published(); }),
       byosOfflineReceive,
       difficultyRouting: difficultyRoutingHost,
       ...(channelHost ? { channelHostCall: channelHost.call } : {}),

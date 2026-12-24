@@ -506,6 +506,11 @@ export const DaemonStateSchema = z.object({
    * and revoke folders outside home here (`approved-folders:remote-v1`). Present only on a daemon that registered it.
    */
   remoteFolderApproval: z.literal(1).optional(),
+  /**
+   * aplus-dev-studio-desktop specs/terminal-native-agent R10 — `resume-happy-session` takes `terminalAttach`: the resumed
+   * runner lends its native screen to `scode resume`. An older daemon drops the field and resumes without a screen.
+   */
+  terminalAttachResume: z.literal(1).optional(),
 })
 
 export type DaemonState = z.infer<typeof DaemonStateSchema>
