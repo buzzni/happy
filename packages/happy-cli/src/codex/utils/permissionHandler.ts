@@ -157,7 +157,7 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
                 if (!channelClaimMatches(this.channelBindings.get(message.id), message.id, message.channelClaim, 'question').ok) return refused;
                 const answers = channelQuestionAnswers(pending.input, message);
                 return answers
-                    ? this.answerPermission({ id: message.id, approved: true, decision: 'approved', updatedInput: { answers } })
+                    ? this.answerPermission({ id: message.id, approved: true, decision: 'approved', updatedInput: { answers } }, answers)
                     : refused;
             },
         );

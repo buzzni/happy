@@ -519,6 +519,7 @@ describe('CodexPermissionHandler channel guidance', () => {
             expect(await mock.call('channel-question', { ...PICK, channelClaim: undefined })).toEqual(REFUSED);
             expect(await mock.call('channel-question', { ...PICK, updatedInput: { answers: { target: 'x' } } })).toEqual({ applied: true });
             await expect(decided).resolves.toMatchObject({ decision: 'approved', updatedInput: { answers: { target: '운영' } } });
+            expect(mock.getState().completedRequests.q1).toMatchObject({ status: 'approved', resolution: 'answered', answers: { target: '운영' } });
         });
 
         it('never answers an approval as a question', async () => {

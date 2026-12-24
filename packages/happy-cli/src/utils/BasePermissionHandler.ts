@@ -141,7 +141,7 @@ export abstract class BasePermissionHandler {
     }
 
     /** An answer to a waiting prompt, as the `permission` RPC delivers it. The first answer wins; a later one is acknowledged only. */
-    answerPermission(response: PermissionResponse): PermissionAck {
+    answerPermission(response: PermissionResponse, messengerAnswers?: Record<string, string>): PermissionAck {
         const pending = this.pendingRequests.get(response.id);
         if (!pending) {
             logger.debug(`${this.getLogPrefix()} Permission request not found or already resolved`);
@@ -190,6 +190,8 @@ export abstract class BasePermissionHandler {
                         status: response.approved ? 'approved' : 'denied',
                         decision: result.decision,
                         resolution: 'answered',
+                        // The app keeps its own answers and has no other way to learn what a messenger picked.
+                        ...(messengerAnswers ? { answers: messengerAnswers } : {}),
                     }
                 }
             } satisfies AgentState;

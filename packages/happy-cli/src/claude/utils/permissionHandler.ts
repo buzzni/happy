@@ -779,7 +779,7 @@ export class PermissionHandler implements PolicyApprover {
                 }
                 return this.consumeAnswer(id, {
                     id, approved: true, updatedInput: { answers }, channelClaim: message.channelClaim,
-                }, pending);
+                }, pending, answers);
             },
         );
     }
@@ -836,6 +836,8 @@ export class PermissionHandler implements PolicyApprover {
         id: string,
         answer: PermissionResponse,
         pending: PendingRequest,
+        /** What a messenger picked. The app keeps its own answers and has no other way to learn this one. */
+        messengerAnswers?: Record<string, string>,
     ): PermissionAck {
         // An answer cannot widen past the organization's ceiling or name a tool it blocks (R10.3).
         const message = this.session.orgRequirements?.clampAnswer(answer) ?? answer;
@@ -872,6 +874,7 @@ export class PermissionHandler implements PolicyApprover {
                         mode: message.mode,
                         allowTools: message.allowTools,
                         resolution: 'answered',
+                        ...(messengerAnswers ? { answers: messengerAnswers } : {}),
                     }
                 }
             };

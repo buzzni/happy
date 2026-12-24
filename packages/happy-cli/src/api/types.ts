@@ -983,6 +983,8 @@ export type AgentState = {
       allowTools?: string[]
       /** codexcli-approval-session-binding plan §3.4 — which path settled it. Older clients ignore it. */
       resolution?: PermissionResolution
+      /** Saycode specs/channel-dm-approval-details T18 — the option a messenger answer picked, so the app can show it. */
+      answers?: Record<string, string>
     }
   }
   agentGoalStatus?: AgentGoalStatus

@@ -1127,6 +1127,7 @@ describe('the channel-question RPC method', () => {
         expect(await stub.answerQuestion(PICK)).toEqual({ applied: true });
         await expect(decided).resolves.toEqual({ behavior: 'allow', updatedInput: { ...input(), answers: { [QUESTION]: '운영' } } });
         expect(published.at(-1)).toMatchObject({ t: 'channel-permission-withdrawn', reason: 'answered' });
+        expect(stub.state()).toMatchObject({ completedRequests: { 'tool-call-1': { resolution: 'answered', answers: { [QUESTION]: '운영' } } } });
     });
 
     it('takes nothing else from the body', async () => {
@@ -1154,6 +1155,8 @@ describe('the channel-question RPC method', () => {
         expect(await stub.answerQuestion({ ...PICK, ...over })).toEqual(REFUSED);
         expect(await stub.answer({ id: 'tool-call-1', approved: true, updatedInput: { answers: { [QUESTION]: '스테이징' } } })).toEqual({ applied: true });
         await expect(decided).resolves.toMatchObject({ updatedInput: { answers: { [QUESTION]: '스테이징' } } });
+        // The app's own answer stays where the app keeps it, as before.
+        expect(JSON.stringify(stub.state())).not.toContain('"answers"');
     });
 
     it.each([
