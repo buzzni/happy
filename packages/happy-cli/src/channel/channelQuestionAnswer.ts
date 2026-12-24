@@ -24,27 +24,50 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * The one question of a single-choice prompt and the key the app answers it by, or null when the
+ * prompt is anything else: several questions, a multi-select, or a question with no key.
+ * Keyed as the app keys it: by `answerKey` where the provider gave one (Codex), by the question text otherwise.
+ */
+function singleChoiceQuestion(input: unknown): { options: unknown[]; key: string } | null {
+    if (!record(input) || !Array.isArray(input.questions) || input.questions.length !== 1) return null;
+    const question: unknown = input.questions[0];
+    if (!record(question) || !Array.isArray(question.options)) return null;
+    if (question.multiSelect || question.multi_select || question.multiple) return null;
+    const key = typeof question.answerKey === 'string' && question.answerKey.trim()
+        ? question.answerKey.trim()
+        : typeof question.question === 'string' ? question.question.trim() : '';
+    return key ? { options: question.options, key } : null;
+}
+
+function optionLabel(option: unknown): string | null {
+    const label = record(option) && typeof option.label === 'string' ? option.label.trim() : '';
+    return label || null;
+}
+
+/**
+ * Whether `channel-question` can answer this prompt with at least one of its options. Decides
+ * `messengerAnswer: 'question'`, so a messenger is never offered choices this runtime would refuse.
+ */
+export function isMessengerAnswerableQuestion(input: unknown): boolean {
+    const question = singleChoiceQuestion(input);
+    return question !== null && question.options.some((option) => optionLabel(option) !== null);
+}
+
+/**
  * The `answers` map the app itself would send, or null when this is not one single-choice question
- * holding that option at that position. Keyed as the app keys it: by `answerKey` where the provider
- * gave one (Codex), by the question text otherwise.
+ * holding that option at that position.
  */
 export function channelQuestionAnswers(
     input: unknown,
     message: Pick<ChannelQuestionMessage, 'optionIndex' | 'optionLabel'>,
 ): Record<string, string> | null {
-    const { optionIndex, optionLabel } = message;
+    const { optionIndex, optionLabel: picked } = message;
     if (!Number.isSafeInteger(optionIndex) || (optionIndex as number) < 0) return null;
-    if (typeof optionLabel !== 'string' || !optionLabel.trim()) return null;
-    if (!record(input) || !Array.isArray(input.questions) || input.questions.length !== 1) return null;
-    const question: unknown = input.questions[0];
-    if (!record(question) || !Array.isArray(question.options)) return null;
-    if (question.multiSelect || question.multi_select || question.multiple) return null;
-    const option: unknown = question.options[optionIndex as number];
-    const label = record(option) && typeof option.label === 'string' ? option.label.trim() : null;
-    if (label === null || label !== optionLabel) return null;
-    const key = typeof question.answerKey === 'string' && question.answerKey.trim()
-        ? question.answerKey.trim()
-        : typeof question.question === 'string' ? question.question.trim() : '';
+    if (typeof picked !== 'string' || !picked.trim()) return null;
+    const question = singleChoiceQuestion(input);
+    if (!question) return null;
+    const label = optionLabel(question.options[optionIndex as number]);
+    if (label === null || label !== picked) return null;
     // `fromEntries` defines the key even when it is `__proto__`; an assignment would drop the answer.
-    return key ? Object.fromEntries([[key, label]]) : null;
+    return Object.fromEntries([[question.key, label]]);
 }

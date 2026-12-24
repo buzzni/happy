@@ -1173,6 +1173,20 @@ describe('the channel-question RPC method', () => {
         await expect(decided).rejects.toThrow();
     });
 
+    // Review of #1575: the flag is the promise that a pick can be applied, so it follows the same rule.
+    it.each([
+        ['two questions', { questions: [...input().questions, ...input().questions] }],
+        ['several choices at once', input({ multiSelect: true })],
+        ['a free-text question', input({ options: [] })],
+        ['options without labels', input({ options: [{ value: '스테이징' }, { label: '  ' }] })],
+        ['no questions', {}],
+    ])('does not offer a messenger %s', async (_name, asked) => {
+        const { stub, handler, decided } = await wire(asked);
+        expect((stub.state().requests as Record<string, object>)['tool-call-1']).not.toHaveProperty('messengerAnswer');
+        handler.reset();
+        await expect(decided).rejects.toThrow();
+    });
+
     it('never answers an approval, and an approval never answers a question', async () => {
         const approval = await wire({ command: 'ls', ...input() }, 'Bash');
         expect((approval.stub.state().requests as Record<string, object>)['tool-call-1']).not.toHaveProperty('messengerAnswer');

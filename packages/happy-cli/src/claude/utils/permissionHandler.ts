@@ -18,7 +18,7 @@ import {
     isExternallyAnswerableTool,
     type ChannelPermissionBinding,
 } from '@/channel/channelPermissionBinding';
-import { CHANNEL_QUESTION_METHOD, channelQuestionAnswers, type ChannelQuestionMessage } from '@/channel/channelQuestionAnswer';
+import { CHANNEL_QUESTION_METHOD, channelQuestionAnswers, isMessengerAnswerableQuestion, type ChannelQuestionMessage } from '@/channel/channelQuestionAnswer';
 import { logger } from "@/lib";
 import { PermissionResult } from "../sdk/types";
 import { Session } from "../session";
@@ -550,7 +550,7 @@ export class PermissionHandler implements PolicyApprover {
                         createdAt,
                         ...(policy ? { policy } : {}),
                         ...(wait.kind === 'timed' ? { expiresAt: wait.expiresAt } : {}),
-                        ...(isChannelQuestionTool(toolName) ? { messengerAnswer: 'question' as const } : {}),
+                        ...(isChannelQuestionTool(toolName) && isMessengerAnswerableQuestion(input) ? { messengerAnswer: 'question' as const } : {}),
                     }
                 }
             }));

@@ -532,6 +532,23 @@ describe('CodexPermissionHandler channel guidance', () => {
             expect(mock.getState().completedRequests.q1).toMatchObject({ status: 'approved', resolution: 'answered', answers: { target: '운영' } });
         });
 
+        // Review of #1575: the flag is the promise that a pick can be applied, so it follows the same rule.
+        it.each([
+            ['two questions', (handler: CodexPermissionHandler) => handler.handleToolCall('q1', 'request_user_input', { questions: [
+                { answerKey: 'a', question: '하나', options: [{ label: '스테이징' }, { label: '운영' }] },
+                { answerKey: 'b', question: '둘', options: [{ label: '스테이징' }, { label: '운영' }] },
+            ] }, { channelTurn: TURN })],
+            ['a free-text question', (handler: CodexPermissionHandler) => ask(handler, { options: [] })],
+            ['several choices at once', (handler: CodexPermissionHandler) => ask(handler, { multiSelect: true })],
+        ])('does not offer a messenger %s', async (_name, raiseQuestion) => {
+            const mock = createObservingSessionMock();
+            const decided = raiseQuestion(new CodexPermissionHandler(mock.session as any));
+            expect(mock.getState().requests.q1).not.toHaveProperty('messengerAnswer');
+            expect(await mock.call('channel-question', { ...PICK, optionIndex: 0, optionLabel: '스테이징' })).toEqual(REFUSED);
+            expect(await mock.answer({ id: 'q1', approved: true })).toEqual({ applied: true });
+            await decided;
+        });
+
         it('never answers an approval as a question', async () => {
             const mock = createObservingSessionMock();
             const decided = raise(new CodexPermissionHandler(mock.session as any), TURN);

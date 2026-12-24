@@ -28,7 +28,7 @@ import {
     type ChannelPermissionAnswerShape,
     type ChannelPermissionBinding,
 } from '@/channel/channelPermissionBinding';
-import { CHANNEL_QUESTION_METHOD, channelQuestionAnswers, type ChannelQuestionMessage } from '@/channel/channelQuestionAnswer';
+import { CHANNEL_QUESTION_METHOD, channelQuestionAnswers, isMessengerAnswerableQuestion, type ChannelQuestionMessage } from '@/channel/channelQuestionAnswer';
 import { createEnvelope } from '@slopus/happy-wire';
 import { APPROVAL_TIMEOUT_ABORT_REASON, type PermissionPolicyMeta, type PolicyApprovalAnswer, type PolicyApprover } from '@/toolPolicy/policyGate';
 import type { PermissionAck, PermissionResolution } from '@/utils/permissionResolution';
@@ -335,7 +335,8 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
             });
 
             // Update agent state with pending request
-            const messengerAnswer = isChannelQuestionTool(toolName) ? 'question'
+            const messengerAnswer = isChannelQuestionTool(toolName)
+                ? (isMessengerAnswerableQuestion(input) ? 'question' : undefined)
                 : context?.messengerAnswerable && isExternallyAnswerableTool(toolName) ? 'approval' : undefined;
             const raised = this.addPendingRequestToState(toolCallId, toolName, input, undefined, messengerAnswer);
             if (raised) {
