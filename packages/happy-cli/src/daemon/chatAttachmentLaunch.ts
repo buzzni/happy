@@ -3,6 +3,11 @@ import { z } from 'zod'
 import type { LaunchMcpRequest } from '@/aplus/launchMcpServers'
 
 export const CHAT_ATTACHMENT_MCP_NAME = 'saycode-chat-attachment'
+/**
+ * The reader is part of the Fasoo inspector, so the organization's integration rule allows it with that extension
+ * (Desktop specs/org-integration-control R13). Set here, on a redeemed handoff only; its port changes at every start.
+ */
+const FASOO_INSPECTOR_EXTENSION_ID = 'buzzni.fasoo-inspector'
 const referencePrefix = 'Saycode-Local '
 const maxPendingLaunches = 128
 const launchTtlMs = 5 * 60_000
@@ -51,7 +56,7 @@ export function createChatAttachmentLaunches(now = Date.now) {
                 entries.delete(id)
                 const { url, authorization, companyId, targetKind, targetId } = stored.launch
                 onRedeemed?.({ ref: id, companyId, targetKind, targetId })
-                servers[CHAT_ATTACHMENT_MCP_NAME] = { transport: 'http', url, headers: { Authorization: authorization } }
+                servers[CHAT_ATTACHMENT_MCP_NAME] = { transport: 'http', url, headers: { Authorization: authorization }, extensionId: FASOO_INSPECTOR_EXTENSION_ID }
                 return { servers, dropped: request.dropped }
             }
             return { servers, dropped: [...request.dropped, { name: CHAT_ATTACHMENT_MCP_NAME, reason: 'invalid' }] }
