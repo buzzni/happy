@@ -9,7 +9,7 @@
 
 import { logger } from "@/ui/logger";
 import { ApiSessionClient } from "@/api/apiSession";
-import { AgentState } from "@/api/types";
+import { AgentState, type MessengerAnswer } from "@/api/types";
 import type { PermissionPolicyMeta } from '@/toolPolicy/policyGate';
 import { ResolvedPermissionLog, type PermissionAck, type PermissionResolution } from '@/utils/permissionResolution';
 import { ApprovalExpiryTimers, withoutExpiresAt } from '@/utils/approvalExpiry';
@@ -209,7 +209,7 @@ export abstract class BasePermissionHandler {
      * Raises the prompt in the agent state. Returns false when the turn already spent its wait and
      * the prompt is being declined instead: the caller then publishes nothing about it.
      */
-    protected addPendingRequestToState(toolCallId: string, toolName: string, input: unknown, policy?: PermissionPolicyMeta): boolean {
+    protected addPendingRequestToState(toolCallId: string, toolName: string, input: unknown, policy?: PermissionPolicyMeta, messengerAnswer?: MessengerAnswer): boolean {
         const createdAt = Date.now();
         // Every subclass registers the pending request before calling this, so the wait starts
         // here for all of them — and is tied to that exact entry, not to a later reuse of the id.
@@ -233,6 +233,7 @@ export abstract class BasePermissionHandler {
                     createdAt,
                     ...(policy ? { policy } : {}),
                     ...(wait.kind === 'timed' ? { expiresAt: wait.expiresAt } : {}),
+                    ...(messengerAnswer ? { messengerAnswer } : {}),
                 }
             }
         }));

@@ -8,7 +8,7 @@ import { parseBrowserClientConsent } from '@/browserRuntime/localClientConsent';
 
 import { logger } from "@/ui/logger";
 import { ApiSessionClient } from "@/api/apiSession";
-import type { AgentState } from "@/api/types";
+import type { AgentState, MessengerAnswer } from "@/api/types";
 import {
     BasePermissionHandler,
     PermissionResult,
@@ -75,7 +75,8 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
     /**
      * Prompts whose wait has been published to a messenger, by permission id
      * (Saycode specs/desktop-messenger-channels — R8/R9). An answer must reproduce the binding
-     * recorded here, through the same two methods the Claude handler registers.
+     * recorded here, through the same two methods the Claude handler registers. Always published as
+     * `desktop-only`: the app offers buttons from `messengerAnswer` on the request, and only in a 1:1 conversation.
      */
     private readonly channelBindings = new Map<string, ChannelPermissionBinding>();
 
@@ -105,7 +106,7 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
      */
     private observeChannelWait(input: {
         permissionId: string;
-        toolName: string;
+        messengerAnswer: MessengerAnswer | undefined;
         turnId: string;
         channelRequestId: string | null;
         runtimeId: string;
@@ -115,8 +116,9 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
             turnId: input.turnId,
             channelRequestId: input.channelRequestId,
             runtimeId: input.runtimeId,
-            answerable: isExternallyAnswerableTool(input.toolName),
-            question: isChannelQuestionTool(input.toolName),
+            answerable: input.messengerAnswer === 'approval',
+            directOnly: true,
+            question: input.messengerAnswer === 'question',
         };
         const observation = buildChannelApprovalObservation(binding);
         // An in-app prompt resolves to null here: it belongs to the Desktop user, and pointing a
@@ -294,6 +296,8 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
              * turn id. Absent means it could not be resolved, and nothing is published.
              */
             channelTurn?: { turnId: string; channelRequestId: string | null; runtimeId: string };
+            /** The whole of what a yes would allow can be shown in a messenger. Absent: only the app answers it. */
+            messengerAnswerable?: boolean;
         },
     ): Promise<PermissionResult> {
         if (this.shutdownClosed) return { decision: 'abort' };
@@ -331,7 +335,9 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
             });
 
             // Update agent state with pending request
-            const raised = this.addPendingRequestToState(toolCallId, toolName, input);
+            const messengerAnswer = isChannelQuestionTool(toolName) ? 'question'
+                : context?.messengerAnswerable && isExternallyAnswerableTool(toolName) ? 'approval' : undefined;
+            const raised = this.addPendingRequestToState(toolCallId, toolName, input, undefined, messengerAnswer);
             if (raised) {
                 try { this.terminalObserver?.raised(toolCallId); } catch { logger.debug(`${this.getLogPrefix()} terminal observer failed for ${toolCallId}`); }
             }
@@ -343,7 +349,7 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
                 try {
                     this.observeChannelWait({
                         permissionId: toolCallId,
-                        toolName,
+                        messengerAnswer,
                         turnId: context.channelTurn.turnId,
                         channelRequestId: context.channelTurn.channelRequestId,
                         runtimeId: context.channelTurn.runtimeId,

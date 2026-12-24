@@ -86,6 +86,7 @@ export interface CodexApprovalBoundaryOptions {
             context?: {
                 serverName?: string;
                 channelTurn?: CodexApprovalChannelTurn;
+                messengerAnswerable?: boolean;
             },
         ): Promise<{ decision: ReviewDecision }>;
     };
@@ -112,6 +113,7 @@ export interface CodexApprovalRequest extends CodexApprovalIdentity {
     toolName?: string;
     input?: unknown;
     serverName?: string;
+    messengerAnswerable?: boolean;
 }
 
 /** The tool identity Desktop and the permission handler already know these requests by. */
@@ -149,6 +151,7 @@ export function installCodexApprovalBoundary(options: CodexApprovalBoundaryOptio
             const result = await permissionHandler.handleToolCall(params.callId, toolName, input, {
                 ...(params.serverName !== undefined ? { serverName: params.serverName } : {}),
                 ...(channelTurn ? { channelTurn } : {}),
+                ...(params.messengerAnswerable ? { messengerAnswerable: true } : {}),
             });
             logger.debug('[Codex] Permission result:', result.decision);
             return result.decision;

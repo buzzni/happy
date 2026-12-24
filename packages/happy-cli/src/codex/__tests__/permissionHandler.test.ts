@@ -361,7 +361,7 @@ describe('CodexPermissionHandler channel guidance', () => {
         handler: CodexPermissionHandler,
         channelTurn?: { turnId: string; channelRequestId: string | null; runtimeId: string },
     ) => handler.handleToolCall('call_exec_1', 'CodexBash', { command: ['ls'] }, {
-        ...(channelTurn ? { channelTurn } : {}),
+        ...(channelTurn ? { channelTurn, messengerAnswerable: true } : {}),
     });
 
     it('publishes the wait from the same call that registers the prompt', async () => {
@@ -375,7 +375,7 @@ describe('CodexPermissionHandler channel guidance', () => {
             turnId: 'turn-a',
             channelRequestId: 'req-1',
             runtimeId: 'runtime-1',
-            kind: 'generic',
+            kind: 'desktop-only',
             createdAt: expect.any(Number),
         }]);
         await mock.answer({ id: 'call_exec_1', approved: true });
@@ -510,10 +510,20 @@ describe('CodexPermissionHandler channel guidance', () => {
             expect(await mock.call('channel-permission', { id: 'call_exec_1', approved: true, channelClaim: TURN })).toEqual({ applied: false, reason: 'already-answered' });
         });
 
+        it('refuses an approval its caller did not say can be shown whole', async () => {
+            const mock = createObservingSessionMock();
+            const decided = new CodexPermissionHandler(mock.session as any).handleToolCall('call_exec_1', 'CodexBash', { command: ['ls'] }, { channelTurn: TURN });
+            expect(mock.getState().requests.call_exec_1).not.toHaveProperty('messengerAnswer');
+            expect(await mock.call('channel-permission', { id: 'call_exec_1', approved: true, channelClaim: TURN })).toEqual(REFUSED);
+            await mock.answer({ id: 'call_exec_1', approved: true });
+            await decided;
+        });
+
         it('answers a question by its own option, keyed as the provider asked it', async () => {
             const mock = createObservingSessionMock();
             const decided = ask(new CodexPermissionHandler(mock.session as any));
             expect(mock.events()[0]).toMatchObject({ t: 'channel-permission', kind: 'desktop-only' });
+            expect(mock.getState().requests.q1).toMatchObject({ messengerAnswer: 'question' });
             expect(await mock.call('channel-permission', { id: 'q1', approved: true, channelClaim: TURN })).toEqual(REFUSED);
             expect(await mock.call('channel-question', { ...PICK, optionLabel: '스테이징' })).toEqual(REFUSED);
             expect(await mock.call('channel-question', { ...PICK, channelClaim: undefined })).toEqual(REFUSED);

@@ -35,6 +35,11 @@ export interface ChannelPermissionBinding {
    */
   answerable: boolean;
   /**
+   * Answerable, but only from the 1:1 conversation that asked. Its wait is published as `desktop-only`,
+   * so an app that does not know `messengerAnswer` offers no button for it anywhere.
+   */
+  directOnly?: boolean;
+  /**
    * The prompt asks the person to choose. Such a prompt stays `answerable: false` — it is never
    * consented to — and is reachable only through `channel-question` (channelQuestionAnswer.ts).
    */

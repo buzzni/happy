@@ -238,15 +238,6 @@ export const MachineMetadataSchema = z.object({
       protocolVersion: z.literal(1),
       engines: z.array(z.enum(['claude', 'codex', 'gemini', 'openclaw', 'opencode', 'grok'])),
     }).optional(),
-    /**
-     * Answering a single-choice question from a messenger with the `channel-question` RPC
-     * (Saycode specs/channel-dm-approval-details R11). Its own axis for the same reason: absence
-     * means the button would do nothing, so Desktop shows the question without one.
-     */
-    questions: z.object({
-      protocolVersion: z.literal(1),
-      engines: z.array(z.enum(['claude', 'codex', 'gemini', 'openclaw', 'opencode', 'grok'])),
-    }).optional(),
   }).optional(),
   /**
    * The daemon channel host (Saycode specs/happy-cli-channel-host, R16).
@@ -952,6 +943,9 @@ export type AgentGoalStatus = {
     }
 );
 
+/** What a 1:1 messenger conversation may answer: a yes/no, or one option of a single-choice question. */
+export type MessengerAnswer = 'approval' | 'question'
+
 export type AgentState = {
   controlledByUser?: boolean | null | undefined
   requests?: {
@@ -967,6 +961,12 @@ export type AgentState = {
        * to the moment they first saw the request rather than comparing clocks.
        */
       expiresAt?: number
+      /**
+       * Saycode specs/channel-dm-approval-details R17·R18 — this process takes such an answer to this request from
+       * the 1:1 messenger conversation that asked, beyond what the `channel-permission` event's `kind` says.
+       * On the request, not the machine: a process started before an update must not have buttons offered for it.
+       */
+      messengerAnswer?: MessengerAnswer
     }
   }
   completedRequests?: {

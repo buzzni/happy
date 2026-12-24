@@ -1124,6 +1124,8 @@ describe('the channel-question RPC method', () => {
         const { stub, decided, published } = await wire();
         // Still published as guidance: the messenger learns nothing but that something waits.
         expect(published).toMatchObject([{ t: 'channel-permission', kind: 'desktop-only' }]);
+        // Said on the request itself: a conversation started before the update has no such answer to give.
+        expect(stub.state()).toMatchObject({ requests: { 'tool-call-1': { messengerAnswer: 'question' } } });
         expect(await stub.answerQuestion(PICK)).toEqual({ applied: true });
         await expect(decided).resolves.toEqual({ behavior: 'allow', updatedInput: { ...input(), answers: { [QUESTION]: '운영' } } });
         expect(published.at(-1)).toMatchObject({ t: 'channel-permission-withdrawn', reason: 'answered' });
@@ -1173,6 +1175,7 @@ describe('the channel-question RPC method', () => {
 
     it('never answers an approval, and an approval never answers a question', async () => {
         const approval = await wire({ command: 'ls', ...input() }, 'Bash');
+        expect((approval.stub.state().requests as Record<string, object>)['tool-call-1']).not.toHaveProperty('messengerAnswer');
         expect(await approval.stub.answerQuestion(PICK)).toEqual(REFUSED);
         expect(await approval.stub.answerChannel({ id: 'tool-call-1', approved: true, channelClaim: CLAIM })).toEqual({ applied: true });
         await approval.decided;

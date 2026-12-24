@@ -550,6 +550,7 @@ export class PermissionHandler implements PolicyApprover {
                         createdAt,
                         ...(policy ? { policy } : {}),
                         ...(wait.kind === 'timed' ? { expiresAt: wait.expiresAt } : {}),
+                        ...(isChannelQuestionTool(toolName) ? { messengerAnswer: 'question' as const } : {}),
                     }
                 }
             }));
