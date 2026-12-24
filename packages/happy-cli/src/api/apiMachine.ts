@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { testPersonalEndpoint } from '@/daemon/personalEndpointProbe';
-import { assertTerminalAttachSpawn } from '@/daemon/terminalAttachSpawn';
+import { assertTerminalAttachSpawn, TERMINAL_ATTACH_RESUME_CAPABILITY } from '@/daemon/terminalAttachSpawn';
 import { callPersonalEndpointBroker, parsePersonalEndpointSelection, type PersonalEndpointSelection } from '@/daemon/personalLlmEndpoint';
 import { readPersonalClaudeCredentials } from '@/claude/personalClaudeCredential';
 import { registerOwnedSpawnRpc, type OwnedSpawnRpc } from '@/daemon/ownedSpawnRpc';
@@ -676,6 +676,8 @@ type MachineRpcHandlers = {
         personalEndpoint?: PersonalEndpointSelection;
         /** Checked at this boundary (launchMcpServers.ts); absent = no injected MCP servers. */
         launchMcpServers?: LaunchMcpRequest;
+        /** `scode resume`: the runner lends its native screen (daemon/terminalAttachSpawn.ts). */
+        terminalAttach?: true;
     }) => Promise<ResumeSessionResult>;
     recoverSession?: (sessionId: string, options: RecoverSessionOptions) => Promise<RecoverSessionResult>;
     stopSession: (sessionId: string, context?: StopSessionContext) => StopSessionResult;
@@ -1047,6 +1049,8 @@ export class ApiMachineClient {
         personalEndpoint?: PersonalEndpointSelection;
         /** Checked at this boundary (launchMcpServers.ts); absent = no injected MCP servers. */
         launchMcpServers?: LaunchMcpRequest;
+        /** `scode resume`: the runner lends its native screen (daemon/terminalAttachSpawn.ts). */
+        terminalAttach?: true;
     }) => Promise<ResumeSessionResult>) | null = null;
     private recoverSessionHandler: ((sessionId: string, options: RecoverSessionOptions) => Promise<RecoverSessionResult>) | null = null;
     private linkSpawnedSessionHandler: ((input: { sessionId: string; directory: string }) => void | Promise<void>) | null = null;
@@ -1104,7 +1108,7 @@ export class ApiMachineClient {
     private disconnectedSince: number | null = null;
 
     /** Process identity is not replicated state: a server conflict can contain the previous daemon. */
-    private readonly processState: Readonly<Pick<DaemonState, 'pid' | 'httpPort' | 'startedAt' | 'mcpCallerGrantPublicKey' | 'launchMcpServers'>>;
+    private processState: Readonly<Pick<DaemonState, 'pid' | 'httpPort' | 'startedAt' | 'mcpCallerGrantPublicKey' | 'launchMcpServers' | 'terminalAttachResume'>>;
 
     constructor(
         private token: string,
@@ -1123,6 +1127,7 @@ export class ApiMachineClient {
             startedAt: processState?.startedAt ?? Date.now(),
             mcpCallerGrantPublicKey: processState?.mcpCallerGrantPublicKey,
             launchMcpServers: LAUNCH_MCP_SERVERS_CAPABILITY,
+            terminalAttachResume: TERMINAL_ATTACH_RESUME_CAPABILITY,
         });
         // Initialize RPC handler manager
         this.rpcHandlerManager = new RpcHandlerManager({
@@ -1302,6 +1307,8 @@ export class ApiMachineClient {
     /** Internal opt-in trial policy; install before connecting the machine transport. */
     setWindowsStandaloneTrial(): void {
         this.windowsStandaloneTrial = true;
+        // Its stop only starts a drain: a conversation the app runs would end without its screen opening.
+        this.processState = Object.freeze({ ...this.processState, terminalAttachResume: undefined });
         // Only audited operations that cannot create unfenced host children are admitted.
         // Session launch/resume use the daemon's native owner; recovery's preflight refuses separately.
         const allowed = new Set(['spawn-happy-session', 'resume-happy-session', 'recover-happy-session',
@@ -3924,11 +3931,13 @@ export class ApiMachineClient {
                         aiAuthSelection,
                         personalEndpoint,
                         launchMcpServers,
+                        terminalAttach,
                     } = params || {};
 
                     if (!sessionId || typeof sessionId !== 'string') {
                         throw new Error('Session ID is required');
                     }
+                    assertTerminalAttachSpawn({ terminalAttach });
                     // Unlike spawn, an empty list is meaningful here: it withdraws the roots.
                     const validAdditionalDirectories = Array.isArray(additionalDirectories) && additionalDirectories.length === 0
                         ? []
@@ -3973,6 +3982,7 @@ export class ApiMachineClient {
                         ...(validAiAuthRequirement ? { aiAuthRequirement: validAiAuthRequirement } : {}),
                         ...(validAiAuthSelection ? { aiAuthSelection: validAiAuthSelection } : {}),
                         ...(validLaunchMcpServers ? { launchMcpServers: validLaunchMcpServers } : {}),
+                        ...(terminalAttach ? { terminalAttach: true as const } : {}),
                     });
                     switch (result.type) {
                         case 'success':
