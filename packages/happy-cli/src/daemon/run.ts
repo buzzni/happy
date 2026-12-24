@@ -183,6 +183,8 @@ import { createOrgEndpointStartReporter } from './orgLlmEndpointStartReport';
 import { isOrgEndpointBoundMetadata, orgEndpointParentRefusal } from './orgEndpointSessionMarker';
 import { createSetupTokenCapacityFence, proveCapacityProcessesStopped } from './setupTokenCapacityFence';
 import { createCollectorSchedule } from './collectorSchedule';
+import { createMemberAiQuotaSchedule } from './memberAiQuotaSchedule';
+import { createLocalAiUsageCollector } from '@/usage/localAiUsage';
 import { freshResumeSelection, organizationResumeRefusal, resumeSetupTokenEnvironment, shareResumeInFlight, type ResumeAuthRequirement, type ResumedCredentials } from './resumeSetupTokenRebind';
 import type { AiAuthSource } from '@/usage/aiAuthSource';
 import { detectCLIAvailability } from '@/utils/detectCLI';
@@ -5667,7 +5669,19 @@ export async function startDaemon(): Promise<void> {
       if (apiMachine.getConnectionHealth().connected) void collectorSchedule.tick();
     }, 60_000);
     collectorScheduleTimer.unref();
-    const stopPersonalProbes = () => { clearInterval(personalProbeTimer); clearInterval(collectorScheduleTimer); aiCredentialRuntime.stopPersonalScheduler(); };
+    // aplus specs/member-ai-quota, specs/member-direct-usage — what is left of the member's own subscriptions and the
+    // tokens they use outside Saycode, while their organization asks for it.
+    const localAiUsage = createLocalAiUsageCollector({ claudeDir: process.env.CLAUDE_CONFIG_DIR || join(os.homedir(), '.claude'),
+      codexDir: process.env.CODEX_HOME || join(os.homedir(), '.codex'), statePath: join(configuration.happyHomeDir, 'member-ai-usage.json') });
+    const memberAiQuotaSchedule = createMemberAiQuotaSchedule({ studioOrigin: trustedStudioOrigin, machineId, bearer: () => credentials.token, fetch,
+      // Loaded on the first read: conversations import this module too and must not pay for the Claude Agent SDK.
+      readers: [async () => (await import('@/usage/localAiQuota')).readClaudeQuota(), async () => (await import('@/usage/localAiQuota')).readCodexQuota()],
+      collectUsage: input => localAiUsage.collect(input) });
+    const memberAiQuotaTimer = setInterval(() => {
+      if (apiMachine.getConnectionHealth().connected) void memberAiQuotaSchedule.tick();
+    }, 60_000);
+    memberAiQuotaTimer.unref();
+    const stopPersonalProbes = () => { clearInterval(personalProbeTimer); clearInterval(collectorScheduleTimer); clearInterval(memberAiQuotaTimer); aiCredentialRuntime.stopPersonalScheduler(); };
     stopClaudeSwapSupervisor = () => { stopPersonalProbes(); claudeSwapSupervisor.shutdown(); };
 
     resolveManagedAiCredentialEnvironment = (agent, selection, recorded) => selection?.kind === 'personal-endpoint' ? Promise.reject(Error('PERSONAL_ENDPOINT_WORKSPACE_REQUIRED')) : aiCredentialRuntime.sessionEnvironment(agent, selection, recorded);
