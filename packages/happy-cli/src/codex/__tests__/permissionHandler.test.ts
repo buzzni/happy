@@ -200,8 +200,8 @@ describe('BasePermissionHandler settlement hook', () => {
         return {
             session: {
                 rpcHandlerManager: {
-                    registerHandler: vi.fn((_name: string, fn: (response: unknown) => Promise<unknown>) => {
-                        answer = fn;
+                    registerHandler: vi.fn((name: string, fn: (response: unknown) => Promise<unknown>) => {
+                        if (name === 'permission') answer = fn;
                     }),
                 },
                 updateAgentState: vi.fn((updater: (s: Record<string, any>) => Record<string, any>) => {
@@ -320,11 +320,13 @@ describe('CodexPermissionHandler channel guidance', () => {
         let state: Record<string, any> = {};
         let answer: ((response: unknown) => Promise<unknown>) | null = null;
         const sent: any[] = [];
+        const handlers = new Map<string, (response: unknown) => Promise<unknown>>();
         return {
             session: {
                 runtimeId: 'runtime-1',
                 rpcHandlerManager: {
                     registerHandler: vi.fn((name: string, fn: (response: unknown) => Promise<unknown>) => {
+                        handlers.set(name, fn);
                         if (name === 'permission') answer = fn;
                     }),
                 },
@@ -341,6 +343,7 @@ describe('CodexPermissionHandler channel guidance', () => {
                 if (!answer) throw new Error('permission RPC handler was never registered');
                 return answer(response);
             },
+            call: (method: string, message: unknown) => handlers.get(method)!(message),
             events: () => sent.map((envelope) => envelope.ev),
             getState: () => state,
         };
@@ -372,7 +375,7 @@ describe('CodexPermissionHandler channel guidance', () => {
             turnId: 'turn-a',
             channelRequestId: 'req-1',
             runtimeId: 'runtime-1',
-            kind: 'desktop-only',
+            kind: 'generic',
             createdAt: expect.any(Number),
         }]);
         await mock.answer({ id: 'call_exec_1', approved: true });
@@ -398,17 +401,6 @@ describe('CodexPermissionHandler channel guidance', () => {
         expect(Object.keys(mock.events()[0]).sort()).toEqual([
             'channelRequestId', 'createdAt', 'kind', 'permissionId', 'runtimeId', 't', 'turnId',
         ]);
-        await mock.answer({ id: 'call_exec_1', approved: true });
-        await decided;
-    });
-
-    it('is desktop-only, never generic', async () => {
-        // Codex registers no dedicated channel-permission RPC, so a messenger could never answer
-        // this. `generic` would offer a button whose answers have no route.
-        const mock = createObservingSessionMock();
-        const handler = new CodexPermissionHandler(mock.session as any);
-        const decided = raise(handler, TURN);
-        expect((mock.events()[0] as any).kind).toBe('desktop-only');
         await mock.answer({ id: 'call_exec_1', approved: true });
         await decided;
     });
@@ -482,13 +474,60 @@ describe('CodexPermissionHandler channel guidance', () => {
             .toHaveLength(1);
     });
 
-    it('registers no dedicated channel-permission RPC', () => {
-        const mock = createObservingSessionMock();
-        new CodexPermissionHandler(mock.session as any);
-        const names = (mock.session.rpcHandlerManager.registerHandler as any).mock.calls
-            .map((call: unknown[]) => call[0]);
-        expect(names).toContain('permission');
-        expect(names).not.toContain('channel-permission');
+    // Saycode specs/channel-dm-approval-details R17 (T24)
+    describe('answered from a messenger', () => {
+        const REFUSED = { applied: false, reason: 'unknown-request' };
+        const ask = (handler: CodexPermissionHandler, over: Record<string, unknown> = {}) => handler.handleToolCall('q1', 'request_user_input', { questions: [{
+            answerKey: 'target', header: '배포', question: '어디에 배포할까요?', options: [{ label: '스테이징' }, { label: '운영' }], ...over,
+        }] }, { channelTurn: TURN });
+        const PICK = { id: 'q1', optionIndex: 1, optionLabel: '운영', channelClaim: TURN };
+
+        it.each([
+            [true, { decision: 'approved' }],
+            // Not `abort`: a decline refuses one call, a cancel would end the turn.
+            [false, { decision: 'denied' }],
+        ])('approved=%s is the decision the app\'s own button sends', async (approved, result) => {
+            const mock = createObservingSessionMock();
+            const decided = raise(new CodexPermissionHandler(mock.session as any), TURN);
+            expect(await mock.call('channel-permission', { id: 'call_exec_1', approved, channelClaim: TURN })).toEqual({ applied: true });
+            await expect(decided).resolves.toEqual(result);
+            expect(mock.events().at(-1)).toMatchObject({ t: 'channel-permission-withdrawn', reason: 'answered' });
+        });
+
+        it.each([
+            ['no claim', { channelClaim: undefined }],
+            ['another run', { channelClaim: { ...TURN, runtimeId: 'runtime-2' } }],
+            ['another request', { channelClaim: { ...TURN, channelRequestId: 'req-2' } }],
+            ['a decision that is not one', { approved: 'true' }],
+            ['a session-wide approval', { decision: 'approved_for_session' }],
+            ['an edited input', { updatedInput: { command: 'rm -rf /' } }],
+        ])('refuses %s and leaves the prompt for the app', async (_name, over) => {
+            const mock = createObservingSessionMock();
+            const decided = raise(new CodexPermissionHandler(mock.session as any), TURN);
+            expect(await mock.call('channel-permission', { id: 'call_exec_1', approved: true, channelClaim: TURN, ...over })).toEqual(REFUSED);
+            expect(await mock.answer({ id: 'call_exec_1', approved: true })).toEqual({ applied: true });
+            await decided;
+            expect(await mock.call('channel-permission', { id: 'call_exec_1', approved: true, channelClaim: TURN })).toEqual({ applied: false, reason: 'already-answered' });
+        });
+
+        it('answers a question by its own option, keyed as the provider asked it', async () => {
+            const mock = createObservingSessionMock();
+            const decided = ask(new CodexPermissionHandler(mock.session as any));
+            expect(mock.events()[0]).toMatchObject({ t: 'channel-permission', kind: 'desktop-only' });
+            expect(await mock.call('channel-permission', { id: 'q1', approved: true, channelClaim: TURN })).toEqual(REFUSED);
+            expect(await mock.call('channel-question', { ...PICK, optionLabel: '스테이징' })).toEqual(REFUSED);
+            expect(await mock.call('channel-question', { ...PICK, channelClaim: undefined })).toEqual(REFUSED);
+            expect(await mock.call('channel-question', { ...PICK, updatedInput: { answers: { target: 'x' } } })).toEqual({ applied: true });
+            await expect(decided).resolves.toMatchObject({ decision: 'approved', updatedInput: { answers: { target: '운영' } } });
+        });
+
+        it('never answers an approval as a question', async () => {
+            const mock = createObservingSessionMock();
+            const decided = raise(new CodexPermissionHandler(mock.session as any), TURN);
+            expect(await mock.call('channel-question', { ...PICK, id: 'call_exec_1' })).toEqual(REFUSED);
+            await mock.answer({ id: 'call_exec_1', approved: true });
+            await decided;
+        });
     });
 });
 

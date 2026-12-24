@@ -37,12 +37,14 @@ function createBoundary(options: {
     const written: string[] = [];
     let state: Record<string, any> = {};
     let answer: ((response: unknown) => Promise<unknown>) | null = null;
+    let answerChannel: ((response: unknown) => Promise<unknown>) | null = null;
 
     const session = {
         runtimeId: 'runtime-1',
         rpcHandlerManager: {
             registerHandler: vi.fn((name: string, fn: (response: unknown) => Promise<unknown>) => {
                 if (name === 'permission') answer = fn;
+                if (name === 'channel-permission') answerChannel = fn;
             }),
         },
         updateAgentState: vi.fn((updater: (s: Record<string, any>) => Record<string, any>) => {
@@ -101,6 +103,12 @@ function createBoundary(options: {
         decisions: () => written.map((line) => JSON.parse(line).result?.decision),
         pending: () => state.requests ?? {},
         completed: () => state.completedRequests ?? {},
+        answerFromMessenger: async (approved: boolean) => {
+            const ack = await answerChannel!({ id: 'call_exec_1', approved,
+                channelClaim: { turnId: PROTOCOL_TURN, channelRequestId: REQUEST_ID, runtimeId: 'runtime-1' } });
+            for (let hop = 0; hop < 4; hop += 1) await Promise.resolve();
+            return ack;
+        },
         answer: async (approved: boolean) => {
             if (!answer) throw new Error('permission RPC handler was never registered');
             await answer({ id: 'call_exec_1', approved });
@@ -124,7 +132,7 @@ describe('Codex approval boundary', () => {
             turnId: PROTOCOL_TURN,
             channelRequestId: REQUEST_ID,
             runtimeId: 'runtime-1',
-            kind: 'desktop-only',
+            kind: 'generic',
             createdAt: expect.any(Number),
         }]);
         expect(boundary.pending().call_exec_1).toMatchObject({ tool: 'CodexBash' });
@@ -132,6 +140,14 @@ describe('Codex approval boundary', () => {
         expect(boundary.decisions()).toEqual(['accept']);
         expect(boundary.events().map((event: any) => event.t))
             .toEqual(['channel-permission', 'channel-permission-withdrawn']);
+    });
+
+    it.each([[true, 'accept'], [false, 'decline']])('sends a messenger answer to the provider as the app would (approved=%s)', async (approved, wire) => {
+        const boundary = createBoundary();
+        await boundary.requestApproval(OWNED);
+        expect(await boundary.answerFromMessenger(approved)).toEqual({ applied: true });
+        // `decline`, never `cancel`: the turn goes on without this one command.
+        expect(boundary.decisions()).toEqual([wire]);
     });
 
     it('publishes nothing for another thread carrying the same turn id', async () => {

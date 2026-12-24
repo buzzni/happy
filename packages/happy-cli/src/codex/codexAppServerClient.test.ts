@@ -1306,7 +1306,7 @@ describe('CodexAppServerClient sandbox integration', () => {
         const client = new CodexAppServerClient();
         client.setOutputStorageGate({ wait: async () => {}, onFailure: vi.fn() });
         client.setApprovalHandler(async () => 'denied', () => permissions.closeForShutdown());
-        installCodexUserInputBoundary({ client, permissionHandler: permissions, session: session as any, protocolTurnId: () => 'protocol-turn' });
+        installCodexUserInputBoundary({ client, permissionHandler: permissions, session: session as any, protocolTurnFor: () => ({ turnId: 'protocol-turn', requestId: null }) });
         await client.connect(); (client as any)._threadId = 'thread';
         pushJsonLine(proc.stdout, { id: 83, method: 'item/tool/requestUserInput', params: {
             threadId: 'thread', turnId: 'turn', itemId: 'item', questions: [

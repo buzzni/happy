@@ -137,8 +137,7 @@ export function installCodexApprovalBoundary(options: CodexApprovalBoundaryOptio
         /*
          * Guidance is attributed here and carried into `handleToolCall`, which publishes it once
          * the pending request exists. Nothing is published from this function, so there is no
-         * ordering for a caller to get wrong. Codex approvals are never externally answerable;
-         * this is guidance only, and a refusal to attribute means silence.
+         * ordering for a caller to get wrong. A refusal to attribute means silence.
          */
         const channelTurn = codexApprovalChannelTurn({
             approval: { turnId: params.turnId, threadId: params.threadId },

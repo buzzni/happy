@@ -20,10 +20,18 @@ import {
     channelApprovalEvent,
     channelApprovalWithdrawnEvent,
 } from '@/channel/channelApprovalEvent';
-import type { ChannelPermissionBinding } from '@/channel/channelPermissionBinding';
+import {
+    channelClaimMatches,
+    externalAnswerCarriesPersistentGrant,
+    isChannelQuestionTool,
+    isExternallyAnswerableTool,
+    type ChannelPermissionAnswerShape,
+    type ChannelPermissionBinding,
+} from '@/channel/channelPermissionBinding';
+import { CHANNEL_QUESTION_METHOD, channelQuestionAnswers, type ChannelQuestionMessage } from '@/channel/channelQuestionAnswer';
 import { createEnvelope } from '@slopus/happy-wire';
 import { APPROVAL_TIMEOUT_ABORT_REASON, type PermissionPolicyMeta, type PolicyApprovalAnswer, type PolicyApprover } from '@/toolPolicy/policyGate';
-import type { PermissionResolution } from '@/utils/permissionResolution';
+import type { PermissionAck, PermissionResolution } from '@/utils/permissionResolution';
 
 // Re-export types for backwards compatibility
 export type { PermissionResult, PendingRequest };
@@ -66,13 +74,8 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
 
     /**
      * Prompts whose wait has been published to a messenger, by permission id
-     * (Saycode specs/desktop-messenger-channels — R8/R9).
-     *
-     * Every entry is `answerable: false`. Codex registers no dedicated `channel-permission` RPC at
-     * all, so an external answer has no route here in the first place; the flag is what makes that
-     * explicit rather than incidental, and it is why every Codex observation is `desktop-only`
-     * rather than `generic`. Approving a Codex prompt from a messenger is not supported, and this
-     * is only the guidance that says the turn is waiting and to go to Desktop.
+     * (Saycode specs/desktop-messenger-channels — R8/R9). An answer must reproduce the binding
+     * recorded here, through the same two methods the Claude handler registers.
      */
     private readonly channelBindings = new Map<string, ChannelPermissionBinding>();
 
@@ -102,6 +105,7 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
      */
     private observeChannelWait(input: {
         permissionId: string;
+        toolName: string;
         turnId: string;
         channelRequestId: string | null;
         runtimeId: string;
@@ -111,7 +115,8 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
             turnId: input.turnId,
             channelRequestId: input.channelRequestId,
             runtimeId: input.runtimeId,
-            answerable: false,
+            answerable: isExternallyAnswerableTool(input.toolName),
+            question: isChannelQuestionTool(input.toolName),
         };
         const observation = buildChannelApprovalObservation(binding);
         // An in-app prompt resolves to null here: it belongs to the Desktop user, and pointing a
@@ -120,6 +125,41 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
         this.channelBindings.set(input.permissionId, binding);
         this.session.sendSessionProtocolMessage(
             createEnvelope('agent', channelApprovalEvent(observation, Date.now())),
+        );
+    }
+
+    /**
+     * The two messenger answer methods, with the Claude handler's guarantees: the whole claim is
+     * checked before anything is consumed, a decision carries nothing but itself, and a question is
+     * answered only by one of its own options. Both end in `answerPermission`, where one answer wins.
+     */
+    protected override setupRpcHandler(): void {
+        super.setupRpcHandler();
+        const refused: PermissionAck = { applied: false, reason: 'unknown-request' };
+        this.session.rpcHandlerManager.registerHandler<ChannelPermissionAnswerShape & Pick<ChannelQuestionMessage, 'id' | 'channelClaim'> & { approved?: unknown }, PermissionAck>(
+            'channel-permission',
+            async (message) => {
+                const { id, approved } = message;
+                // No longer waiting: the shared path says whether it was answered or never known.
+                if (!this.pendingRequests.has(id)) return this.answerPermission({ id, approved: false });
+                if (typeof approved !== 'boolean' || externalAnswerCarriesPersistentGrant(message)) return refused;
+                if (!channelClaimMatches(this.channelBindings.get(id), id, message.channelClaim, 'decision').ok) return refused;
+                // `denied` is explicit, as the app's own button sends it: without a decision a denial
+                // reads as `abort` here, which would end the turn instead of declining one call.
+                return this.answerPermission({ id, approved, decision: approved ? 'approved' : 'denied' });
+            },
+        );
+        this.session.rpcHandlerManager.registerHandler<ChannelQuestionMessage, PermissionAck>(
+            CHANNEL_QUESTION_METHOD,
+            async (message) => {
+                const pending = this.pendingRequests.get(message.id);
+                if (!pending) return this.answerPermission({ id: message.id, approved: false });
+                if (!channelClaimMatches(this.channelBindings.get(message.id), message.id, message.channelClaim, 'question').ok) return refused;
+                const answers = channelQuestionAnswers(pending.input, message);
+                return answers
+                    ? this.answerPermission({ id: message.id, approved: true, decision: 'approved', updatedInput: { answers } })
+                    : refused;
+            },
         );
     }
 
@@ -303,6 +343,7 @@ export class CodexPermissionHandler extends BasePermissionHandler implements Pol
                 try {
                     this.observeChannelWait({
                         permissionId: toolCallId,
+                        toolName,
                         turnId: context.channelTurn.turnId,
                         channelRequestId: context.channelTurn.channelRequestId,
                         runtimeId: context.channelTurn.runtimeId,
