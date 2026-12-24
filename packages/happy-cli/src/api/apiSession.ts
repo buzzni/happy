@@ -1877,14 +1877,15 @@ export class ApiSessionClient extends EventEmitter {
      * Tells the daemon when this PC's own Claude login ran out, so schedules on this conversation wait for the reset
      * (Saycode specs/scheduled-usage-limit-hold). A session on a token of its own (an organization account, an API key)
      * says nothing about that login's limit, and organization accounts already move to another one by themselves. An
-     * answer ends the wait whichever account gave it.
+     * answer ends the wait whichever account gave it, and so does a failure of another kind: the limit did not stop that turn.
      */
     private reportUsageLimit(envelope: SessionEnvelope): void {
         const { ev } = envelope;
         if (envelope.role !== 'agent' || envelope.subagent || ev.t !== 'turn-end') return;
         const limited = ev.status === 'failed' && ev.failureReason === 'usage_limit' && ev.resetsAt !== undefined
             && !CLAUDE_AUTH_OVERRIDE_ENV_KEYS.some((key) => process.env[key]);
-        if (!limited && !(ev.status === 'completed' && this.usageLimitMayBeHeld)) return;
+        const other = ev.status === 'completed' || (ev.status === 'failed' && ev.failureReason !== 'usage_limit');
+        if (!limited && !(other && this.usageLimitMayBeHeld)) return;
         this.usageLimitMayBeHeld = limited;
         void notifyDaemonUsageLimit(this.sessionId, limited ? ev.resetsAt! : null).catch((error) => {
             logger.debug('[API] Usage limit not reported', { error: String(error) });

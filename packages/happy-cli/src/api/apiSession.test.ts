@@ -2913,6 +2913,12 @@ describe('ApiSessionClient v3 messages API migration', () => {
             vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'organization-token');
             end(client, 'turn-8', { status: 'completed' });
             expect(mockNotifyDaemonUsageLimit).toHaveBeenLastCalledWith('test-session-id', null);
+
+            // A later failure of another kind is not the limit's, so its alert must not name the limit.
+            vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', '');
+            end(client, 'turn-9', limit);
+            end(client, 'turn-10', { status: 'failed', failureReason: 'provider_unavailable' });
+            expect(mockNotifyDaemonUsageLimit).toHaveBeenLastCalledWith('test-session-id', null);
         } finally { vi.unstubAllEnvs(); }
     });
 
