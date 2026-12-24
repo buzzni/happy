@@ -2456,6 +2456,7 @@ export async function runCodex(opts: {
         expectedConnectors: readExpectedConnectors(),
         expectedMcpServices: readExpectedMcpServices(),
         configuredServerNames: Object.keys(mcpServers),
+        integrationRule: currentIntegrationRule(),
     });
     const listConfiguredExternalServices = (mcpServers: Record<string, unknown>) => listExpectedMcpServices({
         expectedConnectors: [],
@@ -2464,7 +2465,7 @@ export async function runCodex(opts: {
     });
     const buildConnectorGuidance = (mcpServers: Record<string, unknown>) => buildConnectorToolGuidance(
         listExternalServices(mcpServers),
-        { connectorPlatformConfigured: isConnectorPlatformConfigured() },
+        { connectorPlatformConfigured: isConnectorPlatformConfigured(), integrationRule: currentIntegrationRule() },
     );
     // The app-server gets this environment (codexAppServerClient); it does not change while this process runs.
     const envKeyGuidance = buildAgentEnvKeyGuidance({

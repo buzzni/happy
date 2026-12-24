@@ -3067,6 +3067,33 @@ describe('client-turn prompt blocks on a running provider', () => {
         expect(sent).toEqual(['first', `${guide}\n\nhow do I open settings?`, 'thanks']);
     });
 
+    // aplus-dev-studio-desktop specs/org-integration-control R39 — the administrator stops allowing Notion while the
+    // conversation is open: its tools leave with the next turn's sync, and the prompt it started with does not say why.
+    it('tells the model about an integration rule that changed after the conversation started', async () => {
+        const { recordIntegrationPolicy, resetIntegrationPolicyForTest } = await import('@/integrationPolicy/rule');
+        const root = mkdtempSync(join(tmpdir(), 'claude-연동-rule-'));
+        const allow = (...allowed: string[]) => recordIntegrationPolicy('token-a', { kind: 'response', body: { integrationPolicy: { version: 1, allowed, customMcp: false } } }, root);
+        vi.stubEnv('HAPPY_APLUS_MCP_CONFIG_URL', 'https://studio.test/api/me/mcp-config');
+        resetIntegrationPolicyForTest();
+        allow('connector:notion');
+        try {
+            const { sent, options } = await sentFor([
+                { message: '첫 질문', mode: started },
+                { message: '이어서', mode: started },
+                { get message() { allow(); return '해당 내용 노션에 정리해줘'; }, mode: started },
+            ]);
+
+            expect(options.appendSystemPrompt).toContain('Connectors it allows: notion.');
+            expect(sent.slice(0, 2)).toEqual(['첫 질문', '이어서']);
+            expect(sent[2]).toContain('Connectors it allows: none.');
+            expect(sent[2]).toMatch(/해당 내용 노션에 정리해줘$/);
+        } finally {
+            vi.unstubAllEnvs();
+            resetIntegrationPolicyForTest();
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+
     it('keeps the typed text in a separate block from scoped reference material', async () => {
         const marked = { ...withGuide, sessionPromptHash: 'profile', turnOnlyPromptTokens: [guide.split(':')[2]] };
         const { sent } = await sentFor([{ message: '문서 수정', mode: marked }, { message: '안녕', mode: started }]);
