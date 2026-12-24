@@ -26,6 +26,11 @@ export type LaunchMcpServer = (
 ) & {
     /** The extension that added it, which the organization's integration rule allows it by (org-integration-control R13). */
     extensionId?: string
+    /**
+     * The Saycode feature it is, which the organization's integration rule allows it by (`saycode:<id>`). Only Say
+     * Browser's own loopback server carries one (Desktop specs/org-integration-control).
+     */
+    featureId?: 'say-browser'
 }
 
 export type LaunchMcpDropReason = 'name-conflict' | 'invalid' | 'unsupported-agent'
@@ -107,6 +112,16 @@ function withExtension(server: LaunchMcpServer | null, value: unknown): LaunchMc
 }
 
 /**
+ * Say Browser's feature is kept only on the server Desktop runs for it, `http://127.0.0.1:<port>/mcp` exactly, so a
+ * remote or any other server cannot pass the organization's rule by claiming it. Anywhere else it is read as none.
+ */
+function withFeature(server: LaunchMcpServer | null, value: unknown): LaunchMcpServer | null {
+    if (!server || server.transport !== 'http' || !isRecord(value) || value.featureId !== 'say-browser') return server
+    const { port } = new URL(server.url)
+    return server.url === `http://127.0.0.1${port ? `:${port}` : ''}/mcp` ? { ...server, featureId: 'say-browser' } : server
+}
+
+/**
  * The RPC boundary. Absent stays absent (today's behaviour). Each entry is kept or dropped as
  * `invalid` on its own — never thrown, so a bad entry neither fails the launch nor reaches an error
  * message. The first 8 valid entries are kept; later ones are dropped as `invalid`.
@@ -116,7 +131,7 @@ export function parseLaunchMcpServers(raw: unknown): LaunchMcpRequest | undefine
     const request: LaunchMcpRequest = { servers: {}, dropped: [] }
     if (!isRecord(raw)) return request
     for (const [name, value] of Object.entries(raw)) {
-        const entry = NAME.test(name) ? withExtension(parseEntry(value), value) : null
+        const entry = NAME.test(name) ? withFeature(withExtension(parseEntry(value), value), value) : null
         if (entry && Object.keys(request.servers).length < MAX_SERVERS) request.servers[name] = entry
         else request.dropped.push({ name: name.slice(0, MAX_REPORTED_NAME), reason: 'invalid' })
     }

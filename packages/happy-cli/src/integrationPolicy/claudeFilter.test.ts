@@ -98,4 +98,16 @@ describe('createClaudeMcpCallCheck', () => {
         await expect(check('notes')).resolves.toBe('조직에서 허용하지 않은 연동입니다: notes (extension:acme.notes)');
         await expect(check('search')).resolves.toBeNull();
     });
+
+    it('refuses a call to Say Browser by its name and key when the organization does not allow it (Desktop org-integration-control)', async () => {
+        const dirs = fixture();
+        const launchServers = () => ({
+            say_browser_0123456789abcdef: { transport: 'http' as const, url: 'http://127.0.0.1:53127/mcp', featureId: 'say-browser' as const },
+        });
+        const refusing = createClaudeMcpCallCheck({ ...dirs, rule: () => rule, isSaycodeServer: () => false, launchServers });
+        const allowing = createClaudeMcpCallCheck({ ...dirs, rule: () => ({ ...rule, allowed: new Set(['saycode:say-browser']) }), isSaycodeServer: () => false, launchServers });
+
+        await expect(refusing('say_browser_0123456789abcdef')).resolves.toBe('조직에서 허용하지 않은 연동입니다: 세이브라우저 (saycode:say-browser)');
+        await expect(allowing('say_browser_0123456789abcdef')).resolves.toBeNull();
+    });
 });

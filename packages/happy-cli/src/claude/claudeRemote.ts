@@ -85,7 +85,7 @@ import { CLAUDE_TRANSIENT_CONTINUE_PROMPT } from './claudeTransientRetry';
 import type { ClaudeOutputFormat } from './structuredOutput';
 import { applyAppProfile, type ClaudeAppProfile } from './appProfile';
 import { filterClaudeIntegrations, readClaudeIntegrations } from '@/integrationPolicy/claudeFilter';
-import { blockedLaunchMcpServers, cuaShadowBlocked } from '@/integrationPolicy/identity';
+import { blockedLaunchMcpServers, cuaShadowBlocked, launchMcpServerLabel } from '@/integrationPolicy/identity';
 import { CUA_DRIVER_SERVER } from '@/toolPolicy/cuaShadow';
 import { integrationReportRequested, reportIntegrations } from '@/integrationPolicy/report';
 import { currentIntegrationRule, defaultIntegrationPolicyDir, notedLaunchMcpServers } from '@/integrationPolicy/rule';
@@ -635,7 +635,7 @@ async function runClaudeRemote(
     if (cuaShadowBlocked(integrationRule, mergedMcpServers)) delete mergedMcpServers[CUA_DRIVER_SERVER];
     const blocked = [
         ...(integrationFilter?.blocked ?? []).map(item => ({ key: item.key, label: item.kind === 'plugin' ? `${item.name} 플러그인` : `${item.name} MCP` })),
-        ...launchBlocked.map(name => ({ key: `launch:${name}`, label: `${name} 확장 MCP` })),
+        ...launchBlocked.map(name => ({ key: `launch:${name}`, label: `${launchMcpServerLabel(name, notedLaunchMcpServers()[name])} MCP` })),
     ];
     if (blocked.length) {
         logger.debug(`[integration-policy] turned off ${blocked.map(item => item.key).join(', ')}`);

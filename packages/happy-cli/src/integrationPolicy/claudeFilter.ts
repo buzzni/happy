@@ -107,6 +107,7 @@ export function createClaudeMcpCallCheck(input: {
             const launched = input.launchServers?.() ?? {};
             const injected = Object.hasOwn(launched, serverName) ? launched[serverName] : undefined;
             if (!injected || launchMcpEntryAllowed(rule, injected)) return null;
+            if (injected.featureId) return `조직에서 허용하지 않은 연동입니다: 세이브라우저 (saycode:${injected.featureId})`;
             return `조직에서 허용하지 않은 연동입니다: ${serverName} (${injected.extensionId ? `extension:${injected.extensionId}` : mcpServerKey(injected) ?? '식별할 수 없는 서버'})`;
         }
         const key = mcpServerKey(configured[serverName]);

@@ -28,13 +28,20 @@ export function mcpEntryAllowed(rule: IntegrationRule | null, raw: unknown): boo
 }
 
 /**
- * R13 — a server a Desktop extension added to this launch is allowed with its extension. Without one (an older
- * Desktop sends none) it is judged by what it runs, like any other entry.
+ * R13 — a server a Desktop extension added to this launch is allowed with its extension, and Say Browser's own
+ * server with `saycode:say-browser` (Desktop specs/org-integration-control) whatever port it has. Without either
+ * (an older Desktop sends none) it is judged by what it runs, like any other entry.
  */
 export function launchMcpEntryAllowed(rule: IntegrationRule | null, entry: LaunchMcpServer): boolean {
     if (!rule) return true;
     if (entry.extensionId !== undefined && integrationAllowed(rule, `extension:${entry.extensionId}`)) return true;
+    if (entry.featureId !== undefined && integrationAllowed(rule, `saycode:${entry.featureId}`)) return true;
     return mcpEntryAllowed(rule, entry);
+}
+
+/** How the notice of a turned-off launch server names it: Say Browser by its name, others as the extension of that name. */
+export function launchMcpServerLabel(name: string, entry: LaunchMcpServer | undefined): string {
+    return entry?.featureId === 'say-browser' ? '세이브라우저' : `${name} 확장`;
 }
 
 /**

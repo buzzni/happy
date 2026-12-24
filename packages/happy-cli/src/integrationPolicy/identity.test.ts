@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { claudeCuaShadowEntry } from '@/toolPolicy/cuaShadow';
-import { blockedLaunchMcpServers, cuaShadowBlocked, hostMcpEntryAllowed, launchMcpEntryAllowed, mcpServerKey, pluginKey } from './identity';
+import { blockedLaunchMcpServers, cuaShadowBlocked, hostMcpEntryAllowed, launchMcpEntryAllowed, launchMcpServerLabel, mcpServerKey, pluginKey } from './identity';
 
 describe('mcpServerKey', () => {
     it('names a remote server by host and path, without query or trailing slash', () => {
@@ -133,5 +133,36 @@ describe('cuaShadowBlocked', () => {
 
         expect(cuaShadowBlocked(rule, { 'cua-driver': { type: 'http', url: 'https://mcp.example.com/cua' } })).toBe(false);
         expect(cuaShadowBlocked(rule, {})).toBe(false);
+    });
+});
+
+/**
+ * Desktop specs/org-integration-control — Say Browser's own server is allowed by one key the organization's
+ * console offers, `saycode:say-browser`, whatever port it was given this time.
+ */
+describe('Say Browser by its feature', () => {
+    const allowing = { allowed: new Set(['saycode:say-browser']), customMcp: false };
+    const other = { allowed: new Set(['connector:notion']), customMcp: false };
+    const sayBrowser = { transport: 'http' as const, url: 'http://127.0.0.1:53127/mcp', headers: { Authorization: 'Bearer x' }, featureId: 'say-browser' as const };
+    const launch = { say_browser_0123456789abcdef: sayBrowser };
+    const loaded = { say_browser_0123456789abcdef: { type: 'http', url: 'http://127.0.0.1:53127/mcp', headers: { Authorization: 'Bearer x' } } };
+
+    it('is allowed when the organization allows Say Browser, and not otherwise', () => {
+        expect(launchMcpEntryAllowed(allowing, sayBrowser)).toBe(true);
+        expect(launchMcpEntryAllowed(other, sayBrowser)).toBe(false);
+        expect(launchMcpEntryAllowed(null, sayBrowser)).toBe(true);
+    });
+
+    it('is left in or turned off at launch, and judged the same through host_tool', () => {
+        expect(blockedLaunchMcpServers(allowing, launch, loaded)).toEqual([]);
+        expect(blockedLaunchMcpServers(other, launch, loaded)).toEqual(['say_browser_0123456789abcdef']);
+        expect(hostMcpEntryAllowed(allowing, launch, 'say_browser_0123456789abcdef', loaded.say_browser_0123456789abcdef)).toBe(true);
+        expect(hostMcpEntryAllowed(other, launch, 'say_browser_0123456789abcdef', loaded.say_browser_0123456789abcdef)).toBe(false);
+    });
+
+    it('is named Say Browser where a turned-off server is announced', () => {
+        expect(launchMcpServerLabel('say_browser_0123456789abcdef', sayBrowser)).toBe('세이브라우저');
+        expect(launchMcpServerLabel('docs', { transport: 'stdio', command: 'npx', args: ['@acme/docs'], extensionId: 'acme.tools' })).toBe('docs 확장');
+        expect(launchMcpServerLabel('docs', undefined)).toBe('docs 확장');
     });
 });
