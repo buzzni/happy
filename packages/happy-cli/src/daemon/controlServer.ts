@@ -133,6 +133,7 @@ export function startDaemonControlServer({
   onHappySessionWebhook,
   onHappySessionRuntime = () => {},
   onAutomationTurnResult = () => {},
+  onUsageLimit = () => {},
   portRegistry,
   browserBridge,
   allowedRoot = homedir(),
@@ -205,6 +206,8 @@ export function startDaemonControlServer({
    * delivers. Only the cut answer travels (`automationTurnTracker`).
    */
   onAutomationTurnResult?: (sessionId: string, result: AutomationTurnResult) => void;
+  /** A turn refused for a usage limit (epoch seconds of its reset), or null once one completed. */
+  onUsageLimit?: (sessionId: string, resetsAt: number | null) => void;
   portRegistry: PortRegistry;
   browserBridge?: BrowserBridge;
   /** `/terminal` PTY cwd fallback boundary (decideTerminalCwd) — same value
@@ -520,6 +523,13 @@ export function startDaemonControlServer({
     }, async (request) => {
       const { sessionId, ...result } = request.body;
       onAutomationTurnResult(sessionId, result);
+      return { status: 'ok' as const };
+    });
+
+    typed.post('/session-usage-limit', {
+      schema: { body: z.object({ sessionId: z.string().min(1).max(200), resetsAt: z.number().int().positive().nullable() }).strict() },
+    }, async (request) => {
+      onUsageLimit(request.body.sessionId, request.body.resetsAt);
       return { status: 'ok' as const };
     });
 

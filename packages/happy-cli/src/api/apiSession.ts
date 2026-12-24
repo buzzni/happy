@@ -44,7 +44,8 @@ import {
     type ClaudeSessionProtocolState,
 } from '@/claude/utils/sessionProtocolMapper';
 import { InvalidateSync } from '@/utils/sync';
-import { notifyDaemonAutomationTurnResult, notifyDaemonSessionRuntime } from '@/daemon/controlClient';
+import { notifyDaemonAutomationTurnResult, notifyDaemonSessionRuntime, notifyDaemonUsageLimit } from '@/daemon/controlClient';
+import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from '@/claude/utils/claudeAuthOverrideEnv';
 import { AutomationTurnTracker, automationRunIdFromLocalKey, type AutomationTurnResult } from './automationTurnTracker';
 import axios from 'axios';
 import {
@@ -687,6 +688,8 @@ export class ApiSessionClient extends EventEmitter {
     private terminalScreen: boolean | undefined;
     /** The turn answering a daemon-delivered scheduled prompt (Saycode specs/_archive/automation-result-delivery). */
     private readonly automationTurns = new AutomationTurnTracker();
+    /** The daemon may hold a usage limit for this conversation, from this process or an earlier one. */
+    private usageLimitMayBeHeld = true;
     /** A temporary API failure is waiting to be retried by the engine (specs claude-transient-retry). */
     private transientRetryPending = false;
     /** The waiting retry was just dispatched, so its turn answers a carried scheduled run. */
@@ -1871,6 +1874,25 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     /**
+     * Tells the daemon when this PC's own Claude login ran out, so schedules on this conversation wait for the reset
+     * (Saycode specs/scheduled-usage-limit-hold). A session on a token of its own (an organization account, an API key)
+     * says nothing about that login's limit, and organization accounts already move to another one by themselves. An
+     * answer ends the wait whichever account gave it, and so does a failure of another kind: the limit did not stop that turn.
+     */
+    private reportUsageLimit(envelope: SessionEnvelope): void {
+        const { ev } = envelope;
+        if (envelope.role !== 'agent' || envelope.subagent || ev.t !== 'turn-end') return;
+        const limited = ev.status === 'failed' && ev.failureReason === 'usage_limit' && ev.resetsAt !== undefined
+            && !CLAUDE_AUTH_OVERRIDE_ENV_KEYS.some((key) => process.env[key]);
+        const other = ev.status === 'completed' || (ev.status === 'failed' && ev.failureReason !== 'usage_limit');
+        if (!limited && !(other && this.usageLimitMayBeHeld)) return;
+        this.usageLimitMayBeHeld = limited;
+        void notifyDaemonUsageLimit(this.sessionId, limited ? ev.resetsAt! : null).catch((error) => {
+            logger.debug('[API] Usage limit not reported', { error: String(error) });
+        });
+    }
+
+    /**
      * Whether the engine is waiting to retry a temporary API failure by itself. A wait that ends
      * without the retry being dispatched (stopped, replaced, given up) leaves a carried scheduled
      * run with no turn to settle it, so it is settled as the failure it was.
@@ -2111,6 +2133,7 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private applySessionProtocolRuntimeSideEffects(envelope: SessionEnvelope) {
+        this.reportUsageLimit(envelope);
         const settledAutomationTurn = this.automationTurns.observe(envelope);
         if (settledAutomationTurn?.status === 'failed') {
             // The launcher decides on a retry right after it closes the turn; ask once it has.

@@ -357,6 +357,8 @@ import {
 import { createServerAutomationRuntimeStore } from './automations/serverAutomationRuntimeStore';
 import { createAutomationDeliveryCoordinator, type AutomationDeliveryOutcome, type AutomationDeliveryRequest } from './automations/automationDelivery';
 import { createAutomationDeliveryStore } from './automations/automationDeliveryStore';
+import { createUsageLimitHolds } from './automations/usageLimitHolds';
+import { readLiveOauthAccount } from '@/claude/aiAuthObservation';
 import { fetchAutomationProjectEnvironment } from './automations/automationProjectEnvironment';
 import {
   runServerAutomationTick,
@@ -4660,8 +4662,17 @@ export async function startDaemon(): Promise<void> {
     let automationDeliverySend: ((request: AutomationDeliveryRequest, onRefused: (code: string) => void) => Promise<AutomationDeliveryOutcome>) | null = null;
     // Saycode specs/automation-result-delivery-shared-pc R4 — set once the server connection exists below.
     let automationDeliveryRecord: ((runId: string, code: string | null) => void) | null = null;
+    // Saycode specs/scheduled-usage-limit-hold — keyed to the login sessions on this PC share.
+    const usageLimitHolds = createUsageLimitHolds({
+      readAccount: async () => {
+        const account = await readLiveOauthAccount({ env: process.env, homeDir: os.homedir(), readFile: (file) => fs.readFile(file, 'utf8') });
+        return account && JSON.stringify([account.email, account.organizationUuid]);
+      },
+      now: () => Date.now(),
+    });
     const automationDelivery = createAutomationDeliveryCoordinator({
       machineId,
+      hitUsageLimit: usageLimitHolds.hitLimit,
       store: createAutomationDeliveryStore({ filePath: join(configuration.happyHomeDir, 'automation-delivery.json') }),
       payloadFor: (automationId) => {
         const automation = serverAutomationCache.read().automations.find((item) => item.automationId === automationId);
@@ -4963,6 +4974,7 @@ export async function startDaemon(): Promise<void> {
         void automationDelivery.turnFinished({ sessionId, result })
           .catch((error) => logger.debug(`[DAEMON RUN] [automation-delivery] turn result not handled: ${error}`));
       },
+      onUsageLimit: usageLimitHolds.report,
       portRegistry,
       browserBridge,
       browserLocalSetup,
@@ -6168,6 +6180,7 @@ export async function startDaemon(): Promise<void> {
         }),
         isSessionRunning: isAutomationSessionRunning,
         isSessionWaitingForUser: isAutomationSessionWaitingForUser,
+        usageLimitHold: usageLimitHolds.held,
         getSessionRuntime: sessionId => getCurrentChildren().find(child => child.happySessionId === sessionId)?.runtime,
         stopSession: (sessionId) => {
           stopSession(sessionId, {
