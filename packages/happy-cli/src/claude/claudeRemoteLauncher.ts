@@ -208,7 +208,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         // Stop means stop: a retry waiting to fire must not restart the work (and exit/switch end it too).
         transientRetry.cancel();
         personalFallback?.cancelPending();
-        if (personalLogin === 'refused') personalLogin = 'usable';
+        forgetRefusedTurn();
         setupTokenSwitching?.cancelForStop();
         if (abortController && !abortController.signal.aborted) {
             /*
@@ -230,7 +230,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         session.client.markCurrentTurnAborted?.(); // optional: test doubles of the client omit it; the abort must not depend on it
         session.onAbort();
         personalFallback?.cancelPending();
-        if (personalLogin === 'refused') personalLogin = 'usable';
+        forgetRefusedTurn();
         setupTokenSwitching?.cancelForStop();
         /*
          * Only a retry was waiting (specs/claude-transient-retry R5a): the stop ends the wait. The
@@ -602,6 +602,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
      * 'renewed': the refused turn already went on once by itself; not again until an answer came through.
      */
     let personalLogin: 'usable' | 'refused' | 'renewed' = 'usable';
+    /** Stop means stop: neither a login being read nor a continuation waiting for its provider may run the refused turn again. */
+    const forgetRefusedTurn = () => { personalLogin = 'usable'; continuation = null; };
     const notePersonalLoginRefused = () => {
         if (personalFallback?.identity() && !providerStale() && personalLogin === 'usable') personalLogin = 'refused';
     };
@@ -614,11 +616,12 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     const renewPersonalLogin = (): Promise<boolean> => personalRenewal ??= (async () => {
         const fallback = personalFallback;
         if (!fallback || personalLogin !== 'refused') return false;
-        const generation = fallback.generation();
+        const generation = fallback.generation(), answered = dispatchedTurnAnswered;
         await fallback.beforeUserTurn().catch(() => logger.debug('[remote]: personal Claude login could not be checked after it was refused'));
         // Stopped by the member meanwhile.
         if (personalLogin !== 'refused') return false;
-        const renewed = fallback.generation() !== generation;
+        // An answered turn leaves nothing to go on with, e.g. when only its background agent was refused.
+        const renewed = fallback.generation() !== generation && !answered;
         personalLogin = renewed ? 'renewed' : 'usable';
         if (renewed) continuation = lastTurnMode;
         return renewed;
@@ -628,6 +631,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         ownMessage = message.channelRequestId === undefined && message.mode.personalClaude !== undefined;
         if (ownMessage) personalClaude = message.mode.personalClaude;
         try {
+            // One check at a time: a second one is refused, and this message with it.
+            await personalRenewal;
             await personalFallback?.beforeUserTurn();
             if (message.channelRequestId && personalFallback?.identity()) throw new PersonalClaudeRecheckRequired();
         } catch (error) {
@@ -764,6 +769,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     delete process.env[SETUP_TOKEN_RESUME_REBOUND_ENV];
     /** Whether this generation's provider process has started (its `system/init` arrived). */
     let providerRunning = false;
+    /** The provider runs a turn, sent or opened by itself (e.g. a background report), that has no result yet. */
+    let providerTurnOpen = false;
     /** The mode the last turn ran with, across provider restarts — the continuation of a refused turn reuses it. */
     let lastTurnMode: EnhancedMode | null = null;
     /** The setup-token binding (or shared-PC account) the running provider started with; usage is booked to it, not to a later switch. */
@@ -876,6 +883,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         }
         if (message.type === 'system' && message.subtype === 'init') {
             providerRunning = true;
+            providerTurnOpen = true;
             heldRequest = null;
             heldRequestRetried = false;
             if (!providerStale()) chosenAccountPending = false;
@@ -938,6 +946,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             lastResultInterrupted = result.subtype === 'error_during_execution';
             lastTurnFailure = turnFailureReasons.settle(message);
             dispatchedTurnAnswered = lastResultSucceeded;
+            providerTurnOpen = false;
             const notSignedIn = claudeNotSignedInNotice(result);
             if (lastResultSucceeded) { personalLogin = 'usable'; lastOrganizationAuthenticationFailed = false; personalFallback?.noteOrganizationAuthentication(false); }
             if (notSignedIn) session.client.sendSessionEvent({ type: 'message', message: notSignedIn });
@@ -1166,7 +1175,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
          * to a provider. A generation that ends before then (a held-back message) starts warm again.
          */
         let warmStart = session.appWarm ?? null;
-        const dispatchTurn = () => { lastResultInterrupted = false; dispatchedTurnAnswered = false; transientRetry.turnStarted(); turnFailureReasons.turnStarted(); lastTurnFailure = undefined; drain?.dispatched(); warmStart = null; };
+        const dispatchTurn = () => { lastResultInterrupted = false; dispatchedTurnAnswered = false; providerTurnOpen = true; transientRetry.turnStarted(); turnFailureReasons.turnStarted(); lastTurnFailure = undefined; drain?.dispatched(); warmStart = null; };
 
         // Track session ID to detect when it actually changes
         // This prevents context loss when mode changes (permission mode, model, etc.)
@@ -1335,6 +1344,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                 modeHash = launchModeHash(warm.mode);
             }
             providerRunning = false;
+            providerTurnOpen = false;
             // Capture authority before the first thinking callback, which can precede system/init.
             providerBinding = runningAuthority();
             providerActivityBinding = personalFallback?.identity() ? undefined : process.env[SETUP_TOKEN_BINDING_ENV];
@@ -1347,7 +1357,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             let credentialRestartClose: ReturnType<typeof setTimeout> | undefined;
             /** This generation was closed to restart on other credentials, not stopped by the member. */
             let closedForNewCredentials = false;
-            /** This provider has no input to answer any more and only has to end. */
+            /** This provider's input was ended for a restart on other credentials. */
             let askedToLeave = false;
             /**
              * Ends this provider's input so the next one starts on other credentials. Claude Code keeps running after
@@ -2169,8 +2179,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         const checkpointFailure = moved ? null : describeCheckpointFailure(e);
                         launchFailure = moved ? null : checkpointFailure ?? (dispatchedTurnAnswered ? null : refusalNotice);
                         if (!moved && !checkpointFailure && !dispatchedTurnAnswered) launchFailureReason = refusalReason;
-                    // A provider that only had to end does so with its last refused answer, as one does once the conversation left the organization.
-                    } else if (!leftOrganization() && !askedToLeave) {
+                    // A provider that was asked to end loses nothing by how it goes, and repeats its last refused answer; one that dies in a turn of its own did fail.
+                    } else if (!leftOrganization() && !(askedToLeave && !providerTurnOpen)) {
                         const checkpointFailure = describeCheckpointFailure(e);
                         launchFailure = checkpointFailure ?? describeClaudeLaunchFailure(e);
                         if (!checkpointFailure) launchFailureReason = claudeLaunchFailureReason(e);

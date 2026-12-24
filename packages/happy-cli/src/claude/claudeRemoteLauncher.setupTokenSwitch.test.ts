@@ -2263,6 +2263,8 @@ describe('going on after the organization took the account of this conversation 
         stopTask?(taskId: string): Promise<void>;
         /** Keeps the first provider's process running after its input ended, as background work does; what it still reports then. */
         lingers?: Promise<readonly unknown[] | void>;
+        /** What the first provider's background work reports while it waits for its next input. */
+        reports?: Promise<unknown[]>;
         session?: Record<string, unknown>;
     };
     /** The real launcher over a scripted provider, ended once the providers received `inputs` inputs. */
@@ -2297,7 +2299,16 @@ describe('going on after the organization took the account of this conversation 
             const nth = generations.length;
             let lastError: string | undefined;
             return Object.assign((async function* () {
-                for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
+                // Like the real SDK, a stop ends the provider at once instead of leaving it waiting for its next input.
+                const inputsOf = (prompt as AsyncIterable<SDKUserMessage>)[Symbol.asyncIterator](), closed = launch!.abortController!.signal;
+                const stopped = new Promise<{ done: true; value: undefined }>(resolve => closed.addEventListener('abort', () => resolve({ done: true, value: undefined }), { once: true }));
+                let reports = nth === 1 ? options.reports : undefined;
+                for (let input: ReturnType<typeof inputsOf.next> | undefined;;) {
+                    const next = await Promise.race([input ??= inputsOf.next(), stopped, ...(reports ? [reports] : [])]);
+                    if (Array.isArray(next)) { reports = undefined; yield* next; continue; }
+                    if (next.done) break;
+                    const message = next.value;
+                    input = undefined;
                     // Like the real CLI, a provider reports `init` only once its first message arrived.
                     if (!generation.inputs.length) yield { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [], apiKeySource: 'none' };
                     const text = String(message.message.content);
@@ -2313,8 +2324,8 @@ describe('going on after the organization took the account of this conversation 
                     if (nth === 1 && options.exits) return;
                 }
                 if (nth === 1 && options.lingers) {
-                    const closed = launch!.abortController!.signal;
-                    yield* await Promise.race([options.lingers, new Promise<void>(resolve => closed.addEventListener('abort', () => resolve(), { once: true }))]) ?? [];
+                    const rest = await Promise.race([options.lingers, stopped]);
+                    for (const event of Array.isArray(rest) ? rest : []) { if (event instanceof Error) throw event; yield event; }
                 }
                 // Claude Code 2.1.337 leaves with an error once its input ends when its last answer was one, and SDK 0.3.346 throws it (not for a stop).
                 if (lastError !== undefined && !launch?.abortController?.signal.aborted) throw new Error(`Claude Code returned an error result: ${lastError}`);
@@ -2865,25 +2876,89 @@ describe('going on after the organization took the account of this conversation 
             expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'new-login', inputs: ['second'] }]);
         });
 
-        it('does not continue a turn stopped while the login was read', async () => {
-            let read!: () => void;
-            const c = conversation('bound', 2, { reply: (input, nth) => {
-                if (nth > 1) return answered(input);
-                vi.mocked(readPersonalClaudeCredential).mockImplementationOnce(() => new Promise(resolve => {
-                    read = () => resolve({ accountRef, label: 'pe…@example.test', accessToken: 'new-login', expiresAt: Date.now() + 600_000 }); }));
-                return unauthorized;
-            } });
+        /** Holds the next read of the login until it is released. */
+        const holdLogin = () => {
+            let release: (() => void) | undefined;
+            vi.mocked(readPersonalClaudeCredential).mockImplementationOnce(() => new Promise(resolve => {
+                release = () => { login('new-login'); resolve({ accountRef, label: 'pe…@example.test', accessToken: 'new-login', expiresAt: Date.now() + 600_000 }); };
+            }));
+            return { held: () => vi.waitFor(() => expect(release).toBeTypeOf('function')), release: () => release!() };
+        };
+        const init = { type: 'system', subtype: 'init', session_id: '', tools: [], mcp_servers: [], apiKeySource: 'none' };
+
+        it('does not continue a turn stopped while the login was read, and runs a message sent right after the stop', async () => {
+            let read!: ReturnType<typeof holdLogin>;
+            const c = conversation('bound', 2, { reply: (input, nth) => { if (nth > 1) return answered(input); read = holdLogin(); return unauthorized; } });
             c.queue.push('first', MODE);
             const running = c.run();
-            await vi.waitFor(() => expect(read).toBeTypeOf('function'));
+            await vi.waitFor(() => expect(read).toBeDefined());
+            await read.held();
             c.stop();
-            login('new-login');
-            read();
+            c.queue.push('second', MODE);
             await settled();
-            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }]);
+            read.release();
+            await running;
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'new-login', inputs: ['second'] }]);
+            expect(c.failures()).toEqual([]);
+        });
+
+        it('does not continue a turn stopped while the refused provider was still leaving', async () => {
+            const c = conversation('bound', 2, { lingers: new Promise(() => {}), reply: (input, nth) => { if (nth > 1) return answered(input); login('new-login'); return unauthorized; } });
+            c.queue.push('first', MODE);
+            const running = c.run();
+            await vi.waitFor(() => expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('new-login'));
+            await settled();
+            const waits = vi.spyOn(c.queue, 'waitForMessagesAndGetAsString');
+            c.stop();
+            // The next provider waits for input, or was already given the stopped turn to go on with.
+            await vi.waitFor(() => expect(waits).toHaveBeenCalled());
+            await settled();
+            expect(runs(c).flatMap(({ inputs }) => inputs)).toEqual(['first']);
             c.queue.push('second', MODE);
             await running;
-            expect(runs(c).slice(1)).toEqual([{ token: 'new-login', inputs: ['second'] }]);
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'new-login', inputs: ['second'] }]);
+        });
+
+        it('runs a message that arrives while the login is read after a turn the provider opened itself', async () => {
+            let read!: ReturnType<typeof holdLogin>;
+            let report!: (events: unknown[]) => void;
+            const c = conversation('bound', 2, { reports: new Promise(resolve => { report = resolve; }), reply: input => answered(input) });
+            c.queue.push('first', MODE);
+            const running = c.run();
+            // The answered provider already waits for the next message when its background work reports.
+            await vi.waitFor(() => expect(c.generations).toHaveLength(1));
+            await settled();
+            read = holdLogin();
+            report([init, ...unauthorized]);
+            await read.held();
+            c.queue.push('second', MODE);
+            await settled();
+            read.release();
+            await running;
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'new-login', inputs: ['second'] }]);
+            expect(c.failures()).toEqual([]);
+        });
+
+        it('still reports a provider that dies in a turn of its own after it was asked to leave', async () => {
+            const c = conversation('bound', 2, { lingers: Promise.resolve([init, assistant('own-turn'), new Error('provider killed')]),
+                reply: (input, nth) => { if (nth === 1) { login('new-login'); c.queue.push('second', MODE); } return answered(input); } });
+            c.queue.push('first', MODE);
+            await c.run();
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'new-login', inputs: ['second'] }]);
+            expect(c.failures()).toEqual([describeClaudeLaunchFailure(new Error('provider killed'))]);
+            expect(c.client.failClaudeLaunchTurn).toHaveBeenCalledOnce();
+        });
+
+        it('does not continue an answered turn when only its background agent was refused', async () => {
+            const c = conversation('bound', 2, { onFailure: () => c.queue.push('second', MODE), reply: (input, nth) => {
+                if (nth > 1) return answered(input);
+                login('new-login');
+                return [...answered(input), { ...unauthorized[0], parent_tool_use_id: 'toolu_background' }, new Error('provider killed')];
+            } });
+            c.queue.push('first', MODE);
+            await c.run();
+            expect(runs(c)).toEqual([{ token: 'old-login', inputs: ['first'] }, { token: 'new-login', inputs: ['second'] }]);
+            expect(c.failures()).toHaveLength(1);
         });
     });
 });
