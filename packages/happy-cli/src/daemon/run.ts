@@ -184,7 +184,6 @@ import { isOrgEndpointBoundMetadata, orgEndpointParentRefusal } from './orgEndpo
 import { createSetupTokenCapacityFence, proveCapacityProcessesStopped } from './setupTokenCapacityFence';
 import { createCollectorSchedule } from './collectorSchedule';
 import { createMemberAiQuotaSchedule } from './memberAiQuotaSchedule';
-import { readClaudeQuota, readCodexQuota } from '@/usage/localAiQuota';
 import { createLocalAiUsageCollector } from '@/usage/localAiUsage';
 import { freshResumeSelection, organizationResumeRefusal, resumeSetupTokenEnvironment, shareResumeInFlight, type ResumeAuthRequirement, type ResumedCredentials } from './resumeSetupTokenRebind';
 import type { AiAuthSource } from '@/usage/aiAuthSource';
@@ -5675,7 +5674,9 @@ export async function startDaemon(): Promise<void> {
     const localAiUsage = createLocalAiUsageCollector({ claudeDir: process.env.CLAUDE_CONFIG_DIR || join(os.homedir(), '.claude'),
       codexDir: process.env.CODEX_HOME || join(os.homedir(), '.codex'), statePath: join(configuration.happyHomeDir, 'member-ai-usage.json') });
     const memberAiQuotaSchedule = createMemberAiQuotaSchedule({ studioOrigin: trustedStudioOrigin, machineId, bearer: () => credentials.token, fetch,
-      readers: [() => readClaudeQuota(), () => readCodexQuota()], collectUsage: input => localAiUsage.collect(input) });
+      // Loaded on the first read: conversations import this module too and must not pay for the Claude Agent SDK.
+      readers: [async () => (await import('@/usage/localAiQuota')).readClaudeQuota(), async () => (await import('@/usage/localAiQuota')).readCodexQuota()],
+      collectUsage: input => localAiUsage.collect(input) });
     const memberAiQuotaTimer = setInterval(() => {
       if (apiMachine.getConnectionHealth().connected) void memberAiQuotaSchedule.tick();
     }, 60_000);
