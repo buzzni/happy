@@ -921,6 +921,14 @@ the conversation left, the daemon still passes `delivery`, `finish` and `lost` c
 reports to Studio, which frees a run's seat only on those.
 [Policy](https://github.com/buzzni/aplus-dev-studio-desktop/blob/main/docs/processes/setup-token-execution.md).
 
+A conversation on personal Claude holds a copy of that login's access token, which a login
+renewed elsewhere revokes. A new message re-reads it before it runs; an answered question or
+long work does not. When Claude refuses the copy, the turn boundary makes the same check
+(authority first, same account only, no refresh token): if it brought another credential, the
+provider restarts on it and the refused turn continues once by itself, not again until an
+answer came through. With the same credential, after a stop, or without authority the turn
+stays failed.
+
 ## Shared-machine setup-token rotation v2
 
 Core owns this boundary because it controls credential custody and authoritative execution.
