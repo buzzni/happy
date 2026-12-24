@@ -154,6 +154,18 @@ describe('channelSupport approvals capability', () => {
         }
     });
 
+    it('keeps the questions block, and refuses a malformed one', () => {
+        const parse = (questions: unknown) => MachineMetadataSchema.safeParse({
+            ...base, channelSupport: { protocolVersion: 1, engines: ['claude'], questions },
+        });
+        const parsed = parse({ protocolVersion: 1, engines: ['claude'] });
+        // A field missing from the schema is stripped, and Desktop would then never show the button.
+        expect(parsed.success && parsed.data.channelSupport?.questions).toEqual({ protocolVersion: 1, engines: ['claude'] });
+        for (const questions of [{ engines: ['claude'] }, { protocolVersion: 2, engines: ['claude'] }, { protocolVersion: 1 }, true]) {
+            expect(parse(questions).success, JSON.stringify(questions)).toBe(false);
+        }
+    });
+
     it('refuses an engine name outside the known set', () => {
         const parsed = MachineMetadataSchema.safeParse({
             ...base,

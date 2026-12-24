@@ -238,6 +238,15 @@ export const MachineMetadataSchema = z.object({
       protocolVersion: z.literal(1),
       engines: z.array(z.enum(['claude', 'codex', 'gemini', 'openclaw', 'opencode', 'grok'])),
     }).optional(),
+    /**
+     * Answering a single-choice question from a messenger with the `channel-question` RPC
+     * (Saycode specs/channel-dm-approval-details R11). Its own axis for the same reason: absence
+     * means the button would do nothing, so Desktop shows the question without one.
+     */
+    questions: z.object({
+      protocolVersion: z.literal(1),
+      engines: z.array(z.enum(['claude', 'codex', 'gemini', 'openclaw', 'opencode', 'grok'])),
+    }).optional(),
   }).optional(),
   /**
    * The daemon channel host (Saycode specs/happy-cli-channel-host, R16).

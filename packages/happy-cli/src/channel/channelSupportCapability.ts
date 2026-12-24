@@ -31,4 +31,6 @@ export const CHANNEL_SUPPORT_CAPABILITY: NonNullable<MachineMetadata['channelSup
   protocolVersion: 1,
   engines: ['claude', 'codex'],
   approvals: { protocolVersion: 1, engines: ['claude'] },
+  // `channel-question`: who takes one option of a single-choice question as the answer.
+  questions: { protocolVersion: 1, engines: ['claude'] },
 };
