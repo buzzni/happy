@@ -943,6 +943,9 @@ export type AgentGoalStatus = {
     }
 );
 
+/** What a 1:1 messenger conversation may answer: a yes/no, or one option of a single-choice question. */
+export type MessengerAnswer = 'approval' | 'question'
+
 export type AgentState = {
   controlledByUser?: boolean | null | undefined
   requests?: {
@@ -958,6 +961,12 @@ export type AgentState = {
        * to the moment they first saw the request rather than comparing clocks.
        */
       expiresAt?: number
+      /**
+       * Saycode specs/channel-dm-approval-details R17·R18 — this process takes such an answer to this request from
+       * the 1:1 messenger conversation that asked, beyond what the `channel-permission` event's `kind` says.
+       * On the request, not the machine: a process started before an update must not have buttons offered for it.
+       */
+      messengerAnswer?: MessengerAnswer
     }
   }
   completedRequests?: {
@@ -974,6 +983,8 @@ export type AgentState = {
       allowTools?: string[]
       /** codexcli-approval-session-binding plan §3.4 — which path settled it. Older clients ignore it. */
       resolution?: PermissionResolution
+      /** Saycode specs/channel-dm-approval-details T18 — the option a messenger answer picked, so the app can show it. */
+      answers?: Record<string, string>
     }
   }
   agentGoalStatus?: AgentGoalStatus

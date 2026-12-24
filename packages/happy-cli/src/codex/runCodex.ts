@@ -2028,8 +2028,8 @@ export async function runCodex(opts: {
     // Approval handler: routes server → client approval requests to our permission handler.
     // Installed from its own module so the path an app-server request takes is the tested one.
     installCodexUserInputBoundary({ client, permissionHandler, session,
-        protocolTurnId: nativeTurnId => codexProtocolTurnFor({ currentTurnId,
-            providerTurnToProtocol: codexProviderTurnToProtocol }, nativeTurnId)?.turnId,
+        protocolTurnFor: nativeTurnId => codexProtocolTurnFor({ currentTurnId, currentRequestId: codexCurrentRequestId,
+            providerTurnToProtocol: codexProviderTurnToProtocol }, nativeTurnId),
     });
     installCodexApprovalBoundary({
         // The boundary installs the handler; shutdown also needs the pending-approval

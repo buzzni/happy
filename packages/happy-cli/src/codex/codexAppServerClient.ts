@@ -74,6 +74,7 @@ import { CheckpointWriterProcessTree } from '@/checkpoint/checkpointWriterProces
 import { CODEX_INACTIVITY_ABORT_REASON, type CodexInactivityAbortFields } from './codexAbortNotice';
 import { prepareCodexMultiAuthProxy, type PreparedCodexMultiAuthProxy } from './codexMultiAuthProxy';
 import { AGENT_PLAN_PROVIDER_ID } from '@/launcher/agentPlanLaunch';
+import { codexApprovalFitsMessenger } from '@/launcher/codexApproval';
 import { initializeSandbox, wrapForMcpTransport } from '@/sandbox/manager';
 import { MandatorySandboxError, resolveSandboxInitFailureAction, type SandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import { describeSandboxCapabilityFailure, verifySandboxExecutionCapability } from '@/sandbox/executionCapability';
@@ -146,6 +147,8 @@ export type ApprovalHandler = (params: {
     toolName?: string;
     input?: unknown;
     serverName?: string;
+    /** A messenger can show all of what a yes would allow (`codexApprovalFitsMessenger`). Absent: it cannot. */
+    messengerAnswerable?: boolean;
     message?: string;
 }) => Promise<ReviewDecision>;
 
@@ -3611,7 +3614,8 @@ export class CodexAppServerClient {
             return;
         }
         if (method === 'mcpServer/elicitation/request') {
-            const toolName = this.parseToolNameFromElicitationMessage(params?.message) ?? params?.serverName ?? 'McpTool';
+            const namedTool = this.parseToolNameFromElicitationMessage(params?.message);
+            const toolName = namedTool ?? params?.serverName ?? 'McpTool';
             const decision = await this.handleApproval({
                 type: 'mcp',
                 callId: `${params?.serverName ?? 'mcp'}:${id}`,
@@ -3621,6 +3625,7 @@ export class CodexAppServerClient {
                 input: params?._meta?.tool_params ?? {},
                 serverName: params?.serverName,
                 message: params?.message,
+                messengerAnswerable: codexApprovalFitsMessenger({ type: 'mcp', params, toolName: namedTool }),
             });
             this.respond(id, this.mapDecisionToMcpElicitationResponse(decision, params), sourceEpoch);
             return;
@@ -3629,7 +3634,8 @@ export class CodexAppServerClient {
         // Command execution approval
         if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
             const legacy = method === 'execCommandApproval';
-            const callId = params.itemId ?? params.callId ?? String(id);
+            // One item can wait on several callbacks at once; only `approvalId` tells them apart.
+            const callId = params.approvalId ?? params.itemId ?? params.callId ?? String(id);
             const decision = await this.handleApproval({
                 type: 'exec',
                 callId,
@@ -3638,6 +3644,7 @@ export class CodexAppServerClient {
                 command: params.command != null ? [params.command] : [],
                 cwd: params.cwd,
                 reason: params.reason,
+                messengerAnswerable: codexApprovalFitsMessenger({ type: 'exec', params }),
             });
             this.respond(id, { decision: this.mapDecisionToWire(decision, legacy) }, sourceEpoch);
             return;
@@ -3647,15 +3654,17 @@ export class CodexAppServerClient {
         if (method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval') {
             const legacy = method === 'applyPatchApproval';
             const callId = params.itemId ?? params.callId ?? String(id);
+            const fileChanges = params.fileChanges ?? (typeof callId === 'string'
+                ? this.rawFileChangesByItemId.get(callId)
+                : undefined);
             const decision = await this.handleApproval({
                 type: 'patch',
                 callId,
                 turnId: this.extractTurnId(params),
                 threadId: this.extractThreadId(params),
-                fileChanges: params.fileChanges ?? (typeof callId === 'string'
-                    ? this.rawFileChangesByItemId.get(callId)
-                    : undefined),
+                fileChanges,
                 reason: params.reason,
+                messengerAnswerable: codexApprovalFitsMessenger({ type: 'patch', params, fileChanges }),
             });
             this.respond(id, { decision: this.mapDecisionToWire(decision, legacy) }, sourceEpoch);
             return;
