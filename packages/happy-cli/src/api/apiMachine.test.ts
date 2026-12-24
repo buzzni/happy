@@ -3235,6 +3235,16 @@ describe('stop-session verifyExit contract', () => {
         expect(result.message).toBeUndefined();
     });
 
+    // Dropped here, the mode was inferred from the source: a stop that asked to spare a working session forced it.
+    it.each(['if-not-busy', 'if-idle', 'force'])('hands the daemon the %s mode the caller asked for', async (mode) => {
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        const stopSession = vi.fn(() => ({ stopped: false, reason: 'active', guard: 'thinking', activity: { thinking: true, hasOpenToolCall: false, pendingUserInput: false } }));
+        client.setRPCHandlers(handlers({ stopSession }) as any);
+
+        await expect(stopHandler(client)({ sessionId: 'session-1', source: 'desktop-terminal-resume', mode })).resolves.toMatchObject({ stopped: false, reason: 'active' });
+        expect(stopSession).toHaveBeenCalledWith('session-1', { source: 'desktop-terminal-resume', mode });
+    });
+
     it('answers a legacy request exactly as before, with no verification field', async () => {
         const client = new ApiMachineClient('fake-token', makeMachine());
         const stopSessionWithExitVerification = vi.fn();

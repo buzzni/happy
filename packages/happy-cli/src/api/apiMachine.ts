@@ -1823,7 +1823,7 @@ export class ApiMachineClient {
             const context: StopSessionContext = {
                 ...(typeof source === 'string' ? { source } : {}),
                 ...(typeof reason === 'string' ? { reason } : {}),
-                ...(mode === 'force' || mode === 'if-idle' ? { mode } : {}),
+                ...(mode === 'force' || mode === 'if-idle' || mode === 'if-not-busy' ? { mode } : {}),
             };
             const effectiveMode = resolveStopSessionMode(context);
             logger.debug(`[API MACHINE] Stop session request ${sessionId}`, {
