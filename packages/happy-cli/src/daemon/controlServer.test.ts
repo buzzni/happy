@@ -352,12 +352,14 @@ describe('controlServer POST /session-automation-turn', () => {
   let baseUrl: string
   let stopServer: () => Promise<void>
   let results: Array<{ sessionId: string; result: unknown }>
+  let limits: Array<[string, number | null]>
   let controlSecret = ''
   const fetch = makeAuthedFetch(() => controlSecret)
 
   beforeEach(async () => {
     dir = mkdtempSync(path.join(tmpdir(), 'control-server-'))
     results = []
+    limits = []
     const { port, stop, controlSecret: secret } = await startDaemonControlServer({
       getChildren: () => [],
       stopSession: () => ({ stopped: false, reason: 'not-found' }),
@@ -365,6 +367,7 @@ describe('controlServer POST /session-automation-turn', () => {
       requestShutdown: () => {},
       onHappySessionWebhook: () => {},
       onAutomationTurnResult: (sessionId, result) => { results.push({ sessionId, result }) },
+      onUsageLimit: (sessionId, resetsAt) => { limits.push([sessionId, resetsAt]) },
       portRegistry: createPortRegistry({
         filePath: path.join(dir, 'port-registry.json'), portMin: 30000, portMax: 30010, isPortBindable: async () => true,
       }),
@@ -387,6 +390,17 @@ describe('controlServer POST /session-automation-turn', () => {
     const res = await post({ sessionId: 'session-1', runId: 'run-1', status: 'completed', finalAnswer: 'Done.', silent: false })
     expect(res.status).toBe(200)
     expect(results).toEqual([{ sessionId: 'session-1', result: { runId: 'run-1', status: 'completed', finalAnswer: 'Done.', silent: false } }])
+  })
+
+  // Saycode specs/scheduled-usage-limit-hold R1
+  it('hands a usage limit and its end to the daemon, and nothing malformed', async () => {
+    const limit = (body: unknown) => fetch(`${baseUrl}/session-usage-limit`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    })
+    expect((await limit({ sessionId: 'session-1', resetsAt: 1_800_000_000 })).status).toBe(200)
+    expect((await limit({ sessionId: 'session-1', resetsAt: null })).status).toBe(200)
+    expect((await limit({ sessionId: 'session-1', resetsAt: 'soon' })).status).toBe(400)
+    expect(limits).toEqual([['session-1', 1_800_000_000], ['session-1', null]])
   })
 
   it('refuses a report that carries more than the cut answer', async () => {

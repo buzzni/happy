@@ -40,6 +40,7 @@ const {
     mockShouldReconnect,
     mockNotifyDaemonSessionRuntime,
     mockNotifyDaemonAutomationTurnResult,
+    mockNotifyDaemonUsageLimit,
     sessionRpcConfigs,
     sessionRpcMethods,
     registeredCommonHandlers,
@@ -63,6 +64,7 @@ const {
     mockShouldReconnect: vi.fn(() => true),
     mockNotifyDaemonSessionRuntime: vi.fn(async () => ({ status: 'ok' })),
     mockNotifyDaemonAutomationTurnResult: vi.fn(async () => ({ status: 'ok' })),
+    mockNotifyDaemonUsageLimit: vi.fn(async () => ({ status: 'ok' })),
     sessionRpcConfigs: [] as Array<{ requireBoundRequests?: boolean }>,
     sessionRpcMethods: [] as string[],
     registeredCommonHandlers: vi.fn(),
@@ -127,6 +129,7 @@ vi.mock('@/utils/lidState', () => ({
 vi.mock('@/daemon/controlClient', () => ({
     notifyDaemonSessionRuntime: mockNotifyDaemonSessionRuntime,
     notifyDaemonAutomationTurnResult: mockNotifyDaemonAutomationTurnResult,
+    notifyDaemonUsageLimit: mockNotifyDaemonUsageLimit,
 }));
 
 type SocketHandler = (...args: any[]) => void;
@@ -2882,6 +2885,35 @@ describe('ApiSessionClient v3 messages API migration', () => {
         client.sendSessionProtocolMessage(createEnvelope('agent', { t: 'turn-start' }, { turn: 'turn-2' }));
         client.sendSessionProtocolMessage(createEnvelope('agent', { t: 'turn-end', status: 'completed' }, { turn: 'turn-2' }));
         expect(mockNotifyDaemonAutomationTurnResult).toHaveBeenCalledTimes(1);
+    });
+
+    // Saycode specs/scheduled-usage-limit-hold R1
+    it('tells the daemon when the machine login ran out and when it answers again, but not for a token of its own', () => {
+        const end = (client: ApiSessionClient, turn: string, ev: Record<string, unknown>, subagent?: string) => client.sendSessionProtocolMessage(
+            createEnvelope('agent', { t: 'turn-end', ...ev } as never, { turn, ...(subagent ? { subagent } : {}) }));
+        const limit = { status: 'failed', failureReason: 'usage_limit', resetsAt: 1_800_000_000 };
+        for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN']) vi.stubEnv(key, '');
+        try {
+            const client = new ApiSessionClient('fake-token', session);
+            mockNotifyDaemonUsageLimit.mockClear();
+            end(client, 'turn-1', limit);
+            end(client, 'turn-2', { status: 'failed', failureReason: 'usage_limit' });
+            end(client, 'turn-3', { status: 'failed' });
+            end(client, 'turn-4', { status: 'completed' });
+            end(client, 'turn-5', { status: 'completed' });
+            expect(mockNotifyDaemonUsageLimit.mock.calls).toEqual([['test-session-id', 1_800_000_000], ['test-session-id', null]]);
+
+            vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'organization-token');
+            end(client, 'turn-6', limit);
+            expect(mockNotifyDaemonUsageLimit).toHaveBeenCalledTimes(2);
+
+            // Moved to an organization account after the limit: the conversation answers again, so nothing is held.
+            vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', '');
+            end(client, 'turn-7', limit);
+            vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'organization-token');
+            end(client, 'turn-8', { status: 'completed' });
+            expect(mockNotifyDaemonUsageLimit).toHaveBeenLastCalledWith('test-session-id', null);
+        } finally { vi.unstubAllEnvs(); }
     });
 
     it('waits for the automatic retry of a temporary API failure before reporting a scheduled turn', async () => {
