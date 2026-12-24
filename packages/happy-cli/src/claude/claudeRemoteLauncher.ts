@@ -58,6 +58,7 @@ import { cleanupStdinAfterInk } from "@/utils/terminalStdinCleanup";
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources';
 import { createEnvelope, isAutomationExecutionSessionId, type McpRuntimeServerStatus, type SessionTurnFailure, type SessionTurnFailureReason } from '@slopus/happy-wire';
 import { createClaudeTurnFailureReasons } from './claudeTurnFailureReason';
+import { modelRefusalFallbackNotice } from '@/claude/modelRefusalFallback';
 import type { McpRuntimeRecovery } from './mcpRuntimeRecovery';
 import { registerMcpReconnectHandler } from './registerMcpReconnectHandler';
 import { createClaudeBackgroundTaskDetails } from './claudeBackgroundTaskDetails';
@@ -876,6 +877,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         sideQuestion.noteMainMessage(message);
         transientRetry.observe(message);
         turnFailureReasons.observe(message);
+        const refusalFallback = modelRefusalFallbackNotice(message);
+        if (refusalFallback) session.client.sendSessionEvent({ type: 'message', message: refusalFallback });
         // A provider still on the account the session switched away from (e.g. the member's choice mid-turn) speaks for
         // that account: its quota must not move the session off the one it now runs on.
         if (!personalFallback?.identity() && !providerStale() && (message as { type?: unknown }).type === 'rate_limit_event') {
