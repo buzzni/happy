@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { CHAT_ATTACHMENT_MCP_NAME, chatAttachmentLaunchSchema, createChatAttachmentLaunches } from './chatAttachmentLaunch'
-import type { LaunchMcpRequest } from '@/aplus/launchMcpServers'
+import { consumeLaunchMcpServersSeed, prepareLaunchMcpServers, type LaunchMcpRequest } from '@/aplus/launchMcpServers'
+import { blockedLaunchMcpServers } from '@/integrationPolicy/identity'
 
 const scope = { companyId: 'org-1', targetKind: 'personal', targetId: 'chat-1', agent: 'claude' } as const
 const url = 'http://127.0.0.1:32123/mcp'
@@ -34,7 +35,7 @@ describe('Windows chat attachment MCP handoff', () => {
         expect(registry.apply(launch, { ...scope, agent: 'codex' })?.servers).not.toHaveProperty(CHAT_ATTACHMENT_MCP_NAME)
         expect(registry.apply(request(id, 'http://127.0.0.1:38123/mcp'), scope)?.servers).not.toHaveProperty(CHAT_ATTACHMENT_MCP_NAME)
         const prepared = registry.apply(launch, scope)
-        expect(prepared?.servers[CHAT_ATTACHMENT_MCP_NAME]).toEqual({ transport: 'http', url, headers: { Authorization: authorization } })
+        expect(prepared?.servers[CHAT_ATTACHMENT_MCP_NAME]).toEqual({ transport: 'http', url, headers: { Authorization: authorization }, extensionId: 'buzzni.fasoo-inspector' })
         expect(prepared?.servers.other).toEqual(launch.servers.other)
         expect(registry.apply(launch, scope)?.servers).not.toHaveProperty(CHAT_ATTACHMENT_MCP_NAME)
     })
@@ -48,5 +49,18 @@ describe('Windows chat attachment MCP handoff', () => {
         expect(registry.apply(request(id), null)?.servers).not.toHaveProperty(CHAT_ATTACHMENT_MCP_NAME)
         const other: LaunchMcpRequest = { servers: { other: { transport: 'stdio', command: 'other' } }, dropped: [] }
         expect(registry.apply(other, scope)).toBe(other)
+    })
+
+    // Desktop specs/org-integration-control — its port changes at every app start, so its address can never be allowed.
+    it('is allowed in the conversation with the Fasoo inspector, and blocked without it', () => {
+        const registry = createChatAttachmentLaunches()
+        const redeemed = registry.apply(request(registry.stage({ ...scope, url, authorization })!), scope)
+        const { environment } = prepareLaunchMcpServers({ request: redeemed, agent: 'claude', lookupServerNames: async () => null })
+        const launched = consumeLaunchMcpServersSeed({ ...environment })
+        const loaded = { [CHAT_ATTACHMENT_MCP_NAME]: { type: 'http', url, headers: { Authorization: authorization } } }
+        const rule = (...allowed: string[]) => ({ allowed: new Set(allowed), customMcp: false })
+
+        expect(blockedLaunchMcpServers(rule('extension:buzzni.fasoo-inspector'), launched, loaded)).toEqual([])
+        expect(blockedLaunchMcpServers(rule('connector:notion'), launched, loaded)).toEqual([CHAT_ATTACHMENT_MCP_NAME])
     })
 })

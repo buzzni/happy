@@ -52,11 +52,11 @@ import { ORCHESTRATOR_SYSTEM_PROMPT } from "@/orchestrator/workerMcp";
 import { McpRuntimeRecovery } from './mcpRuntimeRecovery';
 import { McpConfigSynchronizer, type McpConfigSource } from './mcpConfigSynchronizer';
 import type { McpRuntimeServerStatus } from '@slopus/happy-wire';
-import { isAutomationExecutionSessionId } from '@slopus/happy-wire';
+import { isAutomationExecutionSessionId, wrapClientTurnPrompt } from '@slopus/happy-wire';
 import { buildWorkerAgents, readWorkerConfigFromEnv } from "@/orchestrator/workerAgents";
 import { buildSkillGovernanceOptions, readSkillGovernanceConfigFromEnv } from "@/orchestrator/skillGovernance";
 import { isConnectorPlatformConfigured, readExpectedConnectors, readExpectedMcpServices } from '@/aplus/fetchAplusMcpServers';
-import { buildConnectorToolGuidance, listExpectedMcpServices } from '@/aplus/connectorToolGuidance';
+import { buildConnectorToolGuidance, integrationPolicyChangeGuidance, listExpectedMcpServices } from '@/aplus/connectorToolGuidance';
 import { buildAgentEnvKeyGuidance } from '@/aplus/agentEnvKeyGuidance';
 import { readEnvKeyReport } from '@/aplus/envKeyReport';
 import { sanitizeChildEnv } from '@/utils/childEnv';
@@ -542,11 +542,13 @@ async function runClaudeRemote(
         ...opts.mcpServers,
         ...(opts.orchestratorMode ? opts.orchestratorMcpServers : {}),
     };
+    const integrationRule = currentIntegrationRule();
     const connectorGuidance = buildConnectorToolGuidance(listExpectedMcpServices({
         expectedConnectors: readExpectedConnectors(),
         expectedMcpServices: readExpectedMcpServices(),
         configuredServerNames: Object.keys(mergedMcpServers),
-    }), { connectorPlatformConfigured: isConnectorPlatformConfigured() });
+        integrationRule,
+    }), { connectorPlatformConfigured: isConnectorPlatformConfigured(), integrationRule });
     // query() hands the agent exactly this (sdk/query.ts). Only the mandatory launcher (encodeLauncherInput) then keeps
     // a fixed set; the write-scope launcher (sessionWriteScopeClaude.ts) passes the environment through.
     const inSessionEnv = sanitizeChildEnv(process.env, { boundary: 'in-session' });
@@ -619,7 +621,6 @@ async function runClaudeRemote(
     // A process sandbox loads no user plugins or servers (`settingSources: []`), so there is nothing to turn off.
     // R14·R29: the same read feeds the organization's report, sent in the background when Studio asked for it.
     const claudeConfigDir = opts.claudeEnvVars?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR;
-    const integrationRule = currentIntegrationRule();
     const reportRequested = integrationReportRequested();
     const integrations = processSandbox || (!integrationRule && !reportRequested) ? [] : await readClaudeIntegrations({
         configDir: claudeConfigDir || join(homedir(), '.claude'),
@@ -884,7 +885,10 @@ function readTurnText(content: unknown): string {
         // A scheduled turn whose result the app sends (Saycode specs/automation-result-channel-delivery R9) carries
         // its guidance the same way: a provider kept for background work never reads a new system prompt.
         carryOverTurn = carryOver.prepare(clientTurnPromptChange(launchedPrompt.provider, turnMode.appendSystemPrompt).added, turnMode.carryOverPromptTokens);
+        // Every turn while it differs: a compaction may drop an earlier one, and a restart puts it in the prompt.
+        const policyChange = integrationPolicyChangeGuidance(integrationRule, currentIntegrationRule());
         const turnPrompt = [
+            policyChange && wrapClientTurnPrompt(policyChange),
             turnMode.saycodePromptBlocks?.automationDelivery === true ? AUTOMATION_DELIVERY_PROMPT : undefined,
             carryOverTurn.send,
             reference,
