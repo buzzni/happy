@@ -301,7 +301,9 @@ export function startDaemonControlServer({
         const path = new URL(request.url, 'http://127.0.0.1').pathname;
         const allowed = new Set(['/session-started', '/session-runtime', '/list', '/spawn-session', '/stop-session', '/stop',
           '/allocate-port', '/release-port', '/get-port', '/port-registry', '/standalone-drain/capabilities',
-          '/standalone-drain/begin', '/standalone-drain/status', '/standalone-drain/commit', '/standalone-drain/terminate']);
+          '/standalone-drain/begin', '/standalone-drain/status', '/standalone-drain/commit', '/standalone-drain/terminate',
+          // Starts nothing on this host: it only holds Desktop's loopback port and secret (30 s).
+          '/local-tools/relay']);
         if (!allowed.has(path)) {
           await reply.code(403).send({ error: 'Endpoint unavailable in the standalone Windows Codex trial',
             code: 'STANDALONE_WINDOWS_TRIAL_UNSUPPORTED' });
