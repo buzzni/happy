@@ -60,6 +60,15 @@ describe('buildConnectorToolGuidance', () => {
             expect(guidance).toContain('GitHub, GitLab');
         });
 
+        // An MCP server the organization registered is expected too, and no rule of theirs turned it off.
+        it('keeps an expected service that failed to load a connection problem', () => {
+            const guidance = buildConnectorToolGuidance(['argos', 'slack'], { integrationRule: rule('connector:slack') });
+
+            expect(guidance).toContain('MCP servers the organization registered');
+            expect(guidance).toContain('The rule blocks none of the expected services listed above');
+            expect(buildConnectorToolGuidance([], { connectorPlatformConfigured: true, integrationRule: rule() })).not.toContain('listed above');
+        });
+
         it('adds nothing for an account under no control', () => {
             expect(buildConnectorToolGuidance(['slack'], { integrationRule: null })).toBe(buildConnectorToolGuidance(['slack']));
         });

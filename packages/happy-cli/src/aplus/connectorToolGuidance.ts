@@ -34,7 +34,7 @@ function integrationPolicyGuidance(rule: IntegrationRule | null | undefined): st
     return [
         `The user's organization controls which service connectors Saycode can use. Connectors it allows: ${allowed.join(', ') || 'none'}.`,
         `Custom MCP connectors the user added: ${rule.customMcp ? 'allowed' : 'not allowed'}.`,
-        'This does not cover GitHub, GitLab, or any service whose tools are present in this session.',
+        'This does not cover GitHub, GitLab, MCP servers the organization registered, or any service whose tools are present in this session.',
         'Any other service connector is not allowed by the organization, even if it was expected or worked earlier in this conversation.',
         'When the user asks to use one, say that their organization has not allowed it and that they need to ask an organization administrator to allow it.',
         'Where the Connectors screen in Saycode offers an "연동 요청" (Request) button next to that connector, they can send the request to the administrator there.',
@@ -72,5 +72,9 @@ export function buildConnectorToolGuidance(
         'Do not recommend claude.ai connector reauthorization as a fix unless the user explicitly asked about that separate integration.',
         'Do not claim that the integration is unsupported solely because its tools are not currently visible.',
         integrationPolicyGuidance(options?.integrationRule),
+        // `listExpectedMcpServices` already left out what the rule turned off: an absent one of these did fail to load.
+        options?.integrationRule && expectedServices.length > 0
+            ? 'The rule blocks none of the expected services listed above; if one of those is absent, it is a configuration, authentication, or runtime problem.'
+            : '',
     ].filter(Boolean).join(' ');
 }
