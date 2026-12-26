@@ -706,6 +706,25 @@ describe('claudeRemote', () => {
             await run({ offTurnTitle, sandboxPolicyMode: 'mandatory', scopeProcessSandbox: { spawn: vi.fn(), close: vi.fn() } });
             expect(offTurnTitle.provide).not.toHaveBeenCalled();
         });
+
+        // Saycode specs/chat-response-wait R8 — with both the job and the standing instruction, the model spent a
+        // round trip calling change_title for a title that was already set: in 92 of 140 sessions over one week
+        // on one machine. The job never failed in those 140.
+        const launchedPrompt = () => vi.mocked(query).mock.calls.at(-1)?.[0].options?.appendSystemPrompt;
+
+        it('starts Claude without the title instruction when the off-turn job titles the chat', async () => {
+            await run({ offTurnTitle: bridge() });
+            expect(launchedPrompt()).toBeTruthy();
+            expect(launchedPrompt()).not.toContain('mcp__happy__change_title');
+        });
+
+        it('keeps the title instruction when nothing titles the chat off the turn', async () => {
+            await run({});
+            expect(launchedPrompt()).toContain('mcp__happy__change_title');
+            // The bridge is there, but this launch does not hand it its options: the job cannot run.
+            await run({ offTurnTitle: bridge(), sandboxPolicyMode: 'mandatory', scopeProcessSandbox: { spawn: vi.fn(), close: vi.fn() } });
+            expect(launchedPrompt()).toContain('mcp__happy__change_title');
+        });
     });
 
     describe('side question channel', () => {

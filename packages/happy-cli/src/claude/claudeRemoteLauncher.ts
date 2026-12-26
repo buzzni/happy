@@ -1882,13 +1882,16 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 if (!keepForBackgroundWork && providerTurnRunning && msg.items?.length) return deferUntilResult(msg);
                                 if (!keepForBackgroundWork) {
                                     // Which part asked for the restart; block tokens are checksums, never prompt text.
+                                    // Then the server sequence numbers of the messages that asked: runClaude logs
+                                    // the sender with the same number when it queues a message.
+                                    const askedBy = (msg.inputs ?? []).flatMap(input => input.kind === 'rest' && input.serverSeq !== null ? [input.serverSeq] : []);
                                     logger.debug(`[remote]: mode has changed, pending message (${[
                                         msg.isolate && 'isolated turn',
                                         engineModeChanged && 'model, effort or blocked tools',
                                         hashChanged && !turnBlocksOnly && (promptChange?.restart
                                             ? `prompt: ${describeClientPromptChange(providerPromptOf(launched), providerPromptOf(msg.mode))}`
                                             : 'another launch setting'),
-                                    ].filter(Boolean).join('; ')})`);
+                                    ].filter(Boolean).join('; ')})${askedBy.length ? ` seq ${askedBy.join(',')}` : ''}`);
                                     pending = msg;
                                     if (orgClamped) orgClampedBatches.add(msg);
                                     drain?.releaseClaim();

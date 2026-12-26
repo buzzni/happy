@@ -1941,6 +1941,8 @@ describe('runClaude remote JSONL scanner', () => {
         expect(queued).toHaveLength(1);
         expect(queued[0].message).toContain('로그인 버튼이 안 눌려');
         expect(queued[0].message).toContain(TITLE_INSTRUCTION);
+        // No job titles this chat, so the loop gets no bridge and Claude starts with the title instruction.
+        expect(harness.loopOptions.offTurnTitle).toBeUndefined();
         await harness.finish();
     });
 
@@ -2377,6 +2379,29 @@ describe('runClaude remote JSONL scanner', () => {
         await harness.finish();
     });
 
+    // Saycode specs/chat-response-wait R3 — the payload line below it is left out in production, so nothing
+    // said which client a message came from when it later restarted Claude.
+    it('logs which client sent a queued message, with the number the restart reason names it by', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        harness.sessionClient.hasTitle.mockReturnValue(true);
+        await vi.waitFor(() => {
+            expect(harness.sessionClient.onUserMessage).toHaveBeenCalled();
+        });
+        const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+        vi.mocked(logger.debug).mockClear();
+
+        await userMessageHandler({ content: { text: '이어서 해 줘' }, serverMessageId: 'm-7', serverSeq: 7, meta: { sentFrom: 'web', turnTrigger: 'user' } });
+        await userMessageHandler({ content: { text: '하나 더' }, meta: {} });
+
+        const lines = vi.mocked(logger.debug).mock.calls.map(([line]) => String(line)).filter((line) => line.includes('user message queued'));
+        expect(lines).toEqual([
+            '[remote]: user message queued (seq 7, from web/user)',
+            '[remote]: user message queued (seq ?, from unknown)',
+        ]);
+        expect(lines.join('\n')).not.toContain('이어서');
+        await harness.finish();
+    });
+
     it('does not append the change_title instruction once the chat already has a title', async () => {
         const harness = await startRemoteRunClaudeHarness();
         harness.sessionClient.hasTitle.mockReturnValue(true);
@@ -2414,6 +2439,7 @@ describe('runClaude remote JSONL scanner', () => {
         const userTurn = queued.find((entry: any) => entry.message.includes('use my own harness'));
         expect(userTurn.message).toContain(TITLE_INSTRUCTION);
         expect(userTurn.mode.saycodeSystemPromptEnabled).toBe(false);
+        expect(harness.loopOptions.offTurnTitle).toBeUndefined();
         await harness.finish();
     });
 
@@ -2757,6 +2783,26 @@ describe('runClaude remote JSONL scanner', () => {
             expect(first.mode.appendSystemPrompt).toContain('이 요청만');
             expect(other.mode.appendSystemPrompt).toBeUndefined();
         } finally { await harness.finish(); }
+    });
+
+    // The bridge leaves the title instruction out of Claude's system prompt, so a failed job must not leave a profile
+    // chat with no title instruction at all.
+    it('gives a profile turn the title instruction once the off-turn title job has failed', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        const covered = vi.spyOn(offTurnTitleModule, 'titleCoveredForTurn').mockReturnValueOnce(true).mockReturnValueOnce(false);
+        try {
+            harness.sessionClient.hasTitle.mockReturnValue(false);
+            Object.assign(harness.sessionClient, { resolveSessionPrompt: async () => '시스템 지침' });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await receive({ content: { text: '첫 요청' }, meta: { sessionPrompt: { v: 1 } } });
+            await receive({ content: { text: '다음 요청' }, meta: { sessionPrompt: { v: 1 } } });
+            const [running, failed] = harness.loopOptions.messageQueue.queue;
+            expect(harness.loopOptions.offTurnTitle).toBeDefined();
+            expect(running.message).toBe('첫 요청');
+            expect(failed.message).toContain('다음 요청');
+            expect(failed.message).toContain(TITLE_INSTRUCTION);
+        } finally { covered.mockRestore(); await harness.finish(); }
     });
 
     it('keeps the latest append prompt when abort resets turn-scoped options', async () => {

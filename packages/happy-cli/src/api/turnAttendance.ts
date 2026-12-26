@@ -124,6 +124,22 @@ export function inputAttendanceFromMeta(meta: unknown, sessionSource?: unknown):
     return 'human';
 }
 
+/**
+ * Who sent one input, as a short label for the log: `sentFrom`, then `/turnTrigger` and `:source` where the
+ * message carries them (`desktop/user`, `daemon:agent-browser`). Names a client chose, never content: each is
+ * cut to 32 characters and to letters, digits, `-` and `_`. Own-property reads, as above.
+ */
+export function describeInputSender(meta: unknown): string {
+    const label = (key: string): string => {
+        const value = meta && typeof meta === 'object' && !Array.isArray(meta) && Object.hasOwn(meta, key)
+            ? (meta as Record<string, unknown>)[key] : undefined;
+        return typeof value === 'string' ? value.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '_') : '';
+    };
+    const turnTrigger = label('turnTrigger');
+    const source = label('source');
+    return `${label('sentFrom') || 'unknown'}${turnTrigger && `/${turnTrigger}`}${source && `:${source}`}`;
+}
+
 /** The inputs of one turn, after the queue batched them. */
 export interface TurnInputs {
     /** The session runs one turn and exits (`exitAfterFirstTurn`): nobody is there, whatever the meta. */

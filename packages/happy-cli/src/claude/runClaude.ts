@@ -31,7 +31,7 @@ import { resolveSessionSandboxConfig } from '@/sandbox/resolveSessionSandboxConf
 import { resolveSessionSandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import { EnhancedMode, PermissionMode } from './loop';
 import { MessageQueue2, type PendingAttachment, type QueueLatencyTrace } from '@/utils/MessageQueue2';
-import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttendance, inputAttendanceFromMeta, TurnAttendanceState } from '@/api/turnAttendance';
+import { consumeDelegatedAttendance, delegatedAttendanceFor, describeInputSender, initialPromptAttendance, inputAttendanceFromMeta, TurnAttendanceState } from '@/api/turnAttendance';
 import { hashObject } from '@/utils/deterministicJson';
 import { specialCommandResponse } from '@/claude/specialCommandResponse';
 import { getEnvironmentInfo } from '@/ui/doctor';
@@ -1947,7 +1947,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             void runtimeGate.admit(() => offTurnTitle.settled(), 'writer').catch(() => logger.warn('[workspace-context] Title writer unconfirmed'));
         }
         // An app session (aplus agent-app-api T5) has no chat to title: the nudge would reach the end user's answer.
-        if (!coveredTitle && !appProfile && profile === undefined) {
+        // A profile turn relies on Claude's standing title instruction, which an eligible launch leaves out for the
+        // off-turn job; once that job fails, this turn's instruction is the only one left.
+        if (!coveredTitle && !appProfile && (profile === undefined || offTurnTitleEligible)) {
             const withTitle = appendTitleInstruction(pushText);
             if (withTitle !== pushText) {
                 pushText = withTitle;
@@ -2017,6 +2019,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             deferredTurn?.rollback();
             throw error;
         }
+        // Kept in production, unlike the payload below: which client a message came from when the launcher later
+        // restarts Claude for it. Its restart reason names the message by the same sequence number.
+        logger.debug(`[remote]: user message queued (seq ${message.serverSeq ?? '?'}, from ${describeInputSender(message.meta)})`);
         logger.debugLargeJson('User message pushed to queue:', safeUserMessageDebugPayload(message))
     }, (error) => {
         if (error instanceof Error && error.message.startsWith('CAPACITY_')) session.sendSessionEvent({ type: 'message', message: describeClaudeLaunchFailure(error) });
@@ -2531,7 +2536,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         sandboxConfig: checkpointComposition.sandboxConfig,
         checkpointComposition,
         hookSettingsPath,
-        offTurnTitle: offTurnTitleBridge,
+        // Only where the job titles the chat: with it, Claude starts without the standing title instruction.
+        offTurnTitle: offTurnTitleEligible ? offTurnTitleBridge : undefined,
         jsRuntime: options.jsRuntime,
         exitAfterFirstTurn,
         outputFormat,
