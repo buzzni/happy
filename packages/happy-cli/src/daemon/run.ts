@@ -83,6 +83,7 @@ import { createMachineControlIo } from '@/datakey/machineControlIo';
 import { configuration } from '@/configuration';
 import { startCaffeinate, stopCaffeinate } from '@/utils/caffeinate';
 import { normalizeSessionSource, type SessionSource } from '@/utils/sessionSource';
+import { capabilitiesBeforeStart } from '@/utils/createSessionMetadata';
 import packageJson from '../../package.json';
 import { getEnvironmentInfo } from '@/ui/doctor';
 import { captureSpawnOutputStdio, closeCapturedSpawnOutputStdio, ownSpawnLogFileName, preflightInstalledHappyCLI, readCapturedSpawnOutputTail, resolveHappyCliSpawnCommand, spawnHappyCLI, startDetachedHappyCLI } from '@/utils/spawnHappyCLI';
@@ -2221,7 +2222,9 @@ export async function startDaemon(): Promise<void> {
       homeDir: os.homedir(), happyHomeDir: configuration.happyHomeDir, happyLibDir: projectPath(), happyToolsDir: join(projectPath(), 'tools', 'unpacked'),
       flavor: options.agent ?? 'claude', startedFromDaemon: true, startedBy: 'daemon', lifecycleState: 'running', lifecycleStateSince: Date.now(),
       // T4RT-03: an owned session's creator and source, as a legacy child records them.
-      ...ownedSessionAuthorship(options) });
+      ...ownedSessionAuthorship(options),
+      // What the child advertises at every start, for a client that writes the first message before the child is up.
+      ...capabilitiesBeforeStart(options.agent ?? 'claude') });
     const persistDaemonCreatedSession = async (session: Session) => {
       // Rotation has already persisted its execution binding; retain that trusted resume state.
       const prior = readPersistedSessions()[session.id];
