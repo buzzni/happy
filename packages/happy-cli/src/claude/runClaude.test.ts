@@ -1941,6 +1941,8 @@ describe('runClaude remote JSONL scanner', () => {
         expect(queued).toHaveLength(1);
         expect(queued[0].message).toContain('로그인 버튼이 안 눌려');
         expect(queued[0].message).toContain(TITLE_INSTRUCTION);
+        // No job titles this chat, so the loop gets no bridge and Claude starts with the title instruction.
+        expect(harness.loopOptions.offTurnTitle).toBeUndefined();
         await harness.finish();
     });
 
@@ -2414,6 +2416,7 @@ describe('runClaude remote JSONL scanner', () => {
         const userTurn = queued.find((entry: any) => entry.message.includes('use my own harness'));
         expect(userTurn.message).toContain(TITLE_INSTRUCTION);
         expect(userTurn.mode.saycodeSystemPromptEnabled).toBe(false);
+        expect(harness.loopOptions.offTurnTitle).toBeUndefined();
         await harness.finish();
     });
 

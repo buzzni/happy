@@ -2531,7 +2531,8 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
         sandboxConfig: checkpointComposition.sandboxConfig,
         checkpointComposition,
         hookSettingsPath,
-        offTurnTitle: offTurnTitleBridge,
+        // Only where the job titles the chat: with it, Claude starts without the standing title instruction.
+        offTurnTitle: offTurnTitleEligible ? offTurnTitleBridge : undefined,
         jsRuntime: options.jsRuntime,
         exitAfterFirstTurn,
         outputFormat,

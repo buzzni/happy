@@ -298,7 +298,10 @@ export async function claudeRemote(opts: {
      * effort are switched in place, as between turns. Everything else stays what the profile fixed. Only with `appProfile`.
      */
     appWarm?: ClaudeAppWarmStart,
-    /** Receives this query's launch options so an off-turn title runs with the same payer and sandbox. */
+    /**
+     * Receives this query's launch options so an off-turn title runs with the same payer and sandbox. Passed only
+     * where the off-turn job titles the chat; a launch that hands it its options starts without the title instruction.
+     */
     offTurnTitle?: ClaudeTitleBridge,
     /** The live query's `/btw` side-question channel, then `null` once the query ends. */
     onSideQuestionChannelReady?: (channel: ClaudeSideQuestionChannel | null) => void,
@@ -576,10 +579,21 @@ async function runClaudeRemote(
     const carryOver = createCarryOverPromptBlocks();
     // Assigned by `withTurnPrompt`, which control-flow narrowing does not follow.
     let carryOverTurn = null as CarryOverTurn | null;
+    // A scoped process sandbox and a managed run keep the in-turn title: their
+    // boundary is the outer process wrapper or the approved plan, which a
+    // second query would not share.
+    // An app session has no chat to title; the side query would also run outside its profile.
+    const titleBridge = !processSandbox && opts.managedRun !== true && !opts.appProfile ? opts.offTurnTitle : undefined;
     const promptOptions = buildClaudeSystemPromptOptions({
         customSystemPrompt: initial.mode.customSystemPrompt,
         appendSystemPrompt: launchedPrompt.provider,
-        chatTitlePrompt: CHAT_TITLE_SYSTEM_PROMPT,
+        /*
+         * The off-turn job titles this chat, so the standing prompt does not ask the model to as well: with both,
+         * the model spent a round trip on a title that was already set (Saycode specs/chat-response-wait R8).
+         * Decided by what this launch is, never by how the job went: a prompt that changes during a conversation
+         * is written to the cache again in full. A failed job leaves the next turn its own title instruction.
+         */
+        chatTitlePrompt: titleBridge ? undefined : CHAT_TITLE_SYSTEM_PROMPT,
         saycodeSystemPrompt: saycodeOwnedSystemPrompt,
         agentOrchestrationPrompt: AGENT_ORCHESTRATION_SYSTEM_PROMPT,
         orchestratorPrompt,
@@ -952,13 +966,8 @@ function readTurnText(content: unknown): string {
         prompt: messages,
         options: sdkOptions,
     });
-    // A scoped process sandbox and a managed run keep the in-turn title: their
-    // boundary is the outer process wrapper or the approved plan, which a
-    // second query would not share.
-    // An app session has no chat to title; the side query would also run outside its profile.
     // Avoid two simultaneous Claude cold starts on Windows. The title keeps the
     // original launch options and never holds up delivery of the main output.
-    const titleBridge = !processSandbox && opts.managedRun !== true && !opts.appProfile ? opts.offTurnTitle : undefined;
     titleBridge?.provide(sdkOptions, process.platform === 'win32');
     // A managed run answers only the prompt its envelope admitted; a side question would be a second one.
     const sideQuestionRequest = opts.managedRun === true ? null : sideQuestionRequestOf(response);
