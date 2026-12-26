@@ -31,7 +31,7 @@ import { resolveSessionSandboxConfig } from '@/sandbox/resolveSessionSandboxConf
 import { resolveSessionSandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import { EnhancedMode, PermissionMode } from './loop';
 import { MessageQueue2, type PendingAttachment, type QueueLatencyTrace } from '@/utils/MessageQueue2';
-import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttendance, inputAttendanceFromMeta, TurnAttendanceState } from '@/api/turnAttendance';
+import { consumeDelegatedAttendance, delegatedAttendanceFor, describeInputSender, initialPromptAttendance, inputAttendanceFromMeta, TurnAttendanceState } from '@/api/turnAttendance';
 import { hashObject } from '@/utils/deterministicJson';
 import { specialCommandResponse } from '@/claude/specialCommandResponse';
 import { getEnvironmentInfo } from '@/ui/doctor';
@@ -2017,6 +2017,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             deferredTurn?.rollback();
             throw error;
         }
+        // Kept in production, unlike the payload below: which client a message came from when the launcher later
+        // restarts Claude for it. Its restart reason names the message by the same sequence number.
+        logger.debug(`[remote]: user message queued (seq ${message.serverSeq ?? '?'}, from ${describeInputSender(message.meta)})`);
         logger.debugLargeJson('User message pushed to queue:', safeUserMessageDebugPayload(message))
     }, (error) => {
         if (error instanceof Error && error.message.startsWith('CAPACITY_')) session.sendSessionEvent({ type: 'message', message: describeClaudeLaunchFailure(error) });

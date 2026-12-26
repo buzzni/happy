@@ -2379,6 +2379,29 @@ describe('runClaude remote JSONL scanner', () => {
         await harness.finish();
     });
 
+    // Saycode specs/chat-response-wait R3 — the payload line below it is left out in production, so nothing
+    // said which client a message came from when it later restarted Claude.
+    it('logs which client sent a queued message, with the number the restart reason names it by', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        harness.sessionClient.hasTitle.mockReturnValue(true);
+        await vi.waitFor(() => {
+            expect(harness.sessionClient.onUserMessage).toHaveBeenCalled();
+        });
+        const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+        vi.mocked(logger.debug).mockClear();
+
+        await userMessageHandler({ content: { text: '이어서 해 줘' }, serverMessageId: 'm-7', serverSeq: 7, meta: { sentFrom: 'web', turnTrigger: 'user' } });
+        await userMessageHandler({ content: { text: '하나 더' }, meta: {} });
+
+        const lines = vi.mocked(logger.debug).mock.calls.map(([line]) => String(line)).filter((line) => line.includes('user message queued'));
+        expect(lines).toEqual([
+            '[remote]: user message queued (seq 7, from web/user)',
+            '[remote]: user message queued (seq ?, from unknown)',
+        ]);
+        expect(lines.join('\n')).not.toContain('이어서');
+        await harness.finish();
+    });
+
     it('does not append the change_title instruction once the chat already has a title', async () => {
         const harness = await startRemoteRunClaudeHarness();
         harness.sessionClient.hasTitle.mockReturnValue(true);

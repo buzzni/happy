@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
     consumeDelegatedAttendance,
     delegatedAttendanceFor,
+    describeInputSender,
     initialPromptAttendance,
     inputAttendanceFromMeta,
     turnAttendance,
@@ -72,6 +73,30 @@ describe('inputAttendanceFromMeta (spec R10a, plan §3.4)', () => {
     it('reads only fields the message itself carries', () => {
         const inherited = Object.create({ turnTrigger: 'schedule' });
         expect(inputAttendanceFromMeta(inherited)).toBe('human');
+    });
+});
+
+// Saycode specs/chat-response-wait R3 — Claude restarts when a message brings another client's instructions.
+// The log said why it restarted, not which client had sent the message.
+describe('describeInputSender', () => {
+    it.each([
+        [{ sentFrom: 'desktop', turnTrigger: 'user' }, 'desktop/user'],
+        [{ sentFrom: 'web' }, 'web'],
+        [{ sentFrom: 'daemon', source: 'agent-browser' }, 'daemon:agent-browser'],
+        [{ sentFrom: 'desktop', turnTrigger: 'autopilot', source: 'x' }, 'desktop/autopilot:x'],
+        [{ turnTrigger: 'schedule' }, 'unknown/schedule'],
+        [{}, 'unknown'],
+        [undefined, 'unknown'],
+        ['desktop', 'unknown'],
+    ])('names the sender of %j as %s', (meta, expected) => {
+        expect(describeInputSender(meta)).toBe(expected);
+    });
+
+    it('keeps three short labels and nothing a client could use to write into the log', () => {
+        expect(describeInputSender({ sentFrom: 'desk top\n[remote]: forged', turnTrigger: '사용자', source: 'a'.repeat(80) }))
+            .toBe(`desk_top__remote___forged/___:${'a'.repeat(32)}`);
+        expect(describeInputSender({ sentFrom: 7, turnTrigger: { a: 1 }, source: '' })).toBe('unknown');
+        expect(describeInputSender(Object.create({ sentFrom: 'inherited' }))).toBe('unknown');
     });
 });
 
