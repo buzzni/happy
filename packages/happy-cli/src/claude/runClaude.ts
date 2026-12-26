@@ -1947,7 +1947,9 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
             void runtimeGate.admit(() => offTurnTitle.settled(), 'writer').catch(() => logger.warn('[workspace-context] Title writer unconfirmed'));
         }
         // An app session (aplus agent-app-api T5) has no chat to title: the nudge would reach the end user's answer.
-        if (!coveredTitle && !appProfile && profile === undefined) {
+        // A profile turn relies on Claude's standing title instruction, which an eligible launch leaves out for the
+        // off-turn job; once that job fails, this turn's instruction is the only one left.
+        if (!coveredTitle && !appProfile && (profile === undefined || offTurnTitleEligible)) {
             const withTitle = appendTitleInstruction(pushText);
             if (withTitle !== pushText) {
                 pushText = withTitle;

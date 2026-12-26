@@ -2785,6 +2785,26 @@ describe('runClaude remote JSONL scanner', () => {
         } finally { await harness.finish(); }
     });
 
+    // The bridge leaves the title instruction out of Claude's system prompt, so a failed job must not leave a profile
+    // chat with no title instruction at all.
+    it('gives a profile turn the title instruction once the off-turn title job has failed', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        const covered = vi.spyOn(offTurnTitleModule, 'titleCoveredForTurn').mockReturnValueOnce(true).mockReturnValueOnce(false);
+        try {
+            harness.sessionClient.hasTitle.mockReturnValue(false);
+            Object.assign(harness.sessionClient, { resolveSessionPrompt: async () => '시스템 지침' });
+            await vi.waitFor(() => expect(harness.sessionClient.onUserMessage).toHaveBeenCalled());
+            const receive = harness.sessionClient.onUserMessage.mock.calls[0][0];
+            await receive({ content: { text: '첫 요청' }, meta: { sessionPrompt: { v: 1 } } });
+            await receive({ content: { text: '다음 요청' }, meta: { sessionPrompt: { v: 1 } } });
+            const [running, failed] = harness.loopOptions.messageQueue.queue;
+            expect(harness.loopOptions.offTurnTitle).toBeDefined();
+            expect(running.message).toBe('첫 요청');
+            expect(failed.message).toContain('다음 요청');
+            expect(failed.message).toContain(TITLE_INSTRUCTION);
+        } finally { covered.mockRestore(); await harness.finish(); }
+    });
+
     it('keeps the latest append prompt when abort resets turn-scoped options', async () => {
         const harness = await startRemoteRunClaudeHarness();
         harness.sessionClient.hasTitle.mockReturnValue(true);
