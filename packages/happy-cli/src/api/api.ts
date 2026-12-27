@@ -442,9 +442,10 @@ export class ApiClient {
           response = await create(retry ? Math.max(1, deadline - Date.now()) : 60_000);
           break;
         } catch (error) {
+          if (!retry) throw error;
           const status = axios.isAxiosError(error) ? error.response?.status : undefined;
           const delay = [1_000, 3_000][attempt];
-          if (!retry || !status || ![502, 503, 504].includes(status)
+          if (!status || ![502, 503, 504].includes(status)
             || !delay || Date.now() + delay >= deadline) throw error;
           logger.debug(`[API] Session creation returned ${status}, retrying in ${delay}ms`);
           await new Promise(resolve => setTimeout(resolve, delay));
