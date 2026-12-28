@@ -470,7 +470,20 @@ function createMcpServer(handlers: HappyServerHandlers): McpServer {
                 theme: z.enum(['light', 'dark']).optional(),
                 id: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional(),
             }).strict(),
-        }, (parameters, extra) => invoke({ action: 'desktop', parameters }, extra.signal));
+        }, (parameters, extra) => {
+            // Desktop #4732 (R20) owns authorization in every session. Its main process asks for consent,
+            // and desktopControls.ts resolves a single-use reference in the live private project.
+            // Deletion, secrets, access changes and approvals have no registered controls. A UUID
+            // alone grants nothing. Unsupported Desktop versions reject the action; never fall back.
+            const { kind, id, text, delta } = parameters;
+            if (kind === 'click' || kind === 'fill' || kind === 'drag' || kind === 'scroll') {
+                const valid = id && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)
+                    && Object.keys(parameters).length === (kind === 'click' ? 2 : 3)
+                    && (kind === 'click' || (kind === 'fill' ? typeof text === 'string' : !!delta));
+                if (!valid) return { isError: true, content: [{ type: 'text' as const, text: 'INVALID_DESKTOP_CONTROL' }] };
+            }
+            return invoke({ action: 'desktop', parameters }, extra.signal);
+        });
         mcp.registerTool('local_tool_control', {
             title: 'Control this computer', description: 'Run a currently approved operation from local_tool_capabilities. Use fresh window/element references; do not bypass native permission prompts. Requires the same authenticated user, machine and conversation on a running Desktop. Cancel releases only this conversation; remote work may remain unconfirmed.',
             inputSchema: z.object({ action: z.enum(['run', 'cancel']), extensionId: z.string().regex(/^[a-z][a-z0-9.-]{1,127}$/), operation: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/).optional(), parameters: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional() }).strict(),
