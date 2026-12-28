@@ -1363,8 +1363,10 @@ describe('ApiMachineClient socket reconnection', () => {
         const machine = makeMachine();
         const client = new ApiMachineClient('fake-token', machine, undefined, undefined, { status: 'running', iosSimulatorAccess: 1 });
         const received: NodeJS.ProcessEnv[] = [];
+        const dispatched = vi.fn();
         client.setRPCHandlers({
             spawnSession: async options => {
+                dispatched();
                 const env = buildSpawnRequestEnvironment({}, options.environmentVariables);
                 applySimulatorLaunch(env, { requested: options[simulatorLaunch] === true,
                     managed: false, writeScope: false, staged: false, automation: false });
@@ -1376,7 +1378,7 @@ describe('ApiMachineClient socket reconnection', () => {
         });
         const spawn = (client as any).rpcHandlerManager.registerHandler.mock.calls
             .find(([method]: [string]) => method === 'spawn-happy-session')[1];
-        const root = { directory: '/work', agent: 'codex', mcpConfigProjectId: 'p', environmentVariables: {
+        const root = { directory: '/work', agent: 'codex', sessionSource: 'user', mcpConfigProjectId: 'p', environmentVariables: {
             SAYCODE_AGENT_DEPTH: '0', SAYCODE_AGENT_ROOT: '/work', SAYCODE_AGENT_ENV: '1',
             HAPPY_PROJECT_SANDBOX_CONFIG: '{"enabled":true}', HAPPY_INITIAL_IOS_SIMULATOR: '1',
         } };
@@ -1386,6 +1388,9 @@ describe('ApiMachineClient socket reconnection', () => {
         expect(received[0]).not.toHaveProperty('HAPPY_INITIAL_IOS_SIMULATOR');
         expect(received[1]).toHaveProperty('HAPPY_INITIAL_IOS_SIMULATOR', '1');
         await expect(spawn({ ...root, iosSimulatorAccess: grant, parentSessionId: 'p' })).rejects.toThrow('IOS_SIMULATOR_UNAVAILABLE');
+        await expect(spawn({ ...root, iosSimulatorAccess: grant, environmentVariables: { SAYCODE_AGENT_DEPTH: '0' } }))
+            .rejects.toThrow('IOS_SIMULATOR_UNAVAILABLE');
+        expect(dispatched).toHaveBeenCalledTimes(2);
         expect(received).toHaveLength(2);
     });
 

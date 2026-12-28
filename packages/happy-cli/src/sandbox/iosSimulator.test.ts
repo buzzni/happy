@@ -6,8 +6,8 @@ import { allowElectronInSeatbelt } from './electronSeatbelt';
 import { applySimulatorLaunch, simulatorLaunch, simulatorRequested, simulatorEnabled, simulatorDeveloperDir } from './iosSimulator';
 import shellquote from 'shell-quote';
 
-const request = { agent: 'codex', mcpConfigProjectId: 'project', iosSimulatorAccess: { machineId: 'mac', projectId: 'project' },
-    environmentVariables: { SAYCODE_AGENT_DEPTH: '0' } };
+const request = { agent: 'codex', sessionSource: 'user', mcpConfigProjectId: 'project', iosSimulatorAccess: { machineId: 'mac', projectId: 'project' },
+    environmentVariables: { SAYCODE_AGENT_DEPTH: '0', HAPPY_PROJECT_SANDBOX_CONFIG: '{"enabled":true}' } };
 const config = SandboxConfigSchema.parse({});
 const seed = { HAPPY_INITIAL_IOS_SIMULATOR: '1' };
 
@@ -16,8 +16,10 @@ describe('iOS simulator access', () => {
         expect(simulatorRequested(request, 'mac')).toBe(true);
         expect(simulatorRequested(request, 'other')).toBe(false);
         for (const change of [{ mcpConfigProjectId: 'other' }, { parentSessionId: 'p' }, { sessionId: 's' },
-            { resumeCodexThreadId: 't' }, { sessionSource: 'schedule' }, { sessionSource: 'fanout' }, { terminalAttach: true },
+            { resumeCodexThreadId: 't' }, { sessionSource: undefined }, { sessionSource: 'schedule' }, { sessionSource: 'fanout' }, { terminalAttach: true },
             { exitAfterFirstTurn: true }, { personalChatId: 'c' }, { environmentVariables: { SAYCODE_AGENT_DEPTH: '1' } },
+            { environmentVariables: { SAYCODE_AGENT_DEPTH: '0' } },
+            { environmentVariables: { SAYCODE_AGENT_DEPTH: '0', HAPPY_PROJECT_SANDBOX_CONFIG: '   ' } },
             { agent: 'claude' }, { iosSimulatorAccess: true }, { appWarm: {} }]) {
             expect(simulatorRequested({ ...request, ...change }, 'mac')).toBe(false);
         }

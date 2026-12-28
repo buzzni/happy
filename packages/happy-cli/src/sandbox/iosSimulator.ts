@@ -10,7 +10,8 @@ export function simulatorRequested(request: Record<string, unknown>, machineId: 
     return !!machineId && target?.machineId === machineId && typeof target.projectId === 'string'
         && !!target.projectId.trim() && target.projectId === request.mcpConfigProjectId
         && request.agent === 'codex' && env?.SAYCODE_AGENT_DEPTH === '0'
-        && (request.sessionSource === undefined || request.sessionSource === 'user')
+        && request.sessionSource === 'user'
+        && typeof env.HAPPY_PROJECT_SANDBOX_CONFIG === 'string' && !!env.HAPPY_PROJECT_SANDBOX_CONFIG.trim()
         && !request.parentSessionId && !request.sessionId && !request.personalChatId
         && !request.resumeCodexThreadId && !request.resumeClaudeSessionId && !request.forkedFromMessageId
         && !request.terminalAttach && !request.exitAfterFirstTurn && !request.appWarm && !request.appProfile
