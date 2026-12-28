@@ -935,6 +935,11 @@ describe('approved Desktop computer tools in the session MCP', () => {
                 expect(requestLocalToolAgent).not.toHaveBeenCalled();
                 await callTool(server, 5, 'desktop_action', { kind: 'inspect' });
                 expect(requestLocalToolAgent).toHaveBeenCalledWith(context, { action: 'desktop', parameters: { kind: 'inspect' } }, expect.any(AbortSignal));
+                for (const parameters of [{ kind: 'click', id: 'control' }, { kind: 'fill', id: 'control', text: '한글' },
+                    { kind: 'drag', id: 'control', delta: -40 }, { kind: 'scroll', id: 'control', delta: 300 }]) {
+                    await callTool(server, 6, 'desktop_action', parameters);
+                    expect(requestLocalToolAgent).toHaveBeenLastCalledWith(context, { action: 'desktop', parameters }, expect.any(AbortSignal));
+                }
             }
         } finally {
             server.stop();
