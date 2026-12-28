@@ -941,7 +941,7 @@ describe('approved Desktop computer tools in the session MCP', () => {
                 }
                 expect(requestLocalToolAgent).toHaveBeenCalledTimes(1);
                 const id = '89c6ec4f-8753-45c1-a358-46528e499489';
-                for (const parameters of [{ kind: 'click', id }, { kind: 'fill', id, text: '한글' },
+                for (const parameters of [{ kind: 'start', text: '변경을 검토해 주세요', model: 'claude-opus-5-6', effort: 'high' }, { kind: 'click', id }, { kind: 'fill', id, text: '한글' },
                     { kind: 'drag', id, delta: -40 }, { kind: 'scroll', id, delta: 300 }]) {
                     await callTool(server, 6, 'desktop_action', parameters);
                     expect(requestLocalToolAgent).toHaveBeenLastCalledWith(context, { action: 'desktop', parameters }, expect.any(AbortSignal));
