@@ -7,7 +7,7 @@ const request = z.object({
   issuer: z.string().url().max(2048), userId: z.string().min(1).max(128),
   grant: z.string().min(1).max(16384), provider: z.enum(['claude', 'codex']),
 }).strict()
-const descriptor = z.object({ version: z.literal(1), port: z.number().int().min(1).max(65535), secret: z.string().regex(/^[a-f0-9]{64}$/) })
+const descriptor = z.object({ version: z.literal(1), readOnlyPolicy: z.literal(1).optional(), port: z.number().int().min(1).max(65535), secret: z.string().regex(/^[a-f0-9]{64}$/) })
 const record = z.discriminatedUnion('state', [
   z.object({ state: z.literal('on'), at: z.number().finite().nonnegative() }),
   z.object({ state: z.literal('off'), at: z.number().finite().nonnegative(), source: z.literal('disconnect') }),
@@ -27,6 +27,8 @@ export async function checkPersonalAiPolicy(raw: unknown, machineId: string) {
   let bridge
   try {
     bridge = descriptor.parse(JSON.parse(await readFile(join(homedir(), '.aplus', 'personal-ai-registration-bridge.json'), 'utf8')))
+    // Older bridges ignore readOnly. Do not send a grant to one through a read RPC.
+    if (bridge.readOnlyPolicy !== 1) return { status: 'legacy' }
   } catch (error) {
     return { status: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'invalid' }
   }
