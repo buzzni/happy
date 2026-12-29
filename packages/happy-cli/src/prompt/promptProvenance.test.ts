@@ -214,6 +214,8 @@ describe('standingPromptUpdate', () => {
     expect(update).toContain('새 안내');
     expect(update).toContain('- 이전 안내');
     expect(update).not.toMatch(/공통|둘째 줄/);
+    // Measured against the launched prompt only, so it must also take back what an earlier update added.
+    expect(update).toContain('any earlier replacement');
   });
 
   it('says nothing when both sides hold the same paragraphs, in a wrapper or another order', () => {

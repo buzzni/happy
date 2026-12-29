@@ -185,7 +185,7 @@ export function standingPromptUpdate(launched: string | undefined, next: string 
     .map((opening) => `- ${opening.length > 80 ? `${opening.slice(0, 80)}…` : opening}`);
   if (added.length === 0 && dropped.length === 0) return undefined;
   return [
-    'The standing instructions from the app changed after this process started. From this request on, the following replaces what the system prompt says.',
+    'The standing instructions from the app changed after this process started. From this request on, the following replaces what the system prompt says and any earlier replacement.',
     ...(dropped.length ? [`These system prompt paragraphs, named by how they begin, do not apply:\n${dropped.join('\n')}`] : []),
     ...(added.length ? ['These instructions apply:', ...added] : []),
   ].join('\n\n');
