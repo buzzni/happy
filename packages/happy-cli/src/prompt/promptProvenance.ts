@@ -191,8 +191,11 @@ export function standingPromptUpdate(launched: string | undefined, next: string 
   ].join('\n\n');
 }
 
+/** In front of an update that differs from the last one sent: each update is measured against the launched prompt only. */
+export const STANDING_PROMPT_SUPERSEDED = 'The replacement sent with an earlier request no longer applies.';
+
 /** Once, on the first turn back on the launched instructions: the model otherwise keeps following the last update. */
-export const STANDING_PROMPT_RESTORED = 'The standing instructions in the system prompt apply again in full. The replacement sent with an earlier request no longer applies.';
+export const STANDING_PROMPT_RESTORED = `The standing instructions in the system prompt apply again in full. ${STANDING_PROMPT_SUPERSEDED}`;
 
 export const clientTurnBlockToken = (block: string) => /^<!-- saycode:client-turn-prompt:([a-z0-9]+-[a-z0-9]+):start -->/.exec(block)?.[1] ?? '?';
 
