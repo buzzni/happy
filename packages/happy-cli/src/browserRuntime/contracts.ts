@@ -376,6 +376,7 @@ export interface TaskEvent {
 // ---------------------------------------------------------------------------
 
 export interface ObservedElement {
+    context?: string
     ref: ElementRef
     role: string
     name: string
