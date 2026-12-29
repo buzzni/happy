@@ -45,6 +45,8 @@ const ELEMENT_NAMING = String.raw`    // Containers get refs so a later observe 
 ${pageCoreV1}
     const rowOf = element => element.closest('tr,li,[role=row],[role=listitem],[role=option]')
     const rowTexts = new WeakMap()
+    // Countdowns and elapsed times tick inside a record without replacing it ("00:09:59", "10분 30초", "3 min").
+    const TICKING = /\d+(?:\s*:\s*\d+)+|\d+\s*(?:초|분|시간|일|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|[smhd])(?![a-z])/gi
     function rowText(row) {
         if (rowTexts.has(row)) return rowTexts.get(row)
         const walker = row.ownerDocument.createTreeWalker(row, 4)
@@ -53,7 +55,7 @@ ${pageCoreV1}
             const node = walker.currentNode
             const dynamic = node.parentElement?.closest('time,script,style,textarea,[aria-live],[role=status],[role=timer]')
             if (!dynamic || dynamic === row || !row.contains(dynamic)) {
-                text += node.textContent.trim().slice(0, 200 - text.length) + ' '
+                text += node.textContent.trim().replace(TICKING, '#').slice(0, 200 - text.length) + ' '
             }
         }
         rowTexts.set(row, text)

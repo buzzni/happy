@@ -103,6 +103,10 @@ describe.skipIf(!chromePath)('CdpDriver (real Chrome)', () => {
           <li><button onmouseover="this.nextSibling.textContent='완료'">진행</button><span role="status">대기</span></li>
           <li id="row-0" aria-rowindex="1"><button onmouseover="this.nextSibling.textContent='다른 주문'">행교체</button><span>기존 주문</span></li>
           <ul aria-live="polite"><li><button onmouseover="this.nextSibling.textContent='다른 주문'">목록교체</button><span>기존 주문</span></li></ul></body>`)
+        a.route('/countdown-deals', `${HIT_SCRIPT}<body><ul>
+          <li><b>오늘의 특가 냄비</b> <span id="t">남은 시간 00:10:00</span> <button onclick="hit('buy-clock')">구매</button></li>
+          <li><b>오늘의 특가 프라이팬</b> <span id="m">10분 30초 남음</span> <button onclick="hit('buy-units')">담기</button></li></ul>
+          <script>let left = 600; setInterval(() => { left--; document.getElementById('t').textContent = '남은 시간 00:' + String(Math.floor(left / 60)).padStart(2, '0') + ':' + String(left % 60).padStart(2, '0'); document.getElementById('m').textContent = Math.floor(left / 60) + '분 ' + (left % 60) + '초 남음' }, 100)</script></body>`)
         a.route('/digest-form', `${HIT_SCRIPT}<body><form id="f" action="/order" method="post" onsubmit="event.preventDefault(); hit('digest-submit')">
             <input name="item" value="a"><input name="item" value="b">
             <input type="checkbox" name="gift" value="yes" checked><input type="checkbox" name="wrap" value="yes">
@@ -667,6 +671,16 @@ describe.skipIf(!chromePath)('CdpDriver (real Chrome)', () => {
                 const action = driver.click(tab.tabId, refOf(obs, name), obs.snapshotId, OPTS)
                 if (name.endsWith('교체')) await expectCode(action, 'STALE_REF')
                 else await action
+            }
+        })
+
+        it('keeps an unkeyed row record while a countdown in it ticks', async () => {
+            const tab = await open('/countdown-deals', [a.origin])
+            for (const [name, hit] of [['구매', 'buy-clock'], ['담기', 'buy-units']]) {
+                const obs = await driver.observe(tab.tabId, [a.origin], OPTS)
+                await delay(300)
+                await driver.click(tab.tabId, refOf(obs, name), obs.snapshotId, OPTS)
+                expect(await eventually(() => a.hits(hit), (n) => n === 1)).toBe(1)
             }
         })
 
