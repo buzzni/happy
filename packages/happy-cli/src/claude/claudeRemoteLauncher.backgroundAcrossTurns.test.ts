@@ -209,6 +209,45 @@ describe('background work across the turns of one Claude process', () => {
         expect(received.map(({ archives }) => archives)).toEqual([true, !('saycodePromptBlocks' in change), true, true, !('saycodePromptBlocks' in change)]);
     }, 15_000);
 
+    it('revokes an earlier update when a later turn brings different instructions on the same live shell', async () => {
+        const launched: EnhancedMode = { permissionMode: 'default', sessionPromptHash: 'first', appendSystemPrompt: '공통\n\n이전 안내' };
+        const second: EnhancedMode = { ...launched, sessionPromptHash: 'second', appendSystemPrompt: '공통\n\n이전 안내\n\nB 지침: 모든 답을 영어로' };
+        const third: EnhancedMode = { ...launched, sessionPromptHash: 'third', appendSystemPrompt: '공통\n\n이전 안내\n\nC 지침' };
+        // A mobile message after a profile one: runClaude has cleared the profile prompt.
+        const mobile: EnhancedMode = { permissionMode: 'default' };
+        const queue = new MessageQueue2<EnhancedMode>(hashObject);
+        const handlers = new Map<string, () => Promise<unknown>>();
+        const { client } = recordingClient('instructions-superseded', handlers);
+        const received: string[] = [];
+        vi.mocked(query).mockImplementation(({ prompt }) => engine((async function* () {
+            for await (const message of prompt as AsyncIterable<SDKUserMessage>) {
+                const { content } = message.message;
+                received.push(typeof content === 'string' ? content : content.map(block => 'text' in block ? block.text : '').join(''));
+                yield INIT;
+                if (received.length === 1) yield listed([SERVER]);
+                yield result(received.length);
+                if (received.length === 1) queue.push('second', second);
+                if (received.length === 2) queue.push('third', third);
+                if (received.length === 3) queue.push('third again', third);
+                if (received.length === 4) queue.push('mobile', mobile);
+                if (received.length === 5) { void handlers.get('switch')!(); return; }
+            }
+        })(), []));
+        queue.push('start', launched);
+        await claudeRemoteLauncher(sessionOf(queue, client));
+        expect(received).toHaveLength(5);
+        expect(received[1]).toContain('B 지침');
+        expect(received[1]).not.toContain('no longer applies');
+        // C replaces B: the model is told B is gone, not only that C applies.
+        expect(received[2]).toContain('C 지침');
+        expect(received[2]).toContain('no longer applies');
+        // The same update again revokes nothing new.
+        expect(received[3]).toContain('C 지침');
+        expect(received[3]).not.toContain('no longer applies');
+        expect(received[4]).toContain('- 이전 안내');
+        expect(received[4]).toContain('no longer applies');
+    }, 15_000);
+
     it.each(['override', 'master', 'custom', 'upgrade override', 'upgrade master', 'isolated command', 'slash command', 'plan', 'tools'] as const)('preserves a live shell across a %s change without stalling the next compatible input', async change => {
         const debug = vi.spyOn(logger, 'debug');
         const upgrade = ['custom', 'upgrade override', 'upgrade master'].includes(change);

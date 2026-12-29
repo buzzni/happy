@@ -5,7 +5,7 @@ import type { SandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import type { ClaudeLessonReviewLifecycle } from './session';
 import type { LessonProposalTurn } from '@/utils/lessonProposalTurn';
 import type { TurnCardSwitch } from './utils/turnCardTools';
-import { isPromptCommand, turnReference, clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks, standingPromptUpdate, STANDING_PROMPT_RESTORED } from '@/prompt/promptProvenance';
+import { isPromptCommand, turnReference, clientTurnPromptChange, isSaycodePromptBlockEnabled, splitTurnOnlyPromptBlocks, standingPromptUpdate, STANDING_PROMPT_RESTORED, STANDING_PROMPT_SUPERSEDED } from '@/prompt/promptProvenance';
 import { createCarryOverPromptBlocks, type CarryOverTurn } from '@/prompt/carryOverPromptBlocks';
 import { EnhancedMode } from "./loop";
 import { endManagedTurnInput } from '@/managed/managedGracefulStop';
@@ -583,8 +583,8 @@ async function runClaudeRemote(
     const carryOver = createCarryOverPromptBlocks();
     // Assigned by `withTurnPrompt`, which control-flow narrowing does not follow.
     let carryOverTurn = null as CarryOverTurn | null;
-    /** The last turn that could carry instructions replaced the launched ones. */
-    let standingPromptReplaced = false;
+    /** The replacement the last turn that could carry instructions sent, if it replaced the launched ones. */
+    let sentStandingPromptUpdate: string | undefined;
     // A scoped process sandbox and a managed run keep the in-turn title: their
     // boundary is the outer process wrapper or the approved plan, which a
     // second query would not share.
@@ -911,8 +911,10 @@ function readTurnText(content: unknown): string {
         // Between two messages without one, the change waits for the restart as before.
         const changedPrompt = initial.mode.sessionPromptHash === turnMode.sessionPromptHash ? undefined
             : standingPromptUpdate(launchedPrompt.provider, turnMode.appendSystemPrompt);
-        const promptUpdate = changedPrompt ?? (standingPromptReplaced ? STANDING_PROMPT_RESTORED : undefined);
-        standingPromptReplaced = changedPrompt !== undefined;
+        const promptUpdate = changedPrompt === undefined ? (sentStandingPromptUpdate !== undefined ? STANDING_PROMPT_RESTORED : undefined)
+            : sentStandingPromptUpdate !== undefined && sentStandingPromptUpdate !== changedPrompt ? `${STANDING_PROMPT_SUPERSEDED}\n\n${changedPrompt}`
+            : changedPrompt;
+        sentStandingPromptUpdate = changedPrompt;
         const turnPrompt = [
             policyChange && wrapClientTurnPrompt(policyChange),
             promptUpdate && wrapClientTurnPrompt(promptUpdate),
