@@ -1879,9 +1879,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                     // A running provider cannot adopt or remove another client's standing profile.
                                     && !profileChanged(launched, msg.mode)
                                     && (backgroundTasks?.tasks?.length ?? 0) > 0
-                                    && isDeepStrictEqual(mode?.allowedTools, msg.mode.allowedTools)
-                                    && isDeepStrictEqual(mode?.disallowedTools, msg.mode.disallowedTools)
-                                    && (mode?.permissionMode === 'plan') === (msg.mode.permissionMode === 'plan');
+                                    && sameToolPolicy(mode, msg.mode);
                                 if (!keepForBackgroundWork && providerTurnRunning && msg.items?.length) return deferUntilResult(msg);
                                 if (!keepForBackgroundWork) {
                                     // Which part asked for the restart; block tokens are checksums, never prompt text.
@@ -2449,6 +2447,13 @@ function profileChanged(launched: EnhancedMode | null, next: EnhancedMode): bool
     }
     return !!next.sessionPromptHash && (launched.saycodeSystemPromptEnabled !== next.saycodeSystemPromptEnabled
         || !isDeepStrictEqual(launchPromptBlocks(launched.saycodePromptBlocks), launchPromptBlocks(next.saycodePromptBlocks)));
+}
+
+/** Tool lists and plan mode reach the SDK only at launch. */
+function sameToolPolicy(running: EnhancedMode | null, next: EnhancedMode): boolean {
+    return isDeepStrictEqual(running?.allowedTools, next.allowedTools)
+        && isDeepStrictEqual(running?.disallowedTools, next.disallowedTools)
+        && (running?.permissionMode === 'plan') === (next.permissionMode === 'plan');
 }
 
 /** What a provider's system prompt may hold of a mode's prompt: everything but the blocks marked for one turn. */
