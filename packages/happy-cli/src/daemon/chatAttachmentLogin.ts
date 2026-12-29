@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { CLAUDE_AUTH_OVERRIDE_ENV_KEYS } from '@/claude/utils/claudeAuthOverrideEnv'
 import { hasCompetingGroupLogin, type GroupProvider } from './aiCredentialGroups'
+import { managedSetupTokenId } from './claudeSetupToken'
 
 interface LoginCheck {
     env: NodeJS.ProcessEnv
@@ -37,6 +38,8 @@ export async function confirmAttachmentLogin(agent: string, deps: LoginCheck): P
             const status = JSON.parse(await deps.claude())
             if (status?.loggedIn !== true || status.authMethod !== 'claude.ai' ||
                 status.apiProvider !== 'firstParty' || status.storedClaudeAiLogin !== true) return false
+            // An organization setup-token switched in as the native login looks personal in every other field.
+            if (managedSetupTokenId(status.email) !== null) return false
         } else if (!await deps.codex(deps.cwd)) return false
         return await clearCustody(agent, deps)
     } catch {

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { confirmAttachmentLogin } from './chatAttachmentLogin'
+import { managedSetupTokenEmail } from './claudeSetupToken'
 import { applyAppliedAiAuthSourceEnv, verifyAiAuthSelection } from './sessionEnv'
 
 const login = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', storedClaudeAiLogin: true }
@@ -61,5 +62,15 @@ describe('Windows attachment reader local login evidence', () => {
             generation: 1, fingerprint: 'a'.repeat(64), payloadDigest: null, desired: ['slot'], owned: ['slot'], managed, pending }
         deps.read.mockImplementation(async path => path.endsWith('groups.json') ? JSON.stringify({ version: 1, entries: [entry] }) : null)
         expect(await confirmAttachmentLogin('claude', deps)).toBe(expected)
+    })
+    it('refuses an organization setup-token that is the active native Claude login', async () => {
+        const deps = fixture()
+        const entry = { scope: 'org', userId: 'user', provider: 'claude', generation: 1, fingerprint: 'a'.repeat(64),
+            payloadDigest: null, desired: ['slot'], owned: ['slot'], managed: ['slot'], managedHeld: ['slot'], pending: false }
+        deps.read.mockImplementation(async path => path.endsWith('groups.json') ? JSON.stringify({ version: 1, entries: [entry] }) : null)
+        deps.claude.mockResolvedValue(JSON.stringify({ ...login, email: managedSetupTokenEmail('11111111-1111-4111-8111-111111111111') }))
+        expect(await confirmAttachmentLogin('claude', deps)).toBe(false)
+        deps.claude.mockResolvedValue(JSON.stringify({ ...login, email: 'person@example.com' }))
+        expect(await confirmAttachmentLogin('claude', deps)).toBe(true)
     })
 })
