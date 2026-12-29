@@ -222,8 +222,9 @@ issuer and Desktop/daemon first: old tokens lack the signed `sharedSessionVerifi
   Unknown input on restart fences the task's tabs, or the profile if the tabs are unknown. Explicit
   profile fences are always global. Giving control back does not resume the agent.
 - Finish active work, release control and reconcile uncertain input before switching modes in either
-  direction: ownership and request deduplication have different scopes. Set `sharedPageView: false` and restart
-  for rollback. Do not expose CDP or x11vnc outside the private profile networks.
+  direction: ownership and request deduplication have different scopes. For managed machines use
+  `abp-install --shared-page-view false` so rollback survives runtime config regeneration. For unmanaged
+  machines set `sharedPageView: false` and restart. Do not expose CDP or x11vnc outside the private profile networks.
 
 ## Runtime viewer (S4, 2026-09-25)
 

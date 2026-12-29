@@ -201,6 +201,7 @@ describe('runtime HTTP server', () => {
         const html = await (await fetch(`${server.url}/console?remotePage=1`)).text()
         expect(html).toContain('remotePageClient')
         expect(html).not.toContain('viewerTicket')
+        expect(html).not.toMatch(/원격 Mac|remote Mac|リモートMac|远程 Mac/i)
     })
 
     it('renders the configured personal screen mode without letting the URL override it', async () => {
