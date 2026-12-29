@@ -94,6 +94,12 @@ describe.skipIf(!chromePath)('CdpDriver (real Chrome)', () => {
         a.route('/later', `<body><p>Waiting</p><script>setTimeout(() => { document.body.insertAdjacentHTML('beforeend', '<p>Arrived later</p>'); history.pushState({}, '', '/later/done') }, 400)</script></body>`)
         a.route('/reveal', `${HIT_SCRIPT}<body><button id="r" style="visibility:hidden" onclick="hit('reveal')">Reveal</button><script>setTimeout(() => { document.getElementById('r').style.visibility = 'visible' }, 300)</script></body>`)
         a.route('/form', `${HIT_SCRIPT}<body><input id="name" aria-label="Name" value="old"><button onclick="hit('v-' + encodeURIComponent(document.getElementById('name').value))">Send</button></body>`)
+        a.route('/ticking-orders', `${HIT_SCRIPT}<body><table>
+          <tr><th scope="row">주문 42</th><td id="counter" role="timer">0</td><td><button onclick="hit('order-42')">처리</button></td></tr>
+          <tr><th scope="row">홍길동</th><td>42</td><td><button onmouseover="this.closest('tr').cells[1].textContent='99'" onclick="hit('wrong-record')">다른 주문</button></td></tr>
+          <tr><td>복사</td><td><button onmouseover="const row=this.closest('tr');const clone=row.cloneNode(false);row.replaceWith(clone);clone.append(...row.childNodes)" onclick="hit('wrong-record')">행 이동</button></td></tr>
+          <tr><th scope="row">주문 43</th><td><button onmouseover="this.closest('tr').cells[0].textContent='주문 99'" onclick="hit('wrong-record')">재사용</button></td></tr>
+          </table><script>setInterval(() => counter.textContent = String(Number(counter.textContent) + 1), 20)</script></body>`)
         a.route('/virtual-orders', `${HIT_SCRIPT}<body><button style="display:none">Hidden</button><table><tr data-id="1"><td>주문 42</td><td><button onmouseover="this.closest('tr').dataset.id='2'" onclick="hit('wrong-record')">확인</button></td></tr></table></body>`)
         a.route('/live-orders', `${HIT_SCRIPT}<style>.extra{display:none} :hover > .extra{display:inline}</style><body>
           <ul><li><button>메뉴</button><span class="extra">펼침</span></li></ul>
@@ -657,6 +663,19 @@ describe.skipIf(!chromePath)('CdpDriver (real Chrome)', () => {
             expect(obs.elements[0]).toMatchObject({ name: '확인', context: expect.stringContaining('주문 42') })
             expect(obs.elements[0]).not.toHaveProperty('recordStamp')
             await expectCode(driver.click(tab.tabId, refOf(obs, '확인'), obs.snapshotId, OPTS), 'STALE_REF')
+            expect(a.hits('wrong-record')).toBe(0)
+        })
+
+        it('ignores a marked timer but refuses a new record even with the same header or button', async () => {
+            const tab = await open('/ticking-orders', [a.origin])
+            const obs = await driver.observe(tab.tabId, [a.origin], OPTS)
+            await delay(150)
+            await driver.click(tab.tabId, refOf(obs, '처리'), obs.snapshotId, OPTS)
+            expect(await eventually(() => a.hits('order-42'), count => count === 1)).toBe(1)
+            for (const name of ['재사용', '다른 주문', '행 이동']) {
+                const next = await driver.observe(tab.tabId, [a.origin], OPTS)
+                await expectCode(driver.click(tab.tabId, refOf(next, name), next.snapshotId, OPTS), 'STALE_REF')
+            }
             expect(a.hits('wrong-record')).toBe(0)
         })
 

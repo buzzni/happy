@@ -70,9 +70,9 @@ ${pageCoreV1}
         const previous = Object.getOwnPropertyDescriptor(globalThis, 'sayBrowserRecordStamps')?.value
         const stamps = previous instanceof WeakMap ? previous : (globalThis.sayBrowserRecordStamps = new WeakMap())
         const saved = stamps.get(element)
-        if (saved?.signature === signature) return saved.stamp
+        if (saved?.signature === signature && saved.row === row) return saved.stamp
         const stamp = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
-        stamps.set(element, { signature, stamp })
+        stamps.set(element, { signature, stamp, row })
         return stamp
     }
     const CONTAINER = [
