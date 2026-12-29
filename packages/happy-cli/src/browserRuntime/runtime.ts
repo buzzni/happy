@@ -1705,7 +1705,16 @@ export class BrowserRuntime implements BrowserRuntimeApi {
         const owner: InputOwner = { kind: 'user', principalId: interactive.principalId, viewerSessionId: interactive.viewerSessionId }
         const settling = this.inFlightDriverCalls.has(task.taskId)
         const epoch = this.leases.fenceForTakeover(req.tabId, task.profileId, task.taskId, owner)
-        await this.persistTabLease(task.taskId, task.taskSpaceId, req.tabId, epoch, { tabId: req.tabId, owner })
+        try {
+            await this.persistTabLease(task.taskId, task.taskSpaceId, req.tabId, epoch, { tabId: req.tabId, owner })
+        } catch (error) {
+            if (this.sharedTabs && !settling) {
+                const current = this.leases.owner(req.tabId, task.profileId)
+                if (current.leaseEpoch === epoch && current.owner.kind === 'none')
+                    this.leases.release(req.tabId, task.profileId)
+            }
+            throw error
+        }
         await this.persistProfileUserOwner(task.profileId, { tabId: req.tabId, owner })
         if (!settling)
             this.leases.completePendingTakeovers(task.taskId)
@@ -1765,17 +1774,17 @@ export class BrowserRuntime implements BrowserRuntimeApi {
             || stillOwned.owner.viewerSessionId !== interactive.viewerSessionId)
             throw new BrowserRuntimeError('STALE_LEASE', 'User lease changed during input drain')
         const finishRelease = this.sharedTabs ? this.leases.fencePageInput(task.profileId, req.tabId) : undefined
-        const epoch = this.leases.release(req.tabId, task.profileId)
-        await this.persistTabLease(task.taskId, task.taskSpaceId, req.tabId, epoch, null)
-        await this.persistProfileUserOwner(task.profileId, null)
-        if (finished) {
+        try {
+            const epoch = this.leases.release(req.tabId, task.profileId)
+            await this.persistTabLease(task.taskId, task.taskSpaceId, req.tabId, epoch, null)
+            await this.persistProfileUserOwner(task.profileId, null)
+            const next = finished ? this.requireTask(task.taskId)
+                : await this.commit(task, { status: 'paused', pauseReason: 'user-input-complete' }, 'input-owner-changed',
+                    { tabId: req.tabId, owner: 'none', attention: 'takeover-released' }, epoch)
+            return { leaseEpoch: epoch, owner: { kind: 'none' }, task: this.view(next) }
+        } finally {
             finishRelease?.()
-            return { leaseEpoch: epoch, owner: { kind: 'none' }, task: this.view(this.requireTask(task.taskId)) }
         }
-        const next = await this.commit(task, { status: 'paused', pauseReason: 'user-input-complete' }, 'input-owner-changed',
-            { tabId: req.tabId, owner: 'none', attention: 'takeover-released' }, epoch)
-        finishRelease?.()
-        return { leaseEpoch: epoch, owner: { kind: 'none' }, task: this.view(next) }
     }
     private async resumeImpl(auth: AuthContext, req: {
         taskId: TaskId

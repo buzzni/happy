@@ -91,6 +91,34 @@ it('restores independent human owners in sibling spaces and releases only the se
     expect(options.store.getSpace(space.taskSpaceId)?.profileUserOwner?.tabId).toBe(page.tabId)
 })
 
+it('allows a fresh takeover when storing a shared tab takeover fails before ownership changes', async () => {
+    const { runtime, store, user, task, opened, takeover } = await fixture('shared-tabs')
+    const profileId = user.credential.profileId
+    const tabId = opened.tabId
+    vi.spyOn(store, 'mutate').mockRejectedValueOnce(new Error('task write failed'))
+    await expect(takeover()).rejects.toThrow('task write failed')
+    expect(runtime.leases.userControl(profileId, tabId)).toEqual({ tabs: [], settling: false })
+    const expectedEpoch = runtime.leases.owner(tabId, profileId).leaseEpoch
+    const retried = await runtime.takeOver(user, { taskId: task.taskId, tabId, expectedEpoch, requestId: 'retry' as RequestId })
+    expect(retried.owner).toMatchObject({ kind: 'user', viewerSessionId: user.credential.viewerSessionId })
+})
+
+it('allows a fresh takeover after a shared tab release fails to persist', async () => {
+    const { runtime, store, user, task, opened, takeover } = await fixture('shared-tabs')
+    const profileId = user.credential.profileId
+    const tabId = opened.tabId
+    const control = await takeover()
+    vi.spyOn(store, 'mutateSpace').mockRejectedValueOnce(new Error('space write failed'))
+    await expect(runtime.releaseControl(user, { taskId: task.taskId, tabId, expectedEpoch: control.leaseEpoch,
+        requestId: 'failed-release' as RequestId })).rejects.toThrow('space write failed')
+    expect(runtime.leases.isUserFenced(profileId, tabId)).toBe(false)
+    const paused = await runtime.getTask(user, { taskId: task.taskId })
+    expect(paused.status).toBe('paused')
+    const expectedEpoch = paused.tabLeases!.find(lease => lease.tabId === tabId)!.leaseEpoch
+    const retried = await runtime.takeOver(user, { taskId: task.taskId, tabId, expectedEpoch, requestId: 'retake' as RequestId })
+    expect(retried.owner).toMatchObject({ kind: 'user', viewerSessionId: user.credential.viewerSessionId })
+})
+
 it('keeps one human tab per space and contains unfinished input recovery to the affected task', async () => {
     const { runtime, options, agent, user, task, opened, takeover, input } = await fixture('shared-tabs')
     const profileId = agent.credential.profileId
