@@ -235,6 +235,42 @@ describe('caller grant renewal across the timer and turn boundaries (D4 C2)', ()
 
     const refresh = () => refreshMcpCallerGrantIfExpiring('happy-token', 'machine-1');
 
+    it('renews a short scheduled grant before expiry, retrying a transient failure without waiting for another turn', async () => {
+        const expires = Date.now() + 120_000;
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = grantWithExp(expires, { automation: true });
+        const renewed = grantWithExp(EXP + 86_400_000, { automation: true });
+        const post = vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(new Response('offline', { status: 503 }))
+            .mockImplementation(async () => Date.now() < expires
+                ? Response.json({ grant: renewed })
+                : Response.json({ error: 'Caller grant is not renewable' }, { status: 403 }));
+        vi.stubGlobal('fetch', post);
+        const notice = vi.fn();
+        const unsubscribe = onMcpCallerGrantExpired(notice);
+        const stop = startMcpCallerGrantRefreshTimer(refresh);
+        try {
+            await vi.advanceTimersByTimeAsync(REFRESH_CHECK_INTERVAL_MS);
+            expect(process.env.HAPPY_APLUS_MCP_CALLER_GRANT).toBe(renewed);
+            expect(post).toHaveBeenCalledTimes(2);
+            expect(notice).not.toHaveBeenCalled();
+        } finally { stop(); unsubscribe(); }
+    });
+
+    it('cancels the early check for a short lease and leaves ordinary grants on their existing interval', async () => {
+        const check = vi.fn(async () => false);
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = grantWithExp(Date.now() + 12_000, { automation: true });
+        const stop = startMcpCallerGrantRefreshTimer(check);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(check).toHaveBeenCalled();
+        stop();
+        check.mockClear();
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = grantWithExp(Date.now() + 120_000);
+        const stopOrdinary = startMcpCallerGrantRefreshTimer(check);
+        await vi.advanceTimersByTimeAsync(REFRESH_CHECK_INTERVAL_MS - 1);
+        expect(check).not.toHaveBeenCalled();
+        stopOrdinary();
+    });
+
     it('renews from the timer inside the window and sends one POST when a turn boundary overlaps it', async () => {
         const fetchMock = vi.fn<typeof fetch>(() => new Promise<Response>((resolve) => {
             setTimeout(() => resolve(new Response(JSON.stringify({ grant: grantWithExp(EXP + 86_400_000) }), { status: 200 })), 1_000);
