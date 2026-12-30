@@ -558,7 +558,7 @@ export async function runCodex(opts: {
     // Assigned after handleKillSession is defined; re-attached on session swap
     // so an offline-started session still exits when archived server-side.
     let onSessionArchived: ((archiveOpts?: { stampArchive?: boolean }) => void) | undefined;
-    const { session: initialSession, reconnectionHandle } = setupOfflineReconnection({
+    const options = {
         api,
         sessionTag,
         metadata,
@@ -568,7 +568,7 @@ export async function runCodex(opts: {
             trackShutdownStorage: true, ...(withFilesystemMutation ? { withFilesystemMutation } : {}),
             ...(admitSubprocess ? { admitSubprocess } : {}),
         } : undefined,
-        onSessionSwap: (newSession) => {
+        onSessionSwap: (newSession: ApiSessionClient) => {
             session = newSession;
             newSession.configureInputQueue(messageQueue, 'remote', inputEvidenceEnabled);
             newSession.setInputSteerAvailable(true);
@@ -583,7 +583,18 @@ export async function runCodex(opts: {
             // offline stub could not write (specs/agent-background-work-panel R4).
             if (managedStartup === null) advertiseBackgroundTaskStop(newSession);
         }
-    });
+    };
+    // Input evidence is explicitly enabled for a tracked project worker. On
+    // an ordinary account-backed daemon session, recovery is a pre-admission
+    // step, not a second provider turn. An unreachable server stays blocked.
+    const durableRecovery = inputEvidenceEnabled && opts.principal.kind === 'account'
+        && opts.startedBy === 'daemon' && !!machineId && !managedStartup && !workMachine
+        && !agentPlanLaunch && !automationExecution && !standaloneLaunch && !workspaceControl
+        && process.platform !== 'win32';
+    if (durableRecovery && !response) throw new Error('Cannot verify pending project output while offline');
+    const { session: initialSession, reconnectionHandle } = durableRecovery
+        ? { session: await api.sessionSyncClientWithRecovery(response!, machineId!, options.sessionOptions), reconnectionHandle: null }
+        : setupOfflineReconnection(options);
     session = initialSession;
     /**
      * Owns the routing floor across accept → engine-apply. The floor is *not*

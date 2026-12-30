@@ -1,3 +1,6 @@
+import { verifyDurableOutput } from './verifyDurableOutput';
+import type { DurableSessionOutbox } from './durableSessionOutbox';
+import { createSocketDialCleanup } from './socketDialCleanup';
 import { HubInputGate, TurnInputEvidence, queueInputEvidence, type QueueInputEvidence, type EvidenceBatch } from './turnInputEvidence';
 import type { MessageQueue2 } from '@/utils/MessageQueue2';
 import type { SetupTokenRotationState } from './types';
@@ -418,6 +421,8 @@ const MAX_PENDING_CHANNEL_BINDS = 64;
 export interface ApiSessionClientOptions {
     providerUsageStore?: ProviderUsageStore;
     trackShutdownStorage?: boolean;
+    /** Exclusively owned before constructing this client; callers await recovery before provider admission. */
+    durableOutbox?: { journal: DurableSessionOutbox; close: () => Promise<void> };
     storageHighWaterBytes?: number;
     storageHighWaterWrites?: number;
     /** Live host dependency; never part of a session snapshot or RPC payload. */
@@ -576,6 +581,7 @@ export class ApiSessionClient extends EventEmitter {
      * 여러 개 들고 있게 됐다.
      */
     private reconnectDialStartedAt: number | null = null;
+    private readonly dialCleanup = createSocketDialCleanup();
     /**
      * close() 로 의도적으로 끝낸 세션인가.
      *
@@ -762,6 +768,10 @@ export class ApiSessionClient extends EventEmitter {
         this.agentStateVersion = session.agentStateVersion;
         this.encryptionKey = session.encryptionKey;
         this.encryptionVariant = session.encryptionVariant;
+        if (options.durableOutbox && (managed || !options.trackShutdownStorage)) throw new Error('Durable outbox requires tracked private runtime');
+        for (const row of options.durableOutbox?.journal.pending() ?? []) {
+            this.pendingOutbox.push({ ...row, confirmStorage: this.storageBarrier.track(Buffer.byteLength(row.content)) });
+        }
         this.providerUsageDelivery = new ProviderUsageDelivery({
             isConnected: () => this.socket.connected,
             emit: (event, ack) => { this.socket.timeout(PROVIDER_USAGE_ACK_TIMEOUT_MS).emit('provider-usage-report', event, ack); },
@@ -825,6 +835,7 @@ export class ApiSessionClient extends EventEmitter {
         //
 
         this.socket.on('connect', () => {
+            this.dialCleanup.clear();
             logger.debug('Socket connected successfully');
             this.stateRetryDelayMs = 1000;
             this.resumeStateWrites();
@@ -870,6 +881,7 @@ export class ApiSessionClient extends EventEmitter {
         })
 
         this.socket.on('connect_error', (error) => {
+            if (!this.socket.connected) this.dialCleanup.abort();
             logger.debug('[API] Socket connection error:', error);
             // dial 이 실패로 결말난 경로.
             this.reconnectDialStartedAt = null;
@@ -985,6 +997,16 @@ export class ApiSessionClient extends EventEmitter {
         //
 
         this.socket.connect();
+        this.dialCleanup.arm(this.socket);
+    }
+
+    /** Await actual relay confirmation of recovered rows before admitting a new provider turn. */
+    async replayDurableOutbox(budgetMs = 15_000): Promise<StorageConfirmation> {
+        if (!this.options.durableOutbox) return { stored: false, reason: 'unsupported' };
+        if (this.closed || this.syncFatalHandled) return { stored: false, reason: 'closed' };
+        const proof = this.storageBarrier.wait(budgetMs);
+        this.sendSync.invalidate();
+        return proof;
     }
 
     /** Pure admission check; accepted async callbacks and turns need their own runtime gate. */
@@ -1572,7 +1594,7 @@ export class ApiSessionClient extends EventEmitter {
         // latest-first paginated loading (fetchLatestMessagesPage); nothing
         // needs the write path to reorder.
         while (this.pendingOutbox.length > 0) {
-            if (this.outboxPaused) return;
+            if (this.outboxPaused || this.closed || this.syncFatalHandled) return;
             const remaining = this.shutdownStorageDeadline === null ? 60_000 : this.shutdownStorageDeadline - performance.now();
             if (remaining <= 0) return;
             const batchSize = Math.min(this.pendingOutbox.length, ApiSessionClient.MAX_OUTBOX_BATCH_SIZE);
@@ -1586,7 +1608,7 @@ export class ApiSessionClient extends EventEmitter {
                 const response = await axios.post<V3PostSessionMessagesResponse>(
                     `${configuration.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
                     { messages: batch.map(({ content, localId }) => ({ content, localId })) },
-                    { headers: this.authHeaders(), timeout: Math.min(60_000, Math.max(1, Math.floor(remaining))), signal: request.signal },
+                    { headers: this.authHeaders(), timeout: Math.min(60_000, Math.max(1, Math.floor(remaining))), signal: request.signal, ...(this.options.durableOutbox ? { maxRedirects: 0 } : {}) },
                 );
                 data = response.data;
             } catch (error) {
@@ -1597,6 +1619,7 @@ export class ApiSessionClient extends EventEmitter {
                 if (this.outboxRequest === request) { this.outboxRequest = null; this.outboxInFlightCount = 0; }
             }
 
+            if (this.closed || this.syncFatalHandled) return;
             const messages = Array.isArray(data.messages) ? data.messages : [];
             const maxSeq = messages.reduce((acc, message) => (
                 message.seq > acc ? message.seq : acc
@@ -1604,7 +1627,7 @@ export class ApiSessionClient extends EventEmitter {
             // An outgoing ACK must not jump over unseen input. Only a contiguous prefix
             // of confirmed rows from our own batch can advance a tracked receive cursor.
             if (!this.options.trackShutdownStorage) this.lastSeq = maxSeq;
-            else if (this.shutdownReceiveSeq === null) {
+            else if (this.shutdownReceiveSeq === null && !this.options.durableOutbox) {
                 const ownSeqs = batch.flatMap(item => {
                     const ack = readMessageAck(messages, item.localId);
                     return ack.ok ? [ack.seq] : [];
@@ -1617,6 +1640,25 @@ export class ApiSessionClient extends EventEmitter {
             }
             this.pendingOutbox.splice(0, batch.length);
             let unconfirmed = false;
+            if (this.options.durableOutbox) {
+                try {
+                    const receipts=batch.flatMap(item=>{
+                        const ack=readMessageAck(messages,item.localId);
+                        return ack.ok?[{row:item,id:ack.id,seq:ack.seq}]:[];
+                    });
+                    await verifyDurableOutput(receipts,async(after_seq,limit)=>{
+                        const {data}=await axios.get<V3GetSessionMessagesResponse>(
+                            `${configuration.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
+                            {params:{after_seq,limit},headers:this.authHeaders(),timeout:10_000,maxRedirects:0}
+                        );
+                        if(this.closed||this.syncFatalHandled)throw new Error('Durable output owner closed');
+                        return data.messages;
+                    },row=>{
+                        if(this.closed||this.syncFatalHandled)throw new Error('Durable output owner closed');
+                        this.options.durableOutbox!.journal.confirm(row);
+                    });
+                } catch(error) { this.onSyncFatal('send',error); return; }
+            }
             for (const item of batch) {
                 if (readMessageAck(messages, item.localId).ok) item.confirmStorage(true);
                 else if (this.options.trackShutdownStorage) { this.unconfirmedOutbox.push(item); unconfirmed = true; }
@@ -1689,9 +1731,14 @@ export class ApiSessionClient extends EventEmitter {
 
     private enqueueMessage(content: unknown, invalidate: boolean = true, localId?: string) {
         const encrypted = encodeBase64(encrypt(this.encryptionKey, this.encryptionVariant, content));
+        const row = { content: encrypted, localId: localId ?? randomUUID() };
+        if (this.options.durableOutbox) {
+            if (this.closed || this.syncFatalHandled) throw new Error('Durable outbox is closed');
+            try { this.options.durableOutbox.journal.put(row); }
+            catch (error) { this.onSyncFatal('send',error); throw error; }
+        }
         this.pendingOutbox.push({
-            content: encrypted,
-            localId: localId ?? randomUUID(),
+            ...row,
             confirmStorage: this.options.trackShutdownStorage ? this.storageBarrier.track(Buffer.byteLength(encrypted)) : () => {},
         });
         if (invalidate) {
@@ -3025,7 +3072,10 @@ export class ApiSessionClient extends EventEmitter {
         this.runtimeAccount.dispose();
         // The socket stays open, for a bounded time, for the answers usage events are still owed.
         await this.providerUsageDelivery.close();
+        if (!this.socket.connected) this.dialCleanup.abort();
+        else this.dialCleanup.clear();
         this.socket.close();
+        if (this.options.durableOutbox) { this.outboxRequest?.abort(); await this.options.durableOutbox.close(); }
     }
 
     private startSmartReconnect() {
@@ -3056,6 +3106,7 @@ export class ApiSessionClient extends EventEmitter {
         if (this.reconnectDialStartedAt === null) return false;
         if (Date.now() - this.reconnectDialStartedAt < RECONNECT_DIAL_TIMEOUT_MS) return true;
         this.reconnectDialStartedAt = null;
+        if (!this.socket.connected) this.dialCleanup.abort();
         return false;
     }
 
@@ -3088,6 +3139,7 @@ export class ApiSessionClient extends EventEmitter {
             this.reconnectDialStartedAt = Date.now();
             logger.debug(`[API] Attempting reconnect (attempt ${this.reconnectAttempts})`);
             this.socket.connect();
+            this.dialCleanup.arm(this.socket);
             this.scheduleReconnectDial();
         }, delayMs);
     }

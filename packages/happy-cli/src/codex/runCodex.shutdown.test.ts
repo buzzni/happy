@@ -26,6 +26,7 @@ const fixture = vi.hoisted(() => ({
     recoverMcp: vi.fn(async (_input: { includeRuntimeStatuses?: boolean }): Promise<import('./codexMcpRuntimeRecovery').CodexMcpRecoveryResult> => ({ status: 'ready', affectedServers: [] })),
     readMcpStatuses: vi.fn(async (): Promise<import('@slopus/happy-wire').McpRuntimeServerStatus[]> => []),
     getOrCreateSession: vi.fn(async () => ({ id: 'lesson-session' })),
+    sessionSyncClientWithRecovery: vi.fn(async (): Promise<any> => fixture.session),
     disconnect: vi.fn(async () => {}),
     sessionOptions: undefined as import('@/api/apiSession').ApiSessionClientOptions | undefined,
     reportAutomationExit: vi.fn(async (_input: unknown) => true),
@@ -68,7 +69,7 @@ vi.mock('@/utils/MessageQueue2', async (original) => {
 });
 vi.mock('@/utils/broadKillShims', () => ({ installBroadKillShims: vi.fn() }));
 vi.mock('@/persistence', async (original) => ({ ...await original<typeof import('@/persistence')>(), readSettings: vi.fn(async () => ({ machineId: 'machine' })) }));
-vi.mock('@/api/api', () => ({ ApiClient: { create: vi.fn(async () => ({ getOrCreateMachine: vi.fn(), getOrCreateSession: fixture.getOrCreateSession, sessionSyncClient: () => fixture.session })) } }));
+vi.mock('@/api/api', () => ({ ApiClient: { create: vi.fn(async () => ({ getOrCreateMachine: vi.fn(), getOrCreateSession: fixture.getOrCreateSession, sessionSyncClient: () => fixture.session, sessionSyncClientWithRecovery: fixture.sessionSyncClientWithRecovery })) } }));
 vi.mock('@/utils/setupOfflineReconnection', async (original) => {
     const actual = await original<typeof import('@/utils/setupOfflineReconnection')>();
     return { setupOfflineReconnection: (opts: Parameters<typeof actual.setupOfflineReconnection>[0]) => { fixture.sessionOptions = opts.sessionOptions; return fixture.offline ? actual.setupOfflineReconnection(opts) : { session: fixture.session }; } };
@@ -215,6 +216,29 @@ async function finishFrozenFixture(running: Promise<void>) {
     fixture.gate!.confirmShutdownStorage();
     await running;
 }
+describe('Codex durable project outcome admission', () => {
+    it('does not start provider or deliver first prompt until the checked journal is recovered', async () => {
+        if(process.platform==='win32') return;
+        vi.stubEnv('HAPPY_INPUT_EVIDENCE','1');
+        let rejectRecovery!: (error:Error)=>void;
+        fixture.sessionSyncClientWithRecovery.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectRecovery=reject;}));
+        const running=start('QA initial prompt',false,undefined,undefined,undefined,undefined,{keepOpen:true});
+        const settled=running.catch(error=>error);
+        await vi.waitFor(()=>expect(fixture.sessionSyncClientWithRecovery).toHaveBeenCalledOnce(),{timeout:10000});
+        expect(fixture.send).not.toHaveBeenCalled();
+        expect(fixture.session.sendSessionProtocolMessage).not.toHaveBeenCalled();
+        rejectRecovery(new Error('QA recovery refused'));
+        expect(await settled).toMatchObject({message:'QA recovery refused'});
+        expect(fixture.send).not.toHaveBeenCalled();
+    },15000);
+    it('refuses an evidence-enabled daemon run offline instead of creating a new provider turn', async () => {
+        if(process.platform==='win32') return;
+        vi.stubEnv('HAPPY_INPUT_EVIDENCE','1');
+        fixture.getOrCreateSession.mockResolvedValueOnce(null as never);
+        await expect(start('QA initial prompt',false,undefined,undefined,undefined,undefined,{keepOpen:true})).rejects.toThrow('Cannot verify pending project output while offline');
+        expect(fixture.send).not.toHaveBeenCalled();
+    },15000);
+});
 describe('Codex runtime producer bookkeeping', () => {
     it.each(['stored', 'unconfirmed', 'stale'] as const)('joins isolated MCP writers, refuses legacy file RPCs and requires current storage (%s)', async storage => {
         fixture.session.sessionId = 'automation-run:filesystem-drain';

@@ -16,6 +16,7 @@ import { updateClaudePromptSuggestion } from '@/claude/promptSuggestionMetadata'
 import { applySessionModelPinPatch } from '@/utils/sessionModelPin';
 import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
 import { SessionStateWrites } from './sessionStateWrites';
+import { DurableSessionOutbox } from './durableSessionOutbox';
 import { SessionStorageBarrier } from './sessionStorageBarrier';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiSessionClient, toolCallStartLaunchesBackgroundJob } from './apiSession';
@@ -4284,6 +4285,64 @@ describe('ApiSessionClient v3 messages API migration', () => {
         expect(mockSocket.close).toHaveBeenCalledTimes(1);
         expect(mockAxiosGet).not.toHaveBeenCalled();
         expect(mockAxiosPost).not.toHaveBeenCalled();
+    });
+
+    it('durable outbox client persists newly emitted exact wire rows before POST and replays after ambiguous transport failure', async () => {
+        const root=await mkdtemp(join(tmpdir(),'sei-api-outbox-new-'));
+        const scope={root,server:configuration.serverUrl,sessionId:session.id,key:session.encryptionKey,variant:session.encryptionVariant};
+        let client:ApiSessionClient|undefined;
+        try {
+            const owner=await DurableSessionOutbox.open(scope);
+            client=new ApiSessionClient('fake-token',session,undefined,{trackShutdownStorage:true,durableOutbox:owner});
+            mockAxiosPost.mockImplementation(async (_url,body)=>{
+                expect(owner.journal.pending().map(row=>row.localId)).toContain(body.messages[0].localId);
+                throw new Error('QA network unavailable');
+            });
+            client.sendSessionProtocolMessage(createEnvelope('agent',{t:'turn-start'},{turn:'qa-turn'}),'qa-start');
+            client.sendSessionProtocolMessage(createEnvelope('agent',{t:'text',text:'QA-only result'},{turn:'qa-turn'}),'qa-result');
+            client.sendSessionProtocolMessage(createEnvelope('agent',{t:'turn-end',status:'completed'},{turn:'qa-turn'}),'qa-end');
+            const expected=owner.journal.pending();
+            expect(expected.map(row=>row.localId)).toEqual(['qa-start','qa-result','qa-end']);
+            await waitForCheck(()=>expect((client as any).syncFatalHandled).toBe(true));
+            await client.close();
+            const restored=await DurableSessionOutbox.open(scope);
+            expect(restored.journal.pending()).toEqual(expected);
+            client=new ApiSessionClient('fake-token',session,undefined,{trackShutdownStorage:true,durableOutbox:restored});
+            mockAxiosPost.mockImplementation(async (_url,body)=>({data:{messages:body.messages.map((row:any,i:number)=>({id:'saved-'+i,seq:i+1,localId:row.localId}))}}));
+            mockAxiosGet.mockImplementation(async (_url,config)=>{
+                const start=config.params.after_seq, limit=config.params.limit;
+                return {data:{messages:expected.slice(start,start+limit).map((row,j)=>({id:'saved-'+(start+j),seq:start+j+1,localId:row.localId,content:{t:'encrypted',c:row.content}}))}};
+            });
+            expect(await client.replayDurableOutbox()).toMatchObject({stored:true});
+            expect(mockAxiosPost.mock.calls.at(-1)?.[1].messages).toEqual(expected);
+            expect(restored.journal.pending()).toEqual([]);
+        } finally { await client?.close(); await rm(root,{recursive:true,force:true}); }
+    });
+
+    it('durable outbox client recovers exact ciphertext on fresh owner and retains missing ACK', async () => {
+        const root=await mkdtemp(join(tmpdir(),'sei-api-outbox-'));
+        const scope={root,server:configuration.serverUrl,sessionId:session.id,key:session.encryptionKey,variant:session.encryptionVariant as 'legacy'|'dataKey'};
+        const stored = { localId:'original-wire-id',content:encryptContent(session,{role:'agent',content:{type:'text',text:'QA result'}}) };
+        let client:ApiSessionClient|undefined;
+        try {
+            const first=await DurableSessionOutbox.open(scope);
+            first.journal.put(stored);
+            await first.close();
+            const recover=await DurableSessionOutbox.open(scope);
+            client=new ApiSessionClient('fake-token',session,undefined,{trackShutdownStorage:true,durableOutbox:recover});
+            mockAxiosPost.mockResolvedValueOnce({data:{messages:[]}});
+            expect(await client.replayDurableOutbox()).toEqual({stored:false,reason:'unconfirmed-write'});
+            expect(recover.journal.pending()).toEqual([stored]);
+            expect(mockAxiosPost.mock.calls[0][1].messages).toEqual([stored]);
+            await client.close();
+            const restored=await DurableSessionOutbox.open(scope);
+            client=new ApiSessionClient('fake-token',session,undefined,{trackShutdownStorage:true,durableOutbox:restored});
+            mockAxiosPost.mockResolvedValueOnce({data:{messages:[{id:'already-stored',seq:1,localId:stored.localId}]}});
+            mockAxiosGet.mockResolvedValueOnce({data:{messages:[{id:'already-stored',seq:1,localId:stored.localId,content:{t:'encrypted',c:stored.content}}]}});
+            expect(await client.replayDurableOutbox()).toMatchObject({stored:true});
+            expect(mockAxiosPost.mock.calls.at(-1)?.[1].messages).toEqual([stored]);
+            expect(restored.journal.pending()).toEqual([]);
+        } finally { await client?.close();await rm(root,{recursive:true,force:true}); }
     });
 
     describe('shutdown storage acknowledgement', () => {

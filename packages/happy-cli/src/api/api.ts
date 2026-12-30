@@ -15,6 +15,7 @@ import type { WorkMachineSessionCredentials } from '@/daemon/workMachineCredenti
 import axios from 'axios'
 import { logger } from '@/ui/logger'
 import type { AgentState, CreateSessionResponse, Metadata, Session, Machine, MachineMetadata, DaemonState } from '@/api/types'
+import { openRecoveredSessionOutbox } from './recoverSessionOutbox';
 import { ApiSessionClient, type ApiSessionClientOptions } from './apiSession';
 import { ApiMachineClient } from './apiMachine';
 import { decodeBase64, encodeBase64, getRandomBytes, encrypt, decrypt, wrapDataEncryptionKey, buildMachineKeyEnvelopes, deriveServerRpcKey } from './encryption';
@@ -974,6 +975,41 @@ export class ApiClient {
       publicCiphertext: this.principal.kind === 'managed-session', server: configuration.serverUrl,
       sessionId: session.id, key: session.encryptionKey, variant: session.encryptionVariant, recoveryKey: this.usageRecoveryKey(),
     });
+  }
+
+  /**
+   * Only an input-evidence-enabled, ordinary local account runtime may use
+   * this admission path. The server must confirm current session ownership
+   * and the current key/machine before pending bytes are sent. Never fall
+   * back to an offline or fresh provider run on failed recovery.
+   */
+  async sessionSyncClientWithRecovery(session: Session, machineId: string, options: ApiSessionClientOptions = {}): Promise<ApiSessionClient> {
+    if (this.principal.kind !== 'account' || this.usesWorkMachineExecutionGrant()
+      || !machineId || session.metadata.machineId !== machineId || process.platform === 'win32') {
+      throw new Error('Durable recovery is unavailable for this runtime');
+    }
+    const server = configuration.serverUrl;
+    const headers = { Authorization: `Bearer ${this.bearer()}`, 'X-Happy-Client': `cli-coding-session/${configuration.currentCliVersion}` };
+    const url = `${server}/v3/sessions/${encodeURIComponent(session.id)}/messages`;
+    const request = { headers, timeout: 10_000, maxRedirects: 0 };
+    const owner = await openRecoveredSessionOutbox({
+      scope: { root: join(configuration.happyHomeDir, 'session-outbox-v1'), server,
+        sessionId: session.id, key: session.encryptionKey, variant: session.encryptionVariant },
+      verifyOwner: async () => {
+        const { data } = await axios.post(`${server}/v2/sessions/lookup`, { ids: [session.id] }, request);
+        const row = Array.isArray(data?.sessions) && data.sessions.length === 1 ? data.sessions[0] : null;
+        if (row?.id !== session.id || typeof row.metadata !== 'string') throw new Error('Session recovery authorization unavailable');
+        const decrypted = decrypt(session.encryptionKey, session.encryptionVariant, decodeBase64(row.metadata));
+        if (!decrypted || decrypted.machineId !== machineId || decrypted.inputEvidenceEnabled !== true) throw new Error('Session recovery key or machine mismatch');
+      },
+      post: async rows => (await axios.post(url, { messages: rows }, request)).data?.messages,
+      read: async (after_seq,limit) => {
+        const data = (await axios.get(url, { ...request, params: { after_seq, limit } })).data;
+        return data?.messages;
+      },
+    });
+    try { return this.sessionSyncClient(session, { ...options, trackShutdownStorage: true, durableOutbox: owner }); }
+    catch (error) { await owner.close(); throw error; }
   }
 
   sessionSyncClient(session: Session, options: ApiSessionClientOptions = {}): ApiSessionClient {
