@@ -1,5 +1,6 @@
 import { checkPersonalAiPolicy } from '@/daemon/personalAiPolicy';
 import { isDeepStrictEqual } from 'node:util';
+import { createSocketDialCleanup } from './socketDialCleanup';
 import { testPersonalEndpoint } from '@/daemon/personalEndpointProbe';
 import { assertTerminalAttachSpawn, TERMINAL_ATTACH_RESUME_CAPABILITY } from '@/daemon/terminalAttachSpawn';
 import { callPersonalEndpointBroker, parsePersonalEndpointSelection, type PersonalEndpointSelection } from '@/daemon/personalLlmEndpoint';
@@ -1077,6 +1078,7 @@ export class ApiMachineClient {
      * completed, leaving the server holding more than one live machine socket.
      */
     private reconnectDialStartedAt: number | null = null;
+    private readonly dialCleanup = createSocketDialCleanup();
     /**
      * `shutdown()` 이 시작됐는가.
      *
@@ -4264,6 +4266,8 @@ export class ApiMachineClient {
         // The field is non-nullable and every other path assumes a socket
         // exists; closing is what stops the traffic, and `disconnected` is what
         // the rest of this class already checks.
+        if (!this.socket?.connected) this.dialCleanup.abort();
+        else this.dialCleanup.clear();
         this.socket?.close();
     }
 
@@ -4317,6 +4321,7 @@ export class ApiMachineClient {
         this.startConnectionSupervisor();
 
         this.socket.on('connect', () => {
+            this.dialCleanup.clear();
             logger.debug('[API MACHINE] Connected to server');
             this.disconnectedSince = null;
 
@@ -4849,6 +4854,7 @@ export class ApiMachineClient {
         });
 
         this.socket.on('connect_error', (error) => {
+            if (!this.socket.connected) this.dialCleanup.abort();
             logger.debug(`[API MACHINE] Connection error: ${error.message}`);
             // This is how a dial resolves when it fails. Clearing the marker
             // before rescheduling lets the next tick dial immediately instead
@@ -4860,6 +4866,7 @@ export class ApiMachineClient {
         this.socket.io.on('error', (error: any) => {
             logger.debug('[API MACHINE] Socket error:', error);
         });
+        this.dialCleanup.arm(this.socket);
     }
 
     private startKeepAlive() {
@@ -5216,6 +5223,7 @@ export class ApiMachineClient {
         if (this.reconnectDialStartedAt === null) return false;
         if (Date.now() - this.reconnectDialStartedAt < RECONNECT_DIAL_TIMEOUT_MS) return true;
         this.reconnectDialStartedAt = null;
+        if (!this.socket.connected) this.dialCleanup.abort();
         return false;
     }
 
@@ -5259,6 +5267,7 @@ export class ApiMachineClient {
             this.reconnectDialStartedAt = Date.now();
             logger.debug(`[API MACHINE] Attempting reconnect (attempt ${this.reconnectAttempts})`);
             this.socket.connect();
+            this.dialCleanup.arm(this.socket);
             this.scheduleReconnectDial();
         }, delayMs);
         this.reconnectInterval = timer;
@@ -5285,6 +5294,8 @@ export class ApiMachineClient {
         this.browserCdpPipes.clear();
         this.stopSmartReconnect();
         if (this.socket) {
+            if (!this.socket.connected) this.dialCleanup.abort();
+            else this.dialCleanup.clear();
             this.socket.close();
             logger.debug('[API MACHINE] Socket closed');
         }
