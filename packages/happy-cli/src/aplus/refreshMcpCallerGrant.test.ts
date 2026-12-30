@@ -99,6 +99,18 @@ describe('refreshMcpCallerGrantIfExpiring', () => {
         });
     });
 
+    it('renews a personal scheduled chat with its signed chat scope even when a host session is present', async () => {
+        process.env.HAPPY_APLUS_MCP_CONFIG_URL = 'https://saycode.test/api/me/mcp-config?project_id=chat%3Aabc';
+        process.env.HAPPY_APLUS_MCP_CALLER_GRANT = grantWithExp(100_000, { automation: true, projectId: 'chat:abc' });
+        const post = vi.fn<typeof fetch>(async () => Response.json({ grant: 'renewed' }));
+        vi.stubGlobal('fetch', post);
+        expect(await refreshMcpCallerGrantIfExpiring('account', 'machine-1', {
+            sessionId: 'session-1', now: 99_000,
+        })).toBe(true);
+        expect(post).toHaveBeenCalledExactlyOnceWith('https://saycode.test/api/me/mcp-caller-grant/refresh',
+            expect.objectContaining({ headers: expect.objectContaining({ 'X-Aplus-Project-Id': 'chat:abc' }) }));
+    });
+
     it('binds machine renewal to the current project and registered session', async () => {
         const current = process.env.HAPPY_APLUS_MCP_CALLER_GRANT;
         const fetchMock = vi.fn<typeof fetch>(async () => new Response(
@@ -260,9 +272,11 @@ describe('caller grant renewal across the timer and turn boundaries (D4 C2)', ()
         const check = vi.fn(async () => false);
         process.env.HAPPY_APLUS_MCP_CALLER_GRANT = grantWithExp(Date.now() + 12_000, { automation: true });
         const stop = startMcpCallerGrantRefreshTimer(check);
-        await vi.advanceTimersByTimeAsync(10_000);
-        expect(check).toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(check).toHaveBeenCalledTimes(1);
         stop();
+        await vi.advanceTimersByTimeAsync(4_000);
+        expect(check).toHaveBeenCalledTimes(1);
         check.mockClear();
         process.env.HAPPY_APLUS_MCP_CALLER_GRANT = grantWithExp(Date.now() + 120_000);
         const stopOrdinary = startMcpCallerGrantRefreshTimer(check);

@@ -135,7 +135,8 @@ export async function refreshMcpCallerGrantIfExpiring(
     // grant 는 발급 시점 scope 에 묶여 있다. 호출부가 추측하지 않고 실제 설정
     // URL 의 scope 를 그대로 쓴다.
     const projectId = context.projectId ?? readConfigProjectId(configUrl)
-    const sessionBound = !context.workMachineExecution && Boolean(projectId && context.sessionId)
+    // chat: is a signed personal Chat scope, never a Project registered with lesson-host.
+    const sessionBound = !context.workMachineExecution && Boolean(projectId && !projectId.startsWith('chat:') && context.sessionId)
     let refreshUrl = resolveRefreshUrl(configUrl)
     if (!refreshUrl) return false
     if (sessionBound) {
