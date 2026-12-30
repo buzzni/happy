@@ -7,7 +7,7 @@ import { readTrustedStudioOrigin } from './setupTokenBindingProof';
 import { BrowserBridge } from './browserBridge';
 import { BrowserLocalSetup, shouldEnableBrowserLocalSetup } from './browserLocalSetup';
 import { fetchBrowserExtensionScope } from './browserExtensionScope';
-import { writeBrowserBridgeOwnerHome } from './browserBridgeOwner';
+import { readBrowserBridgeOwnerHome, writeBrowserBridgeOwnerHome } from './browserBridgeOwner';
 import { readBrowserSetupPolicy, writeBrowserSetupPolicy, localBrowserExtensionMetadata } from './browserLocalSetupStore';
 import { BrowserSessionBrokerClient } from './browserSessionBrokerContract';
 import { startBrowserBridgeServer, retryBrowserBridgeServer, DEFAULT_BROWSER_BRIDGE_PORT, resolveBrowserBridgeHost } from './browserBridgeServer';
@@ -19,6 +19,9 @@ import { resolveExtensionDir, resolveExtensionId } from '@/commands/browser';
 export async function startBrowserBridgeRuntime({ machineId, getToken, standaloneWindows }: {
     machineId: string; getToken: () => string; standaloneWindows: boolean
 }) {
+    if (process.env.HAPPY_DISABLE_BROWSER_BRIDGE === '1') {
+      return { browserBridge: undefined, browserLocalSetup: undefined, stopBrowserBridge: async () => {} };
+    }
     // Prepare/migrate the token before exposing the helper manifest. Chrome
     // can launch the helper as soon as the manifest exists, and must not race
     // legacy-token migration by creating a different machine-wide token.
@@ -27,7 +30,8 @@ export async function startBrowserBridgeRuntime({ machineId, getToken, standalon
       readToken: () => readOrCreateBrowserBridgeToken(configuration.browserBridgeTokenFile, {
         migrateFrom: configuration.legacyBrowserBridgeTokenFile
       }),
-      registerHost: () => registerBrowserNativeHost({
+      registerHost: checkOnly => registerBrowserNativeHost({
+        checkOnly,
         platform: process.platform,
         homeDir: os.homedir(),
         extensionId: resolveExtensionId(resolveExtensionDir()),
@@ -37,10 +41,6 @@ export async function startBrowserBridgeRuntime({ machineId, getToken, standalon
       // A registration failure must not take the whole daemon down.
       onRegistrationError: (err) => logger.debug(`[DAEMON RUN] Browser Native Messaging host registration failed: ${err instanceof Error ? err.message : String(err)}`),
     });
-    if (nativeMessaging.manifestPath) {
-      logger.debug(`[DAEMON RUN] Browser Native Messaging host registered at ${nativeMessaging.manifestPath}`);
-    }
-
     // Chrome extension bridge (specs/chrome-extension-bridge/). Listens on a
     // fixed loopback port because the extension cannot read daemon.state.json
     // to discover an ephemeral one. A bind failure (port taken) must not take
@@ -66,6 +66,26 @@ export async function startBrowserBridgeRuntime({ machineId, getToken, standalon
         },
       } : {}),
     });
+    // A status check may coincide with shutdown. Hold the listener until the last
+    // repair finishes, so a departing owner cannot overwrite its successor.
+    let stopping = false;
+    let ownsPort = false;
+    let registration: Promise<void> | undefined;
+    const ensureHost = async () => {
+      if (stopping || !ownsPort) return;
+      registration ??= (async () => {
+        const home = os.homedir();
+        try {
+          if (browserLocalSetup && await readBrowserBridgeOwnerHome(home) !== configuration.happyHomeDir) {
+            await writeBrowserBridgeOwnerHome(home, configuration.happyHomeDir);
+          }
+        } catch {
+          logger.warn('[DAEMON RUN] Browser bridge owner could not be recorded');
+        }
+        if (!stopping) await nativeMessaging.register();
+      })().finally(() => { registration = undefined; });
+      await registration;
+    };
     // Offered only while this daemon owns the bridge port: another daemon's extension connection
     // could otherwise complete a pairing this daemon reports and revokes.
     let browserLocalSetup = shouldEnableBrowserLocalSetup({
@@ -73,7 +93,7 @@ export async function startBrowserBridgeRuntime({ machineId, getToken, standalon
       host: resolveBrowserBridgeHost(process.env),
     })
       ? new BrowserLocalSetup({
-        bridge: browserBridge, readToken: async () => nativeMessaging.token,
+        bridge: browserBridge, ensureHost, readToken: async () => nativeMessaging.token,
         port: DEFAULT_BROWSER_BRIDGE_PORT, extension: localBrowserExtensionMetadata,
         persistPolicy: policy => writeBrowserSetupPolicy(browserSetupPolicyFile, policy),
         extensionScope: (signal, projectCaller) => fetchBrowserExtensionScope({
@@ -86,9 +106,10 @@ export async function startBrowserBridgeRuntime({ machineId, getToken, standalon
         },
       }) : undefined;
     let stopBrowserBridge: () => Promise<void> = async () => {};
-    // Chrome's native host finds this daemon through this record when its home is not a documented one.
-    const recordBrowserBridgeOwner = () => writeBrowserBridgeOwnerHome(os.homedir(), configuration.happyHomeDir)
-      .catch(error => logger.warn(`[DAEMON RUN] Browser bridge owner not recorded; extension connection may not find this daemon: ${error instanceof Error ? error.message : String(error)}`));
+    const acquired = async () => {
+      ownsPort = true;
+      await ensureHost();
+    };
     try {
       if (browserSetupPolicy !== null) {
         const bridgeHost = resolveBrowserBridgeHost(process.env);
@@ -96,11 +117,11 @@ export async function startBrowserBridgeRuntime({ machineId, getToken, standalon
         const bridgeServer = await startBrowserBridgeServer({
           bridge: browserBridge,
           port: DEFAULT_BROWSER_BRIDGE_PORT,
-          host: bridgeHost
-          ,consumeSetup: setupCandidate ? id => setupCandidate.consume(id) : undefined
+          host: bridgeHost,
+          consumeSetup: setupCandidate ? id => setupCandidate.consume(id) : undefined
         });
         stopBrowserBridge = bridgeServer.stop;
-        if (setupCandidate) await recordBrowserBridgeOwner();
+        await acquired();
         if (bridgeHost !== '127.0.0.1') {
           logger.debug(`[DAEMON RUN] Browser bridge bound to ${bridgeHost} (HAPPY_BROWSER_BRIDGE_HOST) — not loopback-only`);
         }
@@ -114,12 +135,16 @@ export async function startBrowserBridgeRuntime({ machineId, getToken, standalon
         stopBrowserBridge = retryBrowserBridgeServer({
           bridge: browserBridge, port: DEFAULT_BROWSER_BRIDGE_PORT, host: resolveBrowserBridgeHost(process.env),
           consumeSetup: setupCandidate ? id => setupCandidate.consume(id) : undefined,
-          onListening: setupCandidate ? recordBrowserBridgeOwner : undefined,
+          onListening: acquired,
         }).stop;
       } else {
         browserLocalSetup = undefined;
       }
     }
 
-    return { browserBridge, browserLocalSetup, stopBrowserBridge };
+    return { browserBridge, browserLocalSetup, stopBrowserBridge: async () => {
+      stopping = true;
+      await registration;
+      await stopBrowserBridge();
+    } };
 }
