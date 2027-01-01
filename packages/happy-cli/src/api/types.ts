@@ -511,7 +511,7 @@ export const DaemonStateSchema = z.object({
    * runner lends its native screen to `scode resume`. An older daemon drops the field and resumes without a screen.
    */
   terminalAttachResume: z.literal(1).optional(),
-  iosSimulatorAccess: z.literal(1).optional(),
+  iosSimulatorAccess: z.union([z.literal(1), z.string().regex(/^(?:vm|mac):/).max(512)]).optional(),
 })
 
 export type DaemonState = z.infer<typeof DaemonStateSchema>
@@ -601,6 +601,8 @@ export const MessageMetaSchema = z.object({
     coAuthoredCredit: z.boolean().optional(),
     workerDelegation: z.boolean().optional(),
     axBase: z.boolean().optional(),
+    // TDD, commit rules and the development skills (Saycode specs/development-guidance-opt-out). Missing = on.
+    developmentGuidance: z.boolean().optional(),
     // Not a preference: "the client sending this turn draws the next-steps card"
     // (specs/desktop-next-steps-card). Holds for its own message only — see
     // resolveMessagePromptBlocks.

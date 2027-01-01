@@ -91,7 +91,7 @@ import { buildConnectorToolGuidance, listExpectedMcpServices } from '@/aplus/con
 import { buildAgentEnvKeyGuidance } from '@/aplus/agentEnvKeyGuidance';
 import { readEnvKeyReport } from '@/aplus/envKeyReport';
 import { createMcpServerInstructionsReader } from '@/aplus/mcpServerInstructions';
-import { bridgeAplusMcpServers } from '@/aplus/mergeAplusMcpServers';
+import { bridgeAplusMcpServers, withDevelopmentGuidance } from '@/aplus/mergeAplusMcpServers';
 import { codexLaunchMcpServers, consumeLaunchMcpServersSeed, launchMcpServersBeside } from '@/aplus/launchMcpServers';
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { trimIdent } from "@/utils/trimIdent";
@@ -234,7 +234,7 @@ import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttend
 import { isDelegatedDifficultyRoutingMessage } from '@/difficultyRouting';
 import { blockedLaunchMcpServers, hostMcpEntryAllowed, launchMcpServerLabel } from '@/integrationPolicy/identity';
 import { currentIntegrationRule } from '@/integrationPolicy/rule';
-import { inputControlRefusal } from '@/inputControl/rule';
+import { refuseInputControlled } from '@/inputControl/report';
 
 /** See the Claude counterpart. */
 const CODEX_INITIAL_PROMPT_ACK_TIMEOUT_MS = 30_000;
@@ -2767,7 +2767,10 @@ export async function runCodex(opts: {
             }
             screenOpenedAhead = false;
             const checkpointGuidance = await checkpointComposition.agentReader?.guidance();
-            const mcpServerInstructions = await mcpServerInstructionsReader.read(mcpConfigSynchronizer.aplusServers);
+            const mcpServerInstructions = await mcpServerInstructionsReader.read(withDevelopmentGuidance(
+                mcpConfigSynchronizer.aplusServers,
+                isSaycodePromptBlockEnabled('developmentGuidance', mode.saycodePromptBlocks, mode.saycodeSystemPromptEnabled),
+            ));
             const mcpSync = await measure('mcp-sync', () => mcpConfigSynchronizer.sync({
                 threadId: client.threadId,
                 resumeThread: client.threadId
@@ -3106,7 +3109,7 @@ export async function runCodex(opts: {
                      * from it. A refused one ends as a turn — the reason, then failed — like a requirements refusal, and
                      * the `finally` below closes what this turn opened.
                      */
-                    const inputRefusal = inputControlRefusal(message.message);
+                    const inputRefusal = refuseInputControlled(message.message);
                     if (inputRefusal !== null) {
                         latency?.finish('control');
                         refuseInput(message, inputRefusal);

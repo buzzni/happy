@@ -33,9 +33,10 @@ import { openWorkMachineCredentials, readWorkMachineExecutionBinding, watchWorkM
 import { prepareWorkMachineNewSession } from './workMachineNewSession';
 import { deliverAutomationConversation } from './automations/automationConversationRunner';
 import { scopeResumeSelection } from './sessionWriteScopeRestart';
+import { guestCapability, guestMatches, readGuestPolicy } from '@/sandbox/sharedSimulator';
 import { applySimulatorLaunch, simulatorLaunch } from '@/sandbox/iosSimulator';
 import { readMachineSandboxPolicyMode } from '@/sandbox/sandboxPolicy';
-import { createSessionWriteScopeRuntime, isSessionWriteScopeLaunch, type SessionWriteScopeRuntime } from './sessionWriteScopeRuntime';
+import { scopedMacLaunchRefusal, createSessionWriteScopeRuntime, isSessionWriteScopeLaunch, type SessionWriteScopeRuntime } from './sessionWriteScopeRuntime';
 import { CheckpointRetention } from '@/checkpoint/checkpointRetention';
 import { CheckpointRetentionSchedule } from '@/checkpoint/checkpointRetentionSchedule';
 /** Happy daemon lifecycle, child-session spawning and resumption, and browser attention delivery. */
@@ -121,21 +122,12 @@ import { createRemoteFolderApproval } from './remoteFolderApproval';
 import { resolveMachineLockdownPolicy } from './machineLockdownPolicy';
 import { createLocalCodexSkillControl } from './localCodexSkills';
 import { approvedCodexSkillDirectory, createCodexSkillListHandler } from '@/codex/codexSkillCatalog';
-import { BrowserBridge } from './browserBridge';
-import { BrowserLocalSetup, shouldEnableBrowserLocalSetup } from './browserLocalSetup';
-import { fetchBrowserExtensionScope } from './browserExtensionScope';
-import { writeBrowserBridgeOwnerHome } from './browserBridgeOwner';
-import { readBrowserSetupPolicy, writeBrowserSetupPolicy, localBrowserExtensionMetadata } from './browserLocalSetupStore';
-import { BrowserSessionBrokerClient } from './browserSessionBrokerContract';
+import { startBrowserBridgeRuntime } from './browserBridgeRuntime';
 import { getBusyDaemonTerminalCount, getDaemonTerminalSessionCount, type DaemonTerminalEntry } from './daemonTerminalSessions';
 import { TerminalWorkerHost } from './terminalWorker/workerHost';
 import { decideTerminalSurvival, keepsWorkerTerminalsOnExit, terminalWorkersEnabled, type TerminalSurvivalDecision } from './terminalWorker/survivalDecision';
 import { installedWorkerProtocolMatches } from './terminalWorker/installedProtocol';
 import { isWorkerPtySession } from './terminalWorker/workerPtySession';
-import { startBrowserBridgeServer, retryBrowserBridgeServer, DEFAULT_BROWSER_BRIDGE_PORT, resolveBrowserBridgeHost } from './browserBridgeServer';
-import { readOrCreateBrowserBridgeToken } from './browserBridgeToken';
-import { prepareBrowserNativeMessaging, registerBrowserNativeHost } from './browserNativeHostRegistration';
-import { resolveExtensionDir, resolveExtensionId } from '@/commands/browser';
 import { handoffToReplacedBundle, prepareDaemonStartup, resolveStatePreservation } from './handoff';
 import { createBundleRemovalWatcher, createBundleReplacementWatcher, readOwnDaemonIdentity } from './daemonIdentity';
 import { daemonRestartingRefusal } from './restartDrainLifecycle';
@@ -186,6 +178,9 @@ import { createOrgEndpointStartReporter } from './orgLlmEndpointStartReport';
 import { isOrgEndpointBoundMetadata, orgEndpointParentRefusal } from './orgEndpointSessionMarker';
 import { createSetupTokenCapacityFence, proveCapacityProcessesStopped } from './setupTokenCapacityFence';
 import { createCollectorSchedule } from './collectorSchedule';
+import { createMemberAiQuotaSchedule } from './memberAiQuotaSchedule';
+import { createLocalAiPromptCollector } from '@/usage/localAiPrompts';
+import { createLocalAiUsageCollector } from '@/usage/localAiUsage';
 import { freshResumeSelection, organizationResumeRefusal, resumeSetupTokenEnvironment, shareResumeInFlight, type ResumeAuthRequirement, type ResumedCredentials } from './resumeSetupTokenRebind';
 import type { AiAuthSource } from '@/usage/aiAuthSource';
 import { detectCLIAvailability } from '@/utils/detectCLI';
@@ -2806,14 +2801,6 @@ export async function startDaemon(): Promise<void> {
         });
         Object.assign(extraEnv, launchMcp.environment);
 
-        // The plan grant is spent only now, once nothing else can refuse this spawn before a child is launched:
-        // web-ui and Desktop retry a refused spawn (an unreadable MCP envelope after a key rotation) with the
-        // same params, and that retry must not read as a replay.
-        const agentPlanClaimRefusal = agentPlanLaunch.claim();
-        if (agentPlanClaimRefusal) {
-          return await finishSpawn(Promise.resolve({ type: 'error', errorMessage: `Agent plan grant rejected (${agentPlanClaimRefusal})` }));
-        }
-
         // Isolated sessions must not inherit unrelated daemon credentials.
         const hasSandbox = extraEnv.HAPPY_PROJECT_SANDBOX_CONFIG !== undefined;
         const filterInheritedCredentials = shouldFilterSpawnCredentials({
@@ -2827,10 +2814,27 @@ export async function startDaemon(): Promise<void> {
           filterCredentials: filterInheritedCredentials,
         });
 
+        const simulator = options[simulatorLaunch];
+        if (simulator) {
+          const account = typeof simulator === 'string' ? await authenticatedAccountId(credentials.token) : '';
+          const policy = readGuestPolicy(machineId);
+          if (simulator === true ? policy !== undefined
+            : !hasAuthoritativeProjectBinding || !guestMatches(policy, simulator, mcpConfigProjectId, account)) {
+            throw Error('IOS_SIMULATOR_UNAVAILABLE');
+          }
+        }
         applySimulatorLaunch(extraEnv, {
-          requested: options[simulatorLaunch] === true, managed: managedIdentity.status === 'active',
+          requested: !!simulator, managed: managedIdentity.status === 'active',
           writeScope: !!writeScopeRuntime, staged: !!stagedUserHomeDir, automation: !!trustedMcpContext,
         });
+
+        // The plan grant is spent only now, once nothing else can refuse this spawn before a child is launched:
+        // web-ui and Desktop retry a refused spawn (an unreadable MCP envelope after a key rotation) with the
+        // same params, and that retry must not read as a replay.
+        const agentPlanClaimRefusal = agentPlanLaunch.claim();
+        if (agentPlanClaimRefusal) {
+          return await finishSpawn(Promise.resolve({ type: 'error', errorMessage: `Agent plan grant rejected (${agentPlanClaimRefusal})` }));
+        }
 
         // Get tmux session name from environment variables (now set by profile system)
         // Empty string means "use current/most recent session" (tmux default behavior)
@@ -3143,6 +3147,11 @@ export async function startDaemon(): Promise<void> {
       }
       // Its launcher takes no extra pipe, so the launch capability could not reach the child (not advertised there).
       if (appWarmLaunchToken && standaloneWindows) return { type: 'error', errorMessage: 'A warm app session cannot start on this launcher' };
+      const sandboxRefusal = await scopedMacLaunchRefusal(env.HAPPY_WRITE_SCOPE_SESSION);
+      if (sandboxRefusal) {
+        logger.debug('[DAEMON RUN] PROJECT_SANDBOX_APPLY_DENIED');
+        return sandboxRefusal;
+      }
       const workspaceReservation = contextWorkspace && !onOwnedChild
         ? await contextWorkspace.beginManualLaunch([cwd, ...readAdditionalDirectoriesEnvironment(env)]) : null;
       if (workspaceReservation && !workspaceReservation.acquired) return manualLaunchRefusal(workspaceReservation);
@@ -4833,107 +4842,9 @@ export async function startDaemon(): Promise<void> {
       logDebug: (message) => logger.debug(`[DAEMON RUN] ${message}`),
     });
 
-    // Prepare/migrate the token before exposing the helper manifest. Chrome
-    // can launch the helper as soon as the manifest exists, and must not race
-    // legacy-token migration by creating a different machine-wide token.
-    const nativeMessagingHelperPath = join(projectPath(), 'bin', 'happy-browser-native-host.mjs');
-    const nativeMessaging = await prepareBrowserNativeMessaging({
-      readToken: () => readOrCreateBrowserBridgeToken(configuration.browserBridgeTokenFile, {
-        migrateFrom: configuration.legacyBrowserBridgeTokenFile
-      }),
-      registerHost: () => registerBrowserNativeHost({
-        platform: process.platform,
-        homeDir: os.homedir(),
-        extensionId: resolveExtensionId(resolveExtensionDir()),
-        helperPath: nativeMessagingHelperPath,
-      }),
-      // Browser control can still be paired manually through `happy browser`.
-      // A registration failure must not take the whole daemon down.
-      onRegistrationError: (err) => logger.debug(`[DAEMON RUN] Browser Native Messaging host registration failed: ${err instanceof Error ? err.message : String(err)}`),
+    const { browserBridge, browserLocalSetup, stopBrowserBridge } = await startBrowserBridgeRuntime({
+      machineId, getToken: () => credentials.token, standaloneWindows: !!standaloneWindows,
     });
-    if (nativeMessaging.manifestPath) {
-      logger.debug(`[DAEMON RUN] Browser Native Messaging host registered at ${nativeMessaging.manifestPath}`);
-    }
-
-    // Chrome extension bridge (specs/chrome-extension-bridge/). Listens on a
-    // fixed loopback port because the extension cannot read daemon.state.json
-    // to discover an ephemeral one. A bind failure (port taken) must not take
-    // the daemon down — browser control is unavailable until the port is released, then retried.
-    const browserSessionBroker = !standaloneWindows && process.env.HAPPY_BROWSER_BROKER_SOCKET
-      ? new BrowserSessionBrokerClient(process.env.HAPPY_BROWSER_BROKER_SOCKET)
-      : null;
-    const browserSetupPolicyFile = join(configuration.happyHomeDir, 'browser-local-setup.v1.json');
-    const browserSetupPolicy = await readBrowserSetupPolicy(browserSetupPolicyFile).catch(() => {
-      logger.warn(`[DAEMON RUN] BROWSER_SETUP_POLICY_CORRUPT: ${browserSetupPolicyFile} could not be read; browser bridge disabled until it is repaired or removed`);
-      return null;
-    });
-    const browserBridge = new BrowserBridge({
-      authToken: nativeMessaging.token,
-      setupPolicy: browserSetupPolicy ?? {},
-      ...(browserSessionBroker ? {
-        onViewerActivity: (viewerKey: string) => {
-          void browserSessionBroker.request({ op: 'touch', viewerKey }).then((response) => {
-            if (!response.ok) logger.debug(`[DAEMON RUN] Browser bridge activity touch failed: ${response.code}`);
-          }).catch((error) => {
-            logger.debug(`[DAEMON RUN] Browser bridge activity touch failed: ${error instanceof Error ? error.message : String(error)}`);
-          });
-        },
-      } : {}),
-    });
-    // Offered only while this daemon owns the bridge port: another daemon's extension connection
-    // could otherwise complete a pairing this daemon reports and revokes.
-    let browserLocalSetup = shouldEnableBrowserLocalSetup({
-      policy: browserSetupPolicy,
-      host: resolveBrowserBridgeHost(process.env),
-    })
-      ? new BrowserLocalSetup({
-        bridge: browserBridge, readToken: async () => nativeMessaging.token,
-        port: DEFAULT_BROWSER_BRIDGE_PORT, extension: localBrowserExtensionMetadata,
-        persistPolicy: policy => writeBrowserSetupPolicy(browserSetupPolicyFile, policy),
-        extensionScope: (signal, projectCaller) => fetchBrowserExtensionScope({
-          origin: readTrustedStudioOrigin(process.env), machineId, token: credentials.token, signal, projectCaller,
-        }),
-        settingsScope: async (token, studioOrigin, signal) => {
-          const origin = readTrustedStudioOrigin(process.env);
-          if (studioOrigin !== origin) throw new Error('SCOPE_UNAVAILABLE');
-          return (await fetchBrowserExtensionScope({ origin, machineId, token, signal })).viewerKey;
-        },
-      }) : undefined;
-    let stopBrowserBridge: () => Promise<void> = async () => {};
-    // Chrome's native host finds this daemon through this record when its home is not a documented one.
-    const recordBrowserBridgeOwner = () => writeBrowserBridgeOwnerHome(os.homedir(), configuration.happyHomeDir)
-      .catch(error => logger.warn(`[DAEMON RUN] Browser bridge owner not recorded; extension connection may not find this daemon: ${error instanceof Error ? error.message : String(error)}`));
-    try {
-      if (browserSetupPolicy !== null) {
-        const bridgeHost = resolveBrowserBridgeHost(process.env);
-        const setupCandidate = browserLocalSetup;
-        const bridgeServer = await startBrowserBridgeServer({
-          bridge: browserBridge,
-          port: DEFAULT_BROWSER_BRIDGE_PORT,
-          host: bridgeHost
-          ,consumeSetup: setupCandidate ? id => setupCandidate.consume(id) : undefined
-        });
-        stopBrowserBridge = bridgeServer.stop;
-        if (setupCandidate) await recordBrowserBridgeOwner();
-        if (bridgeHost !== '127.0.0.1') {
-          logger.debug(`[DAEMON RUN] Browser bridge bound to ${bridgeHost} (HAPPY_BROWSER_BRIDGE_HOST) — not loopback-only`);
-        }
-      }
-    } catch (err) {
-      logger.debug(`[DAEMON RUN] Browser bridge failed to start on ${DEFAULT_BROWSER_BRIDGE_PORT}: ${err instanceof Error ? err.message : String(err)}`);
-      // Local setup follows port ownership: its routes refuse while another process holds the port
-      // and open once this daemon takes it over, so an owner that lost the port across a restart gets it back.
-      if ((err as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
-        const setupCandidate = browserLocalSetup;
-        stopBrowserBridge = retryBrowserBridgeServer({
-          bridge: browserBridge, port: DEFAULT_BROWSER_BRIDGE_PORT, host: resolveBrowserBridgeHost(process.env),
-          consumeSetup: setupCandidate ? id => setupCandidate.consume(id) : undefined,
-          onListening: setupCandidate ? recordBrowserBridgeOwner : undefined,
-        }).stop;
-      } else {
-        browserLocalSetup = undefined;
-      }
-    }
 
     // /terminal (local-direct) needs the machine's E2EE key to decrypt open
     // params / encrypt frames the same way the relay path does, but the
@@ -5125,7 +5036,7 @@ export async function startDaemon(): Promise<void> {
     // Prepare initial daemon state
     const initialDaemonState: DaemonState = {
       iosSimulatorAccess: process.platform === 'darwin' && !writeScopeRuntime && managedIdentity.status !== 'active'
-        && readMachineSandboxPolicyMode() === 'owner-choice' ? 1 : undefined,
+        && readMachineSandboxPolicyMode() === 'owner-choice' ? guestCapability(readGuestPolicy(machineId)) : undefined,
       status: 'offline',
       pid: process.pid,
       httpPort: controlPort,
@@ -5738,7 +5649,20 @@ export async function startDaemon(): Promise<void> {
       if (apiMachine.getConnectionHealth().connected) void collectorSchedule.tick();
     }, 60_000);
     collectorScheduleTimer.unref();
-    const stopPersonalProbes = () => { clearInterval(personalProbeTimer); clearInterval(collectorScheduleTimer); aiCredentialRuntime.stopPersonalScheduler(); };
+    // aplus specs/member-ai-quota, specs/member-direct-usage, specs/member-direct-prompts — what is left of the member's
+    // own subscriptions, and the tokens they use and the prompts they type outside Saycode, while their organization asks for it.
+    const localAiFolders = { claudeDir: process.env.CLAUDE_CONFIG_DIR || join(os.homedir(), '.claude'), codexDir: process.env.CODEX_HOME || join(os.homedir(), '.codex') };
+    const localAiUsage = createLocalAiUsageCollector({ ...localAiFolders, statePath: join(configuration.happyHomeDir, 'member-ai-usage.json') });
+    const localAiPrompts = createLocalAiPromptCollector({ ...localAiFolders, statePath: join(configuration.happyHomeDir, 'member-ai-prompts.json') });
+    const memberAiQuotaSchedule = createMemberAiQuotaSchedule({ studioOrigin: trustedStudioOrigin, machineId, bearer: () => credentials.token, fetch,
+      // Loaded on the first read: conversations import this module too and must not pay for the Claude Agent SDK.
+      readers: [async () => (await import('@/usage/localAiQuota')).readClaudeQuota(), async () => (await import('@/usage/localAiQuota')).readCodexQuota()],
+      collectUsage: input => localAiUsage.collect(input), collectPrompts: input => localAiPrompts.collect(input) });
+    const memberAiQuotaTimer = setInterval(() => {
+      if (apiMachine.getConnectionHealth().connected) void memberAiQuotaSchedule.tick();
+    }, 60_000);
+    memberAiQuotaTimer.unref();
+    const stopPersonalProbes = () => { clearInterval(personalProbeTimer); clearInterval(collectorScheduleTimer); clearInterval(memberAiQuotaTimer); aiCredentialRuntime.stopPersonalScheduler(); };
     stopClaudeSwapSupervisor = () => { stopPersonalProbes(); claudeSwapSupervisor.shutdown(); };
 
     resolveManagedAiCredentialEnvironment = (agent, selection, recorded) => selection?.kind === 'personal-endpoint' ? Promise.reject(Error('PERSONAL_ENDPOINT_WORKSPACE_REQUIRED')) : aiCredentialRuntime.sessionEnvironment(agent, selection, recorded);
