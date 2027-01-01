@@ -109,11 +109,12 @@ describe('personal relay custody during daemon start', () => {
     })
 })
 
-it('checks guest and account before spending the plan grant', async () => {
-    const request = { [simulatorLaunch]: 'vm:["org","u","project"]', mcpCallerGrantEnvelope: 'valid' }
+it.each(['vm', 'mac'])('checks %s and account before spending the plan grant', async kind => {
+    const request = { [simulatorLaunch]: kind + ':["org","u","project"]', mcpCallerGrantEnvelope: 'valid' }
     for (const scenario of ['allowed', 'personal', 'missing binding', 'wrong account', 'wrong project']) {
         const f = fixture()
         f.inject.mockReturnValueOnce({ SAYCODE_AGENT_DEPTH: '0', HAPPY_PROJECT_SANDBOX_CONFIG: '{"enabled":true}' })
+        if (kind === 'mac') Object.assign(f.rule, { local: true })
         if (scenario === 'wrong account') f.rule.accountId = 'other'
         if (scenario === 'wrong project') f.rule.projectId = 'other'
         const result = await f.start({ ...request, ...(scenario === 'personal' && { [simulatorLaunch]: true }),

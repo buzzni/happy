@@ -1359,9 +1359,9 @@ describe('ApiMachineClient socket reconnection', () => {
         }
     });
 
-    it('requires the guest binding and forwards it only on the internal launch symbol', async () => {
+    it.each(['vm', 'mac'])('requires the %s binding and forwards it only on the internal launch symbol', async kind => {
         const machine = makeMachine();
-        const guest = 'vm:["org","me","p"]';
+        const guest = kind + ':["org","me","p"]';
         const client = new ApiMachineClient('fake-token', machine, undefined, undefined, { status: 'running', iosSimulatorAccess: guest });
         const dispatched = vi.fn();
         client.setRPCHandlers({
