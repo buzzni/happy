@@ -2798,14 +2798,6 @@ export async function startDaemon(): Promise<void> {
         });
         Object.assign(extraEnv, launchMcp.environment);
 
-        // The plan grant is spent only now, once nothing else can refuse this spawn before a child is launched:
-        // web-ui and Desktop retry a refused spawn (an unreadable MCP envelope after a key rotation) with the
-        // same params, and that retry must not read as a replay.
-        const agentPlanClaimRefusal = agentPlanLaunch.claim();
-        if (agentPlanClaimRefusal) {
-          return await finishSpawn(Promise.resolve({ type: 'error', errorMessage: `Agent plan grant rejected (${agentPlanClaimRefusal})` }));
-        }
-
         // Isolated sessions must not inherit unrelated daemon credentials.
         const hasSandbox = extraEnv.HAPPY_PROJECT_SANDBOX_CONFIG !== undefined;
         const filterInheritedCredentials = shouldFilterSpawnCredentials({
@@ -2832,6 +2824,14 @@ export async function startDaemon(): Promise<void> {
           requested: !!simulator, managed: managedIdentity.status === 'active',
           writeScope: !!writeScopeRuntime, staged: !!stagedUserHomeDir, automation: !!trustedMcpContext,
         });
+
+        // The plan grant is spent only now, once nothing else can refuse this spawn before a child is launched:
+        // web-ui and Desktop retry a refused spawn (an unreadable MCP envelope after a key rotation) with the
+        // same params, and that retry must not read as a replay.
+        const agentPlanClaimRefusal = agentPlanLaunch.claim();
+        if (agentPlanClaimRefusal) {
+          return await finishSpawn(Promise.resolve({ type: 'error', errorMessage: `Agent plan grant rejected (${agentPlanClaimRefusal})` }));
+        }
 
         // Get tmux session name from environment variables (now set by profile system)
         // Empty string means "use current/most recent session" (tmux default behavior)
