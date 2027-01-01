@@ -33,6 +33,7 @@ import { openWorkMachineCredentials, readWorkMachineExecutionBinding, watchWorkM
 import { prepareWorkMachineNewSession } from './workMachineNewSession';
 import { deliverAutomationConversation } from './automations/automationConversationRunner';
 import { scopeResumeSelection } from './sessionWriteScopeRestart';
+import { guestCapability, guestMatches, readGuestPolicy } from '@/sandbox/sharedSimulator';
 import { applySimulatorLaunch, simulatorLaunch } from '@/sandbox/iosSimulator';
 import { readMachineSandboxPolicyMode } from '@/sandbox/sandboxPolicy';
 import { scopedMacLaunchRefusal, createSessionWriteScopeRuntime, isSessionWriteScopeLaunch, type SessionWriteScopeRuntime } from './sessionWriteScopeRuntime';
@@ -2818,8 +2819,17 @@ export async function startDaemon(): Promise<void> {
           filterCredentials: filterInheritedCredentials,
         });
 
+        const simulator = options[simulatorLaunch];
+        if (simulator) {
+          const account = typeof simulator === 'string' ? await authenticatedAccountId(credentials.token) : '';
+          const policy = readGuestPolicy(machineId);
+          if (simulator === true ? policy !== undefined
+            : !hasAuthoritativeProjectBinding || !guestMatches(policy, simulator, mcpConfigProjectId, account)) {
+            throw Error('IOS_SIMULATOR_UNAVAILABLE');
+          }
+        }
         applySimulatorLaunch(extraEnv, {
-          requested: options[simulatorLaunch] === true, managed: managedIdentity.status === 'active',
+          requested: !!simulator, managed: managedIdentity.status === 'active',
           writeScope: !!writeScopeRuntime, staged: !!stagedUserHomeDir, automation: !!trustedMcpContext,
         });
 
@@ -5023,7 +5033,7 @@ export async function startDaemon(): Promise<void> {
     // Prepare initial daemon state
     const initialDaemonState: DaemonState = {
       iosSimulatorAccess: process.platform === 'darwin' && !writeScopeRuntime && managedIdentity.status !== 'active'
-        && readMachineSandboxPolicyMode() === 'owner-choice' ? 1 : undefined,
+        && readMachineSandboxPolicyMode() === 'owner-choice' ? guestCapability(readGuestPolicy(machineId)) : undefined,
       status: 'offline',
       pid: process.pid,
       httpPort: controlPort,
