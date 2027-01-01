@@ -124,6 +124,10 @@ const {
     });
 
     const sessionMessageFindMany = vi.fn(async (args: any) => {
+        // Emulate the actual Prisma/PostgreSQL INT4 constraint, not JS numbers.
+        for (const value of Object.values(args?.where?.seq ?? {})) {
+            if (typeof value === "number" && (value > 2_147_483_647 || value < -2_147_483_648)) throw new Error("INT4 overflow");
+        }
         let rows = [...state.messages];
 
         if (args?.where?.sessionId) {
@@ -379,6 +383,7 @@ describe("v3SessionRoutes", () => {
         const body1 = latest.json();
         expect(body1.messages.map((message: any) => message.seq)).toEqual([5, 4]);
         expect(body1.hasMore).toBe(true);
+        expect(dbMock.sessionMessage.findMany.mock.calls.at(-1)?.[0].where).toEqual({ sessionId: "session-1" });
 
         // Cursor backward from the lowest seq returned in the previous page.
         const older = await app.inject({

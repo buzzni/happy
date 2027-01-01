@@ -1,6 +1,7 @@
 import { textFromUserItem } from '../codexThreadFork';
 import { browserQuotaFailure } from '../../utils/browserQuotaFailure';
 import { isSessionDigestMcpInvocation } from './sessionDigestMcpInvocation';
+import { isSeiDiscoveryMcpInvocation, seiDiscoveryMcpResult } from './seiDiscoveryMcpInvocation';
 import { randomUUID } from 'node:crypto';
 import { createId } from '@paralleldrive/cuid2';
 import type { ReasoningOutput } from './reasoningProcessor';
@@ -237,6 +238,7 @@ function emitHistoricalToolCall(
         startedAt: number;
         completedAt: number;
     },
+    discoveryResult?: ReturnType<typeof seiDiscoveryMcpResult>,
 ): void {
     const time = timestamps?.startedAt ?? turnTimestampMs(turn);
     const opts = { turn: turn.id, time, codexItemId: item.id } satisfies CreateEnvelopeOptions;
@@ -267,6 +269,7 @@ function emitHistoricalToolCall(
         t: 'tool-call-end',
         call: item.id,
         browserQuotaKind: browserQuotaFailure(output),
+        ...(discoveryResult ? { result: discoveryResult } : {}),
     }, {
         ...opts,
         id: `${item.id}:end`,
@@ -366,6 +369,7 @@ export function mapCodexThreadItemToSessionEnvelopes(
                 },
                 output,
                 { startedAt, completedAt },
+                isSeiDiscoveryMcpInvocation({server:item.server,tool:item.tool}) ? seiDiscoveryMcpResult(item.result, item.error) : undefined,
             );
             return envelopes;
         }
@@ -714,7 +718,7 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
     const invocation = message.invocation as { tool?: unknown; arguments?: unknown; server?: unknown } | undefined;
     if ((type === 'mcp_tool_call_begin' || type === 'mcp_tool_call_end')
         && typeof invocation?.tool === 'string'
-        && (invocation.tool.startsWith('browser_task_') || isSessionDigestMcpInvocation(invocation))) {
+        && (invocation.tool.startsWith('browser_task_') || isSessionDigestMcpInvocation(invocation) || isSeiDiscoveryMcpInvocation(invocation))) {
         const call = pickCallId(message), envelopes: SessionEnvelope[] = [];
         const browser = invocation.tool.startsWith('browser_task_');
         if (type === 'mcp_tool_call_begin') envelopes.push(createEnvelope('agent', {
@@ -728,6 +732,7 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
             const result = message.result as { Ok?: unknown } | undefined;
             envelopes.push(createEnvelope('agent', { t: 'tool-call-end', call,
                 ...(browser ? { browserQuotaKind: browserQuotaFailure(result?.Ok ?? result) } : {}),
+                ...(isSeiDiscoveryMcpInvocation(invocation) ? { result: seiDiscoveryMcpResult(message.result, message.error) } : {}),
             }, opts));
         }
         return { currentTurnId: state.currentTurnId, currentProviderTurnId: state.currentProviderTurnId ?? null,

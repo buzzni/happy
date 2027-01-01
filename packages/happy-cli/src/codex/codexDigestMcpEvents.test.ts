@@ -54,3 +54,16 @@ describe('Codex Common MCP digest notifications', () => {
         expect(end.envelopes[0]?.ev).toMatchObject({ t: 'tool-call-end', browserQuotaKind: 'spaces' });
     });
 })
+
+describe('Codex Sei project search receipts',()=>{
+    it('preserves only canonical metadata search through live and history, with failure flag',()=>{
+        const {events,item}=rawEvents('saycode','search_sei_projects')
+        expect(events).toHaveLength(2)
+        expect(mapCodexMcpMessageToSessionEnvelopes(events[0],{currentTurnId:'turn'}).envelopes[0].ev).toMatchObject({t:'tool-call-start',name:'McpTool',args:{server:'saycode',tool:'search_sei_projects'}})
+        expect(mapCodexMcpMessageToSessionEnvelopes(events[1],{currentTurnId:'turn'}).envelopes[0].ev).toMatchObject({t:'tool-call-end',result:{text:'Request registered'}})
+        expect(mapCodexThreadItemToSessionEnvelopes({id:'turn',status:'completed',items:[]} as never,item as never).at(-1)?.ev).toMatchObject({t:'tool-call-end',result:{text:'Request registered'}})
+        expect(mapCodexMcpMessageToSessionEnvelopes({...events[1],error:'rejected'}, {currentTurnId:'turn'}).envelopes[0].ev).toMatchObject({result:{isError:true,text:''}})
+        expect(rawEvents('other','search_sei_projects').events).toEqual([])
+        expect(rawEvents('saycode','write_sei_record').events).toEqual([])
+    })
+})

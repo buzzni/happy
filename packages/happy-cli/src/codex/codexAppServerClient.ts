@@ -1,6 +1,7 @@
 import { CodexRolloutUsage } from './codexRolloutUsage';
 import { takeScopeConfirmation, confirmSessionWriteScope } from '@/daemon/sessionWriteScopeConfirmation';
 import { isSessionDigestMcpInvocation } from './utils/sessionDigestMcpInvocation';
+import { isSeiDiscoveryMcpInvocation } from './utils/seiDiscoveryMcpInvocation';
 /**
  * Codex App Server Client — drives Codex via the v2 JSON-RPC protocol
  * (`codex app-server`), replacing the legacy MCP-based CodexMcpClient.
@@ -1253,7 +1254,7 @@ export class CodexAppServerClient {
 
         // Browser recovery and Desktop digests need live receipts, not only history backfill.
         if (item.type === 'mcpToolCall' && typeof item.tool === 'string'
-            && (item.tool.startsWith('browser_task_') || isSessionDigestMcpInvocation(item))
+            && (item.tool.startsWith('browser_task_') || isSessionDigestMcpInvocation(item) || isSeiDiscoveryMcpInvocation(item))
             && (method === 'item/started' || method === 'item/completed')) {
             this.eventHandler?.({ type: method === 'item/started' ? 'mcp_tool_call_begin' : 'mcp_tool_call_end',
                 call_id: item.id, turn_id: this.extractTurnId(params),

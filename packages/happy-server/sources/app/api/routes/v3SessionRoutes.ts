@@ -20,10 +20,10 @@ import { lockWorkMachineExecution } from "@/app/machine/workMachineExecution";
 // The two are mutually exclusive. With neither, the route defaults to
 // `after_seq=0` (forward from the start) for backward compatibility.
 const getMessagesQuerySchema = z.object({
-    after_seq: z.coerce.number().int().min(0).optional(),
+    after_seq: z.coerce.number().int().min(0).max(2_147_483_647).optional(),
     before_seq: z.coerce.number().int().min(1).optional(),
     observation_version: z.literal('1').optional(),
-    through_seq: z.coerce.number().int().min(0).optional(),
+    through_seq: z.coerce.number().int().min(0).max(2_147_483_647).optional(),
     limit: z.coerce.number().int().min(1).max(500).default(100)
 }).refine(
     (data) => !(data.after_seq !== undefined && data.before_seq !== undefined),
@@ -106,8 +106,10 @@ export function v3SessionRoutes(app: Fastify) {
         // Backward direction is opt-in via `before_seq`; everything else (no
         // params, or explicit `after_seq`) keeps the legacy forward semantics.
         const isBackward = before_seq !== undefined;
+        // Historical clients use MAX_SAFE_INTEGER as "latest", but Prisma seq is
+        // INT4. An upper bound above INT4 includes every representable seq.
         const where = isBackward
-            ? { sessionId, seq: { lt: before_seq } }
+            ? before_seq > 2_147_483_647 ? { sessionId } : { sessionId, seq: { lt: before_seq } }
             : { sessionId, seq: { gt: after_seq ?? 0 } };
         const orderBy = isBackward
             ? { seq: 'desc' as const }
