@@ -26,10 +26,22 @@ export function assertMacServicePath(stat: Pick<Stats, 'uid' | 'gid' | 'mode' | 
     }
 }
 
+export function assertMacServiceAcl(listing: string) {
+    const lines = listing.split('\n')
+    for (let index = 0; index < lines.length; index++) {
+        const line = lines[index]
+        if (line.endsWith(' /Library') && /^\s*0: group:everyone deny delete$/.test(lines[index + 1] ?? '')) {
+            index++
+            continue
+        }
+        if (line[10] === '+' || /^\s*\d+:/.test(line)) throw new Error('Unexpected relay ACL')
+    }
+}
+
 function snapshot(gid: number) {
     const paths = ['/Library', root, `${root}/node`, `${root}/relay.cjs`, `${root}/issuer.pem`, `${root}/host.json`, `${root}/run`]
     const listing = execFileSync('/bin/ls', ['-lde', ...paths], { windowsHide: true, encoding: 'utf8', env: { LC_ALL: 'C' } })
-    if (listing.split('\n').some(line => line.slice(10, 11) === '+' || /^\s*\d+:/.test(line))) throw new Error('Unexpected relay ACL')
+    assertMacServiceAcl(listing)
     return paths.map(path => {
         const stat = lstatSync(path)
         if (path === `${root}/run`) {

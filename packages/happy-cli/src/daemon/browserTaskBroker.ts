@@ -267,10 +267,11 @@ export function createBrowserTaskSessionBroker(
             // The Runtime admits nothing for now (start-up cleanup, a reassignment being verified): worth retrying.
             return { status: reply.status, transient: reply.status === 503 && reply.body.error?.code === 'RUNTIME_UNAVAILABLE' && reply.body.error?.retryable === true }
         } catch (error) {
-            logger.debug(`[DAEMON RUN] Browser task broker ${path} unreachable: ${error instanceof Error ? error.message : 'unknown'}`)
+            logger.debug(`[DAEMON RUN] Browser task broker ${path} unreachable`)
             // The native issuer refuses with a code (an organization PC without device approval); free text stays in the log.
             const code = error instanceof Error && BROWSER_TASK_UNAVAILABLE_REASON_PATTERN.test(error.message) ? error.message : undefined
-            return { status: 0, ...(code ? { unavailableReason: code } : {}) }
+            const transport = error instanceof Error && (['ECONNRESET', 'ECONNREFUSED', 'ENOENT', 'EPIPE', 'ETIMEDOUT'].includes((error as NodeJS.ErrnoException).code ?? '') || error.message === 'broker request timed out')
+            return { status: 0, transient: !code && path === '/v1/sessions/bind' && transport, ...(code ? { unavailableReason: code } : {}) }
         }
     }
 

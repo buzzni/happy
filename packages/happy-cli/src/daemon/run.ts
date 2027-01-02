@@ -5229,9 +5229,11 @@ export async function startDaemon(admitSharedHost?: SharedHostAdmission): Promis
     // (Studio sends session-user attestations only to machines that report it).
     publishAgentBrowserCapability = async () => {
       const probe = sharedHost && !sharedHost.active() ? null : await probePageView(browserEnv)
-      const capability = sharedHost === false || (sharedHost && (!browserTaskBroker || !probe || !await sharedBrokerReady(browserEnv, sharedHost.active)))
+      const advertised = sharedHost === false || (sharedHost && (!browserTaskBroker || !probe || !await sharedBrokerReady(browserEnv, sharedHost.active)))
         ? undefined : agentBrowserMachineCapability(browserEnv, !!probe, !!sharedHost)
+      const capability = advertised?.tenancyMode === 'shared' && probe === null ? { ...advertised, pageViewUnavailable: 1 as const } : advertised
       if (!agentBrowserMetadataUpdate(machine.metadata, capability, probe === null)) return
+      logger.debug(`[DAEMON RUN] Browser page view: ${sharedHost === false || (sharedHost && !capability) ? 'host-unavailable' : probe === null ? 'health-unconfirmed' : probe ? 'ready' : 'unsupported'}`)
       await apiMachine.updateMachineMetadata((metadata) => agentBrowserMetadataUpdate(metadata, capability, probe === null) ?? metadata!)
         .catch((error) => logger.debug('[DAEMON RUN] agent browser capability not published', error));
     };

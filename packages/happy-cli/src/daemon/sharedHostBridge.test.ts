@@ -15,7 +15,15 @@ import { sharedProfileId } from '../browserRuntime/tenancy'
 import { signSessionUserAttestation } from '../browserRuntime/auth'
 import { INTERACTIVE_CAPABILITY_ISSUER, type MachineId, type PrincipalId, type WorkspaceId } from '../browserRuntime/contracts'
 import { probePageView } from './agentBrowserSealedConsole'
-import { assertMacServiceIdentity, assertMacServicePath } from './sharedMacService'
+import { assertMacServiceAcl, assertMacServiceIdentity, assertMacServicePath } from './sharedMacService'
+
+it('accepts only the stock deletion denial on the Library ancestor', () => {
+    const listing = 'drwxr-xr-x+ 1 root wheel 0 Jan 1 00:00 /Library\n 0: group:everyone deny delete\n'
+    expect(() => assertMacServiceAcl(listing)).not.toThrow()
+    for (const unsafe of [listing.replace('/Library', '/Library/SaycodeABP'), listing.replace('deny', 'allow'), listing + ' 1: user:guest allow write\n', listing.split('\n')[0]]) {
+        expect(() => assertMacServiceAcl(unsafe)).toThrow()
+    }
+})
 
 const issuer = generateKeyPairSync('ed25519')
 const now = Date.now()
