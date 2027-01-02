@@ -234,6 +234,7 @@ import { createToolPolicyRuntime, type ToolPolicyRuntime } from '@/toolPolicy/ru
 import { consumeDelegatedAttendance, delegatedAttendanceFor, initialPromptAttendance, inputAttendanceFromMeta, liftsToolRefusal, acceptsDesktopInput, TurnAttendanceState } from '@/api/turnAttendance';
 import { isDelegatedDifficultyRoutingMessage } from '@/difficultyRouting';
 import { blockedLaunchMcpServers, hostMcpEntryAllowed, launchMcpServerLabel } from '@/integrationPolicy/identity';
+import { isSayUseTurn } from '@/aplus/sayUseApproval';
 import { currentIntegrationRule } from '@/integrationPolicy/rule';
 import { refuseInputControlled } from '@/inputControl/report';
 
@@ -1140,6 +1141,7 @@ export async function runCodex(opts: {
     let thinking = false;
     let currentTurnId: string | null = null;
     let currentProviderTurnId: string | null = null;
+    let directSayUseTurn = false;
     /**
      * Provider turn id → the protocol turn it opened. Lives here, not on the per-call state object
      * the event handler rebuilds, because an approval arriving between two events has to find it.
@@ -2066,7 +2068,9 @@ export async function runCodex(opts: {
             managed: managedStartup !== null,
             env: process.env,
             serverName: params.serverName,
-        }),
+        }) || (directSayUseTurn && !!currentProviderTurnId && params.turnId === currentProviderTurnId
+            && sandboxPolicyMode !== 'mandatory' && process.env.HAPPY_WRITE_SCOPE_SESSION !== '1'
+            && !orgGate?.approvalCeiling() && !orgGate?.blockedTools().length && client.sayUseApproves(params)),
         declinesForCeiling: (tool) => {
             const decline = turnAttendance?.current() === 'unattended' && (orgGate?.ceilingCaused(tool) ?? false);
             if (decline) orgGate?.recordCeilingDenial(tool.toolName);
@@ -2925,6 +2929,7 @@ export async function runCodex(opts: {
              */
             codexPendingRequestId = message.channelRequestId ?? null;
             // The same point classifies the turn by its own inputs (codexcli-approval-session-binding R10a).
+            directSayUseTurn = isSayUseTurn(message);
             turnAttendance?.startTurn({ allUnattended: message.allUnattended, channel: message.channelRequestId !== undefined });
             const latency = createCodexTurnLatency(message, diagnostic => session.sendTurnLatency(diagnostic));
             activeLatency = latency;

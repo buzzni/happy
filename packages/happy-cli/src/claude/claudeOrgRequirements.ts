@@ -31,6 +31,7 @@ export type ClaudeOrgTurn =
 export interface ClaudeOrgRequirements {
     checkTurn(mode: EnhancedMode): ClaudeOrgTurn;
     /** An unattended turn, and only the ceiling made this prompt ask: decline without waiting (R10.12). */
+    permitsDesktopApproval?(): boolean;
     declinesForCeiling(tool: { edit: boolean }): boolean;
     recordCeilingDenial(toolName: string): void;
     clampAnswer<T extends { mode?: string; allowTools?: string[] }>(answer: T): T;
@@ -160,6 +161,7 @@ export function createClaudeOrgRequirements(gate: OrgRequirementsGate, deps: {
                 },
             };
         },
+        permitsDesktopApproval: () => gate.approvalCeiling() === null && gate.blockedTools().length === 0,
         declinesForCeiling: (tool) => deps.attendance() === 'unattended' && gate.ceilingCaused(tool),
         recordCeilingDenial: (toolName) => gate.recordCeilingDenial(toolName),
         clampAnswer: (answer) => gate.clampPermissionResponse(answer),

@@ -1,3 +1,4 @@
+import { isSayUseTurn } from '@/aplus/sayUseApproval';
 import { claudeOwnerEnvironment } from '../daemon/claudeOwnerBundle'
 import { runAiCredentialCommand } from '../daemon/aiCredentialRuntime'
 import { waitForSetupTokenStart, waitForSharedSetupTokenStart } from './setupTokenStartBudget';
@@ -1551,6 +1552,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
 
                             preparingBatch = p; // A local-mode switch must retain input still waiting for admission.
                             if (!await admitTurn(p)) { preparingBatch = null; if (!controller.signal.aborted) pending = p; drain?.releaseClaim(); return null; }
+                            permissionHandler.setSayUseTurn(isSayUseTurn(p));
                             session.turnAttendance?.startTurn({ allUnattended: p.allUnattended, channel: p.channelRequestId !== undefined });
                             lastTurnChannel = Boolean(p.channelRequestId);
                             lastTurnCommand = isCommandText(p.message);
@@ -1932,6 +1934,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             const admissionStarted = Date.now();
                             const admitted = await admitTurn(msg).finally(() => logger.debug(`[timing] claude turn admission ${Date.now() - admissionStarted}ms`));
                             if (!admitted) { preparingBatch = null; if (!controller.signal.aborted) pending = msg; drain?.releaseClaim(); return leftOrganization() ? endForNewCredentials() : null; }
+                            // A tool call from an older background task has no reliable turn identity.
+                            permissionHandler.setSayUseTurn(isSayUseTurn(msg) && !providerTurnRunning && !backgroundTasks?.tasks?.length && !ongoingToolCalls.size);
                             session.turnAttendance?.startTurn({ allUnattended: msg.allUnattended, channel: msg.channelRequestId !== undefined });
                             lastTurnChannel = Boolean(msg.channelRequestId);
                             lastTurnCommand = isCommandText(msg.message);

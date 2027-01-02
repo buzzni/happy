@@ -84,7 +84,9 @@ describe('session process start', () => {
 describe('runners', () => {
   it('Claude reads the seed and puts the servers under the organization, internal and user servers', async () => {
     const text = await source('../claude/runClaude.ts')
-    expect(text).toMatch(/launchMcpServersBeside\(launchMcpServers, \[\s*\.\.\.Object\.keys\(aplusMcpServers\),\s*\.\.\.readClaudeMcpServerNames\(\{ configDir: process\.env\.CLAUDE_CONFIG_DIR \|\| homedir\(\), cwd: workingDirectory \}\),/)
+    expect(text).toMatch(/const occupiedMcpNames = \[\s*\.\.\.Object\.keys\(aplusMcpServers\),\s*\.\.\.readClaudeMcpServerNames\(\{ configDir: process\.env\.CLAUDE_CONFIG_DIR \|\| homedir\(\), cwd: workingDirectory \}\),/)
+    expect(text).toContain("if (occupiedMcpNames.some(name => name.replace(/[^a-zA-Z0-9_-]/g, '_') === 'say_use')) occupiedMcpNames.push('say_use');")
+    expect(text).toContain('const sessionLaunchMcpServers = launchMcpServersBeside(launchMcpServers, occupiedMcpNames);')
     expect(text).toMatch(/const baseMcpServers = \{\s*\.\.\.claudeLaunchMcpServers\(sessionLaunchMcpServers\),\s*'happy': happyServer\.mcpConfig,/)
     expect(text).toContain('mcpServers: mergeAplusMcpServers(baseMcpServers, aplusMcpServers),')
   })

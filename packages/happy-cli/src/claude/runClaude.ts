@@ -2358,10 +2358,13 @@ export async function runClaude(principal: RunnerPrincipal, options: StartOption
     const aplusMcpServers = shadowSafe(initialAplusMcpSnapshot?.servers ?? {});
     // Under every server this session already has — the organization's (one that arrives later wins the name too)
     // and the user's own user/local/project servers, which an `--mcp-config` entry of the same name would replace.
-    const sessionLaunchMcpServers = launchMcpServersBeside(launchMcpServers, [
+    const occupiedMcpNames = [
         ...Object.keys(aplusMcpServers),
         ...readClaudeMcpServerNames({ configDir: process.env.CLAUDE_CONFIG_DIR || homedir(), cwd: workingDirectory }),
-    ]);
+    ];
+    // Claude normalizes server names before constructing mcp__server__tool.
+    if (occupiedMcpNames.some(name => name.replace(/[^a-zA-Z0-9_-]/g, '_') === 'say_use')) occupiedMcpNames.push('say_use');
+    const sessionLaunchMcpServers = launchMcpServersBeside(launchMcpServers, occupiedMcpNames);
     if (Object.keys(launchMcpServers).length > 0) {
         logger.debug(`[launch-mcp] Claude adds ${Object.keys(sessionLaunchMcpServers).join(',') || '(none)'} of ${Object.keys(launchMcpServers).length}`);
     }

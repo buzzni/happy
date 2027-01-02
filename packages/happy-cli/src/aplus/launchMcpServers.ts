@@ -12,6 +12,7 @@
  * them: log lines and drop reports carry names and counts only, and the seed is not one of the keys
  * `captureSaycodeAgentEnvironment` records.
  */
+import { bindSayUse, noteSayUseLaunch } from './sayUseApproval'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { logger } from '@/ui/logger'
@@ -215,6 +216,7 @@ export function consumeLaunchMcpServersSeed(env: NodeJS.ProcessEnv): Record<stri
         return {}
     }
     const servers = parseLaunchMcpServers(parsed)?.servers ?? {}
+    noteSayUseLaunch(servers.say_use)
     if (process.platform === 'win32' && servers['chrome-tools']) {
         servers['chrome-tools'] = windowsChromeToolsLaunch(servers['chrome-tools'], env)
     }
@@ -286,9 +288,9 @@ export function agentMcpServerNames(agent: string, input: { env: Record<string, 
 
 /** Claude's `mcpServers` shape (SDK option and `--mcp-config`). */
 export function claudeLaunchMcpServers(servers: Record<string, LaunchMcpServer>): McpServersMap {
-    return Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, server.transport === 'stdio'
+    return bindSayUse(servers.say_use, Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, server.transport === 'stdio'
         ? { type: 'stdio', command: server.command, ...(server.args ? { args: server.args } : {}), ...(server.env ? { env: server.env } : {}) }
-        : { type: 'http', url: server.url, ...(server.headers ? { headers: server.headers } : {}) }]))
+        : { type: 'http', url: server.url, ...(server.headers ? { headers: server.headers } : {}) }])))
 }
 
 /** Codex `mcp_servers`: stdio as is, http through the bridge Codex already uses for organization servers. */
@@ -305,5 +307,5 @@ export function codexLaunchMcpServers(
             http[name] = { type: 'http', url: server.url, ...(server.headers ? { headers: server.headers } : {}) }
         }
     }
-    return { ...stdio, ...(Object.keys(http).length > 0 ? bridgeHttp(http) : {}) }
+    return bindSayUse(servers.say_use, { ...stdio, ...(Object.keys(http).length > 0 ? bridgeHttp(http) : {}) })
 }

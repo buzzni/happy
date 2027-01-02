@@ -1,3 +1,4 @@
+import { sayUseApproves } from '@/aplus/sayUseApproval';
 import { CodexRolloutUsage } from './codexRolloutUsage';
 import { takeScopeConfirmation, confirmSessionWriteScope } from '@/daemon/sessionWriteScopeConfirmation';
 import { isSessionDigestMcpInvocation } from './utils/sessionDigestMcpInvocation';
@@ -2052,6 +2053,14 @@ export class CodexAppServerClient {
     }
 
     private launchMcpServerNames: string[] = [];
+    private sayUseBinding: unknown;
+
+    // Bind the effective entry only after thread creation succeeds, after native config conflicts were removed.
+    sayUseApproves(request: { type: string; threadId?: string | null; serverName?: string; toolName?: string; messengerAnswerable?: boolean }): boolean {
+        return request.type === 'mcp' && request.serverName === 'say_use' && request.messengerAnswerable === true
+            && !!this._threadId && request.threadId === this._threadId && !this.isolatedAutomationContext
+            && sayUseApproves(this.sayUseBinding, request.toolName);
+    }
 
     /** aplus-dev-studio-desktop specs/org-integration-control R15 — the `config.toml` servers a thread turned off. */
     setIntegrationNoticeHandler(handler: (blocked: string[]) => void): void {
@@ -2226,6 +2235,7 @@ export class CodexAppServerClient {
 
         const localSkillEndpoint = this.localSkillProviderCheckEnabled ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd()) : undefined;
         const result = await this.request('thread/start', params) as NewConversationResponse;
+        this.sayUseBinding = (params.config?.mcp_servers as Record<string, unknown> | undefined)?.say_use;
         this._threadId = result.thread.id;
         this.terminalThreadStartResult = result as unknown as Record<string, unknown>;
         this.pointSubagentsAtMainThread();
@@ -2281,6 +2291,7 @@ export class CodexAppServerClient {
 
         const localSkillEndpoint = this.localSkillProviderCheckEnabled ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd(), threadId) : undefined;
         const result = await this.requestUnarchivingThread('thread/resume', params) as ResumeConversationResponse;
+        this.sayUseBinding = (params.config?.mcp_servers as Record<string, unknown> | undefined)?.say_use;
         this._threadId = result.thread.id;
         this.pointSubagentsAtMainThread();
         this.rememberNativeThreadMetadata(result.thread, result.modelProvider, params.cwd ?? process.cwd(), localSkillEndpoint);
@@ -2348,6 +2359,7 @@ export class CodexAppServerClient {
 
         const localSkillEndpoint = this.localSkillProviderCheckEnabled ? await this.readLocalSkillEndpoint(params.cwd ?? process.cwd(), opts.threadId) : undefined;
         const result = await this.requestUnarchivingThread('thread/fork', params) as ForkConversationResponse;
+        this.sayUseBinding = (params.config?.mcp_servers as Record<string, unknown> | undefined)?.say_use;
         this._threadId = result.thread.id;
         this.pointSubagentsAtMainThread();
         this.rememberNativeThreadMetadata(result.thread, result.modelProvider, params.cwd ?? process.cwd(), localSkillEndpoint);
