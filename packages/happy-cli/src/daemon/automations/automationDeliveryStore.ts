@@ -20,6 +20,15 @@ import type { AutomationDeliveryState, AutomationDeliveryStore } from './automat
 const id = z.string().min(1).max(200)
 const time = z.number().int().min(0)
 
+const resultSchema = z.object({
+    runId: id,
+    outcome: z.enum(['sent', 'failed', 'unknown', 'retrying', 'skipped']),
+    code: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/).nullable(),
+    attempts: z.number().int().min(0),
+    at: time,
+})
+
+
 const stateSchema = z.object({
   version: z.literal(1),
   incidents: z.record(id, z.object({ signature: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), firstAt: time, alertedAt: time })),
@@ -33,14 +42,21 @@ export function createAutomationDeliveryStore(options: { filePath: string }): Au
   return {
     read() {
       try {
-        const parsed = stateSchema.safeParse(JSON.parse(readFileSync(options.filePath, 'utf8')))
-        return parsed.success ? parsed.data : empty()
+        const raw = JSON.parse(readFileSync(options.filePath, 'utf8')) as { results?: unknown }
+        const parsed = stateSchema.safeParse(raw)
+        if (!parsed.success) return empty()
+        if (!Array.isArray(raw.results)) return parsed.data
+        const results = raw.results.slice(-1_000).flatMap((entry) => {
+          const result = resultSchema.safeParse(entry)
+          return result.success ? [result.data] : []
+        })
+        return { ...parsed.data, results }
       } catch {
         return empty()
       }
     },
     write(state) {
-      const validated = stateSchema.parse(state)
+      const validated = stateSchema.extend({ results: z.array(resultSchema).max(1_000).optional() }).parse(state)
       mkdirSync(path.dirname(options.filePath), { recursive: true })
       const tmp = `${options.filePath}.${process.pid}.${Date.now()}.tmp`
       writeFileSync(tmp, JSON.stringify(validated), { encoding: 'utf8', mode: 0o600 })

@@ -350,6 +350,52 @@ describe('createAutomationDeliveryCoordinator', () => {
     expect([...off.sent, ...moved.sent, ...none.sent]).toEqual([])
   })
 
+  it('retains the terminal outcome and attempts after a temporary host refusal', async () => {
+    const h = harness({ outcome: 'unsupported' })
+    h.refuseWith('NOT_READY')
+    h.start('run-1')
+    await h.finish('run-1', 'completed', 'A report')
+    expect(h.state().results).toEqual([
+      { runId: 'run-1', outcome: 'retrying', code: 'NOT_READY', attempts: 1, at: 1_000_000 },
+    ])
+
+    h.refuseWith(null)
+    h.setOutcome('sent')
+    await h.runTimers()
+    expect(h.state().results).toEqual([
+      { runId: 'run-1', outcome: 'sent', code: null, attempts: 2, at: 1_060_000 },
+    ])
+    expect(h.sent.map((request) => request.dedupeKey)).toEqual(['run-1:result', 'run-1:result'])
+  })
+
+  it('marks a persisted retry as interrupted when the daemon restarts', () => {
+    let state: AutomationDeliveryState = {
+      version: 1, incidents: {}, delivered: [{ key: 'another-run:result', at: 10 }], awaiting: [],
+      results: [{ runId: 'run-1', outcome: 'retrying', code: 'NOT_READY', attempts: 2, at: 10 }],
+    }
+    createAutomationDeliveryCoordinator({
+      machineId: 'machine-1',
+      store: { read: () => state, write: (next) => { state = next } },
+      payloadFor: () => null,
+      send: vi.fn(),
+      now: () => 50,
+    })
+    expect(state.results).toEqual([
+      { runId: 'run-1', outcome: 'failed', code: 'DELIVERY_RETRY_INTERRUPTED', attempts: 2, at: 50 },
+    ])
+    expect(state.delivered).toEqual([{ key: 'another-run:result', at: 10 }])
+  })
+
+  it('records why a requested result with no deliverable answer was skipped', async () => {
+    const h = harness()
+    h.start('run-1')
+    await h.finish('run-1', 'completed')
+    expect(h.state().results).toEqual([
+      { runId: 'run-1', outcome: 'skipped', code: 'NO_FINAL_ANSWER', attempts: 0, at: 1_000_000 },
+    ])
+    expect(h.sent).toEqual([])
+  })
+
   it('keeps only closed codes, keys and times in its state', async () => {
     const h = harness()
     await h.fail('run-1')

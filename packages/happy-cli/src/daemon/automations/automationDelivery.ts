@@ -58,10 +58,19 @@ export interface AutomationFailureIncident {
   alertedAt: number
 }
 
+interface AutomationResultDeliveryRecord {
+  runId: string
+  outcome: 'sent' | 'failed' | 'unknown' | 'retrying' | 'skipped'
+  code: string | null
+  attempts: number
+  at: number
+}
+
 export interface AutomationDeliveryState {
   version: 1
   incidents: Record<string, AutomationFailureIncident>
   delivered: Array<{ key: string; at: number }>
+  results?: AutomationResultDeliveryRecord[]
   /** `principalUserId`: the Studio user Studio judged the run's principal (Saycode specs/automation-result-delivery-shared-pc R2). */
   /**
    * `targetDigest`: a digest of where the result was to go when the run started — never the target itself — so a later
@@ -232,8 +241,26 @@ export function createAutomationDeliveryCoordinator(deps: {
     deps.store.write({
       ...next,
       delivered: next.delivered.filter((entry) => now - entry.at < DELIVERED_KEEP_MS).slice(-KEPT_ENTRIES_MAX),
+      ...(next.results ? { results: next.results.filter((entry) => now - entry.at < DELIVERED_KEEP_MS).slice(-KEPT_ENTRIES_MAX) } : {}),
       awaiting: next.awaiting.filter((entry) => now - entry.at < AWAIT_TURN_MS).slice(-KEPT_ENTRIES_MAX),
     })
+  }
+
+  const recordResult = (runId: string, outcome: AutomationResultDeliveryRecord['outcome'], code: string | null, attempts: number) => {
+    update((state) => ({
+      ...state,
+      results: [...(state.results ?? []).filter((entry) => entry.runId !== runId), { runId, outcome, code, attempts, at: deps.now() }],
+    }))
+  }
+
+  // A daemon restart discards the in-memory retry timer and answer.
+  if (deps.store.read().results?.some((entry) => entry.outcome === 'retrying')) {
+    update((state) => ({
+      ...state,
+      results: state.results?.map((entry) => entry.outcome === 'retrying'
+        ? { ...entry, outcome: 'failed', code: 'DELIVERY_RETRY_INTERRUPTED', at: deps.now() }
+        : entry),
+    }))
   }
 
   // Runs whose refusal is on their history, so a later send that went through clears it.
@@ -253,13 +280,13 @@ export function createAutomationDeliveryCoordinator(deps: {
     runId: string,
     text: string,
     principalUserId: string | undefined,
-  ): Promise<AutomationDeliveryOutcome | 'skipped'> => {
+  ): Promise<{ outcome: AutomationDeliveryOutcome; refusal: string | null } | null> => {
     if (target.machineId !== deps.machineId) {
       deps.logDebug?.(`[automation-delivery] run=${runId} ${kind} skipped: the pairing is on another machine`)
-      return 'skipped'
+      return null
     }
     const dedupeKey = `${runId}:${kind}`
-    if (deps.store.read().delivered.some((entry) => entry.key === dedupeKey)) return 'skipped'
+    if (deps.store.read().delivered.some((entry) => entry.key === dedupeKey)) return null
     update((state) => ({ ...state, delivered: [...state.delivered, { key: dedupeKey, at: deps.now() }] }))
     let outcome: AutomationDeliveryOutcome
     let refusal: string | null = null
@@ -267,7 +294,7 @@ export function createAutomationDeliveryCoordinator(deps: {
       outcome = await deps.send({
         v: 1, connectionId: target.connectionId, grantKey: target.grantKey, kind, text, dedupeKey,
         ...(principalUserId ? { principalUserId } : {}),
-      }, (code) => { refusal = code })
+      }, (code) => { if (CLOSED_CODE.test(code)) refusal = code })
     } catch {
       outcome = 'unknown'
     }
@@ -283,7 +310,7 @@ export function createAutomationDeliveryCoordinator(deps: {
     if (outcome === 'failed' || outcome === 'unsupported') {
       update((state) => ({ ...state, delivered: state.delivered.filter((entry) => entry.key !== dedupeKey) }))
     }
-    return outcome
+    return { outcome, refusal }
   }
 
   const alertFailure = async (
@@ -299,9 +326,10 @@ export function createAutomationDeliveryCoordinator(deps: {
     const { decision, incident } = decideFailureAlert(deps.store.read().incidents[automationId], signature, now)
     if (decision === 'withhold') return 'skipped'
     const repeatHours = decision === 'repeat' ? Math.round((now - incident.firstAt) / (60 * 60_000)) : undefined
-    const outcome = await deliver(target, 'failure', runId, buildAutomationDeliveryText({
+    const delivered = await deliver(target, 'failure', runId, buildAutomationDeliveryText({
       kind: 'failure', locale: payload.delivery?.locale, name: payload.name, code: signature, repeatHours,
     }), principalUserId)
+    const outcome = delivered?.outcome ?? 'skipped'
     // Only an alert that may have reached the person starts the quiet period; an unsent one is retried next failure.
     if (outcome === 'sent' || outcome === 'unknown') {
       update((state) => ({ ...state, incidents: { ...state.incidents, [automationId]: incident } }))
@@ -313,14 +341,21 @@ export function createAutomationDeliveryCoordinator(deps: {
     entry: { runId: string; automationId: string; sessionId: string; principalUserId?: string; targetDigest?: string },
     result: AutomationTurnResult,
   ): Promise<AutomationDeliveryOutcome | 'skipped'> => {
-    if (result.status === 'cancelled') return 'skipped'
+    if (result.status === 'cancelled') {
+      if (entry.targetDigest) recordResult(entry.runId, 'skipped', 'TURN_CANCELLED', 0)
+      return 'skipped'
+    }
     const payload = deps.payloadFor(entry.automationId)
     if (result.status === 'failed') {
+      if (entry.targetDigest) recordResult(entry.runId, 'skipped', TURN_FAILED, 0)
       const cause = deps.hitUsageLimit?.(entry.sessionId) ? USAGE_LIMIT_FAILURE : TURN_FAILED
       return alertFailure(entry.automationId, entry.runId, payload, cause, entry.principalUserId)
     }
     closeIncident(entry.automationId)
-    if (result.silent || !result.finalAnswer) return 'skipped'
+    if (result.silent || !result.finalAnswer) {
+      if (entry.targetDigest) recordResult(entry.runId, 'skipped', result.silent ? 'SILENT_RESULT' : 'NO_FINAL_ANSWER', 0)
+      return 'skipped'
+    }
     return deliverResult(entry, result.finalAnswer, 0)
   }
 
@@ -332,16 +367,32 @@ export function createAutomationDeliveryCoordinator(deps: {
     // Read again on every try, so a delivery turned off in between is respected.
     const payload = deps.payloadFor(entry.automationId)
     const target = resultTarget(payload)
-    if (!payload || !target) return 'skipped'
+    if (!payload || !target) {
+      if (entry.targetDigest) recordResult(entry.runId, 'skipped', payload ? 'DELIVERY_DISABLED' : 'AUTOMATION_UNAVAILABLE', retries)
+      return 'skipped'
+    }
+    if (target.machineId !== deps.machineId) {
+      recordResult(entry.runId, 'skipped', 'TARGET_ON_ANOTHER_MACHINE', retries)
+      return 'skipped'
+    }
     // Changed since the run started: this run's result belongs to where it was meant to go, which is no longer chosen.
     if (entry.targetDigest && entry.targetDigest !== targetDigest(target)) {
       deps.logDebug?.(`[automation-delivery] run=${entry.runId} result skipped: the target changed since the run started`)
+      recordResult(entry.runId, 'skipped', 'DELIVERY_TARGET_CHANGED', retries)
       return 'skipped'
     }
-    const outcome = await deliver(target, 'result', entry.runId, buildAutomationDeliveryText({
+    const delivered = await deliver(target, 'result', entry.runId, buildAutomationDeliveryText({
       kind: 'result', locale: payload.delivery?.locale, name: payload.name, answer,
     }), entry.principalUserId)
-    if (outcome === 'unsupported' && retries < AUTOMATION_RESULT_RETRIES) {
+    if (!delivered) return 'skipped'
+    const { outcome, refusal } = delivered
+    const retry = outcome === 'unsupported' && retries < AUTOMATION_RESULT_RETRIES
+    if (outcome === 'unsupported') {
+      recordResult(entry.runId, retry ? 'retrying' : 'failed', refusal ?? 'CHANNEL_HOST_UNAVAILABLE', retries + 1)
+    } else {
+      recordResult(entry.runId, outcome, refusal, retries + 1)
+    }
+    if (retry) {
       schedule(() => {
         void deliverResult(entry, answer, retries + 1)
           .catch((error) => deps.logDebug?.(`[automation-delivery] run=${entry.runId} result retry not handled: ${error}`))
