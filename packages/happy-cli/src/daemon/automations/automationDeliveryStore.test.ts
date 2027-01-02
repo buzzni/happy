@@ -10,6 +10,7 @@ const state = {
   version: 1 as const,
   incidents: { 'automation-1': { signature: 'TURN_FAILED', firstAt: 1, alertedAt: 2 } },
   delivered: [{ key: 'run-1:failure', at: 2 }],
+  results: [{ runId: 'run-3', outcome: 'failed' as const, code: 'NOT_READY', attempts: 6, at: 4 }],
   // The run principal Studio judged (Saycode specs/automation-result-delivery-shared-pc R2) survives a daemon restart.
   awaiting: [{ runId: 'run-2', automationId: 'automation-1', sessionId: 'session-1', at: 3, principalUserId: 'U-creator' }],
 }
@@ -22,6 +23,12 @@ describe('createAutomationDeliveryStore', () => {
     store.write(state)
     expect(createAutomationDeliveryStore({ filePath }).read()).toEqual(state)
     expect(statSync(filePath).mode & 0o777).toBe(0o600)
+  })
+
+  it('keeps deduplication keys and pending turns when a result record is invalid', () => {
+    const filePath = join(mkdtempSync(join(tmpdir(), 'delivery-store-')), 'automation-delivery.json')
+    writeFileSync(filePath, JSON.stringify({ ...state, results: [{ code: 'invalid record' }, ...state.results] }))
+    expect(createAutomationDeliveryStore({ filePath }).read()).toEqual(state)
   })
 
   it('starts over from a file it cannot read instead of stopping the daemon', () => {
