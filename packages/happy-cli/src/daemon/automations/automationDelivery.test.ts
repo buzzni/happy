@@ -368,6 +368,24 @@ describe('createAutomationDeliveryCoordinator', () => {
     expect(h.sent.map((request) => request.dedupeKey)).toEqual(['run-1:result', 'run-1:result'])
   })
 
+  it('settles a retry when a destination added during the run is later disabled', async () => {
+    const h = harness({
+      delivery: { version: 1, result: null, failure: target },
+      outcome: 'unsupported',
+    })
+    h.start('run-1')
+    h.setPayload(payload({ version: 1, result: target, failure: target }))
+    await h.finish('run-1', 'completed', 'Scheduled report')
+    expect(h.state().results?.[0]?.outcome).toBe('retrying')
+
+    h.setPayload(payload({ version: 1, result: null, failure: target }))
+    await h.runTimers()
+    expect(h.state().results).toEqual([
+      { runId: 'run-1', outcome: 'skipped', code: 'DELIVERY_DISABLED', attempts: 1, at: 1_060_000 },
+    ])
+    expect(h.sent).toHaveLength(1)
+  })
+
   it('marks a persisted retry as interrupted when the daemon restarts', () => {
     let state: AutomationDeliveryState = {
       version: 1, incidents: {}, delivered: [{ key: 'another-run:result', at: 10 }], awaiting: [],

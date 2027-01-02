@@ -368,7 +368,7 @@ export function createAutomationDeliveryCoordinator(deps: {
     const payload = deps.payloadFor(entry.automationId)
     const target = resultTarget(payload)
     if (!payload || !target) {
-      if (entry.targetDigest) recordResult(entry.runId, 'skipped', payload ? 'DELIVERY_DISABLED' : 'AUTOMATION_UNAVAILABLE', retries)
+      if (entry.targetDigest || retries > 0) recordResult(entry.runId, 'skipped', payload ? 'DELIVERY_DISABLED' : 'AUTOMATION_UNAVAILABLE', retries)
       return 'skipped'
     }
     if (target.machineId !== deps.machineId) {
