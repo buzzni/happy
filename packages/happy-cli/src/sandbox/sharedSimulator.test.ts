@@ -55,6 +55,17 @@ it('requires a live owner decision and rejects personal downgrade and stale gran
     expect(await check(shared, 'studio')).toBe(false);
     for (const patch of [{ userId: 'other' }, { projectId: 'other' }, { machineId: 'other' }, { automation: true }])
         expect(await check(shared, shared, patch)).toBe(false);
+    // A Studio that predates the owner decision omits the key: keep personal Macs working, never shared access.
+    const legacy = (requested: string, patch = {}) =>
+        verifySharedCaller('mac', 'p', requested, 'https://studio.test', 'token', 'grant', async () => Response.json({
+            grant: Buffer.from(JSON.stringify({ userId: 'u', projectId: 'p', machineId: 'mac', ...patch })).toString('base64url') + '.sig',
+            expiresAt: 1,
+        }));
+    expect(await legacy('studio')).toBe(true);
+    expect(await legacy(shared)).toBe(false);
+    for (const patch of [{ projectId: 'other' }, { machineId: 'other' }, { automation: true }])
+        expect(await legacy('studio', patch)).toBe(false);
+    expect(await check(false, 'studio')).toBe(false);
     expect(await verifySharedCaller('mac', 'p', shared, null, 'token', 'grant')).toBe(false);
     expect(await verifySharedCaller('mac', 'p', shared, 'https://studio.test', 'token', 'grant', async () => {
         throw Error('offline');

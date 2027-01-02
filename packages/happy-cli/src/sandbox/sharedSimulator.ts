@@ -81,8 +81,12 @@ export async function verifySharedCaller(machineId: string, projectId: string | 
                 'X-Aplus-Machine-Id': machineId, 'X-Aplus-Project-Id': projectId, 'X-Aplus-Ios-Simulator': '1' },
         });
         if (!response.ok) return false;
-        const { grant: renewed, iosSimulatorAccess } = await response.json() as { grant: string; iosSimulatorAccess?: string };
-        if (iosSimulatorAccess !== requested) return false;
+        const body = await response.json() as { grant: string; iosSimulatorAccess?: string | false };
+        const { grant: renewed, iosSimulatorAccess } = body;
+        // A Studio that predates owner decisions omits the key (an aware one always answers, false at least).
+        // Keep its personal-Mac behavior; shared access still needs an explicit owner decision.
+        const legacyPersonal = requested === 'studio' && !('iosSimulatorAccess' in body);
+        if (iosSimulatorAccess !== requested && !legacyPersonal) return false;
         const claims = JSON.parse(Buffer.from(renewed.split('.')[0], 'base64url').toString('utf8'));
         if (!claims.userId || claims.projectId !== projectId || claims.machineId !== machineId || claims.automation) return false;
         if (requested === 'studio') return true;
