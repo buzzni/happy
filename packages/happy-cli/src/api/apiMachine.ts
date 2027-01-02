@@ -1725,12 +1725,14 @@ export class ApiMachineClient {
             const requestedSimulator = params.iosSimulatorAccess !== undefined;
             const capability = this.processState.iosSimulatorAccess;
             const guest = (params.iosSimulatorAccess as { guest?: unknown } | undefined)?.guest;
-            if (requestedSimulator && (!capability || (capability === 1 ? guest !== undefined : guest !== capability)
+            const launch = capability === 'studio' && typeof guest === 'string' && guest.startsWith('shared:') && guest.length <= 512
+                ? guest : capability;
+            if (requestedSimulator && (!launch || (launch === 1 ? guest !== undefined : guest !== launch)
                 || !simulatorRequested(params, this.machine.id))) {
                 throw new Error('IOS_SIMULATOR_UNAVAILABLE');
             }
             const result = await spawnSession({
-                ...(requestedSimulator ? { [simulatorLaunch]: typeof capability === 'string' ? capability : true as const } : {}),
+                ...(requestedSimulator ? { [simulatorLaunch]: typeof launch === 'string' ? launch : true as const } : {}),
                 directory,
                 sessionId,
                 machineId,

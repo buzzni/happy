@@ -61,6 +61,6 @@ export function simulatorFailureNotice(enabled: boolean) {
             || !/\bsimctl\b/.test(Array.isArray(command) ? command.join(' ') : String(command))
             || !/CoreSimulatorService connection became invalid|not connected to CoreSimulatorService|Failed to initialize simulator device set/i.test(output)) return;
         notified = true;
-        return 'This conversation lacks iOS Simulator access. Check Project settings > General > Desktop. Shared Macs may require administrator approval. Start a new Codex conversation after enabling access.';
+        return 'This conversation lacks iOS Simulator access. Check Project settings > General > Desktop. Shared Macs may require PC owner approval. Start a new Codex conversation after enabling access.';
     };
 }

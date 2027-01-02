@@ -2839,16 +2839,15 @@ export async function startDaemon(admitSharedHost?: SharedHostAdmission): Promis
 
         const simulator = options[simulatorLaunch];
         if (simulator) {
-          const account = typeof simulator === 'string' ? await authenticatedAccountId(credentials.token) : '';
           const policy = readGuestPolicy(machineId);
-          if (policy?.mode === 'shared' && (!guestMatches(policy, simulator, mcpConfigProjectId, account)
-            || !await verifySharedCaller(policy, readTrustedStudioOrigin(process.env), credentials.token, mcpCallerGrant)
-            || !guestMatches(readGuestPolicy(machineId), simulator, mcpConfigProjectId, account))) {
-            throw Error('IOS_SIMULATOR_UNAVAILABLE');
-          }
-          if (simulator === true ? policy !== undefined
-            : !hasAuthoritativeProjectBinding || !guestMatches(policy, simulator, mcpConfigProjectId, account)) {
-            throw Error('IOS_SIMULATOR_UNAVAILABLE');
+          if (typeof simulator !== 'string' || !hasAuthoritativeProjectBinding) throw Error('IOS_SIMULATOR_UNAVAILABLE');
+          if (simulator === 'studio' || simulator.startsWith('shared:')) {
+            if (policy !== undefined || !await verifySharedCaller(machineId, mcpConfigProjectId, simulator,
+              readTrustedStudioOrigin(process.env), credentials.token, mcpCallerGrant)
+              || readGuestPolicy(machineId) !== undefined) throw Error('IOS_SIMULATOR_UNAVAILABLE');
+          } else {
+            const account = await authenticatedAccountId(credentials.token);
+            if (!guestMatches(readGuestPolicy(machineId), simulator, mcpConfigProjectId, account)) throw Error('IOS_SIMULATOR_UNAVAILABLE');
           }
         }
         applySimulatorLaunch(extraEnv, {
