@@ -44,17 +44,34 @@ describe('startStudioKeepAlive', () => {
     });
 
     it('keeps the global fetch connection open, so the turn fetch reuses it', async () => {
-        const platform = await studio();
+        let count = 0;
+        const platform = await studio((req, res) => {
+            if (req.url !== '/healthz' || ++count !== 3) return false;
+            res.writeHead(200);
+            res.flushHeaders();
+            setTimeout(() => res.end('ok'), 100);
+            return true;
+        });
+        const requests = vi.spyOn(globalThis, 'fetch');
         const keepAlive = startStudioKeepAlive({ configUrl: platform.configUrl, intervalMs: 40 })!;
         try {
-            await vi.waitFor(() => expect(pings(platform.seen).length).toBeGreaterThanOrEqual(3));
-            keepAlive.stop();
-            await wait(50);
+            // The server sees the request before fetch finishes reading. Stopping mid-body
+            // intentionally aborts the socket, which tests cancellation instead of reuse.
+            await vi.waitFor(async () => {
+                expect(pings(platform.seen).length).toBeGreaterThanOrEqual(3);
+                const response = await requests.mock.results.at(-1)!.value as Response;
+                expect(response.bodyUsed).toBe(true);
+                expect(response.body?.locked).toBe(false);
+                keepAlive.stop();
+            }, { interval: 5 });
 
             await (await fetch(platform.configUrl, { headers: { Authorization: 'Bearer t' } })).text();
 
             expect(new Set(platform.seen.map(({ port }) => port)).size).toBe(1);
-        } finally { keepAlive.stop(); }
+        } finally {
+            keepAlive.stop();
+            requests.mockRestore();
+        }
     });
 
     it('reuses the connection when health headers arrive before the body', async () => {
