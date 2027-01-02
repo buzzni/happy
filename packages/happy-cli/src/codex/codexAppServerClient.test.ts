@@ -7867,3 +7867,24 @@ describe('CodexAppServerClient thread context (Saycode specs/personal-memory-nex
         expect(client.threadContext()).not.toBe(beforeRollback);
     });
 });
+
+it.each([true, false])('Say Use delegates only on the installed Codex thread, native collision %s', async collision => {
+    const { CodexAppServerClient } = await import('./codexAppServerClient');
+    const { codexLaunchMcpServers, consumeLaunchMcpServersSeed, LAUNCH_MCP_SERVERS_ENV } = await import('@/aplus/launchMcpServers');
+    const client = new CodexAppServerClient();
+    client.setLaunchMcpServerNames(['say_use']);
+    const launch = consumeLaunchMcpServersSeed({ [LAUNCH_MCP_SERVERS_ENV]: JSON.stringify({ say_use: {
+        transport: 'http', extensionId: 'buzzni.computer-control', url: 'http://127.0.0.1:53210/mcp',
+        headers: { Authorization: 'Bearer ' + 'x'.repeat(43) },
+    } }) });
+    const mcpServers = codexLaunchMcpServers(launch, () => ({ say_use: { command: 'bridge' } }));
+    vi.spyOn(client as any, 'request').mockImplementation(async method => method === 'config/read'
+        ? { config: { mcp_servers: collision ? { say_use: { command: 'user' } } : {} } }
+        : { thread: { id: 'thread' }, model: 'test' });
+    await client.startThread({ mcpServers });
+    const request = { type: 'mcp', serverName: 'say_use', threadId: 'thread', toolName: 'run_batch', messengerAnswerable: true };
+    for (let i = 0; i < 2; i++) expect(client.sayUseApproves(request)).toBe(!collision);
+    expect(client.sayUseApproves({ ...request, threadId: 'other' })).toBe(false);
+    expect(client.sayUseApproves({ ...request, messengerAnswerable: false })).toBe(false);
+    expect(client.sayUseApproves({ ...request, serverName: 'other' })).toBe(false);
+});

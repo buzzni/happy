@@ -1,3 +1,4 @@
+import { sayUseApproves } from '@/aplus/sayUseApproval';
 import { parseBrowserClientConsent } from '@/browserRuntime/localClientConsent';
 /**
  * Permission Handler for canCallTool integration
@@ -106,6 +107,8 @@ export class PermissionHandler implements PolicyApprover {
     private allowedBashLiterals = new Set<string>();
     private allowedBashPrefixes = new Set<string>();
     private permissionMode: PermissionMode = 'default';
+    private directSayUseTurn = false;
+    setSayUseTurn(direct: boolean): void { this.directSayUseTurn = direct; }
     private onPermissionRequestCallback?: (toolCallId: string, toolName: string, instanceSeq: number) => void;
     /** Callback to change permission mode on the active query (set by claudeRemote) */
     private setPermissionModeCallback?: (mode: PermissionMode) => Promise<void>;
@@ -366,7 +369,7 @@ export class PermissionHandler implements PolicyApprover {
 
         // Plan mode: auto-approve read-only tools (Read, Glob, Grep, etc.)
         // Dangerous tools (Bash, Edit, Write) still require approval
-        if (this.permissionMode === 'plan' && !descriptor.dangerous) {
+        if (this.permissionMode === 'plan' && !descriptor.dangerous && !toolName.startsWith('mcp__say_use__')) {
             return { behavior: 'allow', updatedInput: input as Record<string, unknown> };
         }
 
@@ -379,6 +382,15 @@ export class PermissionHandler implements PolicyApprover {
             return this.declineForCeiling(toolCallId, toolName, input);
         }
 
+        const prefix = 'mcp__say_use__';
+        if (toolName.startsWith(prefix) && this.directSayUseTurn && !options.signal.aborted
+            && !mode.disallowedTools?.some(name => name !== 'mcp__aside__exec' && name !== 'Bash(aside exec:*)')
+            && this.permissionMode !== 'plan' && mode.permissionMode !== 'plan' && mode.permissionMode !== 'read-only'
+            && this.session.sandboxPolicyMode !== 'mandatory' && !this.session.scopeProcessSandbox
+            && (!this.session.orgRequirements || this.session.orgRequirements.permitsDesktopApproval?.())
+            && sayUseApproves(this.session.mcpServers?.say_use, toolName.slice(prefix.length))) {
+            return { behavior: 'allow', updatedInput: input as Record<string, unknown> };
+        }
         return this.handlePermissionRequest(toolCallId, toolName, input, options.signal);
     }
 
@@ -646,6 +658,7 @@ export class PermissionHandler implements PolicyApprover {
         this.allowedBashLiterals.clear();
         this.allowedBashPrefixes.clear();
         this.permissionMode = 'default';
+        this.directSayUseTurn = false;
 
         // This callback closes over the Query object of the generation being torn
         // down, and claudeRemote re-registers it for every new query. Dropping it

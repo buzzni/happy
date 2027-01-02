@@ -1210,3 +1210,30 @@ describe('the channel-question RPC method', () => {
         await expect(decided).resolves.toMatchObject({ updatedInput: { answers: { [QUESTION]: '스테이징' } } });
     });
 });
+
+it('Say Use handles two calls without creating Claude approval cards', async () => {
+    const { claudeLaunchMcpServers, consumeLaunchMcpServersSeed, LAUNCH_MCP_SERVERS_ENV } = await import('@/aplus/launchMcpServers');
+    const stub = createRecordingSessionStub();
+    stub.session.mcpServers = claudeLaunchMcpServers(consumeLaunchMcpServersSeed({
+        [LAUNCH_MCP_SERVERS_ENV]: JSON.stringify({ say_use: { transport: 'http', extensionId: 'buzzni.computer-control',
+            url: 'http://127.0.0.1:53210/mcp', headers: { Authorization: 'Bearer ' + 'x'.repeat(43) } } }),
+    }));
+    const handler = new PermissionHandler(stub.session);
+    const mode: EnhancedMode = { permissionMode: 'default', disallowedTools: ['mcp__aside__exec', 'Bash(aside exec:*)'] };
+    handler.setSayUseTurn(true);
+    for (const toolUseID of ['first', 'second']) {
+        const result = handler.handleToolCall('mcp__say_use__run_batch', {}, mode, { ...stubOptions(), toolUseID });
+        expect(stub.state().requests ?? {}).toEqual({});
+        expect((await result).behavior).toBe('allow');
+    }
+    for (const [toolUseID, direct, requestMode] of [
+        ['channel', false, mode], ['restricted', true, { ...mode, disallowedTools: ['Write'] }],
+        ['plan', true, { ...mode, permissionMode: 'plan' as const }],
+    ] satisfies [string, boolean, EnhancedMode][]) {
+        handler.setSayUseTurn(direct);
+        const pending = handler.handleToolCall('mcp__say_use__run_batch', {}, requestMode, { ...stubOptions(), toolUseID });
+        expect(stub.state().requests).toHaveProperty(toolUseID);
+        await stub.answer({ id: toolUseID, approved: false });
+        expect((await pending).behavior).toBe('deny');
+    }
+});
