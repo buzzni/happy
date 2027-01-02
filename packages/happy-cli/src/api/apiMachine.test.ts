@@ -1362,7 +1362,7 @@ describe('ApiMachineClient socket reconnection', () => {
     it.each(['vm', 'mac', 'shared'])('requires the %s binding and forwards it only on the internal launch symbol', async kind => {
         const machine = makeMachine();
         const guest = kind + ':["org","me","p"]';
-        const client = new ApiMachineClient('fake-token', machine, undefined, undefined, { status: 'running', iosSimulatorAccess: guest });
+        const client = new ApiMachineClient('fake-token', machine, undefined, undefined, { status: 'running', iosSimulatorAccess: kind === 'shared' ? 'studio' : guest });
         const dispatched = vi.fn();
         client.setRPCHandlers({
             spawnSession: async options => {
